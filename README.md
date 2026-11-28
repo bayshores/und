@@ -1,0 +1,104 @@
+# ünd
+
+ünd draws a map of a codebase so you can explain your own project. It reads the files on your computer and uses no AI to do it.
+
+It is for people who build with AI coding agents and later find they cannot say how their project works.
+
+![The map of this project's UI code, with one file selected](docs/screenshot.png)
+
+## What it does
+
+- **Map.** Shows the project as layers, then folders, then files, then functions. An arrow from A to B means A uses B. Search finds any file, function or class.
+- **Tour.** Walks you through the project in a sensible order, one stop at a time.
+- **Rehearse.** Asks you questions about your own project, such as "which of these does `Store.open` call?". Every answer is a link the scan found in the code, never a guess.
+- **Changes.** Lists what changed since a commit, what else uses the changed code, and which tests to run.
+
+## How it differs from Understand-Anything
+
+ünd is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. ünd reads the code itself with [tree-sitter](https://tree-sitter.github.io/), which is a code parser, and uses AI only for optional extras such as file descriptions.
+
+Measured on this repository (103 files) on an Apple Silicon Mac:
+
+| | ünd |
+|---|---|
+| First scan | 0.07 seconds, 0 AI tokens |
+| Scan after no changes | 0.02 seconds |
+| Program size | 11.3 MB, one file, nothing else to install |
+| JavaScript in the map page | 47 KB |
+
+Languages: TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
+
+## Build it
+
+There is no download yet, so you build it from the source code. You need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
+
+1. Download this repository and go into its folder:
+   ```sh
+   git clone https://github.com/bayshores/und.git
+   cd und
+   ```
+2. Build the map page:
+   ```sh
+   cd ui && pnpm install && pnpm build && cd ..
+   ```
+3. Build the program:
+   ```sh
+   cargo build --release
+   ```
+
+The program is now at `target/release/und` (`und.exe` on Windows). The name is written ünd, but the command you type is `und`, with a plain u, so that it can be typed on any keyboard.
+
+## Use it
+
+Run these in a terminal, with the path of your project in place of `my-project`.
+
+| Command | What happens |
+|---|---|
+| `und serve my-project` | Scans the project and opens the map in your browser |
+| `und rehearse my-project` | Asks 5 questions in the terminal |
+| `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
+| `und tour my-project` | Prints the tour |
+| `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
+| `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
+| `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
+
+ünd saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
+
+## Desktop app
+
+The same map in its own window, built with [Tauri](https://tauri.app/).
+
+```sh
+cargo install tauri-cli
+cd crates/app && cargo tauri build
+```
+
+The app is written to `target/release/bundle/`.
+
+## Claude Code plugin
+
+The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
+
+The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
+
+## How the code is laid out
+
+| Folder | What is in it |
+|---|---|
+| `crates/core` | Scanning, linking, the database, the map layout, tours, questions |
+| `crates/cli` | The `und` program |
+| `crates/server` | The small web server that shows the map |
+| `crates/app` | The desktop app |
+| `ui` | The map page (Preact and TypeScript) |
+| `plugin` | The Claude Code plugin |
+| `fixtures` | Tiny sample projects used by the tests |
+
+Run the tests with `cargo test`.
+
+## Credits and license
+
+Copyright (C) 2026 bayshores.
+
+ünd is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
+
+Some logic is ported from Understand-Anything, which is MIT licensed. The text is set in IBM Plex Sans, under the SIL Open Font License. Details are in [NOTICE](NOTICE).

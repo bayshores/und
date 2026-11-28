@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ünd</title>
+    <link rel="stylesheet" href="welcome.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Open a project</h1>
+      <button id="choose" class="btn accent" type="button">Choose folder…</button>
+      <p id="status" role="status" aria-live="polite"></p>
+      <section id="recent" hidden>
+        <h2>Recent</h2>
+        <ul id="recent-list"></ul>
+      </section>
+    </main>
+    <footer>
+      ünd reads the files on this computer and uses no AI. The map is saved in <code>.und</code> inside the project.
+    </footer>
+    <script src="welcome.js"></script>
+  </body>
+</html>

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/server", "crates/cli", "crates/app"]
+# The desktop app needs the system's window libraries and takes minutes to
+# compile, so plain `cargo build` and `cargo test` leave it out. Build it
+# with `cargo tauri build` (see crates/app).
+default-members = ["crates/core", "crates/server", "crates/cli"]
+# The sample projects in fixtures/ are test data, not part of this workspace.
+exclude = ["fixtures"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/bayshores/und"
+
+[profile.release]
+lto = "thin"
+strip = true

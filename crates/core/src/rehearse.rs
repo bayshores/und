@@ -1,0 +1,551 @@
+//! Rehearse: questions about your own project, with answers that are
+//! checked facts.
+//!
+//! The right answer of every question is a proven (`exact`) link of the
+//! graph: a call or import the scan found written in the code. A wrong
+//! choice is only offered when the code in question never even mentions
+//! its name, so no answer key rests on a guess.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::lang::is_test_path;
+use crate::model::{Confidence, EdgeKind, NodeKind};
+use crate::view::GraphIndex;
+
+/// Choices per question: the right one and up to three wrong ones.
+const CHOICES: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    pub label: String,
+    /// The graph id of the function or file this choice names.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    /// `calls`, `called_by`, `defined_in`, `imports` or `affected`.
+    pub kind: &'static str,
+    pub prompt: String,
+    pub choices: Vec<Choice>,
+    /// Which of `choices` is right, counted from 0.
+    pub answer: usize,
+    /// The fact behind the answer, with where to see it in the code.
+    pub explanation: String,
+    /// The thing the question is about, and the view of the map showing it.
+    pub node: String,
+    pub view: String,
+}
+
+/// A question before its choices are put in a random order. `right`,
+/// `wrong` and `subject` are positions in the graph's list of nodes.
+struct Draft {
+    kind: &'static str,
+    prompt: String,
+    right: usize,
+    wrong: Vec<usize>,
+    explanation: String,
+    /// The thing the question is about.
+    subject: usize,
+}
+
+/// A small random number generator, so that a seed always gives the same
+/// questions (and no extra library is needed).
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        // The generator must not start at 0.
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for index in (1..items.len()).rev() {
+            let other = (self.next() % (index as u64 + 1)) as usize;
+            items.swap(index, other);
+        }
+    }
+}
+
+/// Does `text` contain `name` as a whole word?
+fn mentions(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(start, found)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + found.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// `Store.save` for the id `src/store.rs#Store.save`.
+fn label_of(id: &str) -> &str {
+    id.rsplit_once('#').map(|(_, name)| name).unwrap_or(id)
+}
+
+/// `store` for `src/store.rs`: the name other files use for a file.
+fn stem_of(path: &str) -> &str {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    file_name.split('.').next().unwrap_or(file_name)
+}
+
+/// The graph plus the project's source text, while questions are made.
+struct Maker<'a> {
+    index: &'a GraphIndex,
+    read: &'a dyn Fn(&str) -> Option<String>,
+    texts: RefCell<HashMap<usize, Option<String>>>,
+    /// (from, to) for every link of the graph, proven or guessed.
+    linked: HashSet<(usize, usize)>,
+    /// (file, file) for every link between two files.
+    file_linked: HashSet<(usize, usize)>,
+    /// Functions and files outside tests: what questions are about.
+    functions: Vec<usize>,
+    files: Vec<usize>,
+}
+
+impl Maker<'_> {
+    fn id(&self, node: usize) -> &str {
+        &self.index.nodes[node].id
+    }
+
+    /// The text of a file. `None` if it cannot be read.
+    fn file_text(&self, file: usize) -> Option<String> {
+        self.texts
+            .borrow_mut()
+            .entry(file)
+            .or_insert_with(|| (self.read)(self.id(file)))
+            .clone()
+    }
+
+    /// The lines of one function or class.
+    fn body(&self, node: usize) -> Option<String> {
+        let found = &self.index.nodes[node];
+        let (start, end) = (found.start_line? as usize, found.end_line? as usize);
+        let text = self.file_text(self.index.file_of[node]?)?;
+        Some(
+            text.lines()
+                .skip(start.saturating_sub(1))
+                .take(end + 1 - start)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn where_is(&self, node: usize) -> String {
+        self.index.nodes[node].path.clone().unwrap_or_default()
+    }
+
+    /// Put the right choice among the wrong ones, in a random order.
+    fn finish(&self, rng: &mut Rng, draft: Draft) -> Option<Question> {
+        let Draft {
+            kind,
+            prompt,
+            right,
+            wrong,
+            explanation,
+            subject,
+        } = draft;
+        // A question with one wrong choice is a coin flip: not worth asking.
+        if wrong.len() < 2 {
+            return None;
+        }
+        let as_file = matches!(kind, "defined_in" | "imports" | "affected");
+        let choice = |node: usize| Choice {
+            label: if as_file {
+                self.id(node).to_string()
+            } else {
+                label_of(self.id(node)).to_string()
+            },
+            id: self.id(node).to_string(),
+        };
+        let mut choices: Vec<Choice> = wrong.into_iter().map(choice).collect();
+        choices.push(choice(right));
+        rng.shuffle(&mut choices);
+        let answer = choices
+            .iter()
+            .position(|found| found.id == self.id(right))?;
+        Some(Question {
+            kind,
+            prompt,
+            choices,
+            answer,
+            explanation,
+            node: self.id(subject).to_string(),
+            view: self.index.home_view_of(subject),
+        })
+    }
+
+    /// Up to three wrong choices out of `pool`, with labels that differ
+    /// from each other and from the right answer.
+    fn pick_wrong(
+        &self,
+        rng: &mut Rng,
+        pool: &[usize],
+        right: usize,
+        by_file: bool,
+        is_wrong: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let label = |node: usize| {
+            if by_file {
+                self.id(node)
+            } else {
+                label_of(self.id(node))
+            }
+        };
+        let mut pool = pool.to_vec();
+        rng.shuffle(&mut pool);
+        let mut taken: Vec<usize> = Vec::new();
+        for candidate in pool {
+            if taken.len() == CHOICES - 1 {
+                break;
+            }
+            let fresh = candidate != right
+                && self.index.nodes[candidate].name != self.index.nodes[right].name
+                && taken.iter().all(|&other| label(other) != label(candidate));
+            if fresh && is_wrong(candidate) {
+                taken.push(candidate);
+            }
+        }
+        taken
+    }
+
+    /// "Which of these does `run` call?"
+    fn calls(
+        &self,
+        rng: &mut Rng,
+        (src, dst, line): (usize, usize, Option<u32>),
+    ) -> Option<Question> {
+        let body = self.body(src)?;
+        let wrong = self.pick_wrong(rng, &self.functions, dst, false, |d| {
+            d != src
+                && !self.linked.contains(&(src, d))
+                && !mentions(&body, &self.index.nodes[d].name)
+        });
+        let on_line = line
+            .map(|line| format!(" on line {line}"))
+            .unwrap_or_default();
+        self.finish(
+            rng,
+            Draft {
+                kind: "calls",
+                prompt: format!(
+                    "Which of these does `{}` (in {}) call?",
+                    label_of(self.id(src)),
+                    self.where_is(src)
+                ),
+                right: dst,
+                wrong,
+                explanation: format!(
+                    "`{}` calls `{}`{on_line} of {}.",
+                    label_of(self.id(src)),
+                    label_of(self.id(dst)),
+                    self.where_is(src)
+                ),
+                subject: src,
+            },
+        )
+    }
+
+    /// "Which of these calls `helper`?"
+    fn called_by(
+        &self,
+        rng: &mut Rng,
+        (src, dst, line): (usize, usize, Option<u32>),
+    ) -> Option<Question> {
+        let name = &self.index.nodes[dst].name;
+        let wrong = self.pick_wrong(rng, &self.functions, src, false, |d| {
+            d != dst
+                && !self.linked.contains(&(d, dst))
+                && self.body(d).is_some_and(|body| !mentions(&body, name))
+        });
+        let on_line = line
+            .map(|line| format!(" on line {line}"))
+            .unwrap_or_default();
+        self.finish(
+            rng,
+            Draft {
+                kind: "called_by",
+                prompt: format!(
+                    "Which of these calls `{}` (from {})?",
+                    label_of(self.id(dst)),
+                    self.where_is(dst)
+                ),
+                right: src,
+                wrong,
+                explanation: format!(
+                    "`{}` calls `{}`{on_line} of {}.",
+                    label_of(self.id(src)),
+                    label_of(self.id(dst)),
+                    self.where_is(src)
+                ),
+                subject: dst,
+            },
+        )
+    }
+
+    /// "Which file holds `Store.save`?"
+    fn defined_in(&self, rng: &mut Rng, node: usize) -> Option<Question> {
+        let file = self.index.file_of[node]?;
+        let name = &self.index.nodes[node].name;
+        // Skip names that several files define: the question would be unfair.
+        let same_name = self
+            .index
+            .nodes
+            .iter()
+            .filter(|other| other.name == *name && other.path.is_some())
+            .count();
+        if same_name != 1 {
+            return None;
+        }
+        let wrong = self.pick_wrong(rng, &self.files, file, true, |_| true);
+        let found = &self.index.nodes[node];
+        let lines = match (found.start_line, found.end_line) {
+            (Some(start), Some(end)) => format!(", lines {start} to {end}"),
+            _ => String::new(),
+        };
+        self.finish(
+            rng,
+            Draft {
+                kind: "defined_in",
+                prompt: format!("Which file holds `{}`?", label_of(self.id(node))),
+                right: file,
+                wrong,
+                explanation: format!(
+                    "`{}` is written in {}{lines}.",
+                    label_of(self.id(node)),
+                    self.id(file)
+                ),
+                subject: node,
+            },
+        )
+    }
+
+    /// "Which of these files does `src/app.ts` import?"
+    fn imports(
+        &self,
+        rng: &mut Rng,
+        (src, dst, line): (usize, usize, Option<u32>),
+    ) -> Option<Question> {
+        let text = self.file_text(src)?;
+        let wrong = self.pick_wrong(rng, &self.files, dst, true, |d| {
+            d != src
+                && !self.file_linked.contains(&(src, d))
+                && !mentions(&text, stem_of(self.id(d)))
+        });
+        let on_line = line
+            .map(|line| format!(" on line {line}"))
+            .unwrap_or_default();
+        self.finish(
+            rng,
+            Draft {
+                kind: "imports",
+                prompt: format!("Which of these files does `{}` import?", self.id(src)),
+                right: dst,
+                wrong,
+                explanation: format!("{} imports {}{on_line}.", self.id(src), self.id(dst)),
+                subject: src,
+            },
+        )
+    }
+
+    /// "You change `Store.keep`. Which of these files could break?"
+    fn affected(
+        &self,
+        rng: &mut Rng,
+        (src, dst, line): (usize, usize, Option<u32>),
+    ) -> Option<Question> {
+        let (user, home) = (self.index.file_of[src]?, self.index.file_of[dst]?);
+        if user == home {
+            return None;
+        }
+        let name = &self.index.nodes[dst].name;
+        let wrong = self.pick_wrong(rng, &self.files, user, true, |d| {
+            d != home
+                && !self.file_linked.contains(&(d, home))
+                && self.file_text(d).is_some_and(|text| !mentions(&text, name))
+        });
+        let on_line = line
+            .map(|line| format!(" (line {line})"))
+            .unwrap_or_default();
+        self.finish(
+            rng,
+            Draft {
+                kind: "affected",
+                prompt: format!(
+                    "You change `{}` in {}. Which of these files uses it, so it could break?",
+                    label_of(self.id(dst)),
+                    self.id(home)
+                ),
+                right: user,
+                wrong,
+                explanation: format!(
+                    "`{}` in {} calls `{}`{on_line}, so a change to it can break that file.",
+                    label_of(self.id(src)),
+                    self.id(user),
+                    label_of(self.id(dst))
+                ),
+                subject: dst,
+            },
+        )
+    }
+}
+
+impl GraphIndex {
+    /// Make up to `count` questions. The same `seed` gives the same
+    /// questions. `read` gives the text of a file of the project.
+    pub fn rehearse(
+        &self,
+        count: usize,
+        seed: u64,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
+        let outside_tests = |node: usize| {
+            self.file_of[node].is_some_and(|file| !is_test_path(&self.nodes[file].id))
+        };
+        let is_code =
+            |node: usize| matches!(self.nodes[node].kind, NodeKind::Function | NodeKind::Class);
+        let is_file = |node: usize| {
+            self.nodes[node].kind == NodeKind::File && self.file_of[node] == Some(node)
+        };
+
+        let mut linked = HashSet::new();
+        let mut file_linked = HashSet::new();
+        let mut call_facts: Vec<(usize, usize, Option<u32>)> = Vec::new();
+        let mut import_facts: Vec<(usize, usize, Option<u32>)> = Vec::new();
+        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+            linked.insert((src, dst));
+            if let (Some(from), Some(to)) = (self.file_of[src], self.file_of[dst]) {
+                file_linked.insert((from, to));
+            }
+            // Only proven links can be the right answer.
+            if edge.confidence != Confidence::Exact
+                || !outside_tests(src)
+                || !outside_tests(dst)
+                || src == dst
+            {
+                continue;
+            }
+            match edge.kind {
+                EdgeKind::Calls
+                    if self.nodes[src].kind == NodeKind::Function
+                        && is_code(dst)
+                        && self.nodes[src].name != self.nodes[dst].name =>
+                {
+                    call_facts.push((src, dst, edge.line));
+                }
+                EdgeKind::Imports if is_file(src) && is_file(dst) => {
+                    import_facts.push((src, dst, edge.line))
+                }
+                _ => {}
+            }
+        }
+
+        let maker = Maker {
+            index: self,
+            read,
+            texts: RefCell::new(HashMap::new()),
+            linked,
+            file_linked,
+            functions: (0..self.nodes.len())
+                .filter(|&node| self.nodes[node].kind == NodeKind::Function && outside_tests(node))
+                .collect(),
+            files: (0..self.nodes.len())
+                .filter(|&node| is_file(node) && outside_tests(node))
+                .collect(),
+        };
+
+        let mut rng = Rng::new(seed);
+        rng.shuffle(&mut call_facts);
+        rng.shuffle(&mut import_facts);
+        let mut defined: Vec<usize> = maker.functions.clone();
+        rng.shuffle(&mut defined);
+        // Each kind of question draws from its own end of the facts, so
+        // two kinds rarely ask about the same call.
+        let mut for_calls = call_facts.clone().into_iter();
+        let mut for_callers = call_facts.clone().into_iter().rev();
+        let mut for_affected = call_facts.clone().into_iter().skip(call_facts.len() / 2);
+        let mut for_imports = import_facts.into_iter();
+        let mut for_defined = defined.into_iter();
+
+        let mut questions: Vec<Question> = Vec::new();
+        let mut asked: HashSet<(String, String)> = HashSet::new();
+        let mut live = [true; 5];
+        // Take one question of each kind in turn until there are enough.
+        // A kind that has run out of facts is skipped from then on.
+        while questions.len() < count && live.contains(&true) {
+            for (kind, has_facts) in live.iter_mut().enumerate() {
+                if questions.len() >= count || !*has_facts {
+                    continue;
+                }
+                // A few tries: a fact may have too few wrong choices.
+                let mut made = None;
+                for _ in 0..40 {
+                    let try_one = match kind {
+                        0 => for_calls.next().map(|fact| maker.calls(&mut rng, fact)),
+                        1 => for_defined
+                            .next()
+                            .map(|node| maker.defined_in(&mut rng, node)),
+                        2 => for_callers
+                            .next()
+                            .map(|fact| maker.called_by(&mut rng, fact)),
+                        3 => for_imports.next().map(|fact| maker.imports(&mut rng, fact)),
+                        _ => for_affected
+                            .next()
+                            .map(|fact| maker.affected(&mut rng, fact)),
+                    };
+                    match try_one {
+                        None => {
+                            *has_facts = false;
+                            break;
+                        }
+                        Some(Some(question)) => {
+                            let right = question.choices[question.answer].id.clone();
+                            if asked.insert((question.node.clone(), right)) {
+                                made = Some(question);
+                                break;
+                            }
+                        }
+                        Some(None) => {}
+                    }
+                }
+                questions.extend(made);
+            }
+        }
+        questions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_matched_as_whole_words() {
+        assert!(mentions("let x = save(1);", "save"));
+        assert!(mentions("self.save()", "save"));
+        assert!(!mentions("let x = save_all(1);", "save"));
+        assert!(!mentions("autosave()", "save"));
+    }
+
+    #[test]
+    fn the_same_seed_shuffles_the_same_way() {
+        let mut a: Vec<u32> = (0..20).collect();
+        let mut b = a.clone();
+        Rng::new(7).shuffle(&mut a);
+        Rng::new(7).shuffle(&mut b);
+        assert_eq!(a, b);
+        assert_ne!(a, (0..20).collect::<Vec<u32>>());
+    }
+}

@@ -1,0 +1,85 @@
+#!/bin/sh
+# Finds the `und` program and runs it with the arguments it was given.
+#
+# Where it looks, in this order:
+#   1. $UND_BIN, if you set it
+#   2. a build inside this repository (for people working on und itself)
+#   3. the copy this script downloaded earlier
+#   4. a download of the release named below, checked against its checksum
+set -eu
+
+VERSION="0.1.0"
+# The GitHub repository that holds the releases, as owner/name. The release
+# script fills this in together with the checksums below. While it is
+# empty, nothing is downloaded.
+REPO=""
+SUM_aarch64_apple_darwin=""
+SUM_x86_64_apple_darwin=""
+SUM_x86_64_unknown_linux_gnu=""
+SUM_aarch64_unknown_linux_gnu=""
+SUM_x86_64_pc_windows_msvc=""
+
+if [ -n "${UND_BIN:-}" ]; then
+  exec "$UND_BIN" "$@"
+fi
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for built in "$here/../../target/release/und" "$here/../../target/release/und.exe"; do
+  if [ -x "$built" ]; then
+    exec "$built" "$@"
+  fi
+done
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) target="aarch64-apple-darwin"; sum=$SUM_aarch64_apple_darwin; ext="" ;;
+  Darwin-x86_64) target="x86_64-apple-darwin"; sum=$SUM_x86_64_apple_darwin; ext="" ;;
+  Linux-x86_64) target="x86_64-unknown-linux-gnu"; sum=$SUM_x86_64_unknown_linux_gnu; ext="" ;;
+  Linux-aarch64 | Linux-arm64) target="aarch64-unknown-linux-gnu"; sum=$SUM_aarch64_unknown_linux_gnu; ext="" ;;
+  MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) target="x86_64-pc-windows-msvc"; sum=$SUM_x86_64_pc_windows_msvc; ext=".exe" ;;
+  *)
+    echo "und: there is no ready-made program for this computer ($(uname -s) $(uname -m))." >&2
+    echo "Build it from source with 'cargo build --release', then set UND_BIN to the path of the built program." >&2
+    exit 1
+    ;;
+esac
+
+store="${XDG_DATA_HOME:-$HOME/.local/share}/und"
+program="$store/und-$VERSION-$target$ext"
+if [ -x "$program" ]; then
+  exec "$program" "$@"
+fi
+
+if [ -z "$REPO" ] || [ -z "$sum" ]; then
+  echo "und: the program is not installed, and version $VERSION has not been released for download yet." >&2
+  echo "Build it from source with 'cargo build --release', then set UND_BIN to the path of the built program." >&2
+  exit 1
+fi
+
+# A download is only kept if its checksum is the one written above. This
+# stops a changed or broken file from ever being run.
+checksum() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
+}
+
+url="https://github.com/$REPO/releases/download/v$VERSION/und-$target$ext"
+mkdir -p "$store"
+partial="$program.download.$$"
+trap 'rm -f "$partial"' EXIT
+echo "und: downloading version $VERSION (one time)..." >&2
+if ! curl --fail --silent --show-error --location --proto '=https' --output "$partial" "$url"; then
+  echo "und: the download from $url failed. Check your internet connection and try again." >&2
+  exit 1
+fi
+found=$(checksum "$partial")
+if [ "$found" != "$sum" ]; then
+  echo "und: the downloaded file is not the released one (checksum $found, expected $sum). It was deleted." >&2
+  exit 1
+fi
+chmod +x "$partial"
+mv "$partial" "$program"
+trap - EXIT
+exec "$program" "$@"

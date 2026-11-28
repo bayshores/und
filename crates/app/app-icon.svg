@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Two boxes joined by an arrow: one thing in the code uses another. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#1f6feb"/>
+  <rect x="268" y="268" width="196" height="196" rx="34" fill="#fff"/>
+  <rect x="560" y="560" width="196" height="196" rx="34" fill="#fff"/>
+  <path d="M464 366h150a44 44 0 0 1 44 44v150" fill="none" stroke="#fff" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,40 @@
+This project is a rewrite of Understand-Anything
+(https://github.com/Egonex-AI/Understand-Anything), which is MIT licensed.
+
+Some logic is ported from that project, including the import path
+resolution rules (crates/core/src/resolve/) and the layer name patterns.
+
+ünd as a whole is licensed under the GNU Affero General Public License,
+version 3 (see LICENSE). The ported parts are used under the license of
+Understand-Anything, which is copied here in full as that license requires:
+
+    MIT License
+
+    Copyright (c) 2026 Yuxiang Lin
+    Copyright (c) 2026 Infinite Universe, Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+IBM Plex Sans
+Copyright 2019 IBM Corp. All rights reserved.
+Licensed under the SIL Open Font License, Version 1.1.
+The map and the desktop app show their text in this font. Its files are in
+crates/app/welcome/fonts/, with the full license in LICENSE.txt beside them,
+and the same font is built into the map's page from the npm package
+@fontsource/ibm-plex-sans.

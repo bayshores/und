@@ -1,0 +1,8 @@
+{
+  "name": "und",
+  "owner": { "name": "bayshores" },
+  "metadata": {
+    "description": "Understand a codebase: a map of its files and functions, built without AI calls."
+  },
+  "plugins": [{ "name": "und", "source": "./plugin" }]
+}

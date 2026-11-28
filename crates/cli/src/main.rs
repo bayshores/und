@@ -1,0 +1,1009 @@
+//! The `und` command-line program.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use und_core::enrich::{self, Plan};
+use und_core::impact::{changes_since, head_commit, ChangeStatus, Impact, Symbol};
+use und_core::model::Node;
+use und_core::store::Store;
+use und_core::view::GraphIndex;
+use und_core::{scan, ScanOptions, ScanReport};
+use und_server::{ServeOptions, Server};
+
+#[derive(Parser)]
+#[command(
+    name = "und",
+    version,
+    about = "Understand a codebase: scan it into a graph, with no AI calls."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read the project's code and build the graph.
+    Scan {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Keep the database in this file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Ignore the cache and read every file again.
+        #[arg(long)]
+        force: bool,
+        /// Also print one line per source file.
+        #[arg(long)]
+        files: bool,
+        /// Also print every reference that was not linked although the
+        /// project defines that name. Useful for finding gaps.
+        #[arg(long)]
+        unlinked: bool,
+    },
+    /// Scan the project, then show its map in your web browser.
+    Serve {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The port to listen on. Defaults to 4310, or a free one.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Do not open the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Show what changed since a commit, and what else uses the changed code.
+    Diff {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// The commit to compare with. `HEAD` is your last commit, so the
+        /// default shows work you have not committed yet. `HEAD~1` is the
+        /// commit before the last one.
+        #[arg(long, default_value = "HEAD")]
+        since: String,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Print the result as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show which files still have no description, and what it would cost
+    /// an AI to write them. Spends nothing itself.
+    EnrichPlan {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Spend at most this many tokens. The most used files come first.
+        #[arg(long)]
+        budget: Option<usize>,
+        /// Print one work list: the text to give to an AI. Counted from 1.
+        #[arg(long)]
+        batch: Option<usize>,
+        /// Print the whole plan as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store descriptions an AI wrote. Reads its JSON answer from the
+    /// keyboard input (a pipe), or from a file with --file.
+    EnrichApply {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Read the answer from this file.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Print the guided tour: a short list of stops that shows the
+    /// project in a sensible order. Uses no AI.
+    Tour {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Print the tour as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quiz yourself about your own project. Every answer is a fact the
+    /// scan proved, never a guess. Uses no AI.
+    Rehearse {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// How many questions to ask.
+        #[arg(long, default_value_t = 5)]
+        count: usize,
+        /// The same number gives the same questions again.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print the questions with their answers as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save the map in a form you can share.
+    Export {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// What to make.
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        /// The file to write. Without it, the file goes into the project
+        /// folder under the format's own name.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Ask the graph a question.
+    Query {
+        /// What to ask.
+        what: QueryKind,
+        /// A name (`add`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).
+        name: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExportFormat {
+    /// One web page with the whole map inside. Opens in any browser,
+    /// also without internet. Written to und-map.html.
+    Html,
+    /// A picture of the project's layers for a README. Written to und-map.svg.
+    Svg,
+    /// The same picture as a Mermaid diagram, which GitHub draws by
+    /// itself inside a README. Printed, ready to paste.
+    Mermaid,
+    /// The knowledge-graph.json format of Understand-Anything.
+    UaJson,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum QueryKind {
+    /// Where is this defined?
+    Def,
+    /// Who calls this?
+    Callers,
+    /// What does this call?
+    Callees,
+    /// Which files does this file import?
+    Imports,
+    /// Which files import this file?
+    Importers,
+    /// Everything known about it in one answer: what it is, its
+    /// description, what it uses and what uses it.
+    About,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Scan {
+            path,
+            db,
+            force,
+            files,
+            unlinked,
+        } => run_scan(path, db, force, files, unlinked),
+        Command::Query {
+            what,
+            name,
+            path,
+            db,
+        } => run_query(what, &name, path, db),
+        Command::Diff {
+            path,
+            since,
+            db,
+            json,
+        } => run_diff(path, &since, db, json),
+        Command::EnrichPlan {
+            path,
+            db,
+            budget,
+            batch,
+            json,
+        } => run_enrich_plan(path, db, budget, batch, json),
+        Command::EnrichApply { path, db, file } => run_enrich_apply(path, db, file),
+        Command::Tour { path, db, json } => run_tour(path, db, json),
+        Command::Rehearse {
+            path,
+            db,
+            count,
+            seed,
+            json,
+        } => run_rehearse(path, db, count, seed, json),
+        Command::Export {
+            path,
+            format,
+            out,
+            db,
+        } => run_export(path, format, out, db),
+        Command::Serve {
+            path,
+            db,
+            port,
+            no_open,
+        } => run_serve(path, db, port, no_open),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_scan(
+    path: PathBuf,
+    db: Option<PathBuf>,
+    force: bool,
+    list_files: bool,
+    list_unlinked: bool,
+) -> Result<()> {
+    let report = scan(&ScanOptions {
+        root: path,
+        db_path: db,
+        force,
+    })?;
+    if list_files {
+        for file in &report.files {
+            println!(
+                "{:<60} {:>4} symbols {:>4} imports{}",
+                file.path,
+                file.symbols,
+                file.imports,
+                if file.reparsed { "" } else { "  (cached)" }
+            );
+        }
+        println!();
+    }
+    if list_unlinked {
+        for r in &report.unlinked {
+            let why = if r.ambiguous {
+                "several candidates"
+            } else {
+                "no proof"
+            };
+            println!("{}:{}  {}  ({why})", r.path, r.line, r.text);
+        }
+        println!();
+    }
+    print_report(&report);
+    Ok(())
+}
+
+fn run_serve(path: PathBuf, db: Option<PathBuf>, port: Option<u16>, no_open: bool) -> Result<()> {
+    // A scan only re-reads changed files, so doing it first is cheap and
+    // means the map is never out of date when it opens.
+    let report = scan(&ScanOptions {
+        root: path.clone(),
+        db_path: db.clone(),
+        force: false,
+    })?;
+    println!(
+        "Scanned {} files in {:.2} s ({} re-parsed). Graph: {} nodes, {} edges.",
+        report.files_total,
+        report.elapsed.as_secs_f64(),
+        report.reparsed,
+        report.nodes,
+        report.edges
+    );
+
+    let server = Server::bind(ServeOptions {
+        root: path,
+        db_path: report.db_path,
+        port,
+    })?;
+    let url = server.url();
+    println!("\nThe map is at {url}");
+    println!("Press Ctrl+C to stop.");
+    if !no_open {
+        open_in_browser(&url);
+    }
+    server.run()
+}
+
+/// Ask the operating system to open a web address. If that fails the user
+/// can still copy the address printed above, so the error is ignored.
+fn open_in_browser(url: &str) {
+    use std::process::{Command as Process, Stdio};
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = Process::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = Process::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    } else {
+        let mut c = Process::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+fn print_report(report: &ScanReport) {
+    println!(
+        "Scanned {} files in {:.2} s: {} source files re-parsed, {} unchanged, {} removed",
+        report.files_total,
+        report.elapsed.as_secs_f64(),
+        report.reparsed,
+        report.unchanged,
+        report.removed
+    );
+
+    for (language, stats) in &report.stats {
+        println!(
+            "\n{language}: {} files, {} symbols",
+            stats.files, stats.symbols
+        );
+        println!(
+            "  imports     {} found, {} not found{}, {} from outside libraries",
+            stats.imports_resolved,
+            stats.imports_missing,
+            percent(stats.import_rate()),
+            stats.imports_external
+        );
+        println!(
+            "  references  {} linked ({} exact, {} inferred), {} not linked{}, {} to names the project does not define",
+            stats.refs_exact + stats.refs_inferred,
+            stats.refs_exact,
+            stats.refs_inferred,
+            stats.refs_unlinked,
+            percent(stats.ref_rate()),
+            stats.refs_outside
+        );
+    }
+
+    if !report.problems.is_empty() {
+        println!("\n{} files could not be read:", report.problems.len());
+        for (path, reason) in &report.problems {
+            println!("  {path}: {reason}");
+        }
+    }
+
+    println!(
+        "\nGraph: {} nodes, {} edges, saved to {}",
+        report.nodes,
+        report.edges,
+        report.db_path.display()
+    );
+}
+
+/// ` (97.5% resolved)`, or nothing when there was nothing to resolve.
+fn percent(rate: Option<f64>) -> String {
+    match rate {
+        Some(rate) => format!(" ({rate:.1}% resolved)"),
+        None => String::new(),
+    }
+}
+
+fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) -> Result<()> {
+    let db_path = db.unwrap_or_else(|| Store::default_path(&path));
+    if !db_path.exists() {
+        bail!(
+            "no graph found at {}. Run `und scan` first.",
+            db_path.display()
+        );
+    }
+    let store = Store::open(&db_path)?;
+    let nodes = store.find_nodes(name)?;
+    if nodes.is_empty() {
+        bail!("nothing in the graph is called `{name}`");
+    }
+
+    if matches!(what, QueryKind::About) {
+        return print_about(&store, &nodes);
+    }
+    for node in &nodes {
+        match what {
+            QueryKind::Def => println!("{}", describe(node)),
+            QueryKind::Callers => print_edges(&store.edges_into(&node.id, "calls")?, node, true),
+            QueryKind::Callees => print_edges(&store.edges_out_of(&node.id, "calls")?, node, false),
+            QueryKind::Imports => {
+                print_edges(&store.edges_out_of(&node.id, "imports")?, node, false)
+            }
+            QueryKind::Importers => {
+                print_edges(&store.edges_into(&node.id, "imports")?, node, true)
+            }
+            QueryKind::About => {}
+        }
+    }
+    Ok(())
+}
+
+fn run_diff(path: PathBuf, since: &str, db: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    // Ask git first: without a commit to compare with there is nothing to do.
+    let changes = changes_since(&root, since)?;
+    // Scan so that the graph matches the files as they are right now.
+    let report = scan(&ScanOptions {
+        root,
+        db_path: db,
+        force: false,
+    })?;
+    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let impact = index.impact(since, &changes);
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&impact)?);
+    } else {
+        print_impact(&impact);
+    }
+    Ok(())
+}
+
+/// Scan the project (cheap when little changed) and work out which
+/// files still need a description.
+fn make_plan(path: PathBuf, db: Option<PathBuf>, budget: Option<usize>) -> Result<(Plan, Store)> {
+    let report = scan(&ScanOptions {
+        root: path,
+        db_path: db,
+        force: false,
+    })?;
+    let store = Store::open(&report.db_path)?;
+    let index = GraphIndex::new(store.load_graph()?);
+    let hashes = store.file_hashes()?;
+    Ok((index.enrich_plan(hashes.keys(), budget), store))
+}
+
+fn run_enrich_plan(
+    path: PathBuf,
+    db: Option<PathBuf>,
+    budget: Option<usize>,
+    batch: Option<usize>,
+    as_json: bool,
+) -> Result<()> {
+    let (plan, _) = make_plan(path, db, budget)?;
+    if let Some(number) = batch {
+        let Some(found) = plan.batches.iter().find(|batch| batch.number == number) else {
+            bail!(
+                "there is no work list {number}. This plan has {}.",
+                plan.batches.len()
+            );
+        };
+        print!("{}", found.prompt());
+        return Ok(());
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    print_plan(&plan);
+    Ok(())
+}
+
+fn print_plan(plan: &Plan) {
+    println!("{} source files", plan.source_files);
+    println!(
+        "  {:>5}  described by the comment at their own top (free)",
+        plan.from_comments
+    );
+    println!(
+        "  {:>5}  described by an AI earlier, and unchanged since",
+        plan.from_ai
+    );
+    println!(
+        "  {:>5}  need no description (tests, empty files)",
+        plan.skipped
+    );
+    println!("  {:>5}  pending", plan.pending);
+    if plan.pending == 0 {
+        println!("\n0 pending. Every source file that needs a description has one.");
+        return;
+    }
+
+    let described = plan.pending - plan.left_out;
+    let total = plan.input_tokens + plan.output_tokens;
+    println!(
+        "\nDescribing {described} of the {} pending files takes {} AI {}, about {total} tokens ({} to read, {} to write).",
+        plan.pending,
+        plan.batches.len(),
+        if plan.batches.len() == 1 { "call" } else { "calls" },
+        plan.input_tokens,
+        plan.output_tokens
+    );
+    if plan.left_out > 0 {
+        println!(
+            "The budget leaves {} files for another time. The most used files come first.",
+            plan.left_out
+        );
+    }
+    println!("Nothing has been spent yet.");
+    if !plan.batches.is_empty() {
+        println!("\nNext: `und enrich-plan --batch 1` prints the first work list for an AI.");
+        println!("Its answer goes to `und enrich-apply`.");
+    }
+}
+
+fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -> Result<()> {
+    let answer = match &file {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("could not read {}", file.display()))?,
+        None => {
+            use std::io::{IsTerminal, Read};
+            if std::io::stdin().is_terminal() {
+                bail!("nothing to read. Pipe the AI's answer in (`... | und enrich-apply`) or name a file with --file");
+            }
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            text
+        }
+    };
+
+    let db_path = db.clone().unwrap_or_else(|| Store::default_path(&path));
+    if !db_path.exists() {
+        bail!(
+            "no graph found at {}. Run `und scan` first.",
+            db_path.display()
+        );
+    }
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    let report = enrich::apply(&mut Store::open(&db_path)?, &root, &answer)?;
+    if report.stored > 0 || (report.tour_steps.is_none() && report.lessons == 0) {
+        println!(
+            "Stored {} {}.",
+            report.stored,
+            if report.stored == 1 {
+                "description"
+            } else {
+                "descriptions"
+            }
+        );
+    }
+    match report.tour_steps {
+        Some(0) => {
+            println!("Removed the stored tour. The tour worked out from the code is shown again.")
+        }
+        Some(stops) => println!("Stored a tour with {stops} stops."),
+        None => {}
+    }
+    if report.lessons > 0 {
+        println!(
+            "Stored {} {}.",
+            report.lessons,
+            if report.lessons == 1 {
+                "lesson"
+            } else {
+                "lessons"
+            }
+        );
+    }
+    for (file, reason) in &report.rejected {
+        println!("  refused {file}: {reason}");
+    }
+
+    let (plan, _) = make_plan(path, db, None)?;
+    println!("{} pending.", plan.pending);
+    Ok(())
+}
+
+fn run_tour(path: PathBuf, db: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let report = scan(&ScanOptions {
+        root: path,
+        db_path: db,
+        force: false,
+    })?;
+    let store = Store::open(&report.db_path)?;
+    let index = GraphIndex::new(store.load_graph()?);
+    let tour = index.tour(store.meta("tour")?.as_deref());
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&tour)?);
+        return Ok(());
+    }
+    for (number, step) in tour.steps.iter().enumerate() {
+        println!("{}. {}", number + 1, step.title);
+        if let Some(node) = &step.node {
+            println!("   {node}");
+        }
+        println!("   {}\n", step.text);
+    }
+    Ok(())
+}
+
+/// The project folder's own name, used as the project's name.
+fn project_name(root: &std::path::Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "project".to_string())
+}
+
+fn run_rehearse(
+    path: PathBuf,
+    db: Option<PathBuf>,
+    count: usize,
+    seed: Option<u64>,
+    as_json: bool,
+) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    let report = scan(&ScanOptions {
+        root: root.clone(),
+        db_path: db,
+        force: false,
+    })?;
+    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let seed = seed.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+    });
+    let read = |file: &str| {
+        if index.has_file(file) {
+            std::fs::read_to_string(root.join(file)).ok()
+        } else {
+            None
+        }
+    };
+    let questions = index.rehearse(count, seed, &read);
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&questions)?);
+        return Ok(());
+    }
+    if questions.is_empty() {
+        bail!("this project has too few linked functions to make questions from");
+    }
+
+    let letter = |number: usize| (b'a' + number as u8) as char;
+    let interactive = std::io::stdin().is_terminal();
+    let mut right = 0;
+    for (number, question) in questions.iter().enumerate() {
+        println!("Question {} of {}", number + 1, questions.len());
+        println!("{}", question.prompt);
+        for (at, choice) in question.choices.iter().enumerate() {
+            println!("  {}) {}", letter(at), choice.label);
+        }
+        if !interactive {
+            println!();
+            continue;
+        }
+        // Ask until the answer is one of the letters on offer.
+        let picked = loop {
+            print!(
+                "Your answer (a to {}): ",
+                letter(question.choices.len() - 1)
+            );
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            if std::io::stdin().lock().read_line(&mut line)? == 0 {
+                println!();
+                return Ok(());
+            }
+            let typed = line.trim().to_ascii_lowercase();
+            match (typed.len(), typed.bytes().next()) {
+                (1, Some(byte)) if (byte.wrapping_sub(b'a') as usize) < question.choices.len() => {
+                    break (byte - b'a') as usize
+                }
+                _ => println!("Type one letter."),
+            }
+        };
+        if picked == question.answer {
+            right += 1;
+            println!("Right. {}\n", question.explanation);
+        } else {
+            println!(
+                "Not quite: it is {}) {}. {}\n",
+                letter(question.answer),
+                question.choices[question.answer].label,
+                question.explanation
+            );
+        }
+    }
+    if interactive {
+        println!("You got {right} of {} right.", questions.len());
+    } else {
+        // Not at a keyboard (a pipe): print the answers after the questions.
+        println!("Answers");
+        for (number, question) in questions.iter().enumerate() {
+            println!(
+                "  {}. {}) {}",
+                number + 1,
+                letter(question.answer),
+                question.explanation
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_export(
+    path: PathBuf,
+    format: ExportFormat,
+    out: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<()> {
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    let report = scan(&ScanOptions {
+        root: root.clone(),
+        db_path: db,
+        force: false,
+    })?;
+    let store = Store::open(&report.db_path)?;
+    let index = GraphIndex::new(store.load_graph()?);
+    let name = project_name(&root);
+    let write = |file: &PathBuf, text: &str| {
+        std::fs::write(file, text).with_context(|| format!("could not write {}", file.display()))
+    };
+
+    match format {
+        ExportFormat::Html => {
+            let read = |file: &str| {
+                if index.has_file(file) {
+                    std::fs::read_to_string(root.join(file)).ok()
+                } else {
+                    None
+                }
+            };
+            let bundle = serde_json::to_string(&index.bundle(&store, &name, &read)?)?;
+            let page = und_server::export_html(&bundle, &name)?;
+            let file = out.unwrap_or_else(|| root.join("und-map.html"));
+            write(&file, &page)?;
+            println!(
+                "Wrote {} ({:.1} MB).",
+                file.display(),
+                page.len() as f64 / 1_000_000.0
+            );
+            println!("It opens in any browser, also without internet, and holds the whole map.");
+            println!("It does not hold your source code: only names, descriptions and links.");
+        }
+        ExportFormat::Svg => {
+            let file = out.unwrap_or_else(|| root.join("und-map.svg"));
+            write(&file, &index.svg(&name))?;
+            println!("Wrote {}.", file.display());
+            // A README can only show a picture that is inside the project,
+            // and names it by its place there.
+            let inside = file.canonicalize().ok().and_then(|full| {
+                full.strip_prefix(&root).ok().map(|part| {
+                    part.to_string_lossy()
+                        .replace('\\', "/")
+                        .replace(' ', "%20")
+                })
+            });
+            match inside {
+                Some(place) => {
+                    println!("\nTo show it in your README, paste this line into the README.md in your project folder:\n");
+                    println!("![Map of {name}]({place})");
+                }
+                None => {
+                    println!("\nTo show it in your README, move it into your project folder first.")
+                }
+            }
+        }
+        ExportFormat::Mermaid => {
+            let block = format!("```mermaid\n{}```\n", index.mermaid());
+            match out {
+                Some(file) => {
+                    write(&file, &block)?;
+                    println!(
+                        "Wrote {}. Paste its content into README.md: GitHub draws the diagram.",
+                        file.display()
+                    );
+                }
+                // Printed alone, so that `und export --format mermaid >> README.md` works.
+                None => print!("{block}"),
+            }
+        }
+        ExportFormat::UaJson => {
+            let tour = index.tour(store.meta("tour")?.as_deref());
+            let graph = index.ua_json(&name, head_commit(&root).as_deref(), &tour);
+            let file = out.unwrap_or_else(|| root.join("knowledge-graph.json"));
+            write(&file, &serde_json::to_string_pretty(&graph)?)?;
+            println!(
+                "Wrote {} ({} nodes, {} edges) in the format of Understand-Anything.",
+                file.display(),
+                graph["nodes"].as_array().map_or(0, Vec::len),
+                graph["edges"].as_array().map_or(0, Vec::len)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One answer with everything the graph knows about `name`. Made for an
+/// AI that answers questions: it reads this instead of the code.
+fn print_about(store: &Store, nodes: &[Node]) -> Result<()> {
+    const SHOWN: usize = 5;
+    const LINKS: usize = 15;
+    let index = GraphIndex::new(store.load_graph()?);
+    for node in nodes.iter().take(SHOWN) {
+        let Some(detail) = index.node_detail(&node.id) else {
+            continue;
+        };
+        println!("{}", describe(&detail.node));
+        if let Some(layer) = detail.layer {
+            println!("  layer: {layer}");
+        }
+        if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
+            println!("  description: {text}");
+        }
+        // A function or class: say what its file is for, too.
+        if let Some(file) = detail
+            .node
+            .path
+            .as_ref()
+            .filter(|path| **path != detail.node.id)
+        {
+            let about_file = index
+                .node_detail(file)
+                .and_then(|d| d.node.doc.or(d.node.summary));
+            if let Some(text) = about_file {
+                println!("  its file: {text}");
+            }
+        }
+        for (title, links) in [("uses", &detail.uses), ("used by", &detail.used_by)] {
+            println!("  {title} ({}):", links.len());
+            for link in links.iter().take(LINKS) {
+                let guess = if link.confidence == "inferred" {
+                    ", likely"
+                } else {
+                    ""
+                };
+                println!("    {}  [{}{guess}]", link.id, link.edge_kind);
+            }
+            if links.len() > LINKS {
+                println!("    and {} more", links.len() - LINKS);
+            }
+        }
+        println!();
+    }
+    if nodes.len() > SHOWN {
+        println!(
+            "{} more things have this name. Use a full id to pick one.",
+            nodes.len() - SHOWN
+        );
+    }
+    Ok(())
+}
+
+/// `a, b, c and 4 more`
+fn names(symbols: &[Symbol]) -> String {
+    const SHOWN: usize = 6;
+    let mut text = symbols
+        .iter()
+        .take(SHOWN)
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if symbols.len() > SHOWN {
+        text.push_str(&format!(" and {} more", symbols.len() - SHOWN));
+    }
+    text
+}
+
+fn files(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
+}
+
+fn print_impact(impact: &Impact) {
+    if impact.changed.is_empty() {
+        println!("Nothing differs from {}.", impact.since);
+        return;
+    }
+    println!(
+        "Compared with {}: {} changed, {} other {} what changed.",
+        impact.since,
+        files(impact.changed.len()),
+        impact.affected.len(),
+        if impact.affected.len() == 1 {
+            "file uses"
+        } else {
+            "files use"
+        }
+    );
+
+    println!("\nChanged files");
+    for file in &impact.changed {
+        let status = match file.status {
+            ChangeStatus::Added => "new",
+            ChangeStatus::Modified => "edited",
+            ChangeStatus::Deleted => "deleted",
+            ChangeStatus::Renamed => "renamed",
+        };
+        let off_map = !file.in_map && file.status != ChangeStatus::Deleted;
+        println!(
+            "  {status:<8} {}{}",
+            file.path,
+            if off_map { "  (not on the map)" } else { "" }
+        );
+        if file.status != ChangeStatus::Added && !file.symbols.is_empty() {
+            println!("             changed: {}", names(&file.symbols));
+        }
+    }
+
+    if !impact.affected.is_empty() {
+        println!("\nFiles that use what changed");
+        for file in &impact.affected {
+            println!("  {}", file.path);
+            if !file.uses.is_empty() {
+                let who = if file.symbols.is_empty() {
+                    "it".to_string()
+                } else {
+                    names(&file.symbols)
+                };
+                let verb = if file.symbols.len() > 1 {
+                    "use"
+                } else {
+                    "uses"
+                };
+                println!("      {who} {verb} {}", names(&file.uses));
+            } else if !file.imports.is_empty() {
+                println!("      imports {}", file.imports.join(", "));
+            }
+        }
+    }
+
+    if !impact.tests.is_empty() {
+        println!("\nTests to run");
+        for test in &impact.tests {
+            println!("  {test}");
+        }
+    }
+}
+
+/// `function  src/math.ts:1-3  src/math.ts#add  function add(a, b)`
+fn describe(node: &Node) -> String {
+    let kind = node.subkind.as_deref().unwrap_or(node.kind.as_str());
+    let location = match (&node.path, node.start_line, node.end_line) {
+        (Some(path), Some(start), Some(end)) => format!("{path}:{start}-{end}"),
+        (Some(path), _, _) => path.clone(),
+        _ => node.id.clone(),
+    };
+    let signature = node.signature.as_deref().unwrap_or("");
+    format!("{kind:<10} {location:<40} {}  {signature}", node.id)
+}
+
+fn print_edges(edges: &[und_core::store::EdgeRow], node: &Node, incoming: bool) {
+    println!(
+        "{} ({} {}):",
+        node.id,
+        edges.len(),
+        if incoming { "incoming" } else { "outgoing" }
+    );
+    for edge in edges {
+        let other = if incoming { &edge.src } else { &edge.dst };
+        let line = edge.line.map(|l| format!(" line {l}")).unwrap_or_default();
+        println!("  {other}  [{}{line}]", edge.confidence);
+    }
+}
