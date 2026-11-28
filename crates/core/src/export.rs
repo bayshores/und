@@ -373,6 +373,15 @@ impl GraphIndex {
                 edge.count,
                 name(&edge.dst)
             ));
+            // One line of the map can stand for both directions.
+            if edge.back_count > 0 {
+                text.push_str(&format!(
+                    "    {} -->|{}| {}\n",
+                    name(&edge.dst),
+                    edge.back_count,
+                    name(&edge.src)
+                ));
+            }
         }
         text
     }
@@ -382,8 +391,9 @@ impl GraphIndex {
     /// well on any page.
     pub fn svg(&self, name: &str) -> String {
         const FILES_SHOWN: usize = 3;
-        const UNIT: f64 = 100.0;
         const BOX_W: f64 = 216.0;
+        // The layout measures `x` in box widths.
+        const UNIT: f64 = BOX_W;
         const PAD: f64 = 36.0;
         const HEADER: f64 = 78.0;
         const TIP: f64 = 9.0;
@@ -516,9 +526,16 @@ impl GraphIndex {
             svg.push_str(&format!(
                 "<path class=\"link\" d=\"{path}\" stroke-width=\"{thickness:.1}\"/><path class=\"tip\" d=\"{tip}\"/>\n"
             ));
+            // The arrow shows the stronger direction. When the two layers
+            // use each other, the label gives both numbers.
+            let number = if edge.back_count > 0 {
+                format!("{}, and {} back", edge.count, edge.back_count)
+            } else {
+                edge.count.to_string()
+            };
             labels.push_str(&format!(
-                "<text class=\"num\" x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\">{}</text>\n",
-                mid.0, mid.1, edge.count
+                "<text class=\"num\" x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" font-weight=\"600\" text-anchor=\"middle\">{number}</text>\n",
+                mid.0, mid.1
             ));
         }
 

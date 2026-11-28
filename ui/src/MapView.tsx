@@ -10,15 +10,22 @@ import type { View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
 import { count, kindName, layerIdOf, toneStyle } from "./words";
 
-/** Pixels per unit of the layout the server computed. */
-const UNIT = 100;
 /** Size of one box in pixels (before zooming). */
 const BOX_W = 200;
 const BOX_H = 60;
-/** How far an arrow stops short of a box, to leave room for its tip. */
-const TIP = 11;
-/** Distance between two rows of the layout, in pixels. */
-const ROW = 1.6 * UNIT;
+/** The server places boxes in box widths (x) and rows (y). */
+const COL = BOX_W;
+const ROW = 125;
+/** Length of the tip at the end of a line, and of the smaller tip that a
+    two-way line has at its other end. */
+const TIP = 10;
+const SMALL_TIP = 7;
+/** Lines meet a box at least this far from its corners, and this far apart. */
+const PORT_INSET = 22;
+const PORT_GAP = 12;
+/** A line that passes a row of boxes runs straight until it is this far
+    above and below them, and bends only in the free space between rows. */
+const CLEAR = 8;
 const MIN_ZOOM = 0.15;
 /** The smallest zoom at which the names on the boxes can still be read. */
 const READABLE_ZOOM = 0.62;
@@ -36,6 +43,8 @@ interface Props {
   selected: string | null;
   /** Set while changes are shown: the boxes that hold changed code. */
   marks: Map<string, Mark> | null;
+  /** Also draw the lines that a path of other lines already explains. */
+  allLinks: boolean;
   onSelect: (id: string | null) => void;
   onOpen: (viewId: string) => void;
   /** Filled in by the map, so the status bar's buttons can move it. */
@@ -70,65 +79,120 @@ function boxText(node: ViewNode): [string, string] {
   return [node.label.slice(cut + 1), folders.length > 2 ? `…/${tail}` : tail];
 }
 
-/** The curve of one arrow, and the point where its number is written. */
-function route(from: Point, to: Point): { d: string; mid: Point } {
+/** One line of the map, ready to draw. */
+interface Wire {
+  edge: ViewEdge;
+  key: string;
+  d: string;
+  /** The tip at the box that is used and, for a two-way line, a smaller
+      one at the other box. `at` is the box the tip points at. */
+  tips: { d: string; at: string }[];
+  /** Where the words about this line are written. */
+  mid: Point;
+  width: number;
+}
+
+/** A smooth piece of line between two points, vertical at both ends. */
+function bend(from: Point, to: Point): string {
+  if (Math.abs(from.x - to.x) < 0.5) return `L${to.x},${to.y}`;
+  const middle = (from.y + to.y) / 2;
+  return `C${from.x},${middle} ${to.x},${middle} ${to.x},${to.y}`;
+}
+
+/** A triangle with its point at (x, y), opening against `direction`. */
+function tipShape(x: number, y: number, direction: number, length: number): string {
+  const wide = length * 0.46;
+  const base = y - direction * length;
+  return `M${x - wide},${base} L${x + wide},${base} L${x},${y} z`;
+}
+
+/**
+ * Work out the curve of every line. The server gives each line the points
+ * it passes between its two boxes, in lanes that are free of boxes. Here
+ * the lines of one box are spread along its top and bottom edge, in the
+ * order of where they go, so they do not leave from one spot and cross.
+ */
+function wire(view: View, at: Map<string, Point>): Wire[] {
+  interface End {
+    box: Point;
+    /** The point the line goes to next from this box. */
+    next: Point;
+    slot: string;
+    offset: number;
+  }
   const half = BOX_H / 2;
-  const lean = (a: number, b: number) => clamp((b - a) * 0.12, -BOX_W / 2 + 24, BOX_W / 2 - 24);
-  const down = to.y - from.y;
-
-  if (Math.abs(down) > ROW * 1.5 && Math.abs(to.x - from.x) < BOX_W) {
-    // The two boxes are in (nearly) the same column with other rows in
-    // between. A straight arrow would run through the boxes in those rows,
-    // so this one leaves from the side and bows around them.
-    const side = Math.abs(to.x - from.x) > 1 ? Math.sign(to.x - from.x) : down > 0 ? 1 : -1;
-    const nudge = down > 0 ? 9 : -9;
-    const sx = from.x + side * (BOX_W / 2);
-    const ex = to.x + side * (BOX_W / 2 + TIP);
-    const sy = from.y + nudge;
-    const ey = to.y - nudge;
-    const outer = side > 0 ? Math.max(sx, ex) : Math.min(sx, ex);
-    const cx = outer + side * (44 + (Math.abs(down) / ROW) * 22);
-    return {
-      d: `M${sx},${sy} C${cx},${sy} ${cx},${ey} ${ex},${ey}`,
-      mid: { x: outer + side * (33 + (Math.abs(down) / ROW) * 16), y: (sy + ey) / 2 },
-    };
+  const drafts = [];
+  const slots = new Map<string, End[]>();
+  for (const edge of view.edges) {
+    const from = at.get(edge.src);
+    const to = at.get(edge.dst);
+    if (!from || !to || edge.src === edge.dst) continue;
+    const points = edge.points.map(([x, y]) => ({ x: x * COL, y: y * ROW }));
+    // 1 when the line runs down the screen, -1 when it runs up.
+    const direction = to.y >= from.y ? 1 : -1;
+    const start: End = { box: from, next: points[0] ?? to, slot: `${edge.src}|${direction}`, offset: 0 };
+    const end: End = { box: to, next: points[points.length - 1] ?? from, slot: `${edge.dst}|${-direction}`, offset: 0 };
+    for (const one of [start, end]) {
+      const list = slots.get(one.slot);
+      if (list) list.push(one);
+      else slots.set(one.slot, [one]);
+    }
+    drafts.push({ edge, from, to, points, direction, start, end });
   }
 
-  if (Math.abs(down) > BOX_H) {
-    // Different rows: leave one box at its bottom (or top) and arrive at
-    // the facing side of the other. Arrows going up are shifted a little,
-    // so that A -> B and B -> A do not lie on top of each other.
-    const sign = down > 0 ? 1 : -1;
-    const shift = sign > 0 ? -8 : 8;
-    const sx = from.x + lean(from.x, to.x) + shift;
-    const ex = to.x + lean(to.x, from.x) + shift;
-    const sy = from.y + sign * half;
-    const ey = to.y - sign * (half + TIP);
-    const bend = (ey - sy) / 2;
-    return {
-      d: `M${sx},${sy} C${sx},${sy + bend} ${ex},${ey - bend} ${ex},${ey}`,
-      mid: { x: (sx + ex) / 2, y: (sy + ey) / 2 },
-    };
+  // Spread the line ends along each edge of each box.
+  const reach = BOX_W / 2 - PORT_INSET;
+  for (const ends of slots.values()) {
+    // Lines that go to the same next point share one place on the edge.
+    const places = new Map<string, { next: Point; offset: number }>();
+    for (const one of ends) places.set(`${one.next.x},${one.next.y}`, { next: one.next, offset: 0 });
+    const sorted = [...places.values()].sort((a, b) => a.next.x - b.next.x || a.next.y - b.next.y);
+    const box = ends[0].box;
+    const gap = Math.min(PORT_GAP, sorted.length > 1 ? (2 * reach) / (sorted.length - 1) : PORT_GAP);
+    // Each place sits as close to straight above or below its next point
+    // as the room on the edge allows.
+    sorted.forEach((place, index) => {
+      const wanted = clamp(place.next.x - box.x, -reach, reach);
+      place.offset = index === 0 ? wanted : Math.max(wanted, sorted[index - 1].offset + gap);
+    });
+    const over = sorted[sorted.length - 1].offset - reach;
+    if (over > 0) {
+      for (let index = sorted.length - 1; index >= 0; index--) {
+        const limit = index === sorted.length - 1 ? reach : sorted[index + 1].offset - gap;
+        sorted[index].offset = Math.min(sorted[index].offset, limit);
+      }
+    }
+    for (const one of ends) one.offset = places.get(`${one.next.x},${one.next.y}`)!.offset;
   }
 
-  // Same row: arc over the top of the boxes.
-  const side = to.x > from.x ? 1 : -1;
-  const sx = from.x + side * (BOX_W / 4);
-  const ex = to.x - side * (BOX_W / 4);
-  const sy = from.y - half;
-  const ey = to.y - half - TIP;
-  const lift = Math.min(74, 34 + Math.abs(ex - sx) * 0.07);
-  return {
-    d: `M${sx},${sy} C${sx},${sy - lift} ${ex},${ey - lift} ${ex},${ey}`,
-    mid: { x: (sx + ex) / 2, y: Math.min(sy, ey) - lift * 0.75 },
-  };
+  return drafts.map(({ edge, from, to, points, direction, start, end }) => {
+    const twoWay = edge.back_count > 0;
+    const first = { x: from.x + start.offset, y: from.y + direction * (half + (twoWay ? SMALL_TIP : 0)) };
+    const last = { x: to.x + end.offset, y: to.y - direction * (half + TIP) };
+    let d = `M${first.x},${first.y}`;
+    let now = first;
+    for (const point of points) {
+      const before = { x: point.x, y: point.y - direction * (half + CLEAR) };
+      const after = { x: point.x, y: point.y + direction * (half + CLEAR) };
+      d += bend(now, before) + `L${after.x},${after.y}`;
+      now = after;
+    }
+    d += bend(now, last);
+    const tips = [{ d: tipShape(last.x, to.y - direction * half, direction, TIP), at: edge.dst }];
+    if (twoWay) tips.push({ d: tipShape(first.x, from.y + direction * half, -direction, SMALL_TIP), at: edge.src });
+    const middle = points[Math.floor(points.length / 2)];
+    return {
+      edge,
+      key: `${edge.src}>${edge.dst}`,
+      d,
+      tips,
+      mid: middle ?? { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 },
+      width: 1.2 + Math.min(4, Math.log2(edge.count + edge.back_count)) * 0.5,
+    };
+  });
 }
 
-function strokeWidth(edge: ViewEdge): number {
-  return 1.4 + Math.min(4, Math.log2(edge.count)) * 0.55;
-}
-
-export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Props) {
+export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   /** Where the map is: zoom `k` and offset `x`, `y` in screen pixels. */
@@ -137,6 +201,8 @@ export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Prop
   /** Set for a moment after a drag, so that the drag is not also a click. */
   const skipClick = useRef(false);
   const [hover, setHover] = useState<string | null>(null);
+  /** The line the pointer is on. */
+  const [hotLine, setHotLine] = useState<string | null>(null);
 
   const viewLayer = layerIdOf(view.breadcrumb[1]?.id);
 
@@ -148,17 +214,24 @@ export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Prop
     let top = Infinity;
     let bottom = -Infinity;
     for (const node of view.nodes) {
-      const point = { x: node.x * UNIT, y: node.y * UNIT };
+      const point = { x: node.x * COL, y: node.y * ROW };
       at.set(node.id, point);
-      left = Math.min(left, point.x);
-      right = Math.max(right, point.x);
+      left = Math.min(left, point.x - BOX_W / 2);
+      right = Math.max(right, point.x + BOX_W / 2);
       top = Math.min(top, point.y);
       bottom = Math.max(bottom, point.y);
     }
-    const bounds = { x: left - BOX_W / 2, y: top - BOX_H / 2, w: right - left + BOX_W, h: bottom - top + BOX_H };
+    // A line can pass outside the outermost boxes.
+    for (const edge of view.edges) {
+      for (const [x] of edge.points) {
+        left = Math.min(left, x * COL - PORT_GAP);
+        right = Math.max(right, x * COL + PORT_GAP);
+      }
+    }
+    const bounds = { x: left, y: top - BOX_H / 2, w: right - left, h: bottom - top + BOX_H };
     // Keyboard order: left to right, top to bottom.
     const ordered = [...view.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
-    return { at, bounds, ordered };
+    return { at, bounds, ordered, wires: wire(view, at), names: new Map(view.nodes.map((node) => [node.id, boxText(node)[0]])) };
   }, [view]);
 
   const apply = useCallback(() => {
@@ -274,6 +347,7 @@ export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Prop
       viewport.current?.setPointerCapture(event.pointerId);
       viewport.current?.classList.add("is-dragging");
       setHover(null);
+      setHotLine(null);
     }
     camera.current = { ...camera.current, x: current.fromX + dx, y: current.fromY + dy };
     apply();
@@ -316,18 +390,29 @@ export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Prop
     return ids;
   }, [active, placed, view.edges]);
 
-  const arrows = useMemo(() => {
+  // Which lines are drawn, and how. At rest: the lines that no path of
+  // other lines explains, in gray. With a box pointed at or selected: all
+  // of that box's lines, colored by direction, and the rest stepped back.
+  const lines = useMemo(() => {
     const drawn = [];
-    for (const edge of view.edges) {
-      const from = placed.at.get(edge.src);
-      const to = placed.at.get(edge.dst);
-      if (!from || !to || edge.src === edge.dst) continue;
+    for (const one of placed.wires) {
+      const { edge } = one;
       const touches = edge.src === active || edge.dst === active;
-      drawn.push({ edge, ...route(from, to), state: !near ? "" : touches ? "-on" : "-off" });
+      const hot = one.key === hotLine;
+      if (edge.implied && !allLinks && !touches && !hot) continue;
+      // Seen from the active box: a line to something it uses, or a line
+      // from something that uses it. A two-way line takes its stronger side.
+      const state = !near ? "" : !touches ? "-off" : edge.src === active ? "-uses" : "-used";
+      const tips = one.tips.map((tip) => ({
+        d: tip.d,
+        state: !near || !touches ? state : tip.at === active ? "-used" : "-uses",
+      }));
+      drawn.push({ ...one, state, tips, hot, order: Number(touches) + 2 * Number(hot) });
     }
-    // Highlighted arrows are drawn last, so they lie on top.
-    return drawn.sort((a, b) => Number(a.state === "-on") - Number(b.state === "-on"));
-  }, [view.edges, placed, active, near]);
+    // Highlighted lines are drawn last, so they lie on top.
+    return drawn.sort((a, b) => a.order - b.order);
+  }, [placed, active, near, allLinks, hotLine]);
+  const hot = lines.find((line) => line.hot);
 
   return (
     <div class="map">
@@ -345,38 +430,32 @@ export function MapView({ view, selected, marks, onSelect, onOpen, tools }: Prop
           {/* The key makes a fresh element per view, which replays the short arrival animation. */}
           <div class="world-inner" key={view.id}>
             <svg class="edges" aria-hidden="true">
-              <defs>
-                {["", "-on", "-off"].map((state) => (
-                  <marker
-                    id={`tip${state}`}
-                    class={`tip tip${state}`}
-                    viewBox="0 0 10 10"
-                    refX="1"
-                    refY="5"
-                    markerWidth="13"
-                    markerHeight="13"
-                    markerUnits="userSpaceOnUse"
-                    orient="auto"
-                  >
-                    <path d="M0,0.5 L9.5,5 L0,9.5 z" />
-                  </marker>
-                ))}
-              </defs>
-              {arrows.map(({ edge, d, state }) => (
-                <path
-                  key={`${edge.src}>${edge.dst}`}
-                  class={`edge edge${state}${edge.inferred_only ? " edge-guess" : ""}`}
-                  d={d}
-                  stroke-width={strokeWidth(edge)}
-                  marker-end={`url(#tip${state})`}
-                />
+              {lines.map(({ key, edge, d, tips, state, hot, width }) => (
+                <g key={key} class={`edge edge${state}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}>
+                  <path class="edge-line" d={d} stroke-width={width} />
+                  {tips.map((tip) => (
+                    <path class={`edge-tip edge-tip${tip.state}`} d={tip.d} />
+                  ))}
+                  {/* A wide invisible copy, so the line is easy to point at. */}
+                  <path
+                    class="edge-hit"
+                    d={d}
+                    onPointerEnter={() => !drag.current?.moved && setHotLine(key)}
+                    onPointerLeave={() => setHotLine(null)}
+                  />
+                </g>
               ))}
-              {arrows.map(({ edge, mid, state }) =>
-                state === "-on" && edge.count > 1 ? (
-                  <text key={`n${edge.src}>${edge.dst}`} class="edge-count" x={mid.x} y={mid.y}>
-                    {edge.count}
-                  </text>
-                ) : null,
+              {hot && (
+                <text class="edge-label" x={hot.mid.x} y={hot.mid.y - (hot.edge.back_count > 0 ? 8 : 0)}>
+                  <tspan x={hot.mid.x}>
+                    {placed.names.get(hot.edge.src)} uses {placed.names.get(hot.edge.dst)} {count(hot.edge.count, "time")}
+                  </tspan>
+                  {hot.edge.back_count > 0 && (
+                    <tspan x={hot.mid.x} dy="16">
+                      {placed.names.get(hot.edge.dst)} uses {placed.names.get(hot.edge.src)} {count(hot.edge.back_count, "time")}
+                    </tspan>
+                  )}
+                </text>
               )}
             </svg>
 

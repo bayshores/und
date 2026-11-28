@@ -16,18 +16,30 @@ export interface ViewNode {
   description: string | null;
   outside_in: number;
   outside_out: number;
+  /** How many other boxes of this view use this one. */
+  used_by: number;
+  /** How many other boxes of this view this one uses. */
+  uses: number;
+  /** The middle of the box: `x` in box widths, `y` in rows. */
   x: number;
   y: number;
 }
 
-/** One arrow on the map. It can stand for many links. */
+/** A line of the map: `src` uses `dst`. It can stand for many links. */
 export interface ViewEdge {
   src: string;
   dst: string;
+  /** How many times `src` uses `dst`. */
   count: number;
+  /** How many times `dst` uses `src` back. 0 for a one-way line. */
+  back_count: number;
   kinds: string[];
-  /** True when every link behind this arrow was matched by name only. */
+  /** True when every link behind this line was matched by name only. */
   inferred_only: boolean;
+  /** True when other lines already lead from `src` to `dst`. */
+  implied: boolean;
+  /** Points the line passes between its boxes: [x, y] in the units of the boxes. */
+  points: [number, number][];
 }
 
 export interface Crumb {

@@ -69,6 +69,8 @@ export function App() {
   const [missing, setMissing] = useState(false);
   // Dark is the default. Light is used only after the user picks it.
   const [dark, setDark] = useState(() => localStorage.getItem("und-theme") !== "light");
+  /** Also draw the links that a path of other links already explains. */
+  const [allLinks, setAllLinks] = useState(false);
 
   const scan = project?.scanned_at ?? null;
 
@@ -275,6 +277,7 @@ export function App() {
   const crumbs = view?.breadcrumb ?? [];
   const node = view?.nodes.find((candidate) => candidate.id === route.selected) ?? null;
   const kinds = view ? [...new Set(view.nodes.map((candidate) => candidate.kind))] : [];
+  const hiddenLinks = view ? view.edges.filter((edge) => edge.implied).length : 0;
   const themeLabel = dark ? "Use light colors" : "Use dark colors";
 
   return (
@@ -325,7 +328,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} marks={marks} onSelect={select} onOpen={open} tools={mapTools} />
+          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (
@@ -374,10 +377,27 @@ export function App() {
         {view && (
           <>
             <span>{count(view.nodes.length, kinds.length === 1 ? kindName(kinds[0]).toLowerCase() : "item")}</span>
-            <span>{count(view.edges.length, "arrow")}</span>
-            <span class="status-hint">A → B means A uses B</span>
+            {hiddenLinks > 0 ? (
+              <>
+                <span>
+                  {allLinks ? count(view.edges.length, "link") : `${view.edges.length - hiddenLinks} of ${count(view.edges.length, "link")} shown`}
+                </span>
+                <button
+                  type="button"
+                  class="btn ghost"
+                  aria-pressed={allLinks}
+                  title="A link is left out when other links already lead the same way: with A to B and B to C drawn, A to C is left out. Point at a box to see all of its links."
+                  onClick={() => setAllLinks(!allLinks)}
+                >
+                  All links
+                </button>
+              </>
+            ) : (
+              <span>{count(view.edges.length, "link")}</span>
+            )}
+            <span class="status-hint">An arrow points at the thing that is used</span>
             {view.edges.some((edge) => edge.inferred_only) && (
-              <span class="status-hint">Dashed arrow: a likely link, matched by name only</span>
+              <span class="status-hint">Dashed line: a likely link, matched by name only</span>
             )}
           </>
         )}

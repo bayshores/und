@@ -58,21 +58,34 @@ pub struct ViewNode {
     /// Connections to things outside this view.
     pub outside_in: usize,
     pub outside_out: usize,
+    /// How many other boxes of this view use this one, and how many it uses.
+    pub used_by: usize,
+    pub uses: usize,
+    /// The middle of the box: `x` in box widths, `y` in rows.
     pub x: f64,
     pub y: f64,
 }
 
-/// An arrow in a view. It can stand for many edges of the graph.
+/// A line in a view: `src` uses `dst`. It can stand for many edges of the
+/// graph, and for both directions when the two boxes use each other.
 #[derive(Debug, Clone, Serialize)]
 pub struct ViewEdge {
     pub src: String,
     pub dst: String,
-    /// How many graph edges this arrow stands for.
+    /// How many graph edges lead from `src` to `dst`.
     pub count: usize,
+    /// How many lead back from `dst` to `src`. Never more than `count`;
+    /// zero for a one-way line.
+    pub back_count: usize,
     /// The kinds of those edges, e.g. `["calls", "imports"]`.
     pub kinds: Vec<&'static str>,
     /// `true` when none of those edges is proven.
     pub inferred_only: bool,
+    /// `true` when other lines of the view already lead from `src` to
+    /// `dst`. The map hides such a line until one of its boxes is chosen.
+    pub implied: bool,
+    /// Points the line passes on its way, in the units of the boxes.
+    pub points: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -571,19 +584,46 @@ impl GraphIndex {
             }
         }
 
-        let pairs: Vec<(usize, usize)> = totals.keys().copied().collect();
-        let positions = layered_layout(children.len(), &pairs);
+        let links: Vec<(usize, usize, usize)> = totals
+            .iter()
+            .map(|(&(a, b), total)| (a, b, total.count))
+            .collect();
+        let mut used_by = vec![0usize; children.len()];
+        let mut uses = vec![0usize; children.len()];
+        for &(a, b, _) in &links {
+            uses[a] += 1;
+            used_by[b] += 1;
+        }
+        let layout = layered_layout(children.len(), &links);
+        let positions = layout.positions;
 
-        let edges = totals
+        let edges = layout
+            .lines
             .into_iter()
-            .map(|((a, b), mut total)| {
-                total.kinds.sort_unstable();
+            .map(|line| {
+                // One line can stand for both directions between two boxes.
+                let mut kinds: Vec<&'static str> = Vec::new();
+                let mut any_exact = false;
+                for pair in [(line.from, line.to), (line.to, line.from)] {
+                    if let Some(total) = totals.get(&pair) {
+                        any_exact |= total.any_exact;
+                        for kind in &total.kinds {
+                            if !kinds.contains(kind) {
+                                kinds.push(kind);
+                            }
+                        }
+                    }
+                }
+                kinds.sort_unstable();
                 ViewEdge {
-                    src: children[a].id.clone(),
-                    dst: children[b].id.clone(),
-                    count: total.count,
-                    kinds: total.kinds,
-                    inferred_only: !total.any_exact,
+                    src: children[line.from].id.clone(),
+                    dst: children[line.to].id.clone(),
+                    count: line.count,
+                    back_count: line.back_count,
+                    kinds,
+                    inferred_only: !any_exact,
+                    implied: line.implied,
+                    points: line.points,
                 }
             })
             .collect();
@@ -601,6 +641,8 @@ impl GraphIndex {
                 description: child.description,
                 outside_in: outside_in[i],
                 outside_out: outside_out[i],
+                used_by: used_by[i],
+                uses: uses[i],
                 x: positions[i].0,
                 y: positions[i].1,
             })

@@ -259,6 +259,7 @@ function Links(props: LinksProps) {
       count={linked.length}
       note={same ? first : undefined}
       help={same && first.includes("likely") ? LIKELY_HELP : undefined}
+      tone={props.tests ? undefined : props.direction === "uses" ? "uses" : "used-by"}
     >
       <ul class="rows">
         {shown.map((link) => {
