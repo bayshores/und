@@ -74,6 +74,24 @@ export function App() {
 
   const scan = project?.scanned_at ?? null;
 
+  // The views that were fetched since the last scan. The map asks for the
+  // views next to the one it shows, so that zooming into them does not wait.
+  const views = useRef(new Map<string, View>());
+  const viewsOf = useRef(scan);
+  if (viewsOf.current !== scan) {
+    viewsOf.current = scan;
+    views.current.clear();
+  }
+  const loadView = useCallback(async (id: string) => {
+    const kept = views.current.get(id);
+    if (kept) return kept;
+    const loaded = await api.view(id);
+    if (loaded) views.current.set(id, loaded);
+    return loaded;
+  }, []);
+  /** For the map: the same, and `null` when the server does not answer. */
+  const peekView = useCallback((id: string) => loadView(id).catch(() => null), [loadView]);
+
   /** Show another view or selection. Moving to another view adds a Back step. */
   const navigate = useCallback((next: Route, replace = false) => {
     writeRoute(next, replace);
@@ -115,8 +133,7 @@ export function App() {
 
   useEffect(() => {
     let alive = true;
-    api
-      .view(route.view)
+    loadView(route.view)
       .then((loaded) => {
         if (!alive) return;
         setMissing(!loaded);
@@ -126,7 +143,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [route.view, scan]);
+  }, [route.view, scan, loadView]);
 
   // Layers and folders are described by the map itself. Files, functions
   // and classes have more details on the server.
@@ -200,7 +217,14 @@ export function App() {
     [navigate, route.view, since, stop],
   );
   const open = useCallback(
-    (viewId: string) => navigate({ view: viewId, selected: null, since, stop }),
+    (viewId: string, loaded?: View) => {
+      // The map hands over a view it has already, so it is shown at once.
+      if (loaded?.id === viewId) {
+        views.current.set(viewId, loaded);
+        setView(loaded);
+      }
+      navigate({ view: viewId, selected: null, since, stop });
+    },
     [navigate, since, stop],
   );
 
@@ -336,7 +360,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} tools={mapTools} />
+          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (

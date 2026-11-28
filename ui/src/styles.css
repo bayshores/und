@@ -487,6 +487,19 @@ code {
   animation: arrive 120ms ease-out;
 }
 
+/* A view that is zoomed into from the view around it (or out of, into
+   it) is already on the screen as that view's neighbor. */
+.world-inner.is-joined {
+  animation: none;
+}
+
+/* The picture of the view around this one, or of the view inside a box.
+   The map places it and sets how strongly it shows. */
+.world-ghost {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 @keyframes arrive {
   from {
     opacity: 0;

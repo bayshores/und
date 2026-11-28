@@ -33,17 +33,20 @@ const MARGIN = 64;
 const MAX_ZOOM = 3;
 /** How long the map takes to move to a new place by itself, in milliseconds. */
 const GLIDE_MS = 160;
-/** Zooming changes the level, like stepping closer to a thing or away from
-    it. Zoomed in this far on a box that can be opened, the map goes inside
-    it. Zoomed out until the whole view is this much smaller than the
-    window, the map goes back to the view that holds this one. */
-const ENTER_ZOOM = 2.4;
-const LEAVE_BELOW = 0.6;
-/** How long going inside a box or coming back out takes. */
-const PASSAGE_MS = 280;
-/** One turn of the wheel changes the level once. The next change needs a
-    pause of this long first, so a long turn cannot fall through two levels. */
-const WHEEL_PAUSE_MS = 200;
+/** Zooming changes the level, like stepping closer to a thing or away
+    from it. From `OPEN_FROM` on, what is inside the box under the pointer
+    fades in over that box and grows with the zoom. At `OPEN_AT` only the
+    inside is left, shown whole, and it becomes the view. Zooming out runs
+    the same picture backward. */
+const OPEN_FROM = 1.5;
+const OPEN_AT = MAX_ZOOM;
+/** How long the map takes when it finishes such a move by itself. */
+const PASSAGE_MS = 300;
+/** A turn of the wheel is spread over a few frames, so a mouse wheel
+    zooms as evenly as a trackpad. */
+const WHEEL_EASE_MS = 45;
+/** After this long without a wheel event, the turn is over. */
+const WHEEL_REST_MS = 140;
 
 interface Point {
   x: number;
@@ -65,7 +68,10 @@ interface Props {
   /** Also draw the lines that a path of other lines already explains. */
   allLinks: boolean;
   onSelect: (id: string | null) => void;
-  onOpen: (viewId: string) => void;
+  /** Show another view. `loaded` is that view, when the map has it already. */
+  onOpen: (viewId: string, loaded?: View) => void;
+  /** Get a view that is not shown yet: the one inside a box, or the one around this view. */
+  load: (viewId: string) => Promise<View | null>;
   /** The view that holds this one, if any. Zooming far out goes there. */
   parent: string | null;
   /** Filled in by the map, so the status bar's buttons can move it. */
@@ -209,7 +215,180 @@ function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
   });
 }
 
-export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, parent, tools }: Props) {
+/** Pixel position of every box of a view, the rectangle around all of
+    them, and its lines. */
+function place(view: View) {
+  const texts = new Map(view.nodes.map((node) => [node.id, boxText(node)]));
+  const boxW = boxWidth(texts.values());
+  const at = new Map<string, Point>();
+  let left = Infinity;
+  let right = -Infinity;
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const node of view.nodes) {
+    const point = { x: node.x * boxW, y: node.y * ROW };
+    at.set(node.id, point);
+    left = Math.min(left, point.x - boxW / 2);
+    right = Math.max(right, point.x + boxW / 2);
+    top = Math.min(top, point.y);
+    bottom = Math.max(bottom, point.y);
+  }
+  // A line can pass outside the outermost boxes.
+  for (const edge of view.edges) {
+    for (const [x] of edge.points) {
+      left = Math.min(left, x * boxW - LANE_ROOM);
+      right = Math.max(right, x * boxW + LANE_ROOM);
+    }
+  }
+  const bounds = { x: left, y: top - BOX_H / 2, w: right - left, h: bottom - top + BOX_H };
+  // Keyboard order: left to right, top to bottom.
+  const ordered = [...view.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
+  // A box that many others use stands out before any line is read.
+  const most = Math.max(0, ...view.nodes.map((node) => node.used_by));
+  const hubs = new Set(view.nodes.filter((node) => node.used_by >= 3 && node.used_by >= most * 0.6).map((node) => node.id));
+  return { at, bounds, ordered, boxW, texts, hubs, wires: wire(view, at, boxW) };
+}
+
+type Placed = ReturnType<typeof place>;
+
+const pictures = new WeakMap<View, Placed>();
+
+/** The picture of a view. It is worked out once per view. */
+function placedFor(view: View): Placed {
+  let placed = pictures.get(view);
+  if (!placed) {
+    placed = place(view);
+    pictures.set(view, placed);
+  }
+  return placed;
+}
+
+/** A view next to the one that is shown: the view around it, or the view
+    inside one of its boxes. `door` is the box that leads from the outer of
+    the two views into the inner one. */
+interface Neighbor {
+  view: View;
+  placed: Placed;
+  door: string;
+}
+
+/** The zoom and place at which every box is visible, however small that makes them. */
+function fitOf(placed: Placed, element: HTMLElement): Camera | null {
+  const { bounds } = placed;
+  if (!(bounds.w > 0)) return null;
+  const k = clamp(
+    Math.min((element.clientWidth - MARGIN * 2) / bounds.w, (element.clientHeight - MARGIN * 2) / bounds.h),
+    MIN_ZOOM,
+    1.1,
+  );
+  return {
+    k,
+    x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k,
+    y: (element.clientHeight - bounds.h * k) / 2 - bounds.y * k,
+  };
+}
+
+// An outer view and the view inside one of its boxes are two pictures of
+// one place. Their cameras are tied together: the inner view sits on the
+// middle of its box, and it is shown whole when the outer view is zoomed
+// to `OPEN_AT`. So for every camera of one there is a camera of the other,
+// and the map can change from one to the other without a jump.
+
+/** How much smaller the inner view is drawn than the outer one. */
+function innerScale(inner: Placed, element: HTMLElement): number {
+  return (fitOf(inner, element)?.k ?? 1) / OPEN_AT;
+}
+
+function middleOf(placed: Placed): Point {
+  const { bounds } = placed;
+  return { x: bounds.x + bounds.w / 2, y: bounds.y + bounds.h / 2 };
+}
+
+/** The camera of the inner view that goes with a camera of the outer one. */
+function innerCamera(outer: Camera, door: Point, inner: Placed, element: HTMLElement): Camera {
+  const k = outer.k * innerScale(inner, element);
+  const middle = middleOf(inner);
+  return { k, x: door.x * outer.k + outer.x - middle.x * k, y: door.y * outer.k + outer.y - middle.y * k };
+}
+
+/** The camera of the outer view that goes with a camera of the inner one. */
+function outerCamera(now: Camera, door: Point, inner: Placed, element: HTMLElement): Camera {
+  const k = now.k / innerScale(inner, element);
+  const middle = middleOf(inner);
+  return { k, x: middle.x * now.k + now.x - door.x * k, y: middle.y * now.k + now.y - door.y * k };
+}
+
+/** How far the change from the outer view (0) to the inner view (1) is,
+    at this zoom of the outer view. */
+function progress(outerZoom: number): number {
+  return clamp((outerZoom - OPEN_FROM) / (OPEN_AT - OPEN_FROM), 0, 1);
+}
+
+/** 0 below `low`, 1 above `high`, and a smooth step between. */
+function ramp(low: number, high: number, value: number): number {
+  const part = clamp((value - low) / (high - low), 0, 1);
+  return part * part * (3 - 2 * part);
+}
+
+// The outer view is gone before the inner one is fully there, so the two
+// are never both at full strength.
+const outerOpacity = (part: number) => 1 - ramp(0.15, 0.6, part);
+const innerOpacity = (part: number) => ramp(0.25, 0.75, part);
+
+/** The camera after zooming by `factor` around the screen point (px, py). */
+function around(from: Camera, px: number, py: number, factor: number): Camera {
+  return { k: from.k * factor, x: px - (px - from.x) * factor, y: py - (py - from.y) * factor };
+}
+
+function transformOf({ k, x, y }: Camera): string {
+  return `translate(${x}px, ${y}px) scale(${k})`;
+}
+
+/** Place a neighbor's picture and set how strongly it shows. */
+function show(element: HTMLElement, at: Camera, opacity: number) {
+  element.style.transform = transformOf(at);
+  element.style.opacity = String(opacity);
+  element.style.visibility = opacity < 0.01 ? "hidden" : "visible";
+}
+
+/** The picture of a neighbor view, as it looks with nothing pointed at.
+    It cannot be clicked; it is only there to be zoomed into or out of. */
+function Ghost({ shown, allLinks, at }: { shown: Neighbor; allLinks: boolean; at: { current: HTMLDivElement | null } }) {
+  const { placed } = shown;
+  return (
+    <div class="world world-ghost" ref={at} aria-hidden="true">
+      <svg class="edges">
+        {placed.wires
+          .filter(({ edge }) => allLinks || !edge.implied)
+          .map(({ key, edge, d, tips, width }) => (
+            <g key={key} class={`edge${edge.inferred_only ? " edge-guess" : ""}`}>
+              <path class="edge-line" d={d} stroke-width={width} />
+              {tips.map((tip) => (
+                <path class="edge-tip" d={tip.d} />
+              ))}
+            </g>
+          ))}
+      </svg>
+      {placed.ordered.map((node) => {
+        const point = placed.at.get(node.id)!;
+        const { name, fact } = placed.texts.get(node.id)!;
+        return (
+          <div
+            key={node.id}
+            class={`node${placed.hubs.has(node.id) ? " is-hub" : ""}`}
+            style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
+          >
+            <span class="node-name">{name}</span>
+            {fact && <span class="node-fact">{fact}</span>}
+            <svg class="node-open" viewBox="0 0 12 12" />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, load, parent, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -223,46 +402,69 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
   const [hotLine, setHotLine] = useState<string | null>(null);
   /** After coming back out of a box: that box, marked for a moment. */
   const [cameFrom, setCameFrom] = useState<string | null>(null);
-  /** True from a change of level by the wheel until the wheel pauses. */
-  const wheelLocked = useRef(false);
+  /** The view around this one, and the view inside the box that is being
+      zoomed into. Each is drawn in a world of its own, tied to the camera. */
+  const [up, setUp] = useState<Neighbor | null>(null);
+  const [down, setDown] = useState<Neighbor | null>(null);
+  const upWorld = useRef<HTMLDivElement>(null);
+  const downWorld = useRef<HTMLDivElement>(null);
+  /** A turn of the wheel that is still being played: the zoom it ends at,
+      and the screen point it turns around. */
+  const spin = useRef<{ frame: number; k: number; px: number; py: number; last: number; ease: number } | null>(null);
   const lastWheel = useRef(0);
+  const rest = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** The box that the wheel is zooming at. */
+  const wanted = useRef<string | null>(null);
+  /** Set when the zoom asks for another view, until that view is shown. */
+  const handoff = useRef<{ id: string; at: number } | null>(null);
+  const leaving = useRef(false);
+  /** After a change of level by zooming: what is left to tidy when the wheel rests. */
+  const tidy = useRef<"in" | "out" | null>(null);
+  /** Set by the wheel and cleared when the pointer moves: a box that only
+      slid under a still pointer is not being pointed at. */
+  const quiet = useRef(false);
 
-  // Pixel position of every box, and the rectangle around all of them.
-  const placed = useMemo(() => {
-    const texts = new Map(view.nodes.map((node) => [node.id, boxText(node)]));
-    const boxW = boxWidth(texts.values());
-    const at = new Map<string, Point>();
-    let left = Infinity;
-    let right = -Infinity;
-    let top = Infinity;
-    let bottom = -Infinity;
-    for (const node of view.nodes) {
-      const point = { x: node.x * boxW, y: node.y * ROW };
-      at.set(node.id, point);
-      left = Math.min(left, point.x - boxW / 2);
-      right = Math.max(right, point.x + boxW / 2);
-      top = Math.min(top, point.y);
-      bottom = Math.max(bottom, point.y);
-    }
-    // A line can pass outside the outermost boxes.
-    for (const edge of view.edges) {
-      for (const [x] of edge.points) {
-        left = Math.min(left, x * boxW - LANE_ROOM);
-        right = Math.max(right, x * boxW + LANE_ROOM);
-      }
-    }
-    const bounds = { x: left, y: top - BOX_H / 2, w: right - left, h: bottom - top + BOX_H };
-    // Keyboard order: left to right, top to bottom.
-    const ordered = [...view.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
-    // A box that many others use stands out before any line is read.
-    const most = Math.max(0, ...view.nodes.map((node) => node.used_by));
-    const hubs = new Set(view.nodes.filter((node) => node.used_by >= 3 && node.used_by >= most * 0.6).map((node) => node.id));
-    return { at, bounds, ordered, boxW, texts, hubs, wires: wire(view, at, boxW) };
-  }, [view]);
+  const placed = useMemo(() => placedFor(view), [view]);
+
+  // A neighbor that was kept for another view is not used for this one.
+  const upNow = up && view.nodes.length > 0 && up.view.nodes.some((node) => node.id === up.door && node.opens === view.id) ? up : null;
+  const downNow = down && view.nodes.some((node) => node.id === down.door && node.opens === down.view.id) ? down : null;
+  /** What the moving parts read: always the newest view and neighbors. */
+  const scene = useRef({ view, placed, up: upNow, down: downNow });
+  scene.current = { view, placed, up: upNow, down: downNow };
+  const asked = useRef({ onOpen, load, parent });
+  asked.current = { onOpen, load, parent };
+
+  // A view that is entered from the view around it, or left for it, changes
+  // into it by the zoom itself. Any other view fades in.
+  const shown = useRef<{ view: View; placed: Placed } | null>(null);
+  const joined = useRef<string | null>(null);
+  if (shown.current && shown.current.view.id !== view.id) {
+    const last = shown.current.view;
+    const related = last.nodes.some((node) => node.opens === view.id) || view.nodes.some((node) => node.opens === last.id);
+    joined.current = related && last.nodes.length > 0 && view.nodes.length > 0 ? view.id : null;
+  }
 
   const apply = useCallback(() => {
-    const { k, x, y } = camera.current;
-    if (world.current) world.current.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+    const element = viewport.current;
+    const main = world.current;
+    if (!element || !main) return;
+    const now = camera.current;
+    const { placed, up, down } = scene.current;
+    main.style.transform = transformOf(now);
+    let opacity = 1;
+    if (up && upWorld.current) {
+      const outer = outerCamera(now, up.placed.at.get(up.door)!, placed, element);
+      const part = progress(outer.k);
+      show(upWorld.current, outer, outerOpacity(part));
+      opacity *= innerOpacity(part);
+    }
+    if (down && downWorld.current) {
+      const part = progress(now.k);
+      show(downWorld.current, innerCamera(now, placed.at.get(down.door)!, down.placed, element), innerOpacity(part));
+      opacity *= outerOpacity(part);
+    }
+    main.style.opacity = opacity < 1 ? String(opacity) : "";
   }, []);
 
   /** Stop a move that the map is making by itself. */
@@ -271,14 +473,67 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
     motion.current = null;
   }, []);
 
+  /** Stop every move, also a turn of the wheel that is still being played. */
+  const still = useCallback(() => {
+    halt();
+    if (spin.current) cancelAnimationFrame(spin.current.frame);
+    spin.current = null;
+  }, [halt]);
+
+  /** The lowest and highest zoom of this view. Past them lies another view. */
+  const limits = useCallback(() => {
+    const element = viewport.current;
+    const { placed, up, down } = scene.current;
+    const whole = (element && fitOf(placed, element)?.k) || MIN_ZOOM;
+    // The zoom at which the view around this one takes over.
+    const leave = whole * (OPEN_FROM / OPEN_AT);
+    return {
+      leave,
+      low: up ? leave * 0.7 : asked.current.parent ? leave : MIN_ZOOM,
+      high: down ? OPEN_AT * 1.3 : OPEN_AT,
+    };
+  }, []);
+
+  /** After the camera moved in `direction` (above 0: zooming in): change
+      to the view inside the box, or to the view around this one, when the
+      zoom has reached it. True when it did. */
+  const check = useCallback(
+    (direction: number): boolean => {
+      const element = viewport.current;
+      if (!element || direction === 0) return false;
+      if (handoff.current && performance.now() - handoff.current.at < 400) return false;
+      const now = camera.current;
+      const { placed, up, down } = scene.current;
+      let next: Neighbor | null = null;
+      if (direction > 0) {
+        if (down && now.k >= OPEN_AT - 1e-6) next = down;
+      } else if (up) {
+        if (outerCamera(now, up.placed.at.get(up.door)!, placed, element).k <= OPEN_FROM + 1e-6) next = up;
+      } else if (asked.current.parent && !leaving.current && now.k <= limits().leave * 1.001) {
+        // The view around this one has no box for it, so there is no
+        // picture to change into. It is opened like any other view.
+        leaving.current = true;
+        asked.current.onOpen(asked.current.parent);
+        return true;
+      }
+      if (!next) return false;
+      handoff.current = { id: next.view.id, at: performance.now() };
+      asked.current.onOpen(next.view.id, next.view);
+      return true;
+    },
+    [limits],
+  );
+
   /** Move the map to `to` in a short, smooth move, so the eye can follow. */
   const glide = useCallback(
     (to: Camera, duration = GLIDE_MS) => {
-      halt();
+      still();
       const from = camera.current;
+      const direction = Math.sign(to.k - from.k);
       if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
         camera.current = to;
         apply();
+        check(direction);
         return;
       }
       const start = performance.now();
@@ -292,97 +547,184 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
           y: from.y + (to.y - from.y) * eased,
         };
         apply();
-        motion.current = part < 1 ? { frame: requestAnimationFrame(step), to } : null;
+        // In another view the place this move was going to means nothing.
+        const more = !check(direction) && part < 1;
+        motion.current = more ? { frame: requestAnimationFrame(step), to } : null;
       };
       motion.current = { frame: requestAnimationFrame(step), to };
     },
-    [apply, halt],
+    [apply, still, check],
   );
 
-  /** The zoom and place at which every box is visible, however small that makes them. */
   const wholeView = useCallback((): Camera | null => {
     const element = viewport.current;
-    if (!element || view.nodes.length === 0) return null;
-    const { bounds } = placed;
-    const k = clamp(
-      Math.min((element.clientWidth - MARGIN * 2) / bounds.w, (element.clientHeight - MARGIN * 2) / bounds.h),
-      MIN_ZOOM,
-      1.1,
-    );
-    return {
-      k,
-      x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k,
-      y: (element.clientHeight - bounds.h * k) / 2 - bounds.y * k,
-    };
-  }, [placed, view.nodes.length]);
+    return element ? fitOf(scene.current.placed, element) : null;
+  }, []);
 
-  // Where the map starts when a view opens. Small views are shown whole.
-  // Big views start at a zoom where the names can be read, at the top of
-  // the picture (or on the selected box), and the user moves from there.
+  /** Where the map rests in this view. Small views are shown whole. Big
+      views are shown at a zoom where the names can be read, on the box
+      `focus` or at the top of the picture, and the user moves from there. */
+  const home = useCallback(
+    (focus: string | null): Camera | null => {
+      const element = viewport.current;
+      const whole = wholeView();
+      if (!element || !whole || whole.k >= READABLE_ZOOM) return whole;
+      const { bounds, at } = scene.current.placed;
+      const k = READABLE_ZOOM;
+      const point = focus ? at.get(focus) : undefined;
+      return point
+        ? { k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k }
+        : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
+    },
+    [wholeView],
+  );
+
+  /** When the wheel or the hand rests: do not leave the map halfway
+      between two views, and bring a view that was just reached into the
+      window. */
+  const settle = useCallback(() => {
+    const element = viewport.current;
+    if (!element || drag.current || motion.current || spin.current) return;
+    const now = camera.current;
+    const { placed, up, down } = scene.current;
+    const midX = element.clientWidth / 2;
+    const midY = element.clientHeight / 2;
+    if (down) {
+      const part = progress(now.k);
+      if (part > 0.1 && part < 1) {
+        const door = placed.at.get(down.door)!;
+        tidy.current = null;
+        if (part >= 0.45) glide({ k: OPEN_AT, x: midX - door.x * OPEN_AT, y: midY - door.y * OPEN_AT }, PASSAGE_MS);
+        else glide(around(now, door.x * now.k + now.x, door.y * now.k + now.y, OPEN_FROM / now.k), PASSAGE_MS);
+        return;
+      }
+    }
+    const whole = fitOf(placed, element);
+    if (up && whole) {
+      const outer = outerCamera(now, up.placed.at.get(up.door)!, placed, element);
+      const part = progress(outer.k);
+      if (part > 0 && part < 0.75) {
+        const middle = middleOf(placed);
+        if (part >= 0.45) glide(whole, PASSAGE_MS);
+        else glide(around(now, middle.x * now.k + now.x, middle.y * now.k + now.y, (OPEN_FROM / outer.k) * 0.999), PASSAGE_MS);
+        return;
+      }
+    }
+    const reached = tidy.current;
+    tidy.current = null;
+    if (reached === "in" && whole && now.k <= whole.k * 1.1) glide(whole, PASSAGE_MS);
+    if (reached === "out") {
+      const to = home(down?.door ?? null);
+      if (to && now.k > to.k) glide(to, PASSAGE_MS);
+    }
+  }, [glide, home]);
+
+  const settleSoon = useCallback(
+    (wait: number) => {
+      clearTimeout(rest.current);
+      rest.current = setTimeout(settle, wait);
+    },
+    [settle],
+  );
+
+  // Where the map starts when a view opens.
   const selectedOnArrival = useRef(selected);
   selectedOnArrival.current = selected;
-  /** The view that was shown before this one, with its picture. */
-  const shown = useRef<{ view: View; placed: typeof placed } | null>(null);
   useLayoutEffect(() => {
     halt();
-    const before = shown.current?.view.id === view.id ? null : shown.current;
+    const before = shown.current && shown.current.view.id !== view.id ? shown.current : null;
     shown.current = { view, placed };
+    const byZoom = handoff.current?.id === view.id;
+    handoff.current = null;
+    leaving.current = false;
+    wanted.current = null;
     const element = viewport.current;
-    let to = wholeView();
-    if (!element || !to) return;
-    const { bounds, at } = placed;
+    if (!element || view.nodes.length === 0) {
+      setUp(null);
+      setDown(null);
+      return;
+    }
     // The box this view was entered through, when the last view was the
-    // one that holds this view. And the box the user came back out of,
-    // when the last view was inside this one.
+    // one around it. And the box the user came back out of, when the last
+    // view was inside this one.
     const door = before?.view.nodes.find((node) => node.opens === view.id);
     const exit = before && !door ? view.nodes.find((node) => node.opens === before.view.id) : undefined;
-    if (to.k < READABLE_ZOOM) {
-      const k = READABLE_ZOOM;
-      const focus = at.get(selectedOnArrival.current ?? "") ?? (exit && at.get(exit.id));
-      to = focus
-        ? { k, x: element.clientWidth / 2 - focus.x * k, y: element.clientHeight / 2 - focus.y * k }
-        : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
+    if (before && before.view.nodes.length > 0 && (door || exit)) {
+      // The two views are one place. The camera is changed to the same
+      // place in the new view, and the last view stays as its neighbor,
+      // so nothing on the screen jumps.
+      const old = camera.current;
+      const to = door
+        ? innerCamera(old, before.placed.at.get(door.id)!, placed, element)
+        : outerCamera(old, placed.at.get(exit!.id)!, before.placed, element);
+      if (spin.current) spin.current.k *= to.k / old.k;
+      camera.current = to;
+      if (door) {
+        setUp({ view: before.view, placed: before.placed, door: door.id });
+        setDown(null);
+      } else {
+        wanted.current = exit!.id;
+        setDown({ view: before.view, placed: before.placed, door: exit!.id });
+        setUp(null);
+      }
+      apply();
+      if (byZoom) {
+        // The wheel goes on from here. When it rests, the view is tidied.
+        tidy.current = door ? "in" : "out";
+        if (!spin.current) settleSoon(WHEEL_REST_MS);
+        setCameFrom(null);
+        return;
+      }
+      // Opened with a click or the breadcrumb: the map plays the zoom.
+      still();
+      tidy.current = null;
+      const rests = home(selectedOnArrival.current ?? exit?.id ?? null);
+      if (rests) glide(rests, PASSAGE_MS);
+      setCameFrom(exit?.id ?? null);
+      if (!exit) return;
+      const timer = setTimeout(() => setCameFrom(null), 1600);
+      return () => clearTimeout(timer);
     }
-    const old = camera.current;
-    if (before && door) {
-      // Going inside: the new view starts as small as the box it was in,
-      // at that box's place, and grows to its size.
-      const from = before.placed.at.get(door.id)!;
-      const k = clamp(Math.min((before.placed.boxW * old.k) / bounds.w, (BOX_H * old.k) / bounds.h), to.k * 0.12, to.k);
-      camera.current = {
-        k,
-        x: from.x * old.k + old.x - (bounds.x + bounds.w / 2) * k,
-        y: from.y * old.k + old.y - (bounds.y + bounds.h / 2) * k,
-      };
-      apply();
-      glide(to, PASSAGE_MS);
-    } else if (before && exit) {
-      // Coming back out: the box starts as large as the view that was
-      // inside it, and shrinks to its place among the others.
-      const was = before.placed.bounds;
-      const point = at.get(exit.id)!;
-      const k = clamp(Math.min((was.w * old.k) / placed.boxW, (was.h * old.k) / BOX_H), to.k, 12);
-      camera.current = {
-        k,
-        x: (was.x + was.w / 2) * old.k + old.x - point.x * k,
-        y: (was.y + was.h / 2) * old.k + old.y - point.y * k,
-      };
-      apply();
-      glide(to, PASSAGE_MS);
-    } else {
-      // Any other view arrives a little smaller and grows to its size.
-      const small = 0.96;
-      const midX = element.clientWidth / 2;
-      const midY = element.clientHeight / 2;
-      camera.current = { k: to.k * small, x: midX - (midX - to.x) * small, y: midY - (midY - to.y) * small };
-      apply();
-      glide(to);
-    }
-    setCameFrom(exit?.id ?? null);
-    if (!exit) return;
-    const timer = setTimeout(() => setCameFrom(null), 1600);
-    return () => clearTimeout(timer);
-  }, [wholeView, placed, apply, glide, halt]);
+    still();
+    tidy.current = null;
+    setUp(null);
+    setDown(null);
+    setCameFrom(null);
+    const to = home(selectedOnArrival.current);
+    if (!to) return;
+    // The view arrives a little smaller and grows to its size.
+    const small = 0.96;
+    const midX = element.clientWidth / 2;
+    const midY = element.clientHeight / 2;
+    camera.current = { k: to.k * small, x: midX - (midX - to.x) * small, y: midY - (midY - to.y) * small };
+    apply();
+    glide(to);
+  }, [placed]);
+
+  // The view around this one is fetched ahead, so zooming out can show it.
+  useEffect(() => {
+    if (!parent || view.nodes.length === 0) return;
+    let alive = true;
+    load(parent).then((outer) => {
+      const door = outer?.nodes.find((node) => node.opens === view.id);
+      if (!alive || !outer || !door) return;
+      setUp((old) => (old && old.view === outer && old.door === door.id ? old : { view: outer, placed: placedFor(outer), door: door.id }));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [view, parent, load]);
+
+  // A neighbor that was just drawn is put in its place before it is seen.
+  useLayoutEffect(apply, [upNow, downNow, apply]);
+
+  useEffect(
+    () => () => {
+      still();
+      clearTimeout(rest.current);
+    },
+    [still],
+  );
 
   // Selecting a box that is outside the window (from the search, the tour
   // or a list in the panel) brings it into the window.
@@ -400,20 +742,17 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
     if (!inside) glide({ k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k });
   }, [selected, placed, glide]);
 
-  /** The camera after zooming by `factor`, keeping the point under (px, py) where it is. */
-  const zoomed = (from: Camera, px: number, py: number, factor: number, lowest = MIN_ZOOM): Camera => {
-    const k = clamp(from.k * factor, lowest, MAX_ZOOM);
-    const ratio = k / from.k;
-    return { k, x: px - (px - from.x) * ratio, y: py - (py - from.y) * ratio };
-  };
-
   useEffect(() => {
     tools.current = {
       zoom: (factor) => {
         const element = viewport.current;
+        if (!element) return;
         // A second press during the move adds to the first.
         const from = motion.current?.to ?? camera.current;
-        if (element) glide(zoomed(from, element.clientWidth / 2, element.clientHeight / 2, factor));
+        const { low, high } = limits();
+        const to = clamp(from.k * factor, Math.min(low, from.k), Math.min(high, Math.max(OPEN_AT, from.k)));
+        glide(around(from, element.clientWidth / 2, element.clientHeight / 2, to / from.k));
+        settleSoon(GLIDE_MS + WHEEL_REST_MS);
       },
       fit: () => {
         const to = wholeView();
@@ -423,56 +762,88 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
     return () => {
       tools.current = null;
     };
-  }, [tools, glide, wholeView]);
+  }, [tools, glide, wholeView, limits, settleSoon]);
 
   // The wheel listener is added by hand because it must be allowed to stop
   // the page from scrolling, which the normal `onWheel` is not.
   useEffect(() => {
     const element = viewport.current;
     if (!element) return;
+
+    /** Choose the box that the wheel is zooming at, and get what is inside it. */
+    const aim = (px: number, py: number) => {
+      const { view, placed, down } = scene.current;
+      const { k, x, y } = camera.current;
+      // While the inside of a box is showing, the zoom stays with that box.
+      if (down && k > OPEN_FROM) return;
+      const reachX = placed.boxW / 2 + 28 / k;
+      const reachY = BOX_H / 2 + 28 / k;
+      const under = view.nodes.find((node) => {
+        const point = placed.at.get(node.id)!;
+        return node.opens && Math.abs((px - x) / k - point.x) <= reachX && Math.abs((py - y) / k - point.y) <= reachY;
+      });
+      const id = under?.id ?? null;
+      if (id === wanted.current) return;
+      wanted.current = id;
+      if (!under?.opens) {
+        setDown(null);
+        return;
+      }
+      asked.current.load(under.opens).then((inner) => {
+        if (!inner || inner.nodes.length === 0) return;
+        if (wanted.current !== id || scene.current.view !== view) return;
+        setDown({ view: inner, placed: placedFor(inner), door: under.id });
+      });
+    };
+
+    /** Play one frame of the turn of the wheel. */
+    const turn = (time: number) => {
+      const turning = spin.current;
+      if (!turning) return;
+      const now = camera.current;
+      const part = turning.ease > 0 ? 1 - Math.exp(-Math.max(1, time - turning.last) / turning.ease) : 1;
+      turning.last = time;
+      let k = now.k * (turning.k / now.k) ** part;
+      if (Math.abs(Math.log(turning.k / k)) < 0.003) k = turning.k;
+      const done = k === turning.k;
+      camera.current = around(now, turning.px, turning.py, k / now.k);
+      apply();
+      check(Math.sign(k - now.k));
+      if (done) {
+        spin.current = null;
+        settleSoon(WHEEL_REST_MS);
+      } else {
+        turning.frame = requestAnimationFrame(turn);
+      }
+    };
+
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      const now = performance.now();
-      const paused = now - lastWheel.current > WHEEL_PAUSE_MS;
-      lastWheel.current = now;
-      if (wheelLocked.current) {
-        if (!paused) return;
-        wheelLocked.current = false;
-      }
       const box = element.getBoundingClientRect();
       const px = event.clientX - box.left;
       const py = event.clientY - box.top;
       // A pinch on a trackpad arrives as a wheel event with ctrlKey set.
-      const speed = event.ctrlKey ? 0.01 : 0.0018;
-      const factor = Math.exp(-event.deltaY * speed);
+      // The fingers are on it, so it is followed at once.
+      const pinch = event.ctrlKey;
+      const factor = Math.exp(-event.deltaY * (pinch ? 0.01 : 0.0018));
       halt();
-      // Zooming out past the whole view goes back to the view around it.
-      const leaveAt = (wholeView()?.k ?? MIN_ZOOM) * LEAVE_BELOW;
-      if (parent && factor < 1 && camera.current.k * factor < leaveAt) {
-        wheelLocked.current = true;
-        onOpen(parent);
-        return;
-      }
-      camera.current = zoomed(camera.current, px, py, factor, Math.min(MIN_ZOOM, leaveAt));
-      apply();
-      // Zooming far in on a box goes inside it.
-      if (factor > 1 && camera.current.k >= ENTER_ZOOM) {
-        const { k, x, y } = camera.current;
-        const reachX = placed.boxW / 2 + 32 / k;
-        const reachY = BOX_H / 2 + 32 / k;
-        const under = view.nodes.find((node) => {
-          const point = placed.at.get(node.id)!;
-          return node.opens && Math.abs((px - x) / k - point.x) <= reachX && Math.abs((py - y) / k - point.y) <= reachY;
-        });
-        if (under?.opens) {
-          wheelLocked.current = true;
-          onOpen(under.opens);
-        }
-      }
+      lastWheel.current = performance.now();
+      // The picture moves under the pointer. That is not pointing at things.
+      quiet.current = true;
+      setHover(null);
+      setHotLine(null);
+      aim(px, py);
+      const { low, high } = limits();
+      const from = spin.current?.k ?? camera.current.k;
+      const k = clamp(from * factor, Math.min(low, from), Math.max(high, from));
+      const ease = pinch || matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : WHEEL_EASE_MS;
+      if (spin.current) Object.assign(spin.current, { k, px, py, ease });
+      else spin.current = { k, px, py, ease, last: performance.now(), frame: requestAnimationFrame(turn) };
+      settleSoon(WHEEL_REST_MS);
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
-  }, [apply, halt, wholeView, placed, view, parent, onOpen]);
+  }, [apply, halt, check, limits, settleSoon]);
 
   // When a box that is off screen gets the keyboard focus, the browser
   // scrolls the viewport to show it. Turn that scroll into a move of the
@@ -490,12 +861,14 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
 
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return;
-    halt();
+    still();
+    tidy.current = null;
     const { x, y } = camera.current;
     drag.current = { pointer: event.pointerId, startX: event.clientX, startY: event.clientY, fromX: x, fromY: y, moved: false };
   };
 
   const onPointerMove = (event: PointerEvent) => {
+    quiet.current = false;
     const current = drag.current;
     if (!current || current.pointer !== event.pointerId) return;
     const dx = event.clientX - current.startX;
@@ -517,6 +890,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
     const current = drag.current;
     if (!current || current.pointer !== event.pointerId) return;
     drag.current = null;
+    settleSoon(WHEEL_REST_MS);
     if (current.moved) {
       viewport.current?.classList.remove("is-dragging");
       skipClick.current = true;
@@ -586,9 +960,10 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
         onClick={clickBackground}
         onScroll={onScroll}
       >
+        {upNow && <Ghost key={upNow.view.id} shown={upNow} allLinks={allLinks} at={upWorld} />}
         <div class="world" ref={world}>
           {/* The key makes a fresh element per view, which replays the short arrival animation. */}
-          <div class="world-inner" key={view.id}>
+          <div class={joined.current === view.id ? "world-inner is-joined" : "world-inner"} key={view.id}>
             <svg class="edges" aria-hidden="true">
               {lines.map(({ key, edge, d, tips, state, hot, width }) => (
                 <g key={key} class={`edge edge${state}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}>
@@ -600,7 +975,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
                   <path
                     class="edge-hit"
                     d={d}
-                    onPointerEnter={() => !drag.current?.moved && setHotLine(key)}
+                    onPointerEnter={() => !drag.current?.moved && !quiet.current && setHotLine(key)}
                     onPointerLeave={() => setHotLine(null)}
                   />
                 </g>
@@ -640,7 +1015,12 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
                   title={(badge ? `${node.label} (${badge})` : node.label) + (node.opens ? "\nClick again, or zoom in, to look inside" : "")}
                   aria-pressed={node.id === selected}
                   onClick={() => clickNode(node)}
-                  onPointerEnter={() => !drag.current?.moved && setHover(node.id)}
+                  onPointerEnter={() => {
+                    if (drag.current?.moved || quiet.current) return;
+                    setHover(node.id);
+                    // Fetched ahead, so going inside does not have to wait.
+                    if (node.opens) load(node.opens);
+                  }}
                   onPointerLeave={() => setHover(null)}
                 >
                   <span class="node-name">{name}</span>
@@ -655,6 +1035,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, par
             })}
           </div>
         </div>
+        {downNow && <Ghost key={downNow.view.id} shown={downNow} allLinks={allLinks} at={downWorld} />}
         {view.nodes.length === 0 && <p class="map-empty">There is nothing inside this part of the project.</p>}
       </div>
 
