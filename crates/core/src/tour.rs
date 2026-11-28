@@ -162,7 +162,7 @@ impl GraphIndex {
             })
             .filter(|(_, files)| *files > 0)
             .collect();
-        layer_counts.sort_by(|a, b| b.1.cmp(&a.1));
+        layer_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
         let parts: Vec<String> = layer_counts
             .iter()
             .map(|(name, files)| format!("{name} ({})", count(*files, "file")))
