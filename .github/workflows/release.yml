@@ -147,8 +147,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      # The key is needed: CI also has a job named "app", and without a
+      # key of its own this job reads CI's cache and never saves this build.
       - uses: Swatinem/rust-cache@v2
         with:
+          key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:

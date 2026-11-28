@@ -37,3 +37,10 @@ A cache saved by a tag can only be read by that same tag, so tags never
 save one. A push to `main` that changes `Cargo.lock` or `release.yml` runs
 the release builds without signing or publishing, and saves the cache. The
 next tag reads it and only compiles this project's own code.
+
+`Swatinem/rust-cache` names a cache after the job, not after the workflow.
+Two jobs with the same name in two workflows therefore share one cache,
+and the second one never saves its own build. Give such a job its own
+`key`. After a run, the step "Post Run Swatinem/rust-cache" must not say
+`Cache up-to-date` for a job whose build log still shows `Compiling` for
+libraries from crates.io.
