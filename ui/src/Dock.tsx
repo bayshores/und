@@ -42,12 +42,14 @@ interface GroupProps {
   count?: number | string;
   /** A short word that is true of the whole group. Shown on the right. */
   note?: string;
+  /** Colors the title like the map's lines of that direction. */
+  tone?: "uses" | "used-by";
   children?: ComponentChildren;
 }
 
-export function Group({ title, help, count, note, children }: GroupProps) {
+export function Group({ title, help, count, note, tone, children }: GroupProps) {
   return (
-    <section class="group">
+    <section class={tone ? `group group-${tone}` : "group"}>
       <h3 class="group-head" title={help}>
         <span>{title}</span>
         {count !== undefined && <span class="group-count">{count}</span>}

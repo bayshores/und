@@ -44,7 +44,9 @@
   --created: #a1c181; /* new code, a right answer */
   --modified: #dec184; /* code that differs from a commit */
   --deleted: #d07277; /* deleted code, a wrong answer, an error */
-  --arrow: #3d424b;
+  --arrow: #4d535e;
+  --uses: var(--accent); /* a line to something the chosen box uses */
+  --used-by: #cf8fe0; /* a line from something that uses the chosen box */
   --tone-l: 0.74; /* lightness of the layer colors */
   --shadow: 0 10px 28px rgb(0 0 0 / 0.7);
   --ui: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -68,7 +70,9 @@
   --created: #457a3a;
   --modified: #846a0c;
   --deleted: #b43a2b;
-  --arrow: #b3b5ba;
+  --arrow: #a4a7ad;
+  --uses: var(--accent);
+  --used-by: #9a3fb5;
   --tone-l: 0.55;
   --shadow: 0 10px 28px rgb(0 0 0 / 0.16);
 }
@@ -501,40 +505,72 @@ code {
   pointer-events: none;
 }
 
+/* One line of the map. `--line` is its color: gray at rest, and with a
+   box pointed at or selected, blue for what that box uses and violet for
+   what uses it. */
 .edge {
-  fill: none;
-  stroke: var(--arrow);
-  stroke-linecap: round;
+  --line: var(--arrow);
 }
 
-.edge-guess {
-  stroke-dasharray: 3 6;
+.edge-uses {
+  --line: var(--uses);
 }
 
-.edge-on {
-  stroke: var(--accent);
+.edge-used {
+  --line: var(--used-by);
 }
 
 .edge-off {
-  opacity: 0.22;
+  opacity: 0.3;
 }
 
-.tip path {
-  fill: var(--arrow);
+.edge-hot {
+  --line: var(--text);
+  opacity: 1;
 }
 
-.tip-on path {
-  fill: var(--accent);
+.edge-line {
+  fill: none;
+  stroke: var(--line);
+  stroke-linecap: round;
 }
 
-.edge-count {
-  fill: var(--accent);
+.edge-guess .edge-line {
+  stroke-dasharray: 3 6;
+}
+
+.edge-tip {
+  fill: var(--line);
+}
+
+.edge-tip-uses {
+  fill: var(--uses);
+}
+
+.edge-tip-used {
+  fill: var(--used-by);
+}
+
+.edge-hot .edge-tip {
+  fill: var(--text);
+}
+
+.edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14px;
+  pointer-events: stroke;
+}
+
+.edge-label {
+  fill: var(--text);
   stroke: var(--bg);
-  stroke-width: 5px;
+  stroke-width: 6px;
   paint-order: stroke;
-  font: 500 12px var(--ui);
+  font: 500 12.5px var(--ui);
   text-anchor: middle;
   dominant-baseline: central;
+  pointer-events: none;
 }
 
 /* One box. `--h` and `--c` are set per box from its layer, and color
@@ -766,6 +802,15 @@ code {
 
 .group-note {
   margin-left: auto;
+}
+
+/* The same colors as the lines of the chosen box on the map. */
+.group-uses .group-head > :first-child {
+  color: var(--uses);
+}
+
+.group-used-by .group-head > :first-child {
+  color: var(--used-by);
 }
 
 .group-body {
