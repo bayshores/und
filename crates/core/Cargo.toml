@@ -3,6 +3,7 @@ name = "und-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Scans a codebase and builds a graph of its files, functions and how they connect. No AI calls."
 
 [dependencies]

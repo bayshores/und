@@ -3,6 +3,7 @@ name = "und-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "A small local web server that shows the graph in a browser or in the desktop app."
 
 [dependencies]

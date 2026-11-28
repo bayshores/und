@@ -3,6 +3,7 @@ name = "und-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The ünd desktop app: the map of a project in its own window."
 
 [build-dependencies]
