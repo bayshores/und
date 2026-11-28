@@ -14,20 +14,22 @@
 //! 3. `mark_implied`: find lines that say nothing a path of other lines
 //!    does not already say.
 //! 4. `assign_rows`, `split_full_rows`: give every box a row.
-//! 5. A line that skips rows gets a waypoint in each skipped row, so it
-//!    has its own lane between the boxes there.
-//! 6. `order_rows`: order each row so that few lines cross.
-//! 7. `place_rows`: spread each row sideways, close to what it connects to.
+//! 5. `order_rows`: order each row so that few lines cross.
+//! 6. Every row is centered, with the same distance between its boxes, so
+//!    the boxes sit on one grid and the picture is even on both sides.
+//! 7. `LaneFinder`: a line that skips rows gets a straight lane past the
+//!    boxes of those rows. Lines into one much-used box share a lane on
+//!    each side of the picture.
 
 use std::collections::BTreeMap;
 
 /// Free space between two boxes in a row, in box widths.
-const GAP: f64 = 0.2;
+const GAP: f64 = 0.4;
+/// From the middle of one box to the middle of the next in its row.
+const PITCH: f64 = 1.0 + GAP;
 /// Free space between a passing line and a box, or between two passing lines.
-const LANE: f64 = 0.16;
-/// How far a point of a trunk may move to make the trunk straight.
-const STRAIGHTEN: f64 = 0.6;
-/// How often the rows are swept when ordering and when placing.
+const LANE: f64 = 0.05;
+/// How often the rows are swept when ordering.
 const SWEEPS: usize = 12;
 
 /// One line of the picture. It stands for "from uses to", and also for
@@ -99,8 +101,9 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
         .max()
         .unwrap_or(0);
 
-    // Vertices: the boxes first (same numbers as the nodes), then the
-    // waypoints. `vertex_row` and `is_box` describe both kinds.
+    // Vertices: the boxes first (same numbers as the nodes), then one
+    // waypoint per row that a line skips. The waypoints only take part in
+    // the ordering, so that long lines are counted when crossings are.
     let mut vertex_row = row_of.clone();
     let mut long_lines = vec![0usize; node_count];
     for &(upper, lower) in &turned {
@@ -109,66 +112,37 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
             long_lines[lower] += 1;
         }
     }
-    // Long lines that share an end share their waypoints, so many lines
-    // into one much-used box run together as one trunk instead of each
-    // taking a lane of its own.
-    let mut waypoint_at: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut chains: Vec<Vec<usize>> = Vec::with_capacity(lines.len());
-    let mut segments: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    for (index, &(upper, lower)) in turned.iter().enumerate() {
-        let shared_end = if long_lines[upper] > long_lines[lower] {
+    // The end that a long line shares with the most other long lines.
+    let hub_of = |upper: usize, lower: usize| {
+        if long_lines[upper] > long_lines[lower] {
             upper
         } else {
             lower
-        };
-        let pull = if lines[index].implied { 0.25 } else { 1.0 };
-        let mut chain = Vec::new();
+        }
+    };
+    let mut waypoint_at: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for &(upper, lower) in &turned {
+        let hub = hub_of(upper, lower);
         let mut previous = upper;
         for row in row_of[upper] + 1..row_of[lower] {
-            let waypoint = match waypoint_at.get(&(shared_end, row)) {
-                Some(&existing) => existing,
-                None => {
-                    vertex_row.push(row);
-                    waypoint_at.insert((shared_end, row), vertex_row.len() - 1);
-                    vertex_row.len() - 1
-                }
-            };
-            chain.push(waypoint);
-            *segments.entry((previous, waypoint)).or_insert(0.0) += pull;
+            let waypoint = *waypoint_at.entry((hub, row)).or_insert_with(|| {
+                vertex_row.push(row);
+                vertex_row.len() - 1
+            });
+            segments.push((previous, waypoint));
             previous = waypoint;
         }
-        *segments.entry((previous, lower)).or_insert(0.0) += pull;
-        chains.push(chain);
+        segments.push((previous, lower));
     }
+    segments.sort_unstable();
+    segments.dedup();
     let vertex_count = vertex_row.len();
-    let is_box = |vertex: usize| vertex < node_count;
-
-    let mut above: Vec<Vec<(usize, f64)>> = vec![Vec::new(); vertex_count];
-    let mut below: Vec<Vec<(usize, f64)>> = vec![Vec::new(); vertex_count];
-    // The box each waypoint's trunk leads to.
-    let mut hub_of = vec![0usize; vertex_count];
-    let mut trunks: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
-    for (&(hub, row), &waypoint) in &waypoint_at {
-        hub_of[waypoint] = hub;
-        trunks
-            .entry((hub, row < row_of[hub]))
-            .or_default()
-            .push(waypoint);
-    }
-    for (&(upper, lower), &pull) in &segments {
-        // How hard each end is pulled toward the other. A trunk stays
-        // straight and under its box; a box that joins a trunk moves
-        // toward it, but does not bend it.
-        let (on_upper, on_lower) = match (is_box(upper), is_box(lower)) {
-            (true, true) => (1.0, 1.0),
-            (false, false) => (8.0, 8.0),
-            (true, false) if hub_of[lower] == upper => (2.0, 2.0),
-            (false, true) if hub_of[upper] == lower => (2.0, 2.0),
-            (true, false) => (1.0, 0.1),
-            (false, true) => (0.1, 1.0),
-        };
-        below[upper].push((lower, pull * on_upper));
-        above[lower].push((upper, pull * on_lower));
+    let mut above: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+    let mut below: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+    for &(upper, lower) in &segments {
+        below[upper].push(lower);
+        above[lower].push(upper);
     }
 
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); row_count];
@@ -180,59 +154,171 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
     for (vertex, &row) in vertex_row.iter().enumerate().skip(node_count) {
         rows[row].push(vertex);
     }
-
     order_rows(&mut rows, &above, &below, vertex_count);
-    let trunks: Vec<(usize, Vec<usize>)> = trunks
-        .into_iter()
-        .map(|((hub, _), waypoints)| (hub, waypoints))
+
+    // The boxes of every row, in order. Boxes with no lines at all come
+    // last, in rows of their own under the others.
+    let mut box_rows: Vec<Vec<usize>> = rows
+        .iter()
+        .map(|row| row.iter().copied().filter(|&v| v < node_count).collect())
         .collect();
-    let x = place_rows(&rows, &above, &below, &trunks, vertex_count, &is_box);
-
-    // Center the picture on x = 0.
-    let mut left = f64::INFINITY;
-    let mut right = f64::NEG_INFINITY;
-    for row in &rows {
-        for &vertex in row {
-            let half = if is_box(vertex) { 0.5 } else { 0.0 };
-            left = left.min(x[vertex] - half);
-            right = right.max(x[vertex] + half);
-        }
-    }
-    let shift = if left.is_finite() {
-        (left + right) / 2.0
-    } else {
-        0.0
-    };
-    let point = |vertex: usize| (x[vertex] - shift, vertex_row[vertex] as f64);
-
-    for node in 0..node_count {
-        if connected[node] {
-            positions[node] = point(node);
-        }
-    }
-    for (index, line) in lines.iter_mut().enumerate() {
-        line.points = chains[index].iter().map(|&vertex| point(vertex)).collect();
-        if turned[index].0 != line.from {
-            line.points.reverse();
-        }
-    }
-
-    // Boxes with no lines at all go in a block underneath.
     let alone: Vec<usize> = (0..node_count).filter(|&node| !connected[node]).collect();
-    let mut y = if row_count == 0 {
-        0.0
-    } else {
-        row_count as f64 + 0.5
-    };
-    for chunk in alone.chunks(row_limit) {
-        let width = (chunk.len() as f64 - 1.0) * (1.0 + GAP);
-        for (i, &node) in chunk.iter().enumerate() {
-            positions[node] = (i as f64 * (1.0 + GAP) - width / 2.0, y);
+    box_rows.extend(alone.chunks(row_limit).map(<[usize]>::to_vec));
+
+    // All rows share one grid of columns, so boxes line up under each
+    // other and the free strips between columns run through the whole
+    // picture. Every row is placed evenly around the middle.
+    let columns = column_count(&box_rows);
+    let mut x = vec![0.0f64; node_count];
+    for row in &box_rows {
+        for (&node, slot) in row.iter().zip(even_slots(row.len(), columns)) {
+            x[node] = (slot as f64 - (columns as f64 - 1.0) / 2.0) * PITCH;
         }
-        y += 1.0;
+    }
+    for (index, row) in box_rows.iter().enumerate() {
+        // A little more room above the boxes that have no lines.
+        let y = index as f64
+            + if index >= row_count && row_count > 0 {
+                0.5
+            } else {
+                0.0
+            };
+        for &node in row {
+            positions[node] = (x[node], y);
+        }
+    }
+    let box_rows: Vec<Vec<f64>> = box_rows[..row_count]
+        .iter()
+        .map(|row| row.iter().map(|&node| x[node]).collect())
+        .collect();
+
+    // Long lines, grouped by the box they share and by whether they reach
+    // it from above or from below. Each group is a trunk.
+    let mut trunks: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+    for (index, &(upper, lower)) in turned.iter().enumerate() {
+        if row_of[lower] - row_of[upper] > 1 {
+            let hub = hub_of(upper, lower);
+            trunks.entry((hub, hub == lower)).or_default().push(index);
+        }
+    }
+    // The longest trunks choose their lanes first, so they stay closest
+    // to their box.
+    let mut order: Vec<((usize, bool), Vec<usize>)> = trunks.into_iter().collect();
+    let far_end = |index: usize, hub: usize| {
+        let (upper, lower) = turned[index];
+        if hub == upper {
+            lower
+        } else {
+            upper
+        }
+    };
+    let span = |hub: usize, members: &[usize]| {
+        members
+            .iter()
+            .map(|&index| row_of[far_end(index, hub)].abs_diff(row_of[hub]))
+            .max()
+            .unwrap_or(0)
+    };
+    order.sort_by_key(|((hub, _), members)| (std::cmp::Reverse(span(*hub, members)), *hub));
+
+    let mut lanes = LaneFinder {
+        box_rows: &box_rows,
+        taken: Vec::new(),
+    };
+    for ((hub, from_above), mut members) in order {
+        // The rows a member passes on its way to the hub.
+        let passed = |index: usize| {
+            let other = row_of[far_end(index, hub)];
+            if from_above {
+                other + 1..row_of[hub]
+            } else {
+                row_of[hub] + 1..other
+            }
+        };
+        let rows_of = |members: &[usize]| {
+            let low = members.iter().map(|&i| passed(i).start).min().unwrap_or(0);
+            let high = members.iter().map(|&i| passed(i).end).max().unwrap_or(0);
+            low..high
+        };
+        members.sort_by(|&a, &b| {
+            let (a, b) = (far_end(a, hub), far_end(b, hub));
+            row_of[a].cmp(&row_of[b]).then(x[a].total_cmp(&x[b]))
+        });
+        // When nothing stands straight above (or below) the hub, one lane
+        // straight into its middle serves every member.
+        let all_rows = rows_of(&members);
+        let sides: Vec<(Vec<usize>, f64)> = if lanes.is_free(x[hub], &all_rows) {
+            vec![(members, 0.0)]
+        } else {
+            // Otherwise the members left of the hub share a lane on its
+            // left and the others one on its right. Members in the hub's
+            // own column go to the two sides in turn.
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for &index in &members {
+                let offset = x[far_end(index, hub)] - x[hub];
+                let goes_left = if offset.abs() < 1e-9 {
+                    left.len() <= right.len()
+                } else {
+                    offset < 0.0
+                };
+                if goes_left {
+                    left.push(index);
+                } else {
+                    right.push(index);
+                }
+            }
+            vec![(left, -1.0), (right, 1.0)]
+        };
+        for (members, direction) in sides {
+            if members.is_empty() {
+                continue;
+            }
+            let rows = rows_of(&members);
+            let lane = lanes.nearest_free(x[hub], direction, &rows);
+            lanes.taken.push((lane, rows));
+            for index in members {
+                let mut points: Vec<(f64, f64)> =
+                    passed(index).map(|row| (lane, row as f64)).collect();
+                // `passed` runs down the picture; the points run from
+                // `from` to `to`.
+                if turned[index].0 != lines[index].from {
+                    points.reverse();
+                }
+                lines[index].points = points;
+            }
+        }
     }
 
     Layout { positions, lines }
+}
+
+/// How many columns the grid needs. A row with an odd number of boxes
+/// has one in the middle column, so with such a row the grid has an odd
+/// number of columns.
+fn column_count(rows: &[Vec<usize>]) -> usize {
+    let widest = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let any_odd = rows.iter().any(|row| row.len() % 2 == 1);
+    if any_odd && widest.is_multiple_of(2) {
+        widest + 1
+    } else {
+        widest
+    }
+}
+
+/// The columns for a row of `count` boxes in a grid of `columns`: the
+/// same number of boxes left and right of the middle. An even row in a
+/// grid with a middle column leaves that column empty.
+fn even_slots(count: usize, columns: usize) -> Vec<usize> {
+    let first = (columns - count) / 2;
+    if columns % 2 == 1 && count.is_multiple_of(2) {
+        let middle = columns / 2;
+        (middle - count / 2..middle)
+            .chain(middle + 1..=middle + count / 2)
+            .collect()
+    } else {
+        (first..first + count).collect()
+    }
 }
 
 /// Turn the links into lines: one per pair of boxes, pointing the way that
@@ -506,7 +592,7 @@ fn split_full_rows(
 }
 
 /// How many pairs of line pieces cross between each row and the next.
-fn crossings(rows: &[Vec<usize>], below: &[Vec<(usize, f64)>], slot: &mut [usize]) -> usize {
+fn crossings(rows: &[Vec<usize>], below: &[Vec<usize>], slot: &mut [usize]) -> usize {
     let mut total = 0;
     for pair in rows.windows(2) {
         for (i, &vertex) in pair[1].iter().enumerate() {
@@ -516,10 +602,7 @@ fn crossings(rows: &[Vec<usize>], below: &[Vec<(usize, f64)>], slot: &mut [usize
         // pieces cross when their lower ends are in the opposite order.
         let mut ends: Vec<usize> = Vec::new();
         for &vertex in &pair[0] {
-            let mut own: Vec<usize> = below[vertex]
-                .iter()
-                .map(|&(other, _)| slot[other])
-                .collect();
+            let mut own: Vec<usize> = below[vertex].iter().map(|&other| slot[other]).collect();
             own.sort_unstable();
             ends.extend(own);
         }
@@ -549,8 +632,8 @@ fn crossings(rows: &[Vec<usize>], below: &[Vec<(usize, f64)>], slot: &mut [usize
 /// neighbors swap places wherever that removes a crossing.
 fn order_rows(
     rows: &mut Vec<Vec<usize>>,
-    above: &[Vec<(usize, f64)>],
-    below: &[Vec<(usize, f64)>],
+    above: &[Vec<usize>],
+    below: &[Vec<usize>],
     vertex_count: usize,
 ) {
     let mut slot = vec![0usize; vertex_count];
@@ -593,7 +676,7 @@ fn order_rows(
                     } else {
                         others
                             .iter()
-                            .map(|&(other, _)| slot[other] as f64 + 0.5)
+                            .map(|&other| slot[other] as f64 + 0.5)
                             .sum::<f64>()
                             / others.len() as f64
                             / fixed_len
@@ -632,8 +715,8 @@ fn order_rows(
             let cost = |left: usize, right: usize| -> usize {
                 let mut count = 0;
                 for side in [above, below] {
-                    for &(a, _) in &side[left] {
-                        for &(b, _) in &side[right] {
+                    for &a in &side[left] {
+                        for &b in &side[right] {
                             if slot[a] > slot[b] {
                                 count += 1;
                             }
@@ -656,194 +739,99 @@ fn order_rows(
     }
 }
 
-/// The positions closest to `wanted` that keep the order of the row and
-/// leave at least `room[i]` between vertex `i` and the next one. "Closest"
-/// counts a vertex with a larger `weight` more.
-fn settle_row(wanted: &[f64], weight: &[f64], room: &[f64]) -> Vec<f64> {
-    let len = wanted.len();
-    // With the needed room taken out, the rule is just "never decreasing".
-    let mut offset = vec![0.0; len];
-    for i in 1..len {
-        offset[i] = offset[i - 1] + room[i - 1];
-    }
-    // Neighbors that would overlap are joined into one block that sits at
-    // their weighted average: (sum of weight * value, sum of weight, size).
-    let mut blocks: Vec<(f64, f64, usize)> = Vec::with_capacity(len);
-    for i in 0..len {
-        blocks.push((weight[i] * (wanted[i] - offset[i]), weight[i], 1));
-        while blocks.len() >= 2 {
-            let last = blocks[blocks.len() - 1];
-            let before = blocks[blocks.len() - 2];
-            if before.0 / before.1 <= last.0 / last.1 {
-                break;
-            }
-            blocks.truncate(blocks.len() - 2);
-            blocks.push((before.0 + last.0, before.1 + last.1, before.2 + last.2));
-        }
-    }
-    let mut settled = Vec::with_capacity(len);
-    for (sum, total, size) in blocks {
-        for _ in 0..size {
-            let i = settled.len();
-            settled.push(sum / total + offset[i]);
-        }
-    }
-    settled
+/// Finds free vertical lanes for lines that pass rows of boxes.
+struct LaneFinder<'a> {
+    /// The x of every box, per row.
+    box_rows: &'a [Vec<f64>],
+    /// The lanes already given out: their x and the rows they pass.
+    taken: Vec<(f64, std::ops::Range<usize>)>,
 }
 
-/// Choose the x of every vertex. Each one is pulled toward the vertices it
-/// connects to, while the order of its row and the free space between
-/// neighbors are kept.
-fn place_rows(
-    rows: &[Vec<usize>],
-    above: &[Vec<(usize, f64)>],
-    below: &[Vec<(usize, f64)>],
-    trunks: &[(usize, Vec<usize>)],
-    vertex_count: usize,
-    is_box: &dyn Fn(usize) -> bool,
-) -> Vec<f64> {
-    let half = |vertex: usize| if is_box(vertex) { 0.5 } else { 0.0 };
-    let rooms: Vec<Vec<f64>> = rows
-        .iter()
-        .map(|row| {
-            row.windows(2)
-                .map(|pair| {
-                    let free = if is_box(pair[0]) && is_box(pair[1]) {
-                        GAP
-                    } else {
-                        LANE
-                    };
-                    half(pair[0]) + half(pair[1]) + free
-                })
-                .collect()
-        })
-        .collect();
-
-    // Start with every row packed tight and centered.
-    let mut x = vec![0.0f64; vertex_count];
-    for (row, room) in rows.iter().zip(&rooms) {
-        let width: f64 = room.iter().sum();
-        let mut at = -width / 2.0;
-        for (i, &vertex) in row.iter().enumerate() {
-            x[vertex] = at;
-            if i < room.len() {
-                at += room[i];
+impl LaneFinder<'_> {
+    /// The stretches of x where a lane through `rows` may not run: on a
+    /// box or closer than `LANE` to one, or closer than `LANE` to a lane
+    /// that passes one of the same rows. The flag says "this is a box".
+    fn blocked(&self, rows: &std::ops::Range<usize>) -> Vec<(f64, f64, bool)> {
+        let mut blocked = Vec::new();
+        for row in rows.clone() {
+            for &center in &self.box_rows[row] {
+                blocked.push((center - 0.5 - LANE, center + 0.5 + LANE, true));
             }
         }
+        for (lane, lane_rows) in &self.taken {
+            if lane_rows.start < rows.end && rows.start < lane_rows.end {
+                blocked.push((lane - LANE, lane + LANE, false));
+            }
+        }
+        blocked
     }
 
-    /// Which neighbors pull during a sweep.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Pull {
-        FromAbove,
-        FromBelow,
-        Both,
+    fn is_free(&self, x: f64, rows: &std::ops::Range<usize>) -> bool {
+        self.blocked(rows)
+            .iter()
+            .all(|&(low, high, _)| x <= low + 1e-9 || x >= high - 1e-9)
     }
-    let sweep = |pull: Pull, x: &mut Vec<f64>| {
-        let indices: Vec<usize> = if pull == Pull::FromBelow {
-            (0..rows.len()).rev().collect()
-        } else {
-            (0..rows.len()).collect()
-        };
-        for row_index in indices {
-            let row = &rows[row_index];
-            let mut wanted = Vec::with_capacity(row.len());
-            let mut weight = Vec::with_capacity(row.len());
-            for &vertex in row {
-                let mut sum = 0.0;
-                let mut total = 0.0;
-                if pull != Pull::FromBelow {
-                    for &(other, strength) in &above[vertex] {
-                        sum += x[other] * strength;
-                        total += strength;
-                    }
-                }
-                if pull != Pull::FromAbove {
-                    for &(other, strength) in &below[vertex] {
-                        sum += x[other] * strength;
-                        total += strength;
-                    }
-                }
-                if total > 0.0 {
-                    wanted.push(sum / total);
-                    weight.push(total);
-                } else {
-                    // Nothing pulls: it only makes room for the others.
-                    wanted.push(x[vertex]);
-                    weight.push(0.01);
-                }
-            }
-            for (&vertex, value) in row
+
+    /// A free x near `start`, looking left (`direction` below 0), right
+    /// (above 0) or both ways (0). `start` itself when it is free.
+    ///
+    /// In the free strip that is found, the lane runs down the middle when
+    /// the strip has boxes on both sides, and next to the lane that is
+    /// already there otherwise. So one line between two columns is
+    /// centered, and several are evenly spaced.
+    fn nearest_free(&self, start: f64, direction: f64, rows: &std::ops::Range<usize>) -> f64 {
+        let blocked = self.blocked(rows);
+        let walk = |step_left: bool| {
+            let mut x = start;
+            // Each step leaves one blocked stretch, so this ends.
+            while let Some(&(low, high, _)) = blocked
                 .iter()
-                .zip(settle_row(&wanted, &weight, &rooms[row_index]))
+                .find(|&&(low, high, _)| x > low + 1e-9 && x < high - 1e-9)
             {
-                x[vertex] = value;
+                x = if step_left { low } else { high };
             }
-        }
-    };
-    for round in 0..SWEEPS {
-        sweep(
-            if round % 2 == 0 {
-                Pull::FromAbove
+            x
+        };
+        let edge = if direction < 0.0 {
+            walk(true)
+        } else if direction > 0.0 {
+            walk(false)
+        } else {
+            let (left, right) = (walk(true), walk(false));
+            if start - left <= right - start {
+                left
             } else {
-                Pull::FromBelow
-            },
-            &mut x,
-        );
-    }
-    for _ in 0..4 {
-        sweep(Pull::Both, &mut x);
-    }
-
-    // Straighten the trunks. Starting at its box, each trunk keeps one x
-    // for as many rows as the free space allows without moving any of its
-    // points far, and then steps sideways once.
-    let mut slot = vec![(0usize, 0usize); vertex_count];
-    for (row_index, row) in rows.iter().enumerate() {
-        for (i, &vertex) in row.iter().enumerate() {
-            slot[vertex] = (row_index, i);
+                right
+            }
+        };
+        if (edge - start).abs() < 1e-9 {
+            return start;
+        }
+        // The free strip that `edge` is one end of: what ends it on the
+        // left and on the right, and whether that is a box.
+        let left = blocked
+            .iter()
+            .filter(|&&(_, high, _)| high <= edge + 1e-9)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|&(_, high, is_box)| (high, is_box));
+        let right = blocked
+            .iter()
+            .filter(|&&(low, _, _)| low >= edge - 1e-9)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|&(low, _, is_box)| (low, is_box));
+        // Outside all boxes a lane keeps the distance it would have in
+        // the middle of a strip between two columns.
+        let outside = GAP / 2.0 - LANE;
+        match (left, right) {
+            (Some((low, true)), Some((high, true))) | (Some((low, false)), Some((high, false))) => {
+                (low + high) / 2.0
+            }
+            (Some((lane, false)), _) | (_, Some((lane, false))) => lane,
+            (Some((low, true)), None) => low + outside,
+            (None, Some((high, true))) => high - outside,
+            (None, None) => edge,
         }
     }
-    for (hub, waypoints) in trunks {
-        let hub_row = slot[*hub].0;
-        let mut from_hub = waypoints.clone();
-        from_hub.sort_by_key(|&waypoint| slot[waypoint].0.abs_diff(hub_row));
-        let mut anchor = x[*hub];
-        let mut start = 0;
-        while start < from_hub.len() {
-            let mut low = f64::NEG_INFINITY;
-            let mut high = f64::INFINITY;
-            let mut end = start;
-            while end < from_hub.len() {
-                let waypoint = from_hub[end];
-                let (row_index, i) = slot[waypoint];
-                let mut free_low = x[waypoint] - STRAIGHTEN;
-                let mut free_high = x[waypoint] + STRAIGHTEN;
-                if i > 0 {
-                    free_low = free_low.max(x[rows[row_index][i - 1]] + rooms[row_index][i - 1]);
-                }
-                if i + 1 < rows[row_index].len() {
-                    free_high = free_high.min(x[rows[row_index][i + 1]] - rooms[row_index][i]);
-                }
-                if low.max(free_low) > high.min(free_high) && end > start {
-                    break;
-                }
-                low = low.max(free_low);
-                high = high.min(free_high);
-                end += 1;
-            }
-            if low <= high {
-                anchor = anchor.clamp(low, high);
-                for &waypoint in &from_hub[start..end] {
-                    x[waypoint] = anchor;
-                }
-            } else {
-                anchor = x[from_hub[start]];
-            }
-            start = end;
-        }
-    }
-    x
 }
 
 #[cfg(test)]
@@ -1050,6 +1038,102 @@ mod tests {
             (5, 2),
         ]);
         check_free_lanes(6, &layered_layout(6, &links));
+    }
+
+    #[test]
+    fn boxes_sit_in_columns_and_every_row_is_even_around_the_middle() {
+        for (count, links) in [
+            (10, session_links()),
+            (6, pairs(&[(0, 1), (0, 2), (1, 3), (2, 3), (3, 4)])),
+        ] {
+            let layout = layered_layout(count, &links);
+            let mut rows: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+            for &(x, y) in &layout.positions {
+                rows.entry((y * 2.0) as i64).or_default().push(x);
+                // Every box is in a column of the grid.
+                let column = x / PITCH * 2.0;
+                assert!(
+                    (column - column.round()).abs() < 1e-9,
+                    "x {x} is in a column"
+                );
+            }
+            for (row, mut xs) in rows {
+                xs.sort_by(f64::total_cmp);
+                // The row is its own mirror picture.
+                for (a, b) in xs.iter().zip(xs.iter().rev()) {
+                    assert!(
+                        (a + b).abs() < 1e-9,
+                        "row {row} is even around the middle: {xs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lane_between_two_columns_is_centered_and_the_next_one_sits_beside_it() {
+        // One row with boxes at x = 0 and x = PITCH; lanes pass that row.
+        let box_rows = vec![vec![0.0, PITCH]];
+        let mut lanes = LaneFinder {
+            box_rows: &box_rows,
+            taken: Vec::new(),
+        };
+        let middle = PITCH / 2.0;
+        let first = lanes.nearest_free(0.0, 1.0, &(0..1));
+        assert!((first - middle).abs() < 1e-9, "{first} is in the middle");
+        lanes.taken.push((first, 0..1));
+        let second = lanes.nearest_free(0.0, 1.0, &(0..1));
+        assert!(
+            (second - (middle - LANE)).abs() < 1e-9,
+            "{second} is beside the first"
+        );
+        // Left of the outermost box a lane keeps the same distance.
+        let outer = lanes.nearest_free(0.0, -1.0, &(0..1));
+        assert!((outer - (-0.5 - GAP / 2.0)).abs() < 1e-9, "{outer}");
+        // A free start is kept.
+        assert_eq!(lanes.nearest_free(3.0 * PITCH, 0.0, &(0..1)), 3.0 * PITCH);
+    }
+
+    #[test]
+    fn rows_share_one_grid() {
+        assert_eq!(even_slots(3, 5), vec![1, 2, 3]);
+        assert_eq!(even_slots(2, 5), vec![1, 3]);
+        assert_eq!(even_slots(4, 5), vec![0, 1, 3, 4]);
+        assert_eq!(even_slots(2, 4), vec![1, 2]);
+        assert_eq!(column_count(&[vec![0, 1], vec![2]]), 3);
+        assert_eq!(column_count(&[vec![0, 1], vec![2, 3, 4, 5]]), 4);
+    }
+
+    #[test]
+    fn a_long_line_runs_straight_past_the_rows_it_skips() {
+        let layout = layered_layout(10, &session_links());
+        let mut long = 0;
+        for line in &layout.lines {
+            if let Some(&(lane, _)) = line.points.first() {
+                long += 1;
+                assert!(line.points.iter().all(|&(x, _)| x == lane));
+            }
+        }
+        assert!(long > 0, "the session has lines that skip rows");
+        // Lines into `mod` from both halves of the picture use a lane on
+        // their own side, so the picture stays even.
+        let hub = number("mod");
+        let lanes: Vec<f64> = layout
+            .lines
+            .iter()
+            .filter(|line| line.from == hub || line.to == hub)
+            .filter_map(|line| line.points.first().map(|point| point.0))
+            .collect();
+        let left = lanes.iter().filter(|&&x| x < 0.0).count();
+        let right = lanes.iter().filter(|&&x| x > 0.0).count();
+        assert!(
+            left > 0 && right > 0,
+            "{left} on the left, {right} on the right"
+        );
+        assert!(
+            left.abs_diff(right) <= 1,
+            "{left} on the left, {right} on the right"
+        );
     }
 
     #[test]

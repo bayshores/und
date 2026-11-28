@@ -8,21 +8,20 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
-import { count, kindName, layerIdOf, toneStyle } from "./words";
+import { count } from "./words";
 
-/** Size of one box in pixels (before zooming). */
-const BOX_W = 200;
-const BOX_H = 60;
-/** The server places boxes in box widths (x) and rows (y). */
-const COL = BOX_W;
-const ROW = 125;
-/** Length of the tip at the end of a line, and of the smaller tip that a
-    two-way line has at its other end. */
-const TIP = 10;
-const SMALL_TIP = 7;
-/** Lines meet a box at least this far from its corners, and this far apart. */
-const PORT_INSET = 22;
-const PORT_GAP = 12;
+/** Height of one box in pixels (before zooming). */
+const BOX_H = 34;
+/** One width for all boxes of a view, fitted to its longest name. */
+const MIN_BOX_W = 140;
+const MAX_BOX_W = 240;
+/** The server places boxes in box widths (x) and rows (y). A row is a box
+    and the free space under it, where the lines bend. */
+const ROW = BOX_H + 66;
+/** Length of the tip at the end of a line. */
+const TIP = 9;
+/** Free space kept beside a line that passes outside the outermost boxes. */
+const LANE_ROOM = 12;
 /** A line that passes a row of boxes runs straight until it is this far
     above and below them, and bends only in the free space between rows. */
 const CLEAR = 8;
@@ -72,20 +71,28 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-/** The two lines of text on a box. */
-function boxText(node: ViewNode): [string, string] {
+/** What a box says: its name, and one small fact that differs per box. */
+function boxText(node: ViewNode): { name: string; fact: string } {
   if (node.kind === "layer" || node.kind === "folder") {
-    return [node.label, count(node.weight, "file")];
+    return { name: node.label, fact: count(node.weight, "file") };
   }
-  if (node.kind === "function" || node.kind === "class") {
-    return [node.label, kindName(node.kind, node.subkind).toLowerCase()];
+  const fact = node.used_by > 0 ? `used by ${node.used_by}` : "";
+  // The name says what kind of thing it is: `name()` is a function.
+  if (node.kind === "function") return { name: `${node.label}()`, fact };
+  // A file's label can be a whole path. The box shows the name; the
+  // whole path is in its tooltip and in the panel.
+  return { name: node.label.slice(node.label.lastIndexOf("/") + 1), fact };
+}
+
+/** The width that fits the longest text of a view's boxes. */
+function boxWidth(texts: Iterable<{ name: string; fact: string }>): number {
+  let widest = 0;
+  for (const { name, fact } of texts) {
+    // About 7.3 pixels per letter of a name and 6.3 per letter of a fact.
+    widest = Math.max(widest, name.length * 7.3 + (fact ? fact.length * 6.3 + 10 : 0));
   }
-  // A file's label can be a whole path. Show the name big, the folder small.
-  const cut = node.label.lastIndexOf("/");
-  if (cut < 0) return [node.label, kindName(node.kind, node.subkind)];
-  const folders = node.label.slice(0, cut).split("/");
-  const tail = folders.slice(-2).join("/");
-  return [node.label.slice(cut + 1), folders.length > 2 ? `…/${tail}` : tail];
+  // 38 pixels for the padding and the marker of a box that opens.
+  return clamp(Math.ceil(widest + 38), MIN_BOX_W, MAX_BOX_W);
 }
 
 /** One line of the map, ready to draw. */
@@ -93,8 +100,8 @@ interface Wire {
   edge: ViewEdge;
   key: string;
   d: string;
-  /** The tip at the box that is used and, for a two-way line, a smaller
-      one at the other box. `at` is the box the tip points at. */
+  /** The tip at the box that is used and, for a two-way line, one at the
+      other box too. `at` is the box the tip points at. */
   tips: { d: string; at: string }[];
   /** Where the words about this line are written. */
   mid: Point;
@@ -121,7 +128,7 @@ function tipShape(x: number, y: number, direction: number, length: number): stri
  * the lines of one box are spread along its top and bottom edge, in the
  * order of where they go, so they do not leave from one spot and cross.
  */
-function wire(view: View, at: Map<string, Point>): Wire[] {
+function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
   interface End {
     box: Point;
     /** The point the line goes to next from this box. */
@@ -136,7 +143,7 @@ function wire(view: View, at: Map<string, Point>): Wire[] {
     const from = at.get(edge.src);
     const to = at.get(edge.dst);
     if (!from || !to || edge.src === edge.dst) continue;
-    const points = edge.points.map(([x, y]) => ({ x: x * COL, y: y * ROW }));
+    const points = edge.points.map(([x, y]) => ({ x: x * boxW, y: y * ROW }));
     // 1 when the line runs down the screen, -1 when it runs up.
     const direction = to.y >= from.y ? 1 : -1;
     const start: End = { box: from, next: points[0] ?? to, slot: `${edge.src}|${direction}`, offset: 0 };
@@ -149,34 +156,22 @@ function wire(view: View, at: Map<string, Point>): Wire[] {
     drafts.push({ edge, from, to, points, direction, start, end });
   }
 
-  // Spread the line ends along each edge of each box.
-  const reach = BOX_W / 2 - PORT_INSET;
+  // Spread the line ends evenly along each edge of each box: one end in
+  // the middle, two at one third and two thirds, and so on.
   for (const ends of slots.values()) {
     // Lines that go to the same next point share one place on the edge.
     const places = new Map<string, { next: Point; offset: number }>();
     for (const one of ends) places.set(`${one.next.x},${one.next.y}`, { next: one.next, offset: 0 });
     const sorted = [...places.values()].sort((a, b) => a.next.x - b.next.x || a.next.y - b.next.y);
-    const box = ends[0].box;
-    const gap = Math.min(PORT_GAP, sorted.length > 1 ? (2 * reach) / (sorted.length - 1) : PORT_GAP);
-    // Each place sits as close to straight above or below its next point
-    // as the room on the edge allows.
     sorted.forEach((place, index) => {
-      const wanted = clamp(place.next.x - box.x, -reach, reach);
-      place.offset = index === 0 ? wanted : Math.max(wanted, sorted[index - 1].offset + gap);
+      place.offset = ((index + 1) / (sorted.length + 1) - 0.5) * boxW;
     });
-    const over = sorted[sorted.length - 1].offset - reach;
-    if (over > 0) {
-      for (let index = sorted.length - 1; index >= 0; index--) {
-        const limit = index === sorted.length - 1 ? reach : sorted[index + 1].offset - gap;
-        sorted[index].offset = Math.min(sorted[index].offset, limit);
-      }
-    }
     for (const one of ends) one.offset = places.get(`${one.next.x},${one.next.y}`)!.offset;
   }
 
   return drafts.map(({ edge, from, to, points, direction, start, end }) => {
     const twoWay = edge.back_count > 0;
-    const first = { x: from.x + start.offset, y: from.y + direction * (half + (twoWay ? SMALL_TIP : 0)) };
+    const first = { x: from.x + start.offset, y: from.y + direction * (half + (twoWay ? TIP : 0)) };
     const last = { x: to.x + end.offset, y: to.y - direction * (half + TIP) };
     let d = `M${first.x},${first.y}`;
     let now = first;
@@ -188,7 +183,7 @@ function wire(view: View, at: Map<string, Point>): Wire[] {
     }
     d += bend(now, last);
     const tips = [{ d: tipShape(last.x, to.y - direction * half, direction, TIP), at: edge.dst }];
-    if (twoWay) tips.push({ d: tipShape(first.x, from.y + direction * half, -direction, SMALL_TIP), at: edge.src });
+    if (twoWay) tips.push({ d: tipShape(first.x, from.y + direction * half, -direction, TIP), at: edge.src });
     const middle = points[Math.floor(points.length / 2)];
     return {
       edge,
@@ -214,34 +209,37 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   /** The line the pointer is on. */
   const [hotLine, setHotLine] = useState<string | null>(null);
 
-  const viewLayer = layerIdOf(view.breadcrumb[1]?.id);
-
   // Pixel position of every box, and the rectangle around all of them.
   const placed = useMemo(() => {
+    const texts = new Map(view.nodes.map((node) => [node.id, boxText(node)]));
+    const boxW = boxWidth(texts.values());
     const at = new Map<string, Point>();
     let left = Infinity;
     let right = -Infinity;
     let top = Infinity;
     let bottom = -Infinity;
     for (const node of view.nodes) {
-      const point = { x: node.x * COL, y: node.y * ROW };
+      const point = { x: node.x * boxW, y: node.y * ROW };
       at.set(node.id, point);
-      left = Math.min(left, point.x - BOX_W / 2);
-      right = Math.max(right, point.x + BOX_W / 2);
+      left = Math.min(left, point.x - boxW / 2);
+      right = Math.max(right, point.x + boxW / 2);
       top = Math.min(top, point.y);
       bottom = Math.max(bottom, point.y);
     }
     // A line can pass outside the outermost boxes.
     for (const edge of view.edges) {
       for (const [x] of edge.points) {
-        left = Math.min(left, x * COL - PORT_GAP);
-        right = Math.max(right, x * COL + PORT_GAP);
+        left = Math.min(left, x * boxW - LANE_ROOM);
+        right = Math.max(right, x * boxW + LANE_ROOM);
       }
     }
     const bounds = { x: left, y: top - BOX_H / 2, w: right - left, h: bottom - top + BOX_H };
     // Keyboard order: left to right, top to bottom.
     const ordered = [...view.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
-    return { at, bounds, ordered, wires: wire(view, at), names: new Map(view.nodes.map((node) => [node.id, boxText(node)[0]])) };
+    // A box that many others use stands out before any line is read.
+    const most = Math.max(0, ...view.nodes.map((node) => node.used_by));
+    const hubs = new Set(view.nodes.filter((node) => node.used_by >= 3 && node.used_by >= most * 0.6).map((node) => node.id));
+    return { at, bounds, ordered, boxW, texts, hubs, wires: wire(view, at, boxW) };
   }, [view]);
 
   const apply = useCallback(() => {
@@ -337,7 +335,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
     const { k, x, y } = motion.current?.to ?? camera.current;
     const left = point.x * k + x;
     const top = point.y * k + y;
-    const padX = (BOX_W / 2) * k + 24;
+    const padX = (placed.boxW / 2) * k + 24;
     const padY = (BOX_H / 2) * k + 24;
     const inside =
       left - padX >= 0 && left + padX <= element.clientWidth && top - padY >= 0 && top + padY <= element.clientHeight;
@@ -521,11 +519,11 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
               {hot && (
                 <text class="edge-label" x={hot.mid.x} y={hot.mid.y - (hot.edge.back_count > 0 ? 8 : 0)}>
                   <tspan x={hot.mid.x}>
-                    {placed.names.get(hot.edge.src)} uses {placed.names.get(hot.edge.dst)} {count(hot.edge.count, "time")}
+                    {placed.texts.get(hot.edge.src)?.name} uses {placed.texts.get(hot.edge.dst)?.name} {count(hot.edge.count, "time")}
                   </tspan>
                   {hot.edge.back_count > 0 && (
                     <tspan x={hot.mid.x} dy="16">
-                      {placed.names.get(hot.edge.dst)} uses {placed.names.get(hot.edge.src)} {count(hot.edge.back_count, "time")}
+                      {placed.texts.get(hot.edge.dst)?.name} uses {placed.texts.get(hot.edge.src)?.name} {count(hot.edge.back_count, "time")}
                     </tspan>
                   )}
                 </text>
@@ -534,9 +532,9 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
 
             {placed.ordered.map((node) => {
               const point = placed.at.get(node.id)!;
-              const [name, sub] = boxText(node);
-              const layer = node.kind === "layer" ? layerIdOf(node.id) : viewLayer;
-              const classes = ["node", `node-${node.kind}`];
+              const { name, fact } = placed.texts.get(node.id)!;
+              const classes = ["node"];
+              if (placed.hubs.has(node.id)) classes.push("is-hub");
               if (node.id === selected) classes.push("is-selected");
               if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
@@ -548,16 +546,19 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
                   key={node.id}
                   type="button"
                   class={classes.join(" ")}
-                  style={`left:${point.x - BOX_W / 2}px;top:${point.y - BOX_H / 2}px;${toneStyle(layer)}`}
-                  title={badge ? `${node.label} (${badge})` : node.label}
+                  style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
+                  title={(badge ? `${node.label} (${badge})` : node.label) + (node.opens ? "\nClick again to look inside" : "")}
                   aria-pressed={node.id === selected}
                   onClick={() => clickNode(node)}
                   onPointerEnter={() => !drag.current?.moved && setHover(node.id)}
                   onPointerLeave={() => setHover(null)}
                 >
-                  <span class="node-dot" aria-hidden="true" />
                   <span class="node-name">{name}</span>
-                  <span class="node-sub">{sub}</span>
+                  {fact && <span class="node-fact">{fact}</span>}
+                  {/* Shown while the box is pointed at or selected: it can be opened. */}
+                  <svg class="node-open" viewBox="0 0 12 12" aria-hidden="true">
+                    {node.opens && <path d="M4.5 2.5 8 6l-3.5 3.5" />}
+                  </svg>
                   {mark && <span class={`mark ${mark.changed ? "mark-changed" : "mark-affected"} node-mark`}>{badge}</span>}
                 </button>
               );

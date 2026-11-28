@@ -277,6 +277,14 @@ export function App() {
   const crumbs = view?.breadcrumb ?? [];
   const node = view?.nodes.find((candidate) => candidate.id === route.selected) ?? null;
   const kinds = view ? [...new Set(view.nodes.map((candidate) => candidate.kind))] : [];
+  // What the boxes of this view are, said once: "10 Rust files".
+  const languages = view ? [...new Set(view.nodes.map((candidate) => candidate.subkind))] : [];
+  const boxWord =
+    kinds.length !== 1
+      ? "item"
+      : kinds[0] === "file" && languages.length === 1
+        ? kindName("file", languages[0])
+        : kindName(kinds[0]).toLowerCase();
   const hiddenLinks = view ? view.edges.filter((edge) => edge.implied).length : 0;
   const themeLabel = dark ? "Use light colors" : "Use dark colors";
 
@@ -384,7 +392,7 @@ export function App() {
       <footer class="statusbar">
         {view && (
           <>
-            <span>{count(view.nodes.length, kinds.length === 1 ? kindName(kinds[0]).toLowerCase() : "item")}</span>
+            <span>{count(view.nodes.length, boxWord)}</span>
             {hiddenLinks > 0 ? (
               <>
                 <span>
