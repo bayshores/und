@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="" width="96" />
+
 # ünd
 
 ünd draws a map of a codebase so you can explain your own project. It reads the files on your computer and uses no AI to do it.
