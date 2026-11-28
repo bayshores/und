@@ -111,6 +111,8 @@ export interface Project {
 export interface TourStep {
   title: string;
   text: string;
+  /** Only why the tour stops here, without what the file is. May be missing. */
+  why?: string;
   /** The file, function or class the stop is about, if any. */
   node: string | null;
   /** The view of the map that shows it. */
