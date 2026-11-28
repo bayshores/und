@@ -402,10 +402,16 @@ impl GraphIndex {
             format!("layer:{}", layer.id)
         } else {
             let id = format!("layer:{}|{}", layer.id, prefix);
-            breadcrumb.push(Crumb {
-                id: id.clone(),
-                label: prefix.to_string(),
-            });
+            let (mut folders, inside) = self.folder_crumbs(layer, prefix);
+            breadcrumb.append(&mut folders);
+            // An address typed by hand can name a folder that no view
+            // offers. It still gets a step of its own.
+            if breadcrumb.last().is_none_or(|last| last.id != id) {
+                breadcrumb.push(Crumb {
+                    id: id.clone(),
+                    label: prefix.get(inside.len()..).unwrap_or(prefix).to_string(),
+                });
+            }
             id
         };
         let title = if prefix.is_empty() {
@@ -457,6 +463,30 @@ impl GraphIndex {
         )
     }
 
+    /// The folder views that lead from a layer down to `path` (a folder
+    /// or a file), outermost first: every view the user would open on the
+    /// way there. Also gives the folder of the last of them.
+    fn folder_crumbs(&self, layer: &Layer, path: &str) -> (Vec<Crumb>, String) {
+        let mut crumbs = Vec::new();
+        let mut inside = String::new();
+        loop {
+            let listing = self.layer_listing(layer, &inside);
+            let Some((folder, _)) = listing
+                .folders
+                .into_iter()
+                .find(|(folder, _)| path.starts_with(folder.as_str()))
+            else {
+                return (crumbs, inside);
+            };
+            crumbs.push(Crumb {
+                id: format!("layer:{}|{}", layer.id, folder),
+                // The same words as on the folder's box.
+                label: folder[listing.prefix.len()..].to_string(),
+            });
+            inside = folder;
+        }
+    }
+
     fn breadcrumb_for(&self, index: usize) -> Vec<Crumb> {
         // Symbol chain up to the file, innermost last.
         let mut chain = vec![index];
@@ -483,11 +513,24 @@ impl GraphIndex {
                 id: format!("layer:{}", layer.id),
                 label: layer.name.to_string(),
             });
+            if let Some(file) = self.file_of[index] {
+                crumbs.append(&mut self.folder_crumbs(layer, &self.nodes[file].id).0);
+            }
         }
+        // The folders are steps of their own, so a file is called by its
+        // name, like on its box.
+        let inside = crumbs
+            .last()
+            .and_then(|crumb| crumb.id.split_once('|'))
+            .map(|(_, folder)| folder.to_string())
+            .unwrap_or_default();
         for node in chain {
             let node = &self.nodes[node];
             let label = if node.kind == NodeKind::Module {
-                node.id.clone()
+                node.id
+                    .strip_prefix(inside.as_str())
+                    .unwrap_or(&node.id)
+                    .to_string()
             } else {
                 node.name.clone()
             };

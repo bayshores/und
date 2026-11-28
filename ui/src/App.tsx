@@ -336,7 +336,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} tools={mapTools} />
+          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (
@@ -412,6 +412,13 @@ export function App() {
               <span>{count(view.edges.length, "link")}</span>
             )}
             <span class="status-hint">An arrow points at the thing that is used</span>
+            {(crumbs.length > 1 || view.nodes.some((node) => node.opens)) && (
+              <span class="status-hint">
+                {[view.nodes.some((node) => node.opens) && "Zoom in on a box to go inside it", crumbs.length > 1 && "Zoom out to go back"]
+                  .filter(Boolean)
+                  .join(". ")}
+              </span>
+            )}
             {view.edges.some((edge) => edge.inferred_only) && (
               <span class="status-hint">Dashed line: a likely link, matched by name only</span>
             )}

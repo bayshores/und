@@ -30,9 +30,20 @@ const MIN_ZOOM = 0.15;
 const READABLE_ZOOM = 0.62;
 /** Empty space kept around the picture when it is fitted to the window. */
 const MARGIN = 64;
-const MAX_ZOOM = 2.5;
+const MAX_ZOOM = 3;
 /** How long the map takes to move to a new place by itself, in milliseconds. */
 const GLIDE_MS = 160;
+/** Zooming changes the level, like stepping closer to a thing or away from
+    it. Zoomed in this far on a box that can be opened, the map goes inside
+    it. Zoomed out until the whole view is this much smaller than the
+    window, the map goes back to the view that holds this one. */
+const ENTER_ZOOM = 2.4;
+const LEAVE_BELOW = 0.6;
+/** How long going inside a box or coming back out takes. */
+const PASSAGE_MS = 280;
+/** One turn of the wheel changes the level once. The next change needs a
+    pause of this long first, so a long turn cannot fall through two levels. */
+const WHEEL_PAUSE_MS = 200;
 
 interface Point {
   x: number;
@@ -55,6 +66,8 @@ interface Props {
   allLinks: boolean;
   onSelect: (id: string | null) => void;
   onOpen: (viewId: string) => void;
+  /** The view that holds this one, if any. Zooming far out goes there. */
+  parent: string | null;
   /** Filled in by the map, so the status bar's buttons can move it. */
   tools: { current: MapTools | null };
 }
@@ -196,7 +209,7 @@ function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
   });
 }
 
-export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, tools }: Props) {
+export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, parent, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -208,6 +221,11 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   const [hover, setHover] = useState<string | null>(null);
   /** The line the pointer is on. */
   const [hotLine, setHotLine] = useState<string | null>(null);
+  /** After coming back out of a box: that box, marked for a moment. */
+  const [cameFrom, setCameFrom] = useState<string | null>(null);
+  /** True from a change of level by the wheel until the wheel pauses. */
+  const wheelLocked = useRef(false);
+  const lastWheel = useRef(0);
 
   // Pixel position of every box, and the rectangle around all of them.
   const placed = useMemo(() => {
@@ -255,7 +273,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
 
   /** Move the map to `to` in a short, smooth move, so the eye can follow. */
   const glide = useCallback(
-    (to: Camera) => {
+    (to: Camera, duration = GLIDE_MS) => {
       halt();
       const from = camera.current;
       if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -265,7 +283,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
       }
       const start = performance.now();
       const step = (now: number) => {
-        const part = clamp((now - start) / GLIDE_MS, 0, 1);
+        const part = clamp((now - start) / duration, 0, 1);
         // Fast at first, slow at the end.
         const eased = 1 - (1 - part) ** 3;
         camera.current = {
@@ -303,27 +321,67 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   // the picture (or on the selected box), and the user moves from there.
   const selectedOnArrival = useRef(selected);
   selectedOnArrival.current = selected;
+  /** The view that was shown before this one, with its picture. */
+  const shown = useRef<{ view: View; placed: typeof placed } | null>(null);
   useLayoutEffect(() => {
     halt();
+    const before = shown.current?.view.id === view.id ? null : shown.current;
+    shown.current = { view, placed };
     const element = viewport.current;
     let to = wholeView();
     if (!element || !to) return;
+    const { bounds, at } = placed;
+    // The box this view was entered through, when the last view was the
+    // one that holds this view. And the box the user came back out of,
+    // when the last view was inside this one.
+    const door = before?.view.nodes.find((node) => node.opens === view.id);
+    const exit = before && !door ? view.nodes.find((node) => node.opens === before.view.id) : undefined;
     if (to.k < READABLE_ZOOM) {
-      const { bounds, at } = placed;
       const k = READABLE_ZOOM;
-      const focus = selectedOnArrival.current ? at.get(selectedOnArrival.current) : undefined;
+      const focus = at.get(selectedOnArrival.current ?? "") ?? (exit && at.get(exit.id));
       to = focus
         ? { k, x: element.clientWidth / 2 - focus.x * k, y: element.clientHeight / 2 - focus.y * k }
         : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
     }
-    // The view arrives a little smaller and grows to its size, like
-    // stepping closer to it.
-    const small = 0.96;
-    const midX = element.clientWidth / 2;
-    const midY = element.clientHeight / 2;
-    camera.current = { k: to.k * small, x: midX - (midX - to.x) * small, y: midY - (midY - to.y) * small };
-    apply();
-    glide(to);
+    const old = camera.current;
+    if (before && door) {
+      // Going inside: the new view starts as small as the box it was in,
+      // at that box's place, and grows to its size.
+      const from = before.placed.at.get(door.id)!;
+      const k = clamp(Math.min((before.placed.boxW * old.k) / bounds.w, (BOX_H * old.k) / bounds.h), to.k * 0.12, to.k);
+      camera.current = {
+        k,
+        x: from.x * old.k + old.x - (bounds.x + bounds.w / 2) * k,
+        y: from.y * old.k + old.y - (bounds.y + bounds.h / 2) * k,
+      };
+      apply();
+      glide(to, PASSAGE_MS);
+    } else if (before && exit) {
+      // Coming back out: the box starts as large as the view that was
+      // inside it, and shrinks to its place among the others.
+      const was = before.placed.bounds;
+      const point = at.get(exit.id)!;
+      const k = clamp(Math.min((was.w * old.k) / placed.boxW, (was.h * old.k) / BOX_H), to.k, 12);
+      camera.current = {
+        k,
+        x: (was.x + was.w / 2) * old.k + old.x - point.x * k,
+        y: (was.y + was.h / 2) * old.k + old.y - point.y * k,
+      };
+      apply();
+      glide(to, PASSAGE_MS);
+    } else {
+      // Any other view arrives a little smaller and grows to its size.
+      const small = 0.96;
+      const midX = element.clientWidth / 2;
+      const midY = element.clientHeight / 2;
+      camera.current = { k: to.k * small, x: midX - (midX - to.x) * small, y: midY - (midY - to.y) * small };
+      apply();
+      glide(to);
+    }
+    setCameFrom(exit?.id ?? null);
+    if (!exit) return;
+    const timer = setTimeout(() => setCameFrom(null), 1600);
+    return () => clearTimeout(timer);
   }, [wholeView, placed, apply, glide, halt]);
 
   // Selecting a box that is outside the window (from the search, the tour
@@ -343,8 +401,8 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   }, [selected, placed, glide]);
 
   /** The camera after zooming by `factor`, keeping the point under (px, py) where it is. */
-  const zoomed = (from: Camera, px: number, py: number, factor: number): Camera => {
-    const k = clamp(from.k * factor, MIN_ZOOM, MAX_ZOOM);
+  const zoomed = (from: Camera, px: number, py: number, factor: number, lowest = MIN_ZOOM): Camera => {
+    const k = clamp(from.k * factor, lowest, MAX_ZOOM);
     const ratio = k / from.k;
     return { k, x: px - (px - from.x) * ratio, y: py - (py - from.y) * ratio };
   };
@@ -374,16 +432,47 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
     if (!element) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      const now = performance.now();
+      const paused = now - lastWheel.current > WHEEL_PAUSE_MS;
+      lastWheel.current = now;
+      if (wheelLocked.current) {
+        if (!paused) return;
+        wheelLocked.current = false;
+      }
       const box = element.getBoundingClientRect();
+      const px = event.clientX - box.left;
+      const py = event.clientY - box.top;
       // A pinch on a trackpad arrives as a wheel event with ctrlKey set.
       const speed = event.ctrlKey ? 0.01 : 0.0018;
+      const factor = Math.exp(-event.deltaY * speed);
       halt();
-      camera.current = zoomed(camera.current, event.clientX - box.left, event.clientY - box.top, Math.exp(-event.deltaY * speed));
+      // Zooming out past the whole view goes back to the view around it.
+      const leaveAt = (wholeView()?.k ?? MIN_ZOOM) * LEAVE_BELOW;
+      if (parent && factor < 1 && camera.current.k * factor < leaveAt) {
+        wheelLocked.current = true;
+        onOpen(parent);
+        return;
+      }
+      camera.current = zoomed(camera.current, px, py, factor, Math.min(MIN_ZOOM, leaveAt));
       apply();
+      // Zooming far in on a box goes inside it.
+      if (factor > 1 && camera.current.k >= ENTER_ZOOM) {
+        const { k, x, y } = camera.current;
+        const reachX = placed.boxW / 2 + 32 / k;
+        const reachY = BOX_H / 2 + 32 / k;
+        const under = view.nodes.find((node) => {
+          const point = placed.at.get(node.id)!;
+          return node.opens && Math.abs((px - x) / k - point.x) <= reachX && Math.abs((py - y) / k - point.y) <= reachY;
+        });
+        if (under?.opens) {
+          wheelLocked.current = true;
+          onOpen(under.opens);
+        }
+      }
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
-  }, [apply, halt]);
+  }, [apply, halt, wholeView, placed, view, parent, onOpen]);
 
   // When a box that is off screen gets the keyboard focus, the browser
   // scrolls the viewport to show it. Turn that scroll into a move of the
@@ -536,6 +625,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
               const classes = ["node"];
               if (placed.hubs.has(node.id)) classes.push("is-hub");
               if (node.id === selected) classes.push("is-selected");
+              if (node.id === cameFrom) classes.push("is-from");
               if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
               const badge = mark ? markWords(mark, node.kind === "layer" || node.kind === "folder") : null;
@@ -547,7 +637,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
                   type="button"
                   class={classes.join(" ")}
                   style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
-                  title={(badge ? `${node.label} (${badge})` : node.label) + (node.opens ? "\nClick again to look inside" : "")}
+                  title={(badge ? `${node.label} (${badge})` : node.label) + (node.opens ? "\nClick again, or zoom in, to look inside" : "")}
                   aria-pressed={node.id === selected}
                   onClick={() => clickNode(node)}
                   onPointerEnter={() => !drag.current?.moved && setHover(node.id)}

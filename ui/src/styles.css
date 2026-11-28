@@ -601,6 +601,17 @@ code {
   border-color: var(--faint);
 }
 
+/* The box the user just came back out of, marked for a moment. */
+.node.is-from {
+  animation: came-from 1600ms ease-out;
+}
+
+@keyframes came-from {
+  from {
+    border-color: var(--text);
+  }
+}
+
 .node.is-selected {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--element));
@@ -1055,7 +1066,8 @@ code {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .world-inner {
+  .world-inner,
+  .node.is-from {
     animation: none;
   }
   .node {

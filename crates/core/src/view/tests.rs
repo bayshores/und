@@ -120,6 +120,25 @@ fn big_layers_are_grouped_by_folder() {
 
     let detail = index.node_detail("pkg/src/beta/f07.ts").unwrap();
     assert_eq!(detail.home_view, "layer:core|pkg/src/beta/");
+
+    // The way back up names every view that was opened on the way down.
+    let steps = |id: &str| -> Vec<(String, String)> {
+        let view = index.view(id).unwrap();
+        view.breadcrumb
+            .into_iter()
+            .map(|c| (c.id, c.label))
+            .collect()
+    };
+    let pair = |id: &str, label: &str| (id.to_string(), label.to_string());
+    let folder = vec![
+        pair(ROOT_VIEW, "Project"),
+        pair("layer:core", "Core"),
+        pair("layer:core|pkg/src/beta/", "beta/"),
+    ];
+    assert_eq!(steps("layer:core|pkg/src/beta/"), folder);
+    let mut file = folder;
+    file.push(pair("pkg/src/beta/f07.ts", "f07.ts"));
+    assert_eq!(steps("pkg/src/beta/f07.ts"), file);
 }
 
 #[test]
