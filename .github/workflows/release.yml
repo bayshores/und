@@ -25,6 +25,11 @@ on:
     paths:
       - Cargo.lock
       - .github/workflows/release.yml
+  # Started by hand (Actions > Release > Run workflow, or
+  # `gh workflow run release.yml --ref <branch>`). On a branch it builds
+  # without signing or publishing, which is how to time a change to this
+  # file before it reaches main.
+  workflow_dispatch:
 
 permissions:
   contents: write
