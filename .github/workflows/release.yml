@@ -16,14 +16,29 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # A push to main that changes the libraries the project uses runs the
+    # same builds without signing or publishing. That run fills the build
+    # cache, which a later tag reads, so a release does not compile every
+    # library from zero. (Tags always run: these paths are not checked
+    # for them.)
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - .github/workflows/release.yml
 
 permissions:
   contents: write
+
+# A newer push to the same branch or tag stops the older run.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   cli:
     name: und for ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -49,13 +64,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # Keeps the compiled libraries between runs. Only runs on main save
+      # it, because a cache saved by a tag can be read by that tag alone.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --release -p und-cli --target ${{ matrix.target }}
       - name: Name the program after its target
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "und-${{ matrix.target }}${{ matrix.ext }}"
       - name: Sign and notarize (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -86,6 +108,7 @@ jobs:
           xcrun notarytool submit "$RUNNER_TEMP/und.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           security delete-keychain "$keychain"
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: und-${{ matrix.target }}
           path: und-${{ matrix.target }}${{ matrix.ext }}
@@ -94,6 +117,7 @@ jobs:
   app:
     name: Desktop app (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -123,11 +147,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: tauri-cli
       - name: Use the signing secrets, if they are set (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -152,9 +179,10 @@ jobs:
           fi
       - name: Build the app
         working-directory: crates/app
-        run: cargo tauri build ${{ matrix.args }}
+        # On main only the program is compiled: no installers are made.
+        run: cargo tauri build ${{ matrix.args }} ${{ !startsWith(github.ref, 'refs/tags/') && '--no-bundle' || '' }}
       - name: Notarize the disk image too (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
         run: |
           # The Tauri bundler notarizes the app, but not the .dmg file it
           # is packed in. Apple checks the .dmg as well when someone
@@ -168,6 +196,7 @@ jobs:
           xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           xcrun stapler staple "$dmg"
       - name: Collect the installers
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           mkdir installers
@@ -181,6 +210,7 @@ jobs:
           done
           ls -la installers
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: app-${{ matrix.os }}
           path: installers/*
@@ -188,8 +218,10 @@ jobs:
 
   publish:
     name: Draft release
+    if: startsWith(github.ref, 'refs/tags/')
     needs: [cli, app]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@v4
         with:
