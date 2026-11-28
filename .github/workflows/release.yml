@@ -158,9 +158,26 @@ jobs:
         with:
           key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The Tauri command-line tool, as a ready-made program for this
+      # machine's own processor, in a fixed version. Do not let the
+      # installer choose: on the Apple Silicon runner it picked the Intel
+      # program. macOS then ran it, and the linker it starts, through
+      # Rosetta, and that cost 1 to 4 minutes in every build.
       - uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli
+          tool: cargo-binstall
+      - name: Install the Tauri command-line tool
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          # Tauri's install settings name a .tgz file for Apple Silicon,
+          # but the file Tauri publishes is a .zip. That mismatch is why
+          # the installer fell back to the Intel program.
+          fmt=""
+          case "$host" in *-apple-darwin) fmt="--pkg-fmt zip" ;; esac
+          # Only Tauri's own release files: no compiling, no third-party builds.
+          cargo binstall --no-confirm --force --disable-strategies compile,quick-install --targets "$host" $fmt tauri-cli@2.12.6
+          file "$(command -v cargo-tauri)" || true
       - name: Use the signing secrets, if they are set (macOS)
         if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
         env:

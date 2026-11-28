@@ -44,3 +44,13 @@ and the second one never saves its own build. Give such a job its own
 `key`. After a run, the step "Post Run Swatinem/rust-cache" must not say
 `Cache up-to-date` for a job whose build log still shows `Compiling` for
 libraries from crates.io.
+
+**Tools on the macOS runner**
+
+GitHub's macOS runner has an Apple Silicon (arm64) processor. A tool that
+is installed as an Intel (x86_64) program still works, but macOS runs it
+through Rosetta, and also every program it starts, the linker included.
+That made the Mac app build 1 to 4 minutes slower. The step that installs
+a tool prints `file <tool>`: on macOS the line must say `arm64`. Tool
+versions are fixed in the workflow, so a new release of a tool cannot
+change a build by itself.
