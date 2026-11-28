@@ -1,0 +1,267 @@
+// The shapes of the data the `und` server sends, and the calls that fetch it.
+// These mirror the Rust structs in `crates/core/src/view.rs`.
+
+/** One box on the map. */
+export interface ViewNode {
+  id: string;
+  label: string;
+  /** layer, folder, file, document, config, function or class. */
+  kind: string;
+  subkind: string | null;
+  /** How many files or symbols are inside (1 for a leaf). */
+  weight: number;
+  /** The view to show when the user goes inside this box, if it has one. */
+  opens: string | null;
+  path: string | null;
+  description: string | null;
+  outside_in: number;
+  outside_out: number;
+  x: number;
+  y: number;
+}
+
+/** One arrow on the map. It can stand for many links. */
+export interface ViewEdge {
+  src: string;
+  dst: string;
+  count: number;
+  kinds: string[];
+  /** True when every link behind this arrow was matched by name only. */
+  inferred_only: boolean;
+}
+
+export interface Crumb {
+  id: string;
+  label: string;
+}
+
+export interface View {
+  id: string;
+  title: string;
+  description: string | null;
+  breadcrumb: Crumb[];
+  nodes: ViewNode[];
+  edges: ViewEdge[];
+}
+
+export interface Neighbor {
+  id: string;
+  name: string;
+  kind: string;
+  path: string | null;
+  edge_kind: string;
+  confidence: "exact" | "inferred";
+  line: number | null;
+}
+
+/** Everything the side panel shows about one file, function or class. */
+export interface NodeDetail {
+  id: string;
+  kind: string;
+  subkind: string | null;
+  name: string;
+  path: string | null;
+  start_line: number | null;
+  end_line: number | null;
+  exported: boolean;
+  signature: string | null;
+  /** What the code says about itself in its own comment. */
+  doc: string | null;
+  /** For a file without such a comment: a description written by an AI. */
+  summary: string | null;
+  layer: string | null;
+  home_view: string;
+  opens: string | null;
+  uses: Neighbor[];
+  used_by: Neighbor[];
+}
+
+export interface SearchHit {
+  id: string;
+  name: string;
+  kind: string;
+  subkind: string | null;
+  path: string | null;
+  line: number | null;
+  home_view: string;
+}
+
+export interface Project {
+  name: string | null;
+  root: string;
+  scanned_at: string | null;
+  nodes: number;
+  edges: number;
+  languages: Record<string, number>;
+}
+
+/** One stop of the guided tour. */
+export interface TourStep {
+  title: string;
+  text: string;
+  /** The file, function or class the stop is about, if any. */
+  node: string | null;
+  /** The view of the map that shows it. */
+  view: string;
+}
+
+export interface Tour {
+  /** `generated`: worked out from the code. `ai`: worded by an AI. */
+  source: "generated" | "ai";
+  steps: TourStep[];
+}
+
+/** One part of a lesson: some lines of a file, and what they do. */
+export interface LessonPart {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/** A function or class, named for people: `Store.save`. */
+export interface ChangedSymbol {
+  id: string;
+  name: string;
+}
+
+/** One file that differs from the commit being compared with. */
+export interface ChangedFile {
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  layer: string | null;
+  /** False for a deleted file and for files the map leaves out. */
+  in_map: boolean;
+  /** The functions and classes whose lines changed. */
+  symbols: ChangedSymbol[];
+  whole_file: boolean;
+}
+
+/** A file that did not change but uses something that did. */
+export interface AffectedFile {
+  path: string;
+  layer: string | null;
+  /** Its functions and classes that use changed code. */
+  symbols: ChangedSymbol[];
+  /** The changed functions and classes it uses. */
+  uses: ChangedSymbol[];
+  /** The changed files it imports. */
+  imports: string[];
+}
+
+export interface Impact {
+  since: string;
+  changed: ChangedFile[];
+  affected: AffectedFile[];
+  tests: string[];
+}
+
+/** The changes, or the reason there are none to show (no git, no such commit). */
+export type ImpactAnswer = Impact | { error: string };
+
+/** One question of Rehearse, with its answer. */
+export interface Question {
+  /** `calls`, `called_by`, `defined_in`, `imports` or `affected`. */
+  kind: string;
+  prompt: string;
+  choices: { label: string; id: string }[];
+  /** Which of `choices` is right, counted from 0. */
+  answer: number;
+  /** The fact behind the answer, with where to see it in the code. */
+  explanation: string;
+  /** The thing the question is about, and the view of the map showing it. */
+  node: string;
+  view: string;
+}
+
+/**
+ * A saved copy of the map (the file `und export --format html` writes)
+ * has no server to ask. Its data is in the page itself, under this name.
+ */
+interface Bundle {
+  project: Project;
+  views: Record<string, View>;
+  nodes: Record<string, NodeDetail>;
+  search: SearchHit[];
+  tour: Tour;
+  questions: Question[];
+  lessons: Record<string, LessonPart[]>;
+}
+
+const bundle = (globalThis as { __UND__?: Bundle }).__UND__ ?? null;
+
+/** True in a saved copy of the map: there is no `und` program behind it. */
+export const saved = bundle !== null;
+
+/** The same order of results as the server's search (`view.rs`). */
+function searchBundle(all: SearchHit[], text: string): SearchHit[] {
+  const query = text.trim().toLowerCase();
+  if (!query) return [];
+  const scored: [number, SearchHit][] = [];
+  for (const hit of all) {
+    const name = hit.name.toLowerCase();
+    const score =
+      name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : hit.id.toLowerCase().includes(query) ? 3 : -1;
+    if (score >= 0) scored.push([score, hit]);
+  }
+  scored.sort(
+    ([a, x], [b, y]) => a - b || x.name.length - y.name.length || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0),
+  );
+  return scored.slice(0, 30).map(([, hit]) => hit);
+}
+
+/** The questions of a saved copy not asked yet, in the order to ask them. */
+let unasked: Question[] = [];
+
+/** Five questions of a saved copy. All are asked once before one repeats. */
+function nextQuestions(all: Question[]): Question[] {
+  const count = Math.min(5, all.length);
+  if (unasked.length < count) {
+    unasked = [...all];
+    for (let i = unasked.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [unasked[i], unasked[j]] = [unasked[j], unasked[i]];
+    }
+  }
+  return unasked.splice(0, count);
+}
+
+/** Fetch JSON from the server. `null` means the server has no such thing. */
+async function get<T>(endpoint: string, params: Record<string, string> = {}): Promise<T | null> {
+  const query = new URLSearchParams(params).toString();
+  const response = await fetch(`api/${endpoint}${query ? `?${query}` : ""}`);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`The server answered ${response.status}`);
+  return (await response.json()) as T;
+}
+
+const server = {
+  project: () => get<Project>("project"),
+  view: (id: string) => get<View>("view", { id }),
+  node: (id: string) => get<NodeDetail>("node", { id }),
+  search: (q: string) => get<SearchHit[]>("search", { q }),
+  tour: () => get<Tour>("tour"),
+  lesson: (path: string) => get<LessonPart[]>("lesson", { path }),
+  /** Five new questions each time. */
+  rehearse: () => get<Question[]>("rehearse"),
+  impact: (since: string) => get<ImpactAnswer>("impact", { since }),
+  source: (path: string) => get<{ path: string; text: string }>("source", { path }),
+};
+
+/** Answers from the data inside a saved copy of the map. */
+function fromBundle(data: Bundle): typeof server {
+  const answer = <T>(value: T | undefined): Promise<T | null> => Promise.resolve(value ?? null);
+  return {
+    project: () => answer(data.project),
+    view: (id) => answer(data.views[id]),
+    node: (id) => answer(data.nodes[id]),
+    search: (q) => answer(searchBundle(data.search, q)),
+    tour: () => answer(data.tour),
+    lesson: (path) => answer(data.lessons[path]),
+    rehearse: () => answer(nextQuestions(data.questions)),
+    impact: () => answer({ error: "A saved copy of the map cannot show changes. Run und serve in the project folder." }),
+    // A saved copy holds names, descriptions and links, but no source code.
+    source: () => Promise.resolve(null),
+  };
+}
+
+export const api = bundle ? fromBundle(bundle) : server;

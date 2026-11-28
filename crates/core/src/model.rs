@@ -1,0 +1,298 @@
+//! The data types shared by the whole program.
+//!
+//! There are two groups:
+//! 1. "Facts": what we read out of ONE file on its own (definitions, imports,
+//!    references). Facts are cached per file, keyed by the file's content hash.
+//! 2. "Graph": nodes and edges for the whole project, built by linking the
+//!    facts of all files together.
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Facts (per file)
+// ---------------------------------------------------------------------------
+
+/// Everything we extracted from one source file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileFacts {
+    pub defs: Vec<Def>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<ExportName>,
+    pub refs: Vec<Ref>,
+    /// Variables, parameters and class fields whose type we can read
+    /// directly from the code.
+    #[serde(default)]
+    pub var_types: Vec<VarType>,
+    /// Go only: the name on the file's `package` line.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// What the file says about itself in the comment at its top, if it
+    /// has one. Used as a description that costs nothing.
+    #[serde(default)]
+    pub doc: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefKind {
+    Function,
+    Method,
+    Class,
+    Interface,
+    Type,
+    Enum,
+}
+
+impl DefKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DefKind::Function => "function",
+            DefKind::Method => "method",
+            DefKind::Class => "class",
+            DefKind::Interface => "interface",
+            DefKind::Type => "type",
+            DefKind::Enum => "enum",
+        }
+    }
+
+    /// Can this kind of definition be called like a function?
+    pub fn is_callable(self) -> bool {
+        matches!(self, DefKind::Function | DefKind::Method | DefKind::Class)
+    }
+}
+
+/// One definition (a function, class, method, ...) inside a file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Def {
+    pub name: String,
+    pub kind: DefKind,
+    /// Index (into `FileFacts::defs`) of the definition this one sits inside.
+    /// `None` means it is at the top level of the file.
+    pub parent: Option<usize>,
+    /// 1-based line numbers.
+    pub start_line: u32,
+    pub end_line: u32,
+    pub exported: bool,
+    pub default_export: bool,
+    /// The first line of the definition, e.g. `function add(a: number, b: number)`.
+    pub signature: String,
+    /// The comment written directly above the definition, if any.
+    pub doc: Option<String>,
+    /// For a method written outside its type: the name of that type.
+    /// Go writes `func (s *Store) Save()`, Rust writes `impl Store { ... }`.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// The type a function returns, when the code states it and we read
+    /// it (Go and Rust). It tells us what `store` is in `store := Open()`.
+    #[serde(default)]
+    pub returns: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportKind {
+    /// `import x from "./y"`
+    Import,
+    /// `export { x } from "./y"`
+    ReExport,
+    /// `const x = require("./y")`
+    Require,
+    /// `await import("./y")`
+    Dynamic,
+}
+
+/// One import statement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Import {
+    /// The text inside the quotes, e.g. `./utils` or `react`.
+    pub source: String,
+    pub kind: ImportKind,
+    pub line: u32,
+    pub names: Vec<ImportName>,
+}
+
+/// One name brought in by an import.
+///
+/// `import { a as b } from "./x"` gives `name = "a"`, `local = "b"`.
+/// `import d from "./x"` gives `name = "default"`, `local = "d"`.
+/// `import * as ns from "./x"` gives `name = "*"`, `local = "ns"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportName {
+    pub name: String,
+    pub local: String,
+}
+
+/// `export { local as exported }` with no `from`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportName {
+    pub local: String,
+    pub exported: String,
+}
+
+/// "The variable `name` holds a `type_name`."
+///
+/// `type_name` is a type's name (`Cart`, or `shop::Cart` for a type reached
+/// through a module), or `call:open` for "whatever `open()` returns".
+///
+/// Read from `const cart = new Cart()`, from `cart: Cart`, and from class
+/// fields. It lets us link `cart.add()` to `Cart.add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VarType {
+    pub name: String,
+    pub type_name: String,
+    /// Index of the definition the variable is declared inside, if any.
+    pub in_def: Option<usize>,
+    /// `true` for a class field, which is used as `this.name`.
+    pub field: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    /// `foo()` or `obj.foo()`
+    Call,
+    /// `new Foo()`
+    New,
+    /// `<Foo />` in JSX
+    Jsx,
+    /// `class A extends Foo`
+    Extends,
+    /// `class A implements Foo`
+    Implements,
+}
+
+/// One place where the code refers to a name (calls it, extends it, ...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ref {
+    pub name: String,
+    pub kind: RefKind,
+    /// For `obj.foo()`: the text `obj`, but only when it is `this`, `super`,
+    /// a plain name, or `this.field`. For `a.b.foo()` or `f().foo()` this is
+    /// `Some("")`. For a plain `foo()` this is `None`.
+    pub receiver: Option<String>,
+    pub line: u32,
+    /// Index of the definition this reference sits inside, if any.
+    pub in_def: Option<usize>,
+    /// Rust's `impl Save for Store` is about `Store` without sitting
+    /// inside it. This is that type's name.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Graph (whole project)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeKind {
+    /// A folder.
+    Module,
+    /// A source code file.
+    File,
+    /// A Markdown or text document.
+    Document,
+    /// A configuration file (JSON, YAML, TOML, ...).
+    Config,
+    Function,
+    Class,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeKind::Module => "module",
+            NodeKind::File => "file",
+            NodeKind::Document => "document",
+            NodeKind::Config => "config",
+            NodeKind::Function => "function",
+            NodeKind::Class => "class",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Node {
+    /// Stable text id. A file's id is its path (`src/a.ts`). A symbol's id is
+    /// `path#Name` (`src/a.ts#Cart.add`). A folder's id ends in `/`.
+    pub id: String,
+    pub kind: NodeKind,
+    /// Extra detail: `method`, `interface`, `enum`, or the language of a file.
+    pub subkind: Option<String>,
+    pub name: String,
+    /// Path of the file this node is (or is inside). `None` for folders.
+    pub path: Option<String>,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    /// Id of the node that contains this one.
+    pub parent: Option<String>,
+    pub exported: bool,
+    pub signature: Option<String>,
+    /// What the code says about itself: the comment above a function, or
+    /// the comment at the top of a file.
+    pub doc: Option<String>,
+    /// For a file without such a comment: a description written by an AI
+    /// (`und enrich-apply`). Empty again once the file changes.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Contains,
+    Imports,
+    Calls,
+    Inherits,
+    Implements,
+    TestedBy,
+}
+
+impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::Contains => "contains",
+            EdgeKind::Imports => "imports",
+            EdgeKind::Calls => "calls",
+            EdgeKind::Inherits => "inherits",
+            EdgeKind::Implements => "implements",
+            EdgeKind::TestedBy => "tested_by",
+        }
+    }
+}
+
+/// How sure we are that an edge is real.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    /// We followed the import or the scope and found the exact target.
+    Exact,
+    /// We do not know the object a method is called on, but exactly one
+    /// method with that name is in sight of the caller, so we linked to
+    /// it without proof.
+    Inferred,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::Exact => "exact",
+            Confidence::Inferred => "inferred",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Edge {
+    pub src: String,
+    pub dst: String,
+    pub kind: EdgeKind,
+    pub confidence: Confidence,
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+}

@@ -1,0 +1,221 @@
+//! Runs a whole scan: find files, read facts from the changed ones, link
+//! everything into a graph, save it.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+
+use crate::extract::extract;
+use crate::lang::FileClass;
+use crate::model::FileFacts;
+use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
+use crate::store::{FileToSave, Store};
+use crate::walk::walk;
+
+pub struct ScanOptions {
+    /// The project folder to scan.
+    pub root: PathBuf,
+    /// Where to keep the database. `None` means `<root>/.und/graph.db`.
+    pub db_path: Option<PathBuf>,
+    /// Ignore the cache and read every file again.
+    pub force: bool,
+}
+
+/// One line of the per-file listing.
+#[derive(Debug, Clone)]
+pub struct FileSummary {
+    pub path: String,
+    pub language: &'static str,
+    pub symbols: usize,
+    pub imports: usize,
+    pub reparsed: bool,
+}
+
+#[derive(Debug)]
+pub struct ScanReport {
+    /// Every file in the graph, including documents and config files.
+    pub files_total: usize,
+    /// Source files in a supported language.
+    pub code_files: usize,
+    /// Source files that were new or changed, so we read them again.
+    pub reparsed: usize,
+    /// Source files taken from the cache.
+    pub unchanged: usize,
+    /// Files that were in the cache but no longer exist.
+    pub removed: usize,
+    pub nodes: usize,
+    pub edges: usize,
+    pub stats: ResolveStats,
+    /// References we did not link although the project defines that name.
+    pub unlinked: Vec<UnlinkedRef>,
+    pub files: Vec<FileSummary>,
+    /// Files we could not read, with the reason.
+    pub problems: Vec<(String, String)>,
+    pub db_path: PathBuf,
+    pub elapsed: Duration,
+}
+
+/// What happened to one source file during the scan.
+struct Processed {
+    hash: String,
+    facts: FileFacts,
+    reparsed: bool,
+}
+
+pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
+    let started = Instant::now();
+    let root = options
+        .root
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", options.root.display()))?;
+
+    let found = walk(&root)?;
+    let db_path = options
+        .db_path
+        .clone()
+        .unwrap_or_else(|| Store::default_path(&root));
+    let mut store = Store::open(&db_path)?;
+    let previously_cached = store.cached_files()?;
+    // With --force we pretend the cache is empty, so every file is read again.
+    let empty = std::collections::HashMap::new();
+    let cached = if options.force {
+        &empty
+    } else {
+        &previously_cached
+    };
+
+    // Read and hash every source file in parallel. A file whose hash matches
+    // the cache is not parsed again.
+    let processed: Vec<Option<Result<Processed, String>>> = found
+        .par_iter()
+        .map(|file| {
+            let FileClass::Code(_, grammar) = file.class else {
+                return None;
+            };
+            Some(process_file(
+                &root,
+                &file.path,
+                grammar,
+                cached.get(&file.path),
+            ))
+        })
+        .collect();
+
+    let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
+    let mut summaries = Vec::new();
+    let mut problems = Vec::new();
+    let mut hashes: Vec<Option<(String, bool)>> = Vec::with_capacity(found.len());
+    for (file, outcome) in found.iter().zip(processed) {
+        let mut facts = None;
+        let mut hash = None;
+        match outcome {
+            None => {}
+            Some(Err(reason)) => problems.push((file.path.clone(), reason)),
+            Some(Ok(done)) => {
+                if let FileClass::Code(lang, _) = file.class {
+                    summaries.push(FileSummary {
+                        path: file.path.clone(),
+                        language: lang.as_str(),
+                        symbols: done.facts.defs.len(),
+                        imports: done.facts.imports.len(),
+                        reparsed: done.reparsed,
+                    });
+                }
+                hash = Some((done.hash, done.reparsed));
+                facts = Some(done.facts);
+            }
+        }
+        hashes.push(hash);
+        project_files.push(ProjectFile {
+            path: file.path.clone(),
+            class: file.class,
+            facts,
+        });
+    }
+
+    let Linked {
+        graph,
+        stats,
+        unlinked,
+    } = build_graph(&root, &project_files);
+
+    // Work out what to write to the cache.
+    let mut to_save: Vec<FileToSave> = Vec::new();
+    for (file, hash) in project_files.iter().zip(&hashes) {
+        let (Some((hash, true)), Some(facts)) = (hash, &file.facts) else {
+            continue;
+        };
+        let FileClass::Code(lang, _) = file.class else {
+            continue;
+        };
+        to_save.push(FileToSave {
+            path: &file.path,
+            hash,
+            lang: lang.as_str(),
+            facts_json: serde_json::to_string(facts)?,
+        });
+    }
+    let still_present: std::collections::HashSet<&str> = project_files
+        .iter()
+        .filter(|f| f.facts.is_some())
+        .map(|f| f.path.as_str())
+        .collect();
+    let removed: Vec<String> = previously_cached
+        .keys()
+        .filter(|path| !still_present.contains(path.as_str()))
+        .cloned()
+        .collect();
+
+    store.save_scan(&to_save, &removed, &graph)?;
+
+    let reparsed = summaries.iter().filter(|s| s.reparsed).count();
+    Ok(ScanReport {
+        files_total: project_files.len(),
+        code_files: summaries.len(),
+        reparsed,
+        unchanged: summaries.len() - reparsed,
+        removed: removed.len(),
+        nodes: graph.nodes.len(),
+        edges: graph.edges.len(),
+        stats,
+        unlinked,
+        files: summaries,
+        problems,
+        db_path,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn process_file(
+    root: &Path,
+    path: &str,
+    grammar: crate::lang::Grammar,
+    cached: Option<&crate::store::CachedFile>,
+) -> Result<Processed, String> {
+    let bytes = std::fs::read(root.join(path)).map_err(|e| format!("could not read: {e}"))?;
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+
+    if let Some(cached) = cached {
+        if cached.hash == hash {
+            if let Ok(facts) = serde_json::from_str(&cached.facts_json) {
+                return Ok(Processed {
+                    hash,
+                    facts,
+                    reparsed: false,
+                });
+            }
+        }
+    }
+
+    // Source files are nearly always UTF-8. Bytes that are not get replaced
+    // by a placeholder character instead of failing the whole file.
+    let source = String::from_utf8_lossy(&bytes);
+    let facts = extract(grammar, &source).map_err(|e| format!("could not parse: {e}"))?;
+    Ok(Processed {
+        hash,
+        facts,
+        reparsed: true,
+    })
+}

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="768" height="562" viewBox="0 0 768 562" role="img" aria-labelledby="und-title und-desc">
+<title id="und-title">Map of UnderstandAnythingPrototype</title>
+<desc id="und-desc">100 files in 5 layers. An arrow from A to B means A uses B.</desc>
+<style>
+text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.bg{fill:#f4f6f2}.card{fill:#fff;stroke:#c5cec7}.ink{fill:#1c2a2f}.soft{fill:#56666b}
+.link{fill:none;stroke:#7b8a8f}.tip{fill:#7b8a8f}.num{fill:#3c4a4f;stroke:#f4f6f2;stroke-width:5;paint-order:stroke}
+@media (prefers-color-scheme:dark){
+.bg{fill:#171e22}.card{fill:#212a2f;stroke:#3d4c53}.ink{fill:#e7ece8}.soft{fill:#a0adae}
+.link{stroke:#7f9099}.tip{fill:#7f9099}.num{fill:#d4dcd8;stroke:#171e22}
+}
+</style>
+<rect class="bg" width="768" height="562" rx="14"/>
+<text class="ink" x="36" y="38" font-size="20" font-weight="700">Map of UnderstandAnythingPrototype</text>
+<text class="soft" x="36" y="59" font-size="13">100 files in 5 layers. An arrow from A to B means A uses B.</text>
+<path class="link" d="M398.0,186.0 C398.0,212.5 398.0,212.5 398.0,239.0" stroke-width="2.1"/><path class="tip" d="M393.0,239.0 L403.0,239.0 L398.0,248.0 z"/>
+<path class="link" d="M370.0,248.0 C370.0,221.5 370.0,221.5 370.0,195.0" stroke-width="3.6"/><path class="tip" d="M365.0,195.0 L375.0,195.0 L370.0,186.0 z"/>
+<rect class="card" x="36.0" y="418.0" width="216" height="108" rx="10" stroke-width="1.5"/>
+<path d="M36.8,428.0 v-1 a9,9 0 0 1 9,-9 h196.5 a9,9 0 0 1 9,9 v1 z" fill="#4f8fe6"/>
+<text class="ink" x="52.0" y="451.0" font-size="15" font-weight="650">UI Layer</text>
+<text class="soft" x="52.0" y="468.0" font-size="12.5">15 files</text>
+<text class="soft" x="52.0" y="488.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">App.tsx</text>
+<text class="soft" x="52.0" y="504.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">api.ts</text>
+<text class="soft" x="52.0" y="520.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">MapView.tsx</text>
+<rect class="card" x="276.0" y="78.0" width="216" height="108" rx="10" stroke-width="1.5"/>
+<path d="M276.8,88.0 v-1 a9,9 0 0 1 9,-9 h196.5 a9,9 0 0 1 9,9 v1 z" fill="#2f9fb5"/>
+<text class="ink" x="292.0" y="111.0" font-size="15" font-weight="650">Core</text>
+<text class="soft" x="292.0" y="128.0" font-size="12.5">32 files</text>
+<text class="soft" x="292.0" y="148.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">src/lib.rs</text>
+<text class="soft" x="292.0" y="164.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">src/model.rs</text>
+<text class="soft" x="292.0" y="180.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">extract/mod.rs</text>
+<rect class="card" x="276.0" y="418.0" width="216" height="108" rx="10" stroke-width="1.5"/>
+<path d="M276.8,428.0 v-1 a9,9 0 0 1 9,-9 h196.5 a9,9 0 0 1 9,9 v1 z" fill="#7d8794"/>
+<text class="ink" x="292.0" y="451.0" font-size="15" font-weight="650">Configuration</text>
+<text class="soft" x="292.0" y="468.0" font-size="12.5">9 files</text>
+<text class="soft" x="292.0" y="488.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">Cargo.toml</text>
+<text class="soft" x="292.0" y="504.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">app/Cargo.toml</text>
+<text class="soft" x="292.0" y="520.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">default.json</text>
+<rect class="card" x="276.0" y="248.0" width="216" height="108" rx="10" stroke-width="1.5"/>
+<path d="M276.8,258.0 v-1 a9,9 0 0 1 9,-9 h196.5 a9,9 0 0 1 9,9 v1 z" fill="#2fae9a"/>
+<text class="ink" x="292.0" y="281.0" font-size="15" font-weight="650">Tests</text>
+<text class="soft" x="292.0" y="298.0" font-size="12.5">37 files</text>
+<text class="soft" x="292.0" y="318.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">tests/rehearse.rs</text>
+<text class="soft" x="292.0" y="334.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">resolve/tests.rs</text>
+<text class="soft" x="292.0" y="350.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">view/tests.rs</text>
+<rect class="card" x="516.0" y="418.0" width="216" height="108" rx="10" stroke-width="1.5"/>
+<path d="M516.8,428.0 v-1 a9,9 0 0 1 9,-9 h196.5 a9,9 0 0 1 9,9 v1 z" fill="#a3987a"/>
+<text class="ink" x="532.0" y="451.0" font-size="15" font-weight="650">Documentation</text>
+<text class="soft" x="532.0" y="468.0" font-size="12.5">7 files</text>
+<text class="soft" x="532.0" y="488.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">ask/SKILL.md</text>
+<text class="soft" x="532.0" y="504.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">changes/SKILL.md</text>
+<text class="soft" x="532.0" y="520.0" font-size="12" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">describe/SKILL.md</text>
+<text class="num" x="398.0" y="216.5" font-size="12" font-weight="600" text-anchor="middle">3</text>
+<text class="num" x="370.0" y="225.5" font-size="12" font-weight="600" text-anchor="middle">93</text>
+</svg>

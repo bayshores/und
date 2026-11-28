@@ -1,0 +1,192 @@
+# Runs when a tag like v0.1.0 is pushed. It builds the `und` program and
+# the desktop app for macOS, Linux and Windows and puts them in a draft
+# release, together with a list of checksums.
+#
+# macOS signing uses these repository secrets (Settings > Secrets and
+# variables > Actions). Without them the build still works, but macOS
+# shows an "unidentified developer" warning.
+#   APPLE_CERTIFICATE           the Developer ID Application certificate, exported as .p12, as base64 text
+#   APPLE_CERTIFICATE_PASSWORD  the password chosen when exporting it
+#   APPLE_SIGNING_IDENTITY      its name, like "Developer ID Application: Your Name (TEAMID)"
+#   APPLE_ID                    the Apple account email
+#   APPLE_PASSWORD              an app-specific password for that account (not the account password)
+#   APPLE_TEAM_ID               the 10-character team id
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  cli:
+    name: und for ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "" }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Build the web UI
+        working-directory: ui
+        run: pnpm install --frozen-lockfile && pnpm build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release -p und-cli --target ${{ matrix.target }}
+      - name: Name the program after its target
+        shell: bash
+        run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "und-${{ matrix.target }}${{ matrix.ext }}"
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "No signing secrets are set: the program stays unsigned."
+            exit 0
+          fi
+          program="und-${{ matrix.target }}"
+          # A keychain that only exists for this job holds the certificate.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security list-keychain -d user -s "$keychain"
+          rm "$RUNNER_TEMP/certificate.p12"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$program"
+          # Apple checks a zip of the program and records that it is safe.
+          ditto -c -k "$program" "$RUNNER_TEMP/und.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/und.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          security delete-keychain "$keychain"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: und-${{ matrix.target }}
+          path: und-${{ matrix.target }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  app:
+    name: Desktop app (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One Mac app that runs on both Apple and Intel processors.
+          - { os: macos-latest, args: "--target universal-apple-darwin", bundles: "target/universal-apple-darwin/release/bundle" }
+          - { os: ubuntu-22.04, args: "", bundles: "target/release/bundle" }
+          - { os: windows-latest, args: "", bundles: "target/release/bundle" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the window libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Build the web UI
+        working-directory: ui
+        run: pnpm install --frozen-lockfile && pnpm build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+      - name: Use the signing secrets, if they are set (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # The Tauri bundler signs and notarizes by itself when it finds
+          # these names. They are only passed on when they have a value.
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            {
+              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              echo "APPLE_ID=$APPLE_ID"
+              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+          else
+            echo "No signing secrets are set: the app stays unsigned."
+          fi
+      - name: Build the app
+        working-directory: crates/app
+        run: cargo tauri build ${{ matrix.args }}
+      - name: Collect the installers
+        shell: bash
+        run: |
+          mkdir installers
+          find "${{ matrix.bundles }}" -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*-setup.exe" \) -exec cp {} installers/ \;
+          # The app is named "ünd", and so are its installer files. GitHub
+          # replaces letters like "ü" in the names of release files, so the
+          # files are renamed with a plain "u" first.
+          for file in installers/*; do
+            plain="${file//ünd/und}"
+            if [ "$file" != "$plain" ]; then mv "$file" "$plain"; fi
+          done
+          ls -la installers
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.os }}
+          path: installers/*
+          if-no-files-found: error
+
+  publish:
+    name: Draft release
+    needs: [cli, app]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: files
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" files/* --repo "${{ github.repository }}" --draft --title "ünd ${{ github.ref_name }}" --generate-notes

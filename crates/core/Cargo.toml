@@ -1,0 +1,23 @@
+[package]
+name = "und-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scans a codebase and builds a graph of its files, functions and how they connect. No AI calls."
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+ignore = "0.4"
+rayon = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+roxmltree = "0.20"

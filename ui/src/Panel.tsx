@@ -1,0 +1,386 @@
+// The panel on the right. With nothing selected it lists what is in the
+// current view. With a box selected it shows that one thing: where it
+// lives, what it uses and what uses it.
+
+import { useEffect, useState } from "preact/hooks";
+import { api, type LessonPart, type Neighbor, type NodeDetail, type View, type ViewNode } from "./api";
+import { Coded } from "./Coded";
+import { dirOf, DockHead, Group, nameOf } from "./Dock";
+import { count, kindHelp, kindName, kindPlural, linkWords } from "./words";
+
+interface Props {
+  view: View;
+  /** The id of the selected thing, if any. */
+  selected: string | null;
+  /** The selected box, when it is drawn in the current view. */
+  node: ViewNode | null;
+  /** Details from the server. Layers and folders have none. */
+  detail: NodeDetail | null;
+  onSelect: (id: string | null) => void;
+  onOpen: (viewId: string) => void;
+  /** Go to wherever a file, function or class is drawn, and select it. */
+  onGoTo: (id: string) => void;
+}
+
+const CLEAR = "Clear the selection";
+
+function isGroup(node: ViewNode): boolean {
+  return node.kind === "layer" || node.kind === "folder";
+}
+
+export function Panel(props: Props) {
+  const { selected, node, detail, onSelect } = props;
+  if (!selected) return <Outline {...props} />;
+  if (detail && detail.id === selected) return <Details {...props} detail={detail} />;
+  if (node && isGroup(node)) return <GroupDetails {...props} node={node} />;
+  return (
+    <div class="dock-pane">
+      <DockHead title="Loading…" closeLabel={CLEAR} onClose={() => onSelect(null)} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Nothing selected: the list of what is on the map
+// ---------------------------------------------------------------------------
+
+function Outline({ view, onSelect }: Props) {
+  const items = [...view.nodes].sort((a, b) => b.weight - a.weight || a.label.localeCompare(b.label));
+  const kinds = [...new Set(view.nodes.map((node) => node.kind))];
+  return (
+    <div class="dock-pane">
+      <DockHead title={kinds.length === 1 ? kindPlural(kinds[0]) : "Contents"} note={String(items.length)} />
+      {view.id !== "root" && view.description && (
+        <p class="dock-text">
+          <Coded text={view.description} />
+        </p>
+      )}
+      <ul class="rows">
+        {items.map((item) => {
+          const isPath = !isGroup(item) && item.label.includes("/");
+          return (
+            <li key={item.id}>
+              <button type="button" class="row" onClick={() => onSelect(item.id)}>
+                <span class="row-main">
+                  <span class="row-name">{isPath ? nameOf(item.label) : item.label}</span>
+                  {isPath && <span class="row-dir">{dirOf(item.label)}</span>}
+                </span>
+                {isGroup(item) && (
+                  <span class="row-note" title={count(item.weight, "file")}>
+                    {item.weight}
+                  </span>
+                )}
+                {(item.kind === "function" || item.kind === "class") && (
+                  <span class="row-note">{kindName(item.kind, item.subkind).toLowerCase()}</span>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// A layer or a folder
+// ---------------------------------------------------------------------------
+
+function GroupDetails({ node, onSelect, onOpen }: Props & { node: ViewNode }) {
+  return (
+    <div class="dock-pane">
+      <DockHead
+        title={node.label}
+        note={kindName(node.kind)}
+        noteHelp={kindHelp(node.kind)}
+        closeLabel={CLEAR}
+        onClose={() => onSelect(null)}
+      />
+      <div class="dock-body">
+        {node.description && (
+          <p>
+            <Coded text={node.description} />
+          </p>
+        )}
+        {node.opens && (
+          <div class="actions">
+            <button type="button" class="btn" onClick={() => onOpen(node.opens!)}>
+              Open
+            </button>
+          </div>
+        )}
+      </div>
+      <Outside node={node} />
+    </div>
+  );
+}
+
+/** Links that leave the current view, which the map cannot draw. */
+function Outside({ node }: { node: ViewNode }) {
+  if (!node.outside_in && !node.outside_out) return null;
+  return (
+    <Group title="Outside this view" help="Links to parts of the project that this view of the map does not show.">
+      <ul class="rows">
+        {node.outside_in > 0 && (
+          <li class="row row-still">
+            <span class="row-main">Used from elsewhere</span>
+            <span class="row-note">{node.outside_in}</span>
+          </li>
+        )}
+        {node.outside_out > 0 && (
+          <li class="row row-still">
+            <span class="row-main">Uses code elsewhere</span>
+            <span class="row-note">{node.outside_out}</span>
+          </li>
+        )}
+      </ul>
+    </Group>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// A file, function or class
+// ---------------------------------------------------------------------------
+
+const AI_HELP = "An AI wrote this from the names in the file. It is thrown away when the file changes.";
+
+function Details({ view, node, detail, onSelect, onOpen, onGoTo }: Props & { detail: NodeDetail }) {
+  const hasLines = detail.start_line !== null && detail.end_line !== null;
+  const isCode = detail.kind === "function" || detail.kind === "class";
+  const help =
+    kindHelp(detail.kind, detail.subkind) +
+    (isCode && detail.exported ? " Other files are allowed to use this one (it is exported)." : "");
+  // A file is named in the title, so only its folder is left to say.
+  // A function or class also needs its file and lines.
+  const where = !detail.path
+    ? ""
+    : isCode
+      ? detail.path + (hasLines ? `:${detail.start_line}-${detail.end_line}` : "")
+      : dirOf(detail.path);
+  const canOpen = detail.opens && detail.opens !== view.id;
+  const text = detail.doc ?? detail.summary;
+  // A link to a test is not "using" the test, so tests get their own lists.
+  const isTest = (link: Neighbor) => link.edge_kind === "tested_by";
+  return (
+    <div class="dock-pane">
+      <DockHead
+        title={detail.name}
+        note={kindName(detail.kind, detail.subkind)}
+        noteHelp={help}
+        closeLabel={CLEAR}
+        onClose={() => onSelect(null)}
+      />
+      {(where || text || detail.signature || canOpen) && (
+        <div class="dock-body">
+          {where && <p class="where">{where}</p>}
+          {text && (
+            <p>
+              <Coded text={text} />
+              {!detail.doc && (
+                <span class="faint" title={AI_HELP}>
+                  {" "}
+                  AI-written
+                </span>
+              )}
+            </p>
+          )}
+          {detail.signature && <pre class="signature">{detail.signature}</pre>}
+          {canOpen && (
+            <div class="actions">
+              <button type="button" class="btn" onClick={() => onOpen(detail.opens!)}>
+                Open
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <Links title="Uses" list={detail.uses.filter((link) => !isTest(link))} direction="uses" onGoTo={onGoTo} />
+      <Links title="Used by" list={detail.used_by.filter((link) => !isTest(link))} direction="used_by" onGoTo={onGoTo} />
+      <Links title="Tested by" list={detail.uses.filter(isTest)} direction="uses" onGoTo={onGoTo} tests />
+      <Links title="Tests" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
+      {node && <Outside node={node} />}
+      {isCode && detail.path && hasLines && <Source path={detail.path} from={detail.start_line!} to={detail.end_line!} />}
+      {detail.kind === "file" && detail.path && <Lesson path={detail.path} />}
+    </div>
+  );
+}
+
+interface Linked {
+  neighbor: Neighbor;
+  kinds: string[];
+  /** True when every link to this neighbor was matched by name only. */
+  guess: boolean;
+}
+
+/** The server sends one row per link. Show each neighbor once. */
+function groupLinks(list: Neighbor[]): Linked[] {
+  const byId = new Map<string, Linked>();
+  for (const neighbor of list) {
+    const guess = neighbor.confidence === "inferred";
+    const seen = byId.get(neighbor.id);
+    if (!seen) {
+      byId.set(neighbor.id, { neighbor, kinds: [neighbor.edge_kind], guess });
+    } else {
+      if (!seen.kinds.includes(neighbor.edge_kind)) seen.kinds.push(neighbor.edge_kind);
+      seen.guess = seen.guess && guess;
+    }
+  }
+  return [...byId.values()];
+}
+
+const SHORT_LIST = 8;
+
+const LIKELY_HELP = "Matched by name only, so this link is likely but not certain.";
+
+interface LinksProps {
+  title: string;
+  list: Neighbor[];
+  direction: "uses" | "used_by";
+  onGoTo: (id: string) => void;
+  /** A list of tests: the title already says how they are linked, and an
+      empty list is left out. */
+  tests?: boolean;
+}
+
+function Links(props: LinksProps) {
+  const [all, setAll] = useState(false);
+  const linked = groupLinks(props.list);
+  if (props.tests && linked.length === 0) return null;
+  const shown = all ? linked : linked.slice(0, SHORT_LIST);
+  // The words on the right of a row, like "imports this, likely".
+  const noteOf = ({ kinds, guess }: Linked) =>
+    [props.tests ? "" : linkWords(kinds, props.direction), guess ? "likely" : ""].filter(Boolean).join(", ");
+  // When every row would say the same words, they are said once, on top.
+  const first = linked.length > 0 ? noteOf(linked[0]) : "";
+  const same = linked.length > 1 && linked.every((link) => noteOf(link) === first);
+  return (
+    <Group
+      title={props.title}
+      count={linked.length}
+      note={same ? first : undefined}
+      help={same && first.includes("likely") ? LIKELY_HELP : undefined}
+    >
+      <ul class="rows">
+        {shown.map((link) => {
+          const { neighbor, guess } = link;
+          const note = same ? "" : noteOf(link);
+          // A file is named by its own name, so only its folder is added.
+          // A function is named `Store.save`, so its whole file is added.
+          const path = neighbor.path ?? "";
+          const beside = path.endsWith(`/${neighbor.name}`) || path === neighbor.name ? dirOf(path) : path;
+          return (
+            <li key={neighbor.id}>
+              <button type="button" class="row" onClick={() => props.onGoTo(neighbor.id)}>
+                <span class="row-main">
+                  <span class="row-name">{neighbor.name}</span>
+                  {beside && <span class="row-dir">{beside}</span>}
+                </span>
+                {note && (
+                  <span class="row-note" title={guess ? LIKELY_HELP : undefined}>
+                    {note}
+                  </span>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {!all && linked.length > SHORT_LIST && (
+        <button type="button" class="row row-all" onClick={() => setAll(true)}>
+          Show all {linked.length}
+        </button>
+      )}
+    </Group>
+  );
+}
+
+/** Lines of code with their line numbers. */
+function Lines({ lines, from }: { lines: string[]; from: number }) {
+  return (
+    <pre class="source" style={`counter-reset: line ${from - 1}`}>
+      {lines.map((line, index) => (
+        <span key={index} class="line">
+          {line || " "}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+/** A walk through one file, part by part, if an AI has written one. */
+function Lesson({ path }: { path: string }) {
+  const [parts, setParts] = useState<LessonPart[] | null>(null);
+  const [lines, setLines] = useState<string[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    setParts(null);
+    api
+      .lesson(path)
+      .then((lesson) => {
+        if (!alive || !lesson) return;
+        setParts(lesson);
+        return api.source(path).then((file) => alive && file && setLines(file.text.split("\n")));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [path]);
+
+  if (!parts) return null;
+  return (
+    <Group title="Walk-through" help={AI_HELP} note="AI-written">
+      <ol class="lesson">
+        {parts.map((part) => (
+          <li key={part.from}>
+            <p>{part.text}</p>
+            {lines.length > 0 ? (
+              <Lines lines={lines.slice(part.from - 1, part.to)} from={part.from} />
+            ) : (
+              // A saved copy of the map has no source code to show.
+              <p class="where">
+                lines {part.from}-{part.to}
+              </p>
+            )}
+          </li>
+        ))}
+      </ol>
+    </Group>
+  );
+}
+
+const SHORT_SOURCE = 40;
+
+/** The lines of code of one function or class. */
+function Source({ path, from, to }: { path: string; from: number; to: number }) {
+  const [lines, setLines] = useState<string[] | null>(null);
+  const [all, setAll] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    setLines(null);
+    setAll(false);
+    api
+      .source(path)
+      .then((file) => alive && file && setLines(file.text.split("\n").slice(from - 1, to)))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [path, from, to]);
+
+  if (!lines) return null;
+  return (
+    <Group title="Code" count={lines.length > SHORT_SOURCE ? `${lines.length} lines` : undefined}>
+      <div class="group-body">
+        <Lines lines={all ? lines : lines.slice(0, SHORT_SOURCE)} from={from} />
+      </div>
+      {!all && lines.length > SHORT_SOURCE && (
+        <button type="button" class="row row-all" onClick={() => setAll(true)}>
+          Show all {lines.length} lines
+        </button>
+      )}
+    </Group>
+  );
+}

@@ -1,0 +1,6 @@
+# Keep line endings the same on every operating system, so the tests
+# (which count lines in the sample projects) give the same result everywhere.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary

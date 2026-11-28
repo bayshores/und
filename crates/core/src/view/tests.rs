@@ -1,0 +1,141 @@
+use std::path::Path;
+
+use super::{GraphIndex, ROOT_VIEW};
+use crate::extract::extract;
+use crate::lang::{classify, FileClass};
+use crate::resolve::{build_graph, ProjectFile};
+
+fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
+    let mut files: Vec<ProjectFile> = sources
+        .iter()
+        .map(|(path, source)| {
+            let class = classify(path).expect("test file has a known extension");
+            let facts = match class {
+                FileClass::Code(_, grammar) => Some(extract(grammar, source).unwrap()),
+                _ => None,
+            };
+            ProjectFile {
+                path: path.to_string(),
+                class,
+                facts,
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    GraphIndex::new(build_graph(Path::new("/does/not/exist"), &files).graph)
+}
+
+const PROJECT: &[(&str, &str)] = &[
+    (
+        "src/components/Button.tsx",
+        "import { format } from \"../utils/format\";\nexport function Button() { return format(1); }\n",
+    ),
+    (
+        "src/components/Page.tsx",
+        "import { Button } from \"./Button\";\nexport function Page() { return <Button />; }\n",
+    ),
+    (
+        "src/utils/format.ts",
+        "export function format(n) { return pad(n); }\nfunction pad(n) { return n; }\n",
+    ),
+    ("README.md", "# Demo\n"),
+];
+
+#[test]
+fn the_root_view_shows_layers_and_the_arrows_between_them() {
+    let index = index_of(PROJECT);
+    let view = index.view(ROOT_VIEW).unwrap();
+    let ids: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, vec!["layer:ui", "layer:utility", "layer:docs"]);
+
+    // Button imports format and calls it: two graph edges, one arrow.
+    let arrow = view
+        .edges
+        .iter()
+        .find(|e| e.src == "layer:ui" && e.dst == "layer:utility")
+        .unwrap();
+    assert_eq!(arrow.count, 2);
+    assert_eq!(arrow.kinds, vec!["calls", "imports"]);
+    assert!(!arrow.inferred_only);
+
+    // The UI layer uses the utility layer, so it is drawn above it.
+    let y = |id: &str| view.nodes.iter().find(|n| n.id == id).unwrap().y;
+    assert!(y("layer:ui") < y("layer:utility"));
+}
+
+#[test]
+fn a_layer_view_shows_its_files() {
+    let index = index_of(PROJECT);
+    let view = index.view("layer:ui").unwrap();
+    let ids: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["src/components/Button.tsx", "src/components/Page.tsx"]
+    );
+    assert_eq!(view.edges.len(), 1, "Page -> Button");
+    // Button's connection to the utility layer leaves this view.
+    let button = &view.nodes[0];
+    assert_eq!(button.outside_out, 2);
+    assert_eq!(button.opens.as_deref(), Some("src/components/Button.tsx"));
+}
+
+#[test]
+fn a_file_view_shows_its_symbols() {
+    let index = index_of(PROJECT);
+    let view = index.view("src/utils/format.ts").unwrap();
+    let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, vec!["format", "pad"]);
+    assert_eq!(view.edges.len(), 1, "format -> pad");
+    let crumbs: Vec<&str> = view.breadcrumb.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(crumbs, vec!["Project", "Utility Layer", "format.ts"]);
+}
+
+#[test]
+fn big_layers_are_grouped_by_folder() {
+    // 30 files in each of two folders: more than fit in one flat view.
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for folder in ["alpha", "beta"] {
+        for n in 0..30 {
+            sources.push((
+                format!("pkg/src/{folder}/f{n:02}.ts"),
+                "export function f() {}\n".to_string(),
+            ));
+        }
+    }
+    let borrowed: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let index = index_of(&borrowed);
+
+    let view = index.view("layer:core").unwrap();
+    let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
+    // `pkg/` and `pkg/src/` hold nothing but one folder each, so they are skipped.
+    assert_eq!(labels, vec!["alpha/", "beta/"]);
+    assert_eq!(view.nodes[0].weight, 30);
+
+    let inner = index.view(view.nodes[0].opens.as_deref().unwrap()).unwrap();
+    assert_eq!(inner.nodes.len(), 30);
+    assert_eq!(inner.nodes[0].label, "f00.ts");
+
+    let detail = index.node_detail("pkg/src/beta/f07.ts").unwrap();
+    assert_eq!(detail.home_view, "layer:core|pkg/src/beta/");
+}
+
+#[test]
+fn details_and_search() {
+    let index = index_of(PROJECT);
+    let detail = index.node_detail("src/utils/format.ts#format").unwrap();
+    assert_eq!(detail.home_view, "src/utils/format.ts");
+    assert_eq!(detail.layer, Some("Utility Layer"));
+    let uses: Vec<&str> = detail.uses.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(uses, vec!["pad"]);
+    let used_by: Vec<&str> = detail.used_by.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(used_by, vec!["Button"]);
+
+    let hits = index.search("but", 10);
+    assert_eq!(hits[0].name, "Button");
+    assert!(index.search("zzz", 10).is_empty());
+    assert!(index.has_file("README.md"));
+    assert!(!index.has_file("../etc/passwd"));
+}
