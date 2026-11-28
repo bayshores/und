@@ -28,7 +28,15 @@ const ENTRY_NAMES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TourStep {
     pub title: String,
+    /// Everything the stop says. For a stop about a file: what the file
+    /// is, then `why`.
     pub text: String,
+    /// Only the reason the tour stops here, without the description of
+    /// the file. The map shows this while the panel beside it describes
+    /// the file, so nothing is said twice. Empty when the stop has no
+    /// such part (the first stop, and a tour an AI worded).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
     /// The file, function or class this stop is about. `None` for a stop
     /// about the project as a whole.
     #[serde(default)]
@@ -119,10 +127,42 @@ impl GraphIndex {
         text
     }
 
+    /// How many other things use a file and how many it uses, counted
+    /// the way the panel of the map lists them: links of the file itself,
+    /// each neighbor once, tests left out.
+    fn listed_links(&self, file: usize) -> (usize, usize) {
+        let mut used_by = BTreeSet::new();
+        let mut uses = BTreeSet::new();
+        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+            if edge.kind == EdgeKind::TestedBy {
+                continue;
+            }
+            if src == file {
+                uses.insert(dst);
+            } else if dst == file {
+                used_by.insert(src);
+            }
+        }
+        (used_by.len(), uses.len())
+    }
+
+    /// A stop about one file: what the file is, then why the tour stops there.
+    fn file_step(&self, title: String, file: usize, why: String) -> TourStep {
+        let (used_by, uses) = self.listed_links(file);
+        let mut step = self.step_for(
+            title,
+            format!("{} {why}", self.describe_file(file, used_by, uses)),
+            Some(file),
+        );
+        step.why = why;
+        step
+    }
+
     fn step_for(&self, title: String, text: String, node: Option<usize>) -> TourStep {
         TourStep {
             title,
             text,
+            why: String::new(),
             node: node.map(|index| self.nodes[index].id.clone()),
             view: node
                 .map(|index| self.home_view_of(index))
@@ -148,9 +188,6 @@ impl GraphIndex {
 
         let mut steps: Vec<TourStep> = Vec::new();
         let mut visited: HashSet<usize> = HashSet::new();
-        let describe =
-            |file: usize| self.describe_file(file, degree(&used_by, file), degree(&uses, file));
-
         // Stop 1: the whole project.
         let mut layer_counts: Vec<(&str, usize)> = LAYERS
             .iter()
@@ -197,13 +234,10 @@ impl GraphIndex {
         });
         if let Some(file) = entry {
             visited.insert(file);
-            steps.push(self.step_for(
+            steps.push(self.file_step(
                 format!("Where it starts: {}", self.nodes[file].name),
-                format!(
-                    "{} A good first file to read, because the rest is reached from here.",
-                    describe(file)
-                ),
-                Some(file),
+                file,
+                "A good first file to read, because the rest is reached from here.".to_string(),
             ));
         }
 
@@ -230,14 +264,13 @@ impl GraphIndex {
                 continue;
             }
             visited.insert(file);
-            steps.push(self.step_for(
+            steps.push(self.file_step(
                 format!("{}: {}", layer.name, self.nodes[file].name),
+                file,
                 format!(
-                    "{} It is the most connected file of this layer ({}).",
-                    describe(file),
+                    "It is the most connected file of this layer ({}).",
                     layer.description.to_lowercase()
                 ),
-                Some(file),
             ));
         }
 
@@ -249,13 +282,10 @@ impl GraphIndex {
             .max_by_key(|&file| (degree(&used_by, file), std::cmp::Reverse(file)));
         if let Some(file) = hub.filter(|&file| degree(&used_by, file) >= 2) {
             visited.insert(file);
-            steps.push(self.step_for(
+            steps.push(self.file_step(
                 format!("Much used: {}", self.nodes[file].name),
-                format!(
-                    "{} A change here can affect every file that uses it.",
-                    describe(file)
-                ),
-                Some(file),
+                file,
+                "A change here can affect every file that uses it.".to_string(),
             ));
         }
 
@@ -344,6 +374,7 @@ impl GraphIndex {
             checked.push(TourStep {
                 title,
                 text,
+                why: String::new(),
                 node: step.node,
                 view: String::new(),
             });

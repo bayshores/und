@@ -350,7 +350,15 @@ export function App() {
       </main>
 
       <aside class="dock" aria-label="Details">
-        {stop !== null && <TourPanel tour={tour} stop={stop} onStop={goToStop} onEnd={() => goToStop(null)} />}
+        {stop !== null && (
+          <TourPanel
+            tour={tour}
+            stop={stop}
+            described={!!route.selected && tour?.steps[stop - 1]?.node === route.selected}
+            onStop={goToStop}
+            onEnd={() => goToStop(null)}
+          />
+        )}
         {rehearsing && (
           <RehearsePanel
             onShow={(viewId, id) => navigate({ view: viewId, selected: id, since: null, stop: null })}

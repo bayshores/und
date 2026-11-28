@@ -32,8 +32,17 @@ const READABLE_ZOOM = 0.62;
 /** Empty space kept around the picture when it is fitted to the window. */
 const MARGIN = 64;
 const MAX_ZOOM = 2.5;
+/** How long the map takes to move to a new place by itself, in milliseconds. */
+const GLIDE_MS = 160;
 
 interface Point {
+  x: number;
+  y: number;
+}
+
+/** Where the map is: zoom `k` and offset `x`, `y` in screen pixels. */
+interface Camera {
+  k: number;
   x: number;
   y: number;
 }
@@ -195,8 +204,9 @@ function wire(view: View, at: Map<string, Point>): Wire[] {
 export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
-  /** Where the map is: zoom `k` and offset `x`, `y` in screen pixels. */
-  const camera = useRef({ k: 1, x: 0, y: 0 });
+  const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
+  /** While the map moves by itself: the running frame, and where it is going. */
+  const motion = useRef<{ frame: number; to: Camera } | null>(null);
   const drag = useRef<{ pointer: number; startX: number; startY: number; fromX: number; fromY: number; moved: boolean } | null>(null);
   /** Set for a moment after a drag, so that the drag is not also a click. */
   const skipClick = useRef(false);
@@ -239,23 +249,56 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
     if (world.current) world.current.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
   }, []);
 
-  /** Zoom and move so that every box is visible, however small that makes them. */
-  const showAll = useCallback(() => {
+  /** Stop a move that the map is making by itself. */
+  const halt = useCallback(() => {
+    if (motion.current) cancelAnimationFrame(motion.current.frame);
+    motion.current = null;
+  }, []);
+
+  /** Move the map to `to` in a short, smooth move, so the eye can follow. */
+  const glide = useCallback(
+    (to: Camera) => {
+      halt();
+      const from = camera.current;
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        camera.current = to;
+        apply();
+        return;
+      }
+      const start = performance.now();
+      const step = (now: number) => {
+        const part = clamp((now - start) / GLIDE_MS, 0, 1);
+        // Fast at first, slow at the end.
+        const eased = 1 - (1 - part) ** 3;
+        camera.current = {
+          k: from.k + (to.k - from.k) * eased,
+          x: from.x + (to.x - from.x) * eased,
+          y: from.y + (to.y - from.y) * eased,
+        };
+        apply();
+        motion.current = part < 1 ? { frame: requestAnimationFrame(step), to } : null;
+      };
+      motion.current = { frame: requestAnimationFrame(step), to };
+    },
+    [apply, halt],
+  );
+
+  /** The zoom and place at which every box is visible, however small that makes them. */
+  const wholeView = useCallback((): Camera | null => {
     const element = viewport.current;
-    if (!element || view.nodes.length === 0) return;
+    if (!element || view.nodes.length === 0) return null;
     const { bounds } = placed;
     const k = clamp(
       Math.min((element.clientWidth - MARGIN * 2) / bounds.w, (element.clientHeight - MARGIN * 2) / bounds.h),
       MIN_ZOOM,
       1.1,
     );
-    camera.current = {
+    return {
       k,
       x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k,
       y: (element.clientHeight - bounds.h * k) / 2 - bounds.y * k,
     };
-    apply();
-  }, [placed, view.nodes.length, apply]);
+  }, [placed, view.nodes.length]);
 
   // Where the map starts when a view opens. Small views are shown whole.
   // Big views start at a zoom where the names can be read, at the top of
@@ -263,42 +306,68 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   const selectedOnArrival = useRef(selected);
   selectedOnArrival.current = selected;
   useLayoutEffect(() => {
-    showAll();
+    halt();
     const element = viewport.current;
-    if (!element || camera.current.k >= READABLE_ZOOM) return;
-    const { bounds, at } = placed;
-    const k = READABLE_ZOOM;
-    const focus = selectedOnArrival.current ? at.get(selectedOnArrival.current) : undefined;
-    camera.current = focus
-      ? { k, x: element.clientWidth / 2 - focus.x * k, y: element.clientHeight / 2 - focus.y * k }
-      : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
+    let to = wholeView();
+    if (!element || !to) return;
+    if (to.k < READABLE_ZOOM) {
+      const { bounds, at } = placed;
+      const k = READABLE_ZOOM;
+      const focus = selectedOnArrival.current ? at.get(selectedOnArrival.current) : undefined;
+      to = focus
+        ? { k, x: element.clientWidth / 2 - focus.x * k, y: element.clientHeight / 2 - focus.y * k }
+        : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
+    }
+    // The view arrives a little smaller and grows to its size, like
+    // stepping closer to it.
+    const small = 0.96;
+    const midX = element.clientWidth / 2;
+    const midY = element.clientHeight / 2;
+    camera.current = { k: to.k * small, x: midX - (midX - to.x) * small, y: midY - (midY - to.y) * small };
     apply();
-  }, [showAll, placed, apply]);
+    glide(to);
+  }, [wholeView, placed, apply, glide, halt]);
 
-  /** Zoom by `factor`, keeping the point under (px, py) where it is. */
-  const zoomAt = useCallback(
-    (px: number, py: number, factor: number) => {
-      const now = camera.current;
-      const k = clamp(now.k * factor, MIN_ZOOM, MAX_ZOOM);
-      const ratio = k / now.k;
-      camera.current = { k, x: px - (px - now.x) * ratio, y: py - (py - now.y) * ratio };
-      apply();
-    },
-    [apply],
-  );
+  // Selecting a box that is outside the window (from the search, the tour
+  // or a list in the panel) brings it into the window.
+  useEffect(() => {
+    const element = viewport.current;
+    const point = selected ? placed.at.get(selected) : undefined;
+    if (!element || !point) return;
+    const { k, x, y } = motion.current?.to ?? camera.current;
+    const left = point.x * k + x;
+    const top = point.y * k + y;
+    const padX = (BOX_W / 2) * k + 24;
+    const padY = (BOX_H / 2) * k + 24;
+    const inside =
+      left - padX >= 0 && left + padX <= element.clientWidth && top - padY >= 0 && top + padY <= element.clientHeight;
+    if (!inside) glide({ k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k });
+  }, [selected, placed, glide]);
+
+  /** The camera after zooming by `factor`, keeping the point under (px, py) where it is. */
+  const zoomed = (from: Camera, px: number, py: number, factor: number): Camera => {
+    const k = clamp(from.k * factor, MIN_ZOOM, MAX_ZOOM);
+    const ratio = k / from.k;
+    return { k, x: px - (px - from.x) * ratio, y: py - (py - from.y) * ratio };
+  };
 
   useEffect(() => {
     tools.current = {
       zoom: (factor) => {
         const element = viewport.current;
-        if (element) zoomAt(element.clientWidth / 2, element.clientHeight / 2, factor);
+        // A second press during the move adds to the first.
+        const from = motion.current?.to ?? camera.current;
+        if (element) glide(zoomed(from, element.clientWidth / 2, element.clientHeight / 2, factor));
       },
-      fit: showAll,
+      fit: () => {
+        const to = wholeView();
+        if (to) glide(to);
+      },
     };
     return () => {
       tools.current = null;
     };
-  }, [tools, zoomAt, showAll]);
+  }, [tools, glide, wholeView]);
 
   // The wheel listener is added by hand because it must be allowed to stop
   // the page from scrolling, which the normal `onWheel` is not.
@@ -310,11 +379,13 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
       const box = element.getBoundingClientRect();
       // A pinch on a trackpad arrives as a wheel event with ctrlKey set.
       const speed = event.ctrlKey ? 0.01 : 0.0018;
-      zoomAt(event.clientX - box.left, event.clientY - box.top, Math.exp(-event.deltaY * speed));
+      halt();
+      camera.current = zoomed(camera.current, event.clientX - box.left, event.clientY - box.top, Math.exp(-event.deltaY * speed));
+      apply();
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
-  }, [zoomAt]);
+  }, [apply, halt]);
 
   // When a box that is off screen gets the keyboard focus, the browser
   // scrolls the viewport to show it. Turn that scroll into a move of the
@@ -322,6 +393,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
   const onScroll = () => {
     const element = viewport.current;
     if (!element || (element.scrollLeft === 0 && element.scrollTop === 0)) return;
+    halt();
     const now = camera.current;
     camera.current = { ...now, x: now.x - element.scrollLeft, y: now.y - element.scrollTop };
     element.scrollLeft = 0;
@@ -331,6 +403,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, too
 
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return;
+    halt();
     const { x, y } = camera.current;
     drag.current = { pointer: event.pointerId, startX: event.clientX, startY: event.clientY, fromX: x, fromY: y, moved: false };
   };
