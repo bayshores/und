@@ -104,37 +104,3 @@ export function linkWords(kinds: string[], direction: "uses" | "used_by"): strin
   const words = direction === "uses" ? USES : USED_BY;
   return kinds.map((kind) => words[kind] ?? kind).join(", ");
 }
-
-// ---------------------------------------------------------------------------
-// Layer colors
-// ---------------------------------------------------------------------------
-
-// Each layer keeps one color on every level of the map, so "blue" always
-// means the same part of the project. `h` is the hue angle and `c` is how
-// strong the color is; the lightness comes from the light or dark theme.
-const LAYER_TONES: Record<string, { h: number; c: number }> = {
-  ui: { h: 255, c: 0.14 },
-  api: { h: 300, c: 0.14 },
-  middleware: { h: 340, c: 0.13 },
-  service: { h: 25, c: 0.14 },
-  background: { h: 55, c: 0.13 },
-  external: { h: 85, c: 0.12 },
-  data: { h: 150, c: 0.13 },
-  core: { h: 205, c: 0.11 },
-  utility: { h: 125, c: 0.12 },
-  config: { h: 250, c: 0.025 },
-  test: { h: 180, c: 0.1 },
-  docs: { h: 70, c: 0.04 },
-};
-
-/** Inline CSS that sets a node's color from its layer. */
-export function toneStyle(layerId: string | null): string {
-  const tone = (layerId && LAYER_TONES[layerId]) || LAYER_TONES.core;
-  return `--h:${tone.h};--c:${tone.c};`;
-}
-
-/** `layer:core|packages/` gives `core`. Other ids give `null`. */
-export function layerIdOf(viewId: string | undefined): string | null {
-  if (!viewId?.startsWith("layer:")) return null;
-  return viewId.slice("layer:".length).split("|")[0];
-}
