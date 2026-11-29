@@ -1,4 +1,4 @@
-//! The ünd desktop app.
+//! The und desktop app.
 //!
 //! It shows the same map as `und serve`, in its own window instead of a
 //! browser tab. For every project it opens, the app scans the folder,
@@ -132,7 +132,7 @@ fn open(app: &AppHandle, folder: &Path) -> Result<()> {
     );
     let address = url.parse().context("the map server gave a bad address")?;
     WebviewWindowBuilder::new(app, label, WebviewUrl::External(address))
-        .title(format!("{name} | ünd"))
+        .title(format!("{name} | und"))
         .inner_size(1280.0, 820.0)
         .min_inner_size(760.0, 480.0)
         .build()
@@ -153,7 +153,7 @@ fn show_welcome(app: &AppHandle) -> tauri::Result<()> {
         return window.set_focus();
     }
     WebviewWindowBuilder::new(app, WELCOME, WebviewUrl::App("index.html".into()))
-        .title("ünd")
+        .title("und")
         .inner_size(520.0, 580.0)
         .resizable(false)
         .build()?;
@@ -213,5 +213,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("the ünd app could not start");
+        .expect("the und app could not start");
 }

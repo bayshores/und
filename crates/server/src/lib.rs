@@ -78,8 +78,8 @@ pub fn export_html(bundle_json: &str, title: &str) -> Result<String> {
         .replace('\u{2029}', "\\u2029");
     let title = title.replace('&', "&amp;").replace('<', "&lt;");
     let page = page.replacen(
-        "<title>ünd</title>",
-        &format!("<title>{title} | ünd</title>"),
+        "<title>und</title>",
+        &format!("<title>{title} | und</title>"),
         1,
     );
     // The data goes in front of the program that reads it.
@@ -472,7 +472,7 @@ mod tests {
         assert!(page.contains(
             r#"window.__UND__ = {"name":"\u003c/script>\u003cscript>alert(1)\u003c/script>"};"#
         ));
-        assert!(page.contains("<title>a&lt;b> | ünd</title>"));
+        assert!(page.contains("<title>a&lt;b> | und</title>"));
         for loads in ["src=\"", "href=\"./", "rel=\"stylesheet\""] {
             assert!(
                 !page.contains(loads),

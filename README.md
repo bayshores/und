@@ -1,8 +1,8 @@
 <img src="docs/logo.svg" alt="" width="96" />
 
-# ünd
+# und
 
-ünd draws an exact map of a codebase, read from the code itself, so you can explain your own project. A code parser finds every file, function and link, so none of them is made up. AI is optional and only adds words, like file descriptions and group names.
+und draws an exact map of a codebase, read from the code itself, so you can explain your own project. A code parser finds every file, function and link, so none of them is made up. AI is optional and only adds words, like file descriptions and group names.
 
 It is for people who build with AI coding agents and later find they cannot say how their project works.
 
@@ -17,11 +17,11 @@ It is for people who build with AI coding agents and later find they cannot say 
 
 ## How it differs from Understand-Anything
 
-ünd is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. ünd reads the code itself with [tree-sitter](https://tree-sitter.github.io/), which is a code parser, and uses AI only for optional extras such as file descriptions.
+und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code itself with [tree-sitter](https://tree-sitter.github.io/), which is a code parser, and uses AI only for optional extras such as file descriptions.
 
 Measured on this repository (103 files) on an Apple Silicon Mac:
 
-| | ünd |
+| | und |
 |---|---|
 | First scan | 0.07 seconds, 0 AI tokens |
 | Scan after no changes | 0.02 seconds |
@@ -48,7 +48,7 @@ There is no download yet, so you build it from the source code. You need [Rust](
    cargo build --release
    ```
 
-The program is now at `target/release/und` (`und.exe` on Windows). The name is written ünd, but the command you type is `und`, with a plain u, so that it can be typed on any keyboard.
+The program is now at `target/release/und` (`und.exe` on Windows).
 
 ## Use it
 
@@ -64,7 +64,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
 
-ünd saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
+und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
 
 ## Desktop app
 
@@ -77,7 +77,7 @@ The same map in its own window, built with [Tauri](https://tauri.app/).
    cd crates/app && cargo tauri build --bundles app
    ```
 
-The app is written to `target/release/bundle/macos/ünd.app`. That command is for a Mac. On Linux and Windows, leave out `--bundles app`: the app is then written to `target/release/bundle/`.
+The app is written to `target/release/bundle/macos/und.app`. That command is for a Mac. On Linux and Windows, leave out `--bundles app`: the app is then written to `target/release/bundle/`.
 
 On a Mac, a plain `cargo tauri build` also packs the app into a `.dmg` installer. That step opens Finder to arrange the installer's window and sometimes fails. You do not need the `.dmg` to run the app; the releases make it.
 
@@ -105,6 +105,6 @@ Run the tests with `cargo test`.
 
 Copyright (C) 2026 bayshores.
 
-ünd is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
+und is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
 
 Some logic is ported from Understand-Anything, which is MIT licensed. The text is set in IBM Plex Sans, under the SIL Open Font License. Details are in [NOTICE](NOTICE).
