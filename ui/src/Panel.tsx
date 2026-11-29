@@ -224,7 +224,7 @@ function FromStart({ trace, detail, onGoTo }: { trace: Trace | null; detail: Nod
   if (trace.reason === "not_reached") {
     return (
       <Group title="From the start" help={START_HELP}>
-        <p class="dock-text">
+        <p class="group-text">
           Nothing at the start of the program leads here. It may be unused, or loaded in a way the scan cannot see.
         </p>
       </Group>
@@ -234,7 +234,7 @@ function FromStart({ trace, detail, onGoTo }: { trace: Trace | null; detail: Nod
   if (trace.reason !== "ok" || steps[steps.length - 1]?.id !== detail.id) return null;
   return (
     <Group title="From the start" help={START_HELP}>
-      <p class="dock-text trace-line">
+      <p class="group-text">
         {steps.length === 1
           ? "The program starts here."
           : steps.map((step, index) =>
