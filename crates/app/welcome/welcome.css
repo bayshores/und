@@ -136,6 +136,27 @@ button:disabled {
   color: var(--deleted);
 }
 
+/* How much of the project has been read: a thin line under the status. */
+#progress {
+  height: 2px;
+  margin-top: 8px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+#progress-done {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #progress-done {
+    transition: none;
+  }
+}
+
 #recent {
   margin: 18px -8px 0;
 }

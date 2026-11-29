@@ -33,4 +33,4 @@ pub mod tour;
 pub mod view;
 pub mod walk;
 
-pub use scan::{scan, ScanOptions, ScanReport};
+pub use scan::{scan, scan_with_progress, ScanOptions, ScanProgress, ScanReport};
