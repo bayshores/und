@@ -2,6 +2,7 @@
 //! everything into a graph, save it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::extract::extract;
 use crate::lang::FileClass;
+use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
 use crate::store::{FileToSave, Store};
@@ -57,6 +59,20 @@ pub struct ScanReport {
     pub elapsed: Duration,
 }
 
+/// How far a scan has come, for a line that tells someone waiting what
+/// is going on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum ScanProgress {
+    /// Reading the files of code: `done` of `total`. Files that did not
+    /// change since the last scan count as read at once.
+    Reading { done: usize, total: usize },
+    /// Joining the files into a map: who uses what.
+    Linking,
+    /// Saving the map.
+    Saving,
+}
+
 /// What happened to one source file during the scan.
 struct Processed {
     hash: String,
@@ -65,6 +81,16 @@ struct Processed {
 }
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
+    scan_with_progress(options, &|_| {})
+}
+
+/// `scan`, calling `progress` as it goes: about a hundred times while it
+/// reads files, and once at each later step. It may be called from
+/// several threads.
+pub fn scan_with_progress(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+) -> Result<ScanReport> {
     let started = Instant::now();
     let root = options
         .root
@@ -88,20 +114,28 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
 
     // Read and hash every source file in parallel. A file whose hash matches
     // the cache is not parsed again.
+    let total = found
+        .iter()
+        .filter(|file| matches!(file.class, FileClass::Code(..)))
+        .count();
+    let done = AtomicUsize::new(0);
+    let every = (total / 100).max(1);
+    progress(ScanProgress::Reading { done: 0, total });
     let processed: Vec<Option<Result<Processed, String>>> = found
         .par_iter()
         .map(|file| {
             let FileClass::Code(_, grammar) = file.class else {
                 return None;
             };
-            Some(process_file(
-                &root,
-                &file.path,
-                grammar,
-                cached.get(&file.path),
-            ))
+            let outcome = process_file(&root, &file.path, grammar, cached.get(&file.path));
+            let now = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if now.is_multiple_of(every) || now == total {
+                progress(ScanProgress::Reading { done: now, total });
+            }
+            Some(outcome)
         })
         .collect();
+    progress(ScanProgress::Linking);
 
     let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
     let mut summaries = Vec::new();
@@ -136,10 +170,24 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
     }
 
     let Linked {
-        graph,
+        mut graph,
         stats,
         unlinked,
     } = build_graph(&root, &project_files);
+
+    // What the manifests and READMEs say, for the map's parts.
+    let paths: Vec<&str> = project_files.iter().map(|f| f.path.as_str()).collect();
+    let go_main: Vec<String> = project_files
+        .iter()
+        .filter(|f| {
+            f.facts
+                .as_ref()
+                .is_some_and(|facts| facts.package.as_deref() == Some("main"))
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    graph.manifests = read_manifests(&root, &paths, &go_main);
+    graph.readmes = read_readmes(&root, &paths);
 
     // Work out what to write to the cache.
     let mut to_save: Vec<FileToSave> = Vec::new();
@@ -168,6 +216,7 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
         .cloned()
         .collect();
 
+    progress(ScanProgress::Saving);
     store.save_scan(&to_save, &removed, &graph)?;
 
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();

@@ -18,7 +18,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "A map of your code that you can explain.",
-    "longDescription": "ünd reads a project on your computer and draws a map of its files and functions and how they connect. It uses no AI to do that.",
+    "longDescription": "ünd reads a project on your computer and draws an exact map of its files and functions and how they connect, read from the code itself.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

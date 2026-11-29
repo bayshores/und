@@ -5,7 +5,7 @@
 export interface ViewNode {
   id: string;
   label: string;
-  /** layer, folder, file, document, config, function or class. */
+  /** layer, folder, group, file, document, config, function or class. */
   kind: string;
   subkind: string | null;
   /** How many files or symbols are inside (1 for a leaf). */
@@ -23,9 +23,19 @@ export interface ViewNode {
   /** For a file or symbol: how many things in the whole project use it,
       not counting tests. The panel's "Used by" shows the same number. */
   users: number;
+  /** True when the program starts in this box: it is, or holds, a file
+      where the program starts. */
+  starts: boolean;
   /** The middle of the box: `x` in box widths, `y` in rows. */
   x: number;
   y: number;
+  /** For a group of files: the ids of its files. */
+  members?: string[];
+  /** For a place outside the view (kind `outside`): the view in which it
+      is a box. That box's id is this one's without `outside:`. */
+  goes_to?: string;
+  /** True for a group of files whose name and description an AI wrote. */
+  named_by_ai?: boolean;
 }
 
 /** A line of the map: `src` uses `dst`. It can stand for many links. */
@@ -60,6 +70,11 @@ export interface View {
   breadcrumb: Crumb[];
   nodes: ViewNode[];
   edges: ViewEdge[];
+  /** Places outside the view that it is linked with: users in a row above,
+      what it uses in a row below. */
+  outside?: ViewNode[];
+  /** The lines between `outside` and `nodes`. */
+  outside_edges?: ViewEdge[];
 }
 
 export interface Neighbor {
@@ -98,6 +113,24 @@ export interface NodeDetail {
   used_by: Neighbor[];
 }
 
+/** The way from the start of the program to one thing. */
+export interface Trace {
+  /** `ok`: `steps` leads there. `not_reached`: nothing at the start leads
+      there, so it may be unused. The others mean there is no way to show:
+      `no_entry` (no start found), `test`, `not_code`. */
+  reason: "ok" | "not_reached" | "no_entry" | "test" | "not_code";
+  /** From the start to the thing, both included. */
+  steps: TraceStep[];
+}
+
+export interface TraceStep {
+  id: string;
+  name: string;
+  kind: string;
+  /** The box of the current view that holds this step, if it shows it. */
+  box_id: string | null;
+}
+
 export interface SearchHit {
   id: string;
   name: string;
@@ -117,6 +150,46 @@ export interface Project {
   languages: Record<string, number>;
 }
 
+/** The first page: what the project is, its parts, where it starts. */
+export interface Overview {
+  /** The first paragraph of the project's README, if it has one. */
+  about: string | null;
+  /** The file `about` was read from, like `README.md`. */
+  about_from: string | null;
+  /** One sentence built from the parts: "It holds a web app made with React and a server." */
+  summary: string;
+  files: number;
+  code_files: number;
+  /** The programs first, then the tests, settings and documents. */
+  parts: OverviewPart[];
+  /** Where each program starts. */
+  starts: OverviewStart[];
+}
+
+export interface OverviewPart {
+  /** The id of the part's view on the map, like `layer:web-app`. */
+  id: string;
+  name: string;
+  line: string;
+  /** The folder that holds most of its files, or "" when they are spread out. */
+  folder: string;
+  files: number;
+  /** A program or library, not the tests, settings or documents beside them. */
+  program: boolean;
+  named_by_ai: boolean;
+}
+
+export interface OverviewStart {
+  /** The file's path. */
+  id: string;
+  name: string;
+  /** The name of its part, like "Server". */
+  part: string;
+  /** The view of the map that shows the file. */
+  view: string;
+  about: string | null;
+}
+
 /** One stop of the guided tour. */
 export interface TourStep {
   title: string;
@@ -127,12 +200,17 @@ export interface TourStep {
   node: string | null;
   /** The view of the map that shows it. */
   view: string;
+  /** The first stops are whole pages before the map: what the project is,
+      its parts, where it starts. Missing for a stop on the map. */
+  page?: "about" | "parts" | "starts";
 }
 
 export interface Tour {
   /** `generated`: worked out from the code. `ai`: worded by an AI. */
   source: "generated" | "ai";
   steps: TourStep[];
+  /** The project in one short paragraph, shown at the end of the tour. */
+  explain: string;
 }
 
 /** One part of a lesson: some lines of a file, and what they do. */
@@ -203,6 +281,7 @@ export interface Question {
  */
 interface Bundle {
   project: Project;
+  overview: Overview;
   views: Record<string, View>;
   nodes: Record<string, NodeDetail>;
   search: SearchHit[];
@@ -260,9 +339,12 @@ async function get<T>(endpoint: string, params: Record<string, string> = {}): Pr
 
 const server = {
   project: () => get<Project>("project"),
+  overview: () => get<Overview>("overview"),
   view: (id: string) => get<View>("view", { id }),
   node: (id: string) => get<NodeDetail>("node", { id }),
   search: (q: string) => get<SearchHit[]>("search", { q }),
+  /** The way from the start of the program to `to`, with the boxes of `view` it passes. */
+  route: (to: string, view: string) => get<Trace>("route", { to, view }),
   tour: () => get<Tour>("tour"),
   lesson: (path: string) => get<LessonPart[]>("lesson", { path }),
   /** Five new questions each time. */
@@ -276,9 +358,12 @@ function fromBundle(data: Bundle): typeof server {
   const answer = <T>(value: T | undefined): Promise<T | null> => Promise.resolve(value ?? null);
   return {
     project: () => answer(data.project),
+    overview: () => answer(data.overview),
     view: (id) => answer(data.views[id]),
     node: (id) => answer(data.nodes[id]),
     search: (q) => answer(searchBundle(data.search, q)),
+    // Finding the way needs the whole graph, which a saved copy does not hold.
+    route: () => Promise.resolve(null),
     tour: () => answer(data.tour),
     lesson: (path) => answer(data.lessons[path]),
     rehearse: () => answer(nextQuestions(data.questions)),

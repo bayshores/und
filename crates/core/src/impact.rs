@@ -47,7 +47,7 @@ pub struct Symbol {
 pub struct ChangedFile {
     pub path: String,
     pub status: ChangeStatus,
-    pub layer: Option<&'static str>,
+    pub layer: Option<String>,
     /// `false` for a deleted file and for files the map leaves out.
     pub in_map: bool,
     /// The functions and classes whose lines changed.
@@ -61,7 +61,7 @@ pub struct ChangedFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct AffectedFile {
     pub path: String,
-    pub layer: Option<&'static str>,
+    pub layer: Option<String>,
     /// Its functions and classes that use changed code.
     pub symbols: Vec<Symbol>,
     /// The changed functions and classes it uses.
@@ -396,8 +396,8 @@ impl GraphIndex {
                 path: change.path.clone(),
                 status: change.status,
                 layer: file
-                    .and_then(|file| self.layer_of[file])
-                    .map(|layer| layer.id),
+                    .and_then(|file| self.layer_of(file))
+                    .map(|layer| layer.id.clone()),
                 in_map: file.is_some(),
                 symbols,
                 whole_file,
@@ -447,7 +447,7 @@ impl GraphIndex {
             .into_iter()
             .map(|(file, uses)| AffectedFile {
                 path: self.nodes[file].id.clone(),
-                layer: self.layer_of[file].map(|layer| layer.id),
+                layer: self.layer_of(file).map(|layer| layer.id.clone()),
                 symbols: symbols_of(&uses.symbols),
                 uses: symbols_of(&uses.uses),
                 imports: uses

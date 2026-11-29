@@ -60,13 +60,32 @@ pub struct Layout {
 /// `links` are (from, to, count) with node numbers in `0..node_count`:
 /// "from uses to, count times".
 pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Layout {
+    layered_layout_below(node_count, links, &[])
+}
+
+/// `layered_layout`, with the boxes of `below` drawn under the boxes they
+/// are linked with, also when they use them: the tests and scripts of a
+/// project go under the programs they check and run.
+pub fn layered_layout_below(
+    node_count: usize,
+    links: &[(usize, usize, usize)],
+    below: &[usize],
+) -> Layout {
     let mut lines = merge_links(node_count, links);
     let mut positions = vec![(0.0, 0.0); node_count];
     if node_count == 0 {
         return Layout { positions, lines };
     }
 
-    let place = flow_order(node_count, &lines);
+    // For the order only, a line from a box of `below` to another box
+    // runs the other way.
+    let mut ordering = lines.clone();
+    for line in &mut ordering {
+        if below.contains(&line.from) && !below.contains(&line.to) {
+            std::mem::swap(&mut line.from, &mut line.to);
+        }
+    }
+    let place = flow_order(node_count, &ordering);
     mark_implied(&mut lines, &place);
 
     // Every line, turned so that it runs with the order: (upper, lower).

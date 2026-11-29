@@ -403,6 +403,24 @@ impl Maker<'_> {
 }
 
 impl GraphIndex {
+    /// The files the generated tour stops at or passes on its way.
+    fn toured_files(&self) -> HashSet<usize> {
+        // The tour's page about where each program starts names these.
+        let mut files: HashSet<usize> = self.entry_files().iter().copied().collect();
+        for step in self.generated_tour().steps {
+            let Some(&node) = step.node.as_ref().and_then(|id| self.by_id.get(id)) else {
+                continue;
+            };
+            files.extend(self.file_of[node]);
+            if let Some(route) = self.route(&self.nodes[node].id, &step.view) {
+                for passed in route.steps {
+                    files.extend(self.by_id.get(&passed.id).and_then(|&at| self.file_of[at]));
+                }
+            }
+        }
+        files
+    }
+
     /// Make up to `count` questions. The same `seed` gives the same
     /// questions. `read` gives the text of a file of the project.
     pub fn rehearse(
@@ -473,9 +491,29 @@ impl GraphIndex {
         rng.shuffle(&mut defined);
         // Each kind of question draws from its own end of the facts, so
         // two kinds rarely ask about the same call.
-        let mut for_calls = call_facts.clone().into_iter();
-        let mut for_callers = call_facts.clone().into_iter().rev();
-        let mut for_affected = call_facts.clone().into_iter().skip(call_facts.len() / 2);
+        let mut callers: Vec<_> = call_facts.iter().rev().copied().collect();
+        let half = call_facts.len() / 2;
+        let mut affected: Vec<_> = call_facts[half..]
+            .iter()
+            .chain(&call_facts[..half])
+            .copied()
+            .collect();
+        // Questions about what the tour showed come first: someone who just
+        // took it can answer them.
+        let toured = self.toured_files();
+        let seen = |node: usize| self.file_of[node].is_some_and(|file| toured.contains(&file));
+        for facts in [
+            &mut call_facts,
+            &mut callers,
+            &mut affected,
+            &mut import_facts,
+        ] {
+            facts.sort_by_key(|&(src, dst, _)| !(seen(src) || seen(dst)));
+        }
+        defined.sort_by_key(|&node| !seen(node));
+        let mut for_calls = call_facts.into_iter();
+        let mut for_callers = callers.into_iter();
+        let mut for_affected = affected.into_iter();
         let mut for_imports = import_facts.into_iter();
         let mut for_defined = defined.into_iter();
 

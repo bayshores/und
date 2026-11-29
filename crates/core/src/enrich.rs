@@ -7,6 +7,10 @@
 //!
 //! A description is tied to the content of its file. It is asked for
 //! again only when the file changes.
+//!
+//! Groups of files on the map can get a name the same way. A name is tied
+//! to the files of its group, and asked for again when one joins or
+//! leaves.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -15,10 +19,10 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::lang::is_test_path;
-use crate::model::{EdgeKind, NodeKind};
+use crate::model::{EdgeKind, GroupName, NodeKind};
 use crate::store::Store;
 use crate::tour::TourStep;
-use crate::view::GraphIndex;
+use crate::view::{GraphIndex, GroupInfo};
 
 /// One work list holds at most this many files and tokens. 500 files of
 /// ordinary size fit in about 7 lists.
@@ -40,6 +44,26 @@ Do not open the files. Everything you need is listed.\n\
 Answer with JSON only, in this shape:\n\
 {\"summaries\":[{\"path\":\"the path as written below\",\"summary\":\"...\"}]}\n";
 
+/// The instructions at the top of the list of groups to name.
+const TASK_GROUPS: &str = "Name each group of files listed below. The files of a group use each other a lot, so the map shows them as one box.\n\
+A name is 1 to 4 plain words that say what the files do together, like a chapter title (\"Conversation display\", \"Settings\"). \
+Write for someone who is new to programming: no jargon, no file names. Groups listed under the same place need different names.\n\
+A group whose key starts with `part:` is a whole part of the project: say what that program is for, and keep its kind in the name (\"Scan server\", \"Scan app for the web\").\n\
+Also write `about`: one plain sentence (at most 160 characters) about what the files do together.\n\
+Do not open the files. Everything you need is listed.\n\
+Answer with JSON only, in this shape:\n\
+{\"groups\":[{\"key\":\"the key as written below\",\"name\":\"...\",\"about\":\"...\"}]}\n";
+
+/// The longest name of a group, in characters and in words.
+const GROUP_NAME_LIMIT: usize = 40;
+const GROUP_NAME_WORDS: usize = 5;
+/// The longest sentence about a group, in characters.
+const GROUP_ABOUT_LIMIT: usize = 200;
+/// Tokens an AI writes for one group.
+const GROUP_ANSWER_TOKENS: usize = 50;
+/// How many functions are named for a file that has no description.
+const NAMES_SHOWN: usize = 6;
+
 /// A rough count of tokens: about 4 characters each.
 fn tokens(text: &str) -> usize {
     text.len().div_ceil(4)
@@ -50,7 +74,7 @@ fn tokens(text: &str) -> usize {
 pub struct PlanFile {
     pub path: String,
     pub language: String,
-    pub layer: Option<&'static str>,
+    pub layer: Option<String>,
     /// How many other files use this one.
     pub used_by: usize,
     /// The files this one imports.
@@ -63,8 +87,8 @@ impl PlanFile {
     /// The file as it is written in a work list.
     fn block(&self) -> String {
         let mut text = format!("\n## {}\n{}", self.path, self.language);
-        if let Some(layer) = self.layer {
-            text.push_str(&format!(", {layer} layer"));
+        if let Some(layer) = &self.layer {
+            text.push_str(&format!(", in {layer}"));
         }
         let files = if self.used_by == 1 { "file" } else { "files" };
         text.push_str(&format!(", used by {} other {files}\n", self.used_by));
@@ -99,6 +123,33 @@ impl Batch {
     }
 }
 
+/// A group of files that has no name yet, with the facts to name it from.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanGroup {
+    pub key: String,
+    /// The view that shows it, in words: "Core / src".
+    pub place: String,
+    /// What its box says now: "transcript.rs + 8".
+    pub label: String,
+    /// Its files, the most linked first: (path, what it is).
+    pub files: Vec<(String, String)>,
+}
+
+impl PlanGroup {
+    /// The group as it is written in the work list.
+    fn block(&self) -> String {
+        let mut text = format!("\n## {}\nnow called \"{}\"\n", self.key, self.label);
+        for (path, what) in &self.files {
+            if what.is_empty() {
+                text.push_str(&format!("- {path}\n"));
+            } else {
+                text.push_str(&format!("- {path}: {what}\n"));
+            }
+        }
+        text
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
     /// Source files in a language the scan understands.
@@ -116,9 +167,77 @@ pub struct Plan {
     pub batches: Vec<Batch>,
     pub input_tokens: usize,
     pub output_tokens: usize,
+    /// Groups of files on the map that can have a name, and how many have one.
+    pub groups: usize,
+    pub groups_named: usize,
+    /// The groups that still need a name. They go in one work list.
+    pub group_list: Vec<PlanGroup>,
+    /// What naming them costs, reading and writing.
+    pub group_tokens: usize,
+}
+
+impl Plan {
+    /// The work list for naming the groups, or `None` when every group
+    /// has a name.
+    pub fn group_prompt(&self) -> Option<String> {
+        if self.group_list.is_empty() {
+            return None;
+        }
+        let mut text = TASK_GROUPS.to_string();
+        let mut place = "";
+        for group in &self.group_list {
+            if group.place != place {
+                place = &group.place;
+                text.push_str(&format!("\n# Groups in {place}\n"));
+            }
+            text.push_str(&group.block());
+        }
+        Some(text)
+    }
 }
 
 impl GraphIndex {
+    /// The facts for one group's entry in the work list.
+    fn plan_group(&self, group: &GroupInfo) -> PlanGroup {
+        let first_sentence = |text: &str| -> String {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let end = text
+                .char_indices()
+                .find(|&(at, c)| matches!(c, '.' | '!' | '?') && text[at + 1..].starts_with(' '))
+                .map_or(text.len(), |(at, _)| at + 1);
+            text[..end].chars().take(160).collect()
+        };
+        let files = group
+            .files
+            .iter()
+            .map(|&file| {
+                let node = &self.nodes[file];
+                let what = match node.doc.as_ref().or(node.summary.as_ref()) {
+                    Some(text) => first_sentence(text),
+                    None => {
+                        let names: Vec<&str> = self.children[file]
+                            .iter()
+                            .take(NAMES_SHOWN)
+                            .map(|&child| self.nodes[child].name.as_str())
+                            .collect();
+                        if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!("has {}", names.join(", "))
+                        }
+                    }
+                };
+                (node.id.clone(), what)
+            })
+            .collect();
+        PlanGroup {
+            key: group.key.clone(),
+            place: group.place.clone(),
+            label: group.label.clone(),
+            files,
+        }
+    }
+
     /// The facts for one file's entry in a work list.
     fn plan_file(&self, file: usize) -> PlanFile {
         let node = &self.nodes[file];
@@ -174,7 +293,7 @@ impl GraphIndex {
         PlanFile {
             path: node.id.clone(),
             language: node.subkind.clone().unwrap_or_default(),
-            layer: self.layer_of[file].map(|layer| layer.id),
+            layer: self.layer_of(file).map(|layer| layer.name.clone()),
             used_by: used_by.len(),
             uses: uses
                 .into_iter()
@@ -204,7 +323,22 @@ impl GraphIndex {
             batches: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
+            groups: 0,
+            groups_named: 0,
+            group_list: Vec::new(),
+            group_tokens: 0,
         };
+        let groups = self.all_groups();
+        plan.groups = groups.len();
+        plan.groups_named = groups.iter().filter(|group| group.named).count();
+        plan.group_list = groups
+            .iter()
+            .filter(|group| !group.named)
+            .map(|group| self.plan_group(group))
+            .collect();
+        if let Some(prompt) = plan.group_prompt() {
+            plan.group_tokens = tokens(&prompt) + plan.group_list.len() * GROUP_ANSWER_TOKENS;
+        }
         let mut pending: Vec<PlanFile> = Vec::new();
         for path in source_files {
             let Some(&file) = self.by_id.get(path) else {
@@ -297,6 +431,16 @@ struct Answer {
     tour: Option<Vec<TourStep>>,
     #[serde(default)]
     lessons: Vec<LessonAnswer>,
+    #[serde(default)]
+    groups: Vec<GroupAnswer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupAnswer {
+    key: String,
+    name: String,
+    #[serde(default)]
+    about: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,6 +525,8 @@ pub struct ApplyReport {
     pub tour_steps: Option<usize>,
     /// Lessons that were stored.
     pub lessons: usize,
+    /// Names of groups of files that were stored.
+    pub groups: usize,
 }
 
 /// The JSON inside an answer. An AI often wraps it in a code fence or
@@ -390,6 +536,43 @@ fn json_part(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     (start < end).then(|| &text[start..=end])
+}
+
+/// The name of a group as one short line, or the reason it cannot be
+/// stored.
+fn clean_group_name(raw: &str) -> Result<String, String> {
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = name.split(' ').count();
+    if name.is_empty() {
+        return Err("the name is empty".to_string());
+    }
+    if name.chars().count() > GROUP_NAME_LIMIT || words > GROUP_NAME_WORDS {
+        return Err(format!(
+            "\"{name}\" is too long: at most {GROUP_NAME_WORDS} words and {GROUP_NAME_LIMIT} characters"
+        ));
+    }
+    if name.contains(['.', '/', '\\']) {
+        return Err(format!(
+            "\"{name}\" looks like a file name; a name says what the files do"
+        ));
+    }
+    Ok(name)
+}
+
+/// The sentence about a group, if one was sent.
+fn clean_group_about(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let length = text.chars().count();
+    if length > GROUP_ABOUT_LIMIT {
+        return Err(format!(
+            "the sentence about it has {length} characters, the limit is {GROUP_ABOUT_LIMIT}"
+        ));
+    }
+    Ok(Some(text))
 }
 
 /// One line of plain text, or the reason it cannot be stored.
@@ -464,6 +647,10 @@ pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport
         }
     }
 
+    if !answer.groups.is_empty() {
+        store_group_names(store, answer.groups, &mut report)?;
+    }
+
     if answer.tour.as_ref().is_some_and(Vec::is_empty) {
         store.remove_meta("tour")?;
         store.mark_changed()?;
@@ -480,6 +667,67 @@ pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport
         }
     }
     Ok(report)
+}
+
+/// Check names an AI gave to groups of files, and store the good ones.
+fn store_group_names(
+    store: &mut Store,
+    answers: Vec<GroupAnswer>,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let index = GraphIndex::new(store.load_graph()?);
+    let groups = index.all_groups();
+    let by_key: HashMap<&str, &GroupInfo> = groups
+        .iter()
+        .map(|group| (group.key.as_str(), group))
+        .collect();
+    // View -> names in use there (in lower case) -> the group that has it.
+    let mut used: HashMap<&str, HashMap<String, &str>> = HashMap::new();
+    for group in groups.iter().filter(|group| group.named) {
+        used.entry(group.view.as_str())
+            .or_default()
+            .insert(group.label.to_lowercase(), group.key.as_str());
+    }
+    let mut accepted: Vec<(String, GroupName)> = Vec::new();
+    for entry in &answers {
+        let key = entry.key.trim();
+        let Some(group) = by_key.get(key) else {
+            report.rejected.push((
+                key.to_string(),
+                "no group of files on the map has this key".to_string(),
+            ));
+            continue;
+        };
+        let checked = clean_group_name(&entry.name)
+            .and_then(|name| Ok((name, clean_group_about(entry.about.as_deref())?)));
+        let (name, about) = match checked {
+            Ok(checked) => checked,
+            Err(reason) => {
+                report.rejected.push((key.to_string(), reason));
+                continue;
+            }
+        };
+        let names = used.entry(group.view.as_str()).or_default();
+        if let Some(&other) = names.get(&name.to_lowercase()) {
+            if other != group.key {
+                report.rejected.push((
+                    key.to_string(),
+                    format!(
+                        "another group in {} is already called \"{name}\"",
+                        group.place
+                    ),
+                ));
+                continue;
+            }
+        }
+        names.retain(|_, holder| *holder != group.key.as_str());
+        names.insert(name.to_lowercase(), group.key.as_str());
+        accepted.push((group.key.clone(), GroupName { name, about }));
+    }
+    let current: BTreeSet<String> = groups.iter().map(|group| group.key.clone()).collect();
+    store.save_group_names(&accepted, &current)?;
+    report.groups = accepted.len();
+    Ok(())
 }
 
 #[cfg(test)]
