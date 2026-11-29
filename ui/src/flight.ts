@@ -15,13 +15,11 @@ export interface Path {
   at: (part: number) => Camera;
   /** How long the way feels, in seconds at the path's own speed. */
   seconds: number;
-  /** The part of the way at which the map is zoomed out the most. */
-  widest: number;
 }
 
-/** The path from `from` to `to` in a window `width` by `height` pixels.
-    A larger `rho` zooms out farther on the way. */
-export function zoomPath(from: Camera, to: Camera, width: number, height: number, rho = Math.SQRT2): Path {
+/** The path from `from` to `to` in a window `width` by `height` pixels. */
+export function zoomPath(from: Camera, to: Camera, width: number, height: number): Path {
+  const rho = Math.SQRT2;
   const rho2 = rho * rho;
   const rho4 = rho2 * rho2;
   // The world point in the middle of the window, and how wide the window is in the world.
@@ -45,7 +43,6 @@ export function zoomPath(from: Camera, to: Camera, width: number, height: number
     return {
       at: (part) => camera(x0 + part * dx, y0 + part * dy, w0 * Math.exp(rho * part * s)),
       seconds: (Math.abs(s) * rho) / Math.SQRT2,
-      widest: from.k <= to.k ? 0 : 1,
     };
   }
 
@@ -60,31 +57,10 @@ export function zoomPath(from: Camera, to: Camera, width: number, height: number
     const u = (w0 / (rho2 * d1)) * (Math.cosh(r0) * Math.tanh(r) - Math.sinh(r0));
     return camera(x0 + u * dx, y0 + u * dy, (w0 * Math.cosh(r0)) / Math.cosh(r));
   };
-  // The window is widest where `rho * part * s + r0` is 0.
-  const turn = -r0 / (rho * s);
   return {
     at,
     seconds: (s * rho) / Math.SQRT2,
-    widest: turn > 0 && turn < 1 ? turn : from.k <= to.k ? 0 : 1,
   };
-}
-
-/** A path that zooms out at least to the zoom `most` on the way. */
-export function pathThrough(from: Camera, to: Camera, width: number, height: number, most: number): Path {
-  const lowest = (rho: number) => {
-    const path = zoomPath(from, to, width, height, rho);
-    return path.at(path.widest).k;
-  };
-  if (lowest(Math.SQRT2) <= most) return zoomPath(from, to, width, height);
-  let low = Math.SQRT2;
-  let high = 2;
-  while (lowest(high) > most && high < 64) high *= 2;
-  for (let i = 0; i < 24; i++) {
-    const middle = (low + high) / 2;
-    if (lowest(middle) > most) low = middle;
-    else high = middle;
-  }
-  return zoomPath(from, to, width, height, high);
 }
 
 /** Slow at both ends, and not much faster in the middle, so what the map
