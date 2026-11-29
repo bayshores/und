@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use und_core::lang::is_test_path;
 use und_core::model::EdgeKind;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -21,6 +22,10 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
     .unwrap();
     let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
     let _ = std::fs::remove_file(&db_path);
+
+    for path in ["backend/tests/test_main.py", "src/api.test.ts"] {
+        assert!(is_test_path(path), "{path}");
+    }
 
     let mut requests: Vec<(String, String)> = graph
         .edges
@@ -75,12 +80,16 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
             "Its parts",
             "Where it starts",
             "From the web app to the server",
+            "How it is checked",
         ],
         "{tour:#?}"
     );
     // The first three are whole pages before the map.
     let pages: Vec<Option<&str>> = tour.steps.iter().map(|step| step.page.as_deref()).collect();
-    assert_eq!(pages, [Some("about"), Some("parts"), Some("starts"), None]);
+    assert_eq!(
+        pages,
+        [Some("about"), Some("parts"), Some("starts"), None, None]
+    );
     assert!(
         tour.steps[2].text.starts_with(
             "The web app starts in `src/main.tsx`. The server starts in `backend/app/main.py`."
@@ -94,6 +103,47 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
         Some("backend/app/api/scans.py#create_scan")
     );
     assert_eq!(story.view, "root");
+
+    let tests = tour.steps.last().unwrap();
+    assert_eq!(tests.view, "layer:test");
+    assert_eq!(tests.node, None);
+    assert_eq!(
+        tests.text,
+        "2 test files check the code. A test is code that runs other code and checks the result. \
+         They are in 2 folders: `backend/` checks the server (1 file) and `src/` checks the web app (1 file). \
+         Zoom into a folder to see its tests."
+    );
+    let view = index.view(&tests.view).unwrap();
+    let folders: Vec<_> = view
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.label.as_str(),
+                node.kind.as_str(),
+                node.weight,
+                node.description.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        folders,
+        [
+            ("backend/", "folder", 1, Some("Checks the server.")),
+            ("src/", "folder", 1, Some("Checks the web app.")),
+        ]
+    );
+    assert_eq!(
+        index
+            .view("root")
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|node| node.id == tests.view)
+            .unwrap()
+            .weight,
+        folders.iter().map(|folder| folder.2).sum::<usize>()
+    );
     assert!(
         tour.explain
             .starts_with("A small web app that uploads videos of scans to its server"),
@@ -107,4 +157,5 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
         "{}",
         tour.explain
     );
+    assert!(tour.explain.ends_with("2 test files check it."));
 }
