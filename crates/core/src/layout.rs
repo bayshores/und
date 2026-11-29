@@ -89,9 +89,10 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
         connected[upper] = true;
         connected[lower] = true;
     }
-    // Six boxes fit across a normal window at a size where their names can
-    // still be read, so rows only grow wider than that for big views.
-    let row_limit = ((node_count as f64).sqrt().ceil() as usize).max(6);
+    // Five boxes fit across a laptop window, beside the side panel, at a
+    // size where their names can be read, so rows only grow wider than
+    // that for big views.
+    let row_limit = ((node_count as f64).sqrt().ceil() as usize).max(5);
 
     let mut row_of = assign_rows(&turned, &strength, &place, &connected);
     split_full_rows(&mut row_of, &turned, &strength, &connected, row_limit);
@@ -156,38 +157,40 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
     }
     order_rows(&mut rows, &above, &below, vertex_count);
 
-    // The boxes of every row, in order. Boxes with no lines at all come
-    // last, in rows of their own under the others.
-    let mut box_rows: Vec<Vec<usize>> = rows
+    // The boxes of every row, in order.
+    let box_rows: Vec<Vec<usize>> = rows
         .iter()
         .map(|row| row.iter().copied().filter(|&v| v < node_count).collect())
         .collect();
-    let alone: Vec<usize> = (0..node_count).filter(|&node| !connected[node]).collect();
-    box_rows.extend(alone.chunks(row_limit).map(<[usize]>::to_vec));
 
     // All rows share one grid of columns, so boxes line up under each
     // other and the free strips between columns run through the whole
     // picture. Every row is placed evenly around the middle.
     let columns = column_count(&box_rows);
     let mut x = vec![0.0f64; node_count];
-    for row in &box_rows {
+    for (y, row) in box_rows.iter().enumerate() {
         for (&node, slot) in row.iter().zip(even_slots(row.len(), columns)) {
             x[node] = (slot as f64 - (columns as f64 - 1.0) / 2.0) * PITCH;
+            positions[node] = (x[node], y as f64);
         }
     }
-    for (index, row) in box_rows.iter().enumerate() {
-        // A little more room above the boxes that have no lines.
-        let y = index as f64
-            + if index >= row_count && row_count > 0 {
-                0.5
-            } else {
-                0.0
-            };
-        for &node in row {
-            positions[node] = (x[node], y);
+
+    // Boxes with no lines at all come last, in a block of their own under
+    // the others, with a little more room above it. The block is no wider
+    // than the rows above it, so it does not make the picture wider, and
+    // it does not change their grid. Each of its rows is centered.
+    let alone: Vec<usize> = (0..node_count).filter(|&node| !connected[node]).collect();
+    let widest = box_rows.iter().map(Vec::len).max().unwrap_or(0);
+    let gap_above = if row_count > 0 { 0.5 } else { 0.0 };
+    for (index, row) in alone.chunks(block_columns(alone.len(), widest)).enumerate() {
+        let y = (row_count + index) as f64 + gap_above;
+        for (slot, &node) in row.iter().enumerate() {
+            let x = (slot as f64 - (row.len() as f64 - 1.0) / 2.0) * PITCH;
+            positions[node] = (x, y);
         }
     }
-    let box_rows: Vec<Vec<f64>> = box_rows[..row_count]
+
+    let box_rows: Vec<Vec<f64>> = box_rows
         .iter()
         .map(|row| row.iter().map(|&node| x[node]).collect())
         .collect();
@@ -291,6 +294,15 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
     }
 
     Layout { positions, lines }
+}
+
+/// How many columns the block of `count` boxes with no lines has: about
+/// as many as it has rows, at least 3, and no more than the widest row of
+/// linked boxes (or 5 when there are none).
+fn block_columns(count: usize, widest_linked: usize) -> usize {
+    let square = (count as f64).sqrt().ceil() as usize;
+    let most = if widest_linked > 0 { widest_linked.max(3) } else { 5 };
+    square.clamp(3, most).min(count).max(1)
 }
 
 /// How many columns the grid needs. A row with an odd number of boxes
@@ -1092,6 +1104,26 @@ mod tests {
         assert!((outer - (-0.5 - GAP / 2.0)).abs() < 1e-9, "{outer}");
         // A free start is kept.
         assert_eq!(lanes.nearest_free(3.0 * PITCH, 0.0, &(0..1)), 3.0 * PITCH);
+    }
+
+    #[test]
+    fn boxes_with_no_lines_do_not_make_the_picture_wider() {
+        // One box that uses six, and twelve boxes with no lines: the view
+        // of a file with a few linked functions and many others.
+        let links: Vec<(usize, usize, usize)> = (1..7).map(|to| (0, to, 1)).collect();
+        let layout = layered_layout(19, &links);
+        let width = |nodes: std::ops::Range<usize>| {
+            let xs: Vec<f64> = nodes.map(|node| layout.positions[node].0).collect();
+            xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+        };
+        assert!(width(7..19) <= width(1..7) + 1e-9, "the block is not wider than the linked rows");
+        // Every box of the block is under the linked boxes.
+        let lowest_linked = (0..7).map(|node| layout.positions[node].1).fold(f64::MIN, f64::max);
+        assert!((7..19).all(|node| layout.positions[node].1 > lowest_linked));
+        assert_eq!(block_columns(12, 6), 4);
+        assert_eq!(block_columns(19, 0), 5);
+        assert_eq!(block_columns(2, 6), 2);
+        assert_eq!(block_columns(10, 1), 3);
     }
 
     #[test]
