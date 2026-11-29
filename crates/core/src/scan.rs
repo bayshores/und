@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::extract::extract;
 use crate::lang::FileClass;
+use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
 use crate::store::{FileToSave, Store};
@@ -136,10 +137,24 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
     }
 
     let Linked {
-        graph,
+        mut graph,
         stats,
         unlinked,
     } = build_graph(&root, &project_files);
+
+    // What the manifests and READMEs say, for the map's parts.
+    let paths: Vec<&str> = project_files.iter().map(|f| f.path.as_str()).collect();
+    let go_main: Vec<String> = project_files
+        .iter()
+        .filter(|f| {
+            f.facts
+                .as_ref()
+                .is_some_and(|facts| facts.package.as_deref() == Some("main"))
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    graph.manifests = read_manifests(&root, &paths, &go_main);
+    graph.readmes = read_readmes(&root, &paths);
 
     // Work out what to write to the cache.
     let mut to_save: Vec<FileToSave> = Vec::new();

@@ -2,7 +2,7 @@
 //!
 //! - `bundle`   everything the web UI needs, for one offline HTML file
 //! - `ua_json`  the `knowledge-graph.json` format of Understand-Anything
-//! - `svg`      a picture of the project's layers, for a README
+//! - `svg`      a picture of the project's parts, for a README
 //! - `mermaid`  the same picture as a diagram GitHub draws by itself
 //!
 //! Nothing here contains the folder the project lives in on this
@@ -14,7 +14,6 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::layers::LAYERS;
 use crate::model::{Confidence, EdgeKind, NodeKind};
 use crate::rehearse::Question;
 use crate::store::Store;
@@ -125,9 +124,12 @@ impl GraphIndex {
         };
         let mut key_files = BTreeMap::new();
         let mut files = 0;
-        for layer in LAYERS {
+        for layer in &self.parts {
             let mut members: Vec<usize> = (0..self.nodes.len())
-                .filter(|&node| self.layer_of[node].is_some_and(|found| found.id == layer.id))
+                .filter(|&node| {
+                    self.layer_of(node)
+                        .is_some_and(|found| found.id == layer.id)
+                })
                 .collect();
             files += members.len();
             members.sort_by(|&a, &b| {
@@ -297,11 +299,11 @@ impl GraphIndex {
             }));
         }
 
-        let layers: Vec<Value> = LAYERS
+        let layers: Vec<Value> = self.parts
             .iter()
             .filter_map(|layer| {
                 let members: Vec<String> = (0..self.nodes.len())
-                    .filter(|&node| self.layer_of[node].is_some_and(|found| found.id == layer.id))
+                    .filter(|&node| self.layer_of(node).is_some_and(|found| found.id == layer.id))
                     .filter_map(|node| self.ua_id(node))
                     .collect();
                 (!members.is_empty()).then(|| {
@@ -355,7 +357,7 @@ impl GraphIndex {
     /// ```mermaid block.
     pub fn mermaid(&self) -> String {
         let overview = self.overview(0);
-        let name = |id: &str| format!("l_{}", id.trim_start_matches("layer:"));
+        let name = |id: &str| format!("l_{}", id.trim_start_matches("layer:").replace('-', "_"));
         let mut text = String::from("flowchart TD\n");
         for node in &overview.view.nodes {
             // Inside a label, a double quote is written `#quot;`.
@@ -443,7 +445,7 @@ impl GraphIndex {
         let subtitle = format!(
             "{} in {}. An arrow from A to B means A uses B.",
             count(overview.files, "file"),
-            count(nodes.len(), "layer")
+            count(nodes.len(), "part")
         );
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\" role=\"img\" aria-labelledby=\"und-title und-desc\">\n\
@@ -587,15 +589,17 @@ impl GraphIndex {
 
 /// One color per layer, readable on the light and on the dark background.
 fn layer_color(layer_id: &str) -> &'static str {
-    match layer_id {
-        "ui" => "#4f8fe6",
-        "api" => "#a274e0",
-        "middleware" => "#d4629f",
-        "service" => "#e0733f",
-        "background" => "#c9952b",
-        "external" => "#a39c33",
-        "data" => "#3fae6f",
-        "utility" => "#74ad3f",
+    // A part's id starts with its kind: `server`, `server-backend`.
+    let kind = layer_id.split('-').next().unwrap_or(layer_id);
+    match kind {
+        "web" | "phone" | "desktop" => "#4f8fe6",
+        "server" => "#a274e0",
+        "cli" => "#e0733f",
+        "ml" => "#d4629f",
+        "library" => "#3fae6f",
+        "code" => "#2f9fb5",
+        "extras" | "examples" | "demos" | "developer" | "speed" => "#c9952b",
+        "scripts" => "#74ad3f",
         "config" => "#7d8794",
         "test" => "#2fae9a",
         "docs" => "#a3987a",

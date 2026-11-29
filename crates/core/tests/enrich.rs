@@ -166,7 +166,12 @@ fn groups_of_files_get_names_that_are_checked_and_kept() {
         assert!(prompt.contains(&group.files[0].0));
     }
 
-    let keys: Vec<&str> = first.group_list.iter().map(|g| g.key.as_str()).collect();
+    // The project's part comes first; the groups of files after it.
+    assert!(first.group_list[0].key.starts_with("part:"));
+    let keys: Vec<&str> = first.group_list[1..]
+        .iter()
+        .map(|g| g.key.as_str())
+        .collect();
     let answer = format!(
         r#"{{"groups":[
             {{"key":"{}","name":"Order handling","about":"They pass an order from one step to the next."}},

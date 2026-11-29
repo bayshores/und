@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 
-use crate::layers::{layer_by_id, layer_of, Layer, LAYERS};
-use crate::layout::layered_layout;
+use crate::layout::layered_layout_below;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
+use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
 
 mod groups;
 use groups::{group_files, FileGroup, GROUP_LIMIT};
@@ -37,9 +37,6 @@ const OUTSIDE_GAP: f64 = 1.5;
 /// The space between two boxes of such a row, in box widths.
 const OUTSIDE_SPACE: f64 = 0.4;
 
-/// The id of the layer that holds the tests.
-const TEST_LAYER: &str = "test";
-
 /// The whole graph held in memory, with lookup tables.
 pub struct GraphIndex {
     pub(crate) nodes: Vec<Node>,
@@ -52,18 +49,20 @@ pub struct GraphIndex {
     pub(crate) edge_ends: Vec<(usize, usize)>,
     /// Node number -> number of the file it is (or is inside).
     pub(crate) file_of: Vec<Option<usize>>,
-    /// Node number -> its layer (set for file nodes only).
-    pub(crate) layer_of: Vec<Option<&'static Layer>>,
+    /// The parts of the project: the boxes of its top view. See `parts.rs`.
+    pub(crate) parts: Vec<Part>,
+    /// Node number -> the number of its part (set for file nodes only).
+    part_number: Vec<Option<usize>>,
     /// Node number -> how many other things use it, not counting tests.
     /// The box on the map and the "Used by" list of the panel both show
     /// this number.
     pub(crate) users: Vec<usize>,
-    /// Layer id -> its files, sorted by path.
-    layer_files: HashMap<&'static str, Vec<usize>>,
+    /// Part id -> its files, sorted by path.
+    layer_files: HashMap<String, Vec<usize>>,
     /// The files where the program starts. See `route.rs`.
     pub(crate) entries: OnceLock<Vec<usize>>,
-    /// (layer id, folder) -> what its view shows. Worked out once each.
-    listings: Mutex<HashMap<(&'static str, String), Arc<LayerListing>>>,
+    /// (part id, folder) -> what its view shows. Worked out once each.
+    listings: Mutex<HashMap<(String, String), Arc<LayerListing>>>,
     /// Names an AI gave to groups of files, by group key.
     group_names: BTreeMap<String, GroupName>,
 }
@@ -182,7 +181,8 @@ pub struct Neighbor {
 pub struct NodeDetail {
     #[serde(flatten)]
     pub node: Node,
-    pub layer: Option<&'static str>,
+    /// The name of the part it is in.
+    pub layer: Option<String>,
     /// The view in which this node is drawn.
     pub home_view: String,
     /// The view that shows what is inside this node, if anything is.
@@ -229,6 +229,14 @@ struct Frame<'a> {
     children: Vec<Child>,
     /// Which child holds a graph node. `None` when the view does not show it.
     member: Box<dyn Fn(usize) -> Option<usize> + 'a>,
+}
+
+/// A part of the project is listed for an AI with this many of its files.
+const PART_FILES_LISTED: usize = 20;
+
+/// The key under which an AI's name for a part is kept.
+fn part_key(part: &Part) -> String {
+    format!("part:{}", part.id)
 }
 
 /// A group of files on the map, for asking an AI to name it.
@@ -280,6 +288,8 @@ impl GraphIndex {
             nodes,
             edges,
             group_names,
+            manifests,
+            readmes,
         } = graph;
         let by_id: HashMap<String, usize> = nodes
             .iter()
@@ -307,14 +317,37 @@ impl GraphIndex {
             )
         };
         let mut file_of = vec![None; nodes.len()];
-        let mut layers = vec![None; nodes.len()];
+        let mut file_list = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
             if is_file(node) {
                 file_of[index] = Some(index);
-                layers[index] = Some(layer_of(&node.id, node.kind));
+                file_list.push(index);
             } else if let Some(path) = &node.path {
                 file_of[index] = by_id.get(path).copied();
             }
+        }
+        let part_files: Vec<PartFile> = file_list
+            .iter()
+            .map(|&index| PartFile {
+                path: &nodes[index].id,
+                kind: nodes[index].kind,
+                language: nodes[index].subkind.as_deref(),
+            })
+            .collect();
+        let (mut parts, numbers) = find_parts(&part_files, &manifests, &readmes);
+        // Names an AI gave to parts (`und enrich`), kept by the part's id.
+        for part in &mut parts {
+            if let Some(named) = group_names.get(&part_key(part)) {
+                part.name = named.name.clone();
+                if let Some(about) = &named.about {
+                    part.description = about.clone();
+                }
+                part.named_by_ai = true;
+            }
+        }
+        let mut part_number = vec![None; nodes.len()];
+        for (&index, number) in file_list.iter().zip(numbers) {
+            part_number[index] = Some(number);
         }
 
         let mut kept_edges = Vec::new();
@@ -332,8 +365,8 @@ impl GraphIndex {
 
         let is_test = |index: usize| {
             file_of[index]
-                .and_then(|file| layers[file])
-                .is_some_and(|layer| layer.id == TEST_LAYER)
+                .and_then(|file| part_number[file])
+                .is_some_and(|number| parts[number].id == TEST_PART)
         };
         let mut user_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         for (edge, &(src, dst)) in kept_edges.iter().zip(&edge_ends) {
@@ -347,10 +380,13 @@ impl GraphIndex {
             users[dst] += 1;
         }
 
-        let mut layer_files: HashMap<&'static str, Vec<usize>> = HashMap::new();
-        for (index, layer) in layers.iter().enumerate() {
-            if let Some(layer) = layer {
-                layer_files.entry(layer.id).or_default().push(index);
+        let mut layer_files: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, number) in part_number.iter().enumerate() {
+            if let Some(number) = number {
+                layer_files
+                    .entry(parts[*number].id.clone())
+                    .or_default()
+                    .push(index);
             }
         }
         for files in layer_files.values_mut() {
@@ -364,7 +400,8 @@ impl GraphIndex {
             edges: kept_edges,
             edge_ends,
             file_of,
-            layer_of: layers,
+            parts,
+            part_number,
             users,
             layer_files,
             entries: OnceLock::new(),
@@ -373,11 +410,21 @@ impl GraphIndex {
         }
     }
 
+    /// The part of a file. `None` for a node that is not a file.
+    pub(crate) fn layer_of(&self, file: usize) -> Option<&Part> {
+        self.part_number[file].map(|number| &self.parts[number])
+    }
+
+    /// The part with this id.
+    pub(crate) fn part_by_id(&self, id: &str) -> Option<&Part> {
+        self.parts.iter().find(|part| part.id == id)
+    }
+
     /// `true` when the node is a test file or sits inside one.
     pub(crate) fn is_test(&self, index: usize) -> bool {
         self.file_of[index]
-            .and_then(|file| self.layer_of[file])
-            .is_some_and(|layer| layer.id == TEST_LAYER)
+            .and_then(|file| self.layer_of(file))
+            .is_some_and(|layer| layer.id == TEST_PART)
     }
 
     pub fn node_count(&self) -> usize {
@@ -424,11 +471,11 @@ impl GraphIndex {
         }
         if let Some(rest) = id.strip_prefix("layer:") {
             let (layer_id, prefix) = rest.split_once('|').unwrap_or((rest, ""));
-            return Some(self.layer_frame(layer_by_id(layer_id)?, prefix));
+            return Some(self.layer_frame(self.part_by_id(layer_id)?, prefix));
         }
         if let Some(rest) = id.strip_prefix("group:") {
             let (layer_id, anchor) = rest.split_once('|')?;
-            return self.group_frame(layer_by_id(layer_id)?, anchor);
+            return self.group_frame(self.part_by_id(layer_id)?, anchor);
         }
         self.by_id.get(id).map(|&index| self.node_frame(index))
     }
@@ -452,19 +499,19 @@ impl GraphIndex {
     }
 
     /// The files of a layer, sorted by path.
-    fn files_in_layer(&self, layer: &Layer) -> &[usize] {
-        self.layer_files.get(layer.id).map_or(&[], Vec::as_slice)
+    fn files_in_layer(&self, layer: &Part) -> &[usize] {
+        self.layer_files.get(&layer.id).map_or(&[], Vec::as_slice)
     }
 
     fn root_frame(&self) -> Frame<'_> {
         let mut children = Vec::new();
         let mut child_of_layer: HashMap<&str, usize> = HashMap::new();
-        for layer in LAYERS {
+        for layer in &self.parts {
             let count = self.files_in_layer(layer).len();
             if count == 0 {
                 continue;
             }
-            child_of_layer.insert(layer.id, children.len());
+            child_of_layer.insert(layer.id.as_str(), children.len());
             children.push(Child {
                 id: format!("layer:{}", layer.id),
                 label: layer.name.to_string(),
@@ -475,14 +522,14 @@ impl GraphIndex {
                 path: None,
                 description: Some(layer.description.to_string()),
                 members: Vec::new(),
-                named_by_ai: false,
+                named_by_ai: layer.named_by_ai,
             });
         }
         Frame {
             id: ROOT_VIEW.to_string(),
             title: "Project".to_string(),
             description: Some(
-                "The layers of this project. Open a layer to see its files.".to_string(),
+                "The parts of this project. Open a part to see its files.".to_string(),
             ),
             breadcrumb: vec![Crumb {
                 id: ROOT_VIEW.to_string(),
@@ -490,8 +537,8 @@ impl GraphIndex {
             }],
             children,
             member: Box::new(move |node: usize| {
-                let layer = self.layer_of[self.file_of[node]?]?;
-                child_of_layer.get(layer.id).copied()
+                let layer = self.layer_of(self.file_of[node]?)?;
+                child_of_layer.get(layer.id.as_str()).copied()
             }),
         }
     }
@@ -503,8 +550,8 @@ impl GraphIndex {
     /// fifths of the files and at most three other boxes are left. Then
     /// that sub-folder's contents are shown in place, with the few other
     /// boxes beside them.
-    fn layer_listing(&self, layer: &'static Layer, base: &str) -> Arc<LayerListing> {
-        let key = (layer.id, base.to_string());
+    fn layer_listing(&self, layer: &Part, base: &str) -> Arc<LayerListing> {
+        let key = (layer.id.clone(), base.to_string());
         let mut known = self
             .listings
             .lock()
@@ -515,7 +562,7 @@ impl GraphIndex {
             .clone()
     }
 
-    fn make_listing(&self, layer: &Layer, base: &str) -> LayerListing {
+    fn make_listing(&self, layer: &Part, base: &str) -> LayerListing {
         let mut prefix = base.to_string();
         let mut all: Vec<usize> = self
             .files_in_layer(layer)
@@ -599,7 +646,7 @@ impl GraphIndex {
     }
 
     /// The id of the view of a group of files.
-    fn group_id(&self, layer: &Layer, group: &FileGroup) -> String {
+    fn group_id(&self, layer: &Part, group: &FileGroup) -> String {
         format!("group:{}|{}", layer.id, self.nodes[group.anchor].id)
     }
 
@@ -619,7 +666,32 @@ impl GraphIndex {
     /// of the views that show them.
     pub(crate) fn all_groups(&self) -> Vec<GroupInfo> {
         let mut found = Vec::new();
-        for layer in LAYERS {
+        // The programs of the project first, with their most used files.
+        for part in &self.parts {
+            if !part.kind.is_program() && part.kind != PartKind::Extras {
+                continue;
+            }
+            let mut files: Vec<usize> = self
+                .files_in_layer(part)
+                .iter()
+                .copied()
+                .filter(|&file| self.nodes[file].kind == NodeKind::File)
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            files.sort_by_key(|&file| std::cmp::Reverse(self.users[file]));
+            files.truncate(PART_FILES_LISTED);
+            found.push(GroupInfo {
+                key: part_key(part),
+                place: "The whole project".to_string(),
+                view: ROOT_VIEW.to_string(),
+                label: part.name.clone(),
+                files,
+                named: part.named_by_ai,
+            });
+        }
+        for layer in &self.parts {
             if self.files_in_layer(layer).is_empty() {
                 continue;
             }
@@ -714,7 +786,7 @@ impl GraphIndex {
     }
 
     /// The box of a group in its folder's view.
-    fn group_child(&self, layer: &Layer, listing: &LayerListing, group: &FileGroup) -> Child {
+    fn group_child(&self, layer: &Part, listing: &LayerListing, group: &FileGroup) -> Child {
         let id = self.group_id(layer, group);
         let mut members: Vec<String> = group
             .members
@@ -739,7 +811,7 @@ impl GraphIndex {
         }
     }
 
-    fn layer_frame(&self, layer: &'static Layer, prefix: &str) -> Frame<'_> {
+    fn layer_frame(&self, layer: &Part, prefix: &str) -> Frame<'_> {
         let listing = self.layer_listing(layer, prefix);
         let mut children = Vec::new();
         // File node number -> child number.
@@ -834,9 +906,9 @@ impl GraphIndex {
     /// is named after. When a new scan has put that file in another group,
     /// or in none, the view of where it is now is given instead, with its
     /// own id.
-    fn group_frame(&self, layer: &'static Layer, anchor: &str) -> Option<Frame<'_>> {
+    fn group_frame(&self, layer: &Part, anchor: &str) -> Option<Frame<'_>> {
         let &file = self.by_id.get(anchor)?;
-        if self.layer_of[file].map(|l| l.id) != Some(layer.id) {
+        if self.layer_of(file).map(|l| &l.id) != Some(&layer.id) {
             return None;
         }
         let (folders, inside) = self.folder_crumbs(layer, anchor);
@@ -928,7 +1000,7 @@ impl GraphIndex {
     /// or a file), outermost first: every view the user would open on the
     /// way there, ending with the group a file is in, if any. Also gives
     /// the folder of the last folder view.
-    fn folder_crumbs(&self, layer: &'static Layer, path: &str) -> (Vec<Crumb>, String) {
+    fn folder_crumbs(&self, layer: &Part, path: &str) -> (Vec<Crumb>, String) {
         let mut crumbs = Vec::new();
         let mut inside = String::new();
         loop {
@@ -982,7 +1054,7 @@ impl GraphIndex {
             id: ROOT_VIEW.to_string(),
             label: "Project".to_string(),
         }];
-        if let Some(layer) = self.file_of[index].and_then(|file| self.layer_of[file]) {
+        if let Some(layer) = self.file_of[index].and_then(|file| self.layer_of(file)) {
             crumbs.push(Crumb {
                 id: format!("layer:{}", layer.id),
                 label: layer.name.to_string(),
@@ -1127,7 +1199,22 @@ impl GraphIndex {
                 starts[child] = true;
             }
         }
-        let layout = layered_layout(children.len(), &links);
+        // In the top view, tests, scripts, settings and documents go
+        // under the programs.
+        let below: Vec<usize> = children
+            .iter()
+            .enumerate()
+            .filter(|(_, child)| {
+                child.kind == "layer"
+                    && child
+                        .id
+                        .strip_prefix("layer:")
+                        .and_then(|id| self.part_by_id(id))
+                        .is_some_and(|part| !part.kind.is_program())
+            })
+            .map(|(number, _)| number)
+            .collect();
+        let layout = layered_layout_below(children.len(), &links, &below);
         let positions = layout.positions;
 
         let edges = layout
@@ -1520,7 +1607,7 @@ impl GraphIndex {
         if self.file_of[index] == Some(index) {
             // A file: walk down the layer's folders until the file shows.
             // A file: the last view on the way down to it.
-            let Some(layer) = self.layer_of[index] else {
+            let Some(layer) = self.layer_of(index) else {
                 return ROOT_VIEW.to_string();
             };
             let (crumbs, _) = self.folder_crumbs(layer, &node.id);
@@ -1556,8 +1643,8 @@ impl GraphIndex {
         Some(NodeDetail {
             node: self.nodes[index].clone(),
             layer: self.file_of[index]
-                .and_then(|file| self.layer_of[file])
-                .map(|l| l.name),
+                .and_then(|file| self.layer_of(file))
+                .map(|l| l.name.clone()),
             home_view: self.home_view_of(index),
             opens: (!self.children[index].is_empty()).then(|| id.to_string()),
             test: self.is_test(index),

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::manifest::Manifest;
+
 // ---------------------------------------------------------------------------
 // Facts (per file)
 // ---------------------------------------------------------------------------
@@ -301,6 +303,14 @@ pub struct Graph {
     /// group (see `view.rs`). Empty until someone asks for them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_names: BTreeMap<String, GroupName>,
+    /// What the project's manifests (`package.json`, `Cargo.toml`...) say
+    /// about its programs. See `manifest.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<Manifest>,
+    /// Folder -> the first paragraph of its README, as plain text. The
+    /// project's own folder is the empty text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readmes: BTreeMap<String, String>,
 }
 
 /// What an AI called a group of files that use each other.

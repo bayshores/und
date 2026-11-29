@@ -181,7 +181,7 @@ enum ExportFormat {
     /// One web page with the whole map inside. Opens in any browser,
     /// also without internet. Written to und-map.html.
     Html,
-    /// A picture of the project's layers for a README. Written to und-map.svg.
+    /// A picture of the project's parts for a README. Written to und-map.svg.
     Svg,
     /// The same picture as a Mermaid diagram, which GitHub draws by
     /// itself inside a README. Printed, ready to paste.
@@ -902,7 +902,7 @@ fn print_about(store: &Store, nodes: &[Node]) -> Result<()> {
         };
         println!("{}", describe(&detail.node));
         if let Some(layer) = detail.layer {
-            println!("  layer: {layer}");
+            println!("  part: {layer}");
         }
         if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
             println!("  description: {text}");
