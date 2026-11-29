@@ -44,7 +44,7 @@
   --created: #a1c181; /* new code, a right answer */
   --modified: #dec184; /* code that differs from a commit */
   --deleted: #d07277; /* deleted code, a wrong answer, an error */
-  --arrow: #4d535e;
+  --arrow: #424750; /* a line at rest: quiet, but still seen on black */
   --uses: var(--accent); /* a line to something the chosen box uses */
   --used-by: #cf8fe0; /* a line from something that uses the chosen box */
   --shadow: 0 10px 28px rgb(0 0 0 / 0.7);
@@ -69,7 +69,7 @@
   --created: #457a3a;
   --modified: #846a0c;
   --deleted: #b43a2b;
-  --arrow: #a4a7ad;
+  --arrow: #b4b7bc;
   --uses: var(--accent);
   --used-by: #9a3fb5;
   --shadow: 0 10px 28px rgb(0 0 0 / 0.16);
@@ -532,7 +532,7 @@ code {
 }
 
 .edge-off {
-  opacity: 0.3;
+  opacity: 0.2;
 }
 
 .edge-hot {
