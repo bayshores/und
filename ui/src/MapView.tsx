@@ -26,10 +26,14 @@ const LANE_ROOM = 12;
     above and below them, and bends only in the free space between rows. */
 const CLEAR = 8;
 const MIN_ZOOM = 0.15;
-/** The smallest zoom at which the names on the boxes can still be read. */
-const READABLE_ZOOM = 0.62;
+/** The smallest zoom at which the names on the boxes can still be read:
+    their 13 px letters are 11 px on the screen. */
+const READABLE_ZOOM = 0.85;
+/** A view that fits the window at this zoom or more is shown whole when
+    it opens: its names are 10 px or more, and no box is cut off. */
+const WHOLE_ZOOM = 0.75;
 /** Empty space kept around the picture when it is fitted to the window. */
-const MARGIN = 64;
+const MARGIN = 40;
 const MAX_ZOOM = 3;
 /** How long the map takes to move to a new place by itself, in milliseconds. */
 const GLIDE_MS = 160;
@@ -561,14 +565,15 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
     return element ? fitOf(scene.current.placed, element) : null;
   }, []);
 
-  /** Where the map rests in this view. Small views are shown whole. Big
-      views are shown at a zoom where the names can be read, on the box
-      `focus` or at the top of the picture, and the user moves from there. */
+  /** Where the map rests in this view. A view that fits the window with
+      its names still easy to read is shown whole, so no box is cut off.
+      Bigger views are shown at a zoom where the names can be read, on the
+      box `focus` or at the top of the picture, and the user moves from there. */
   const home = useCallback(
     (focus: string | null): Camera | null => {
       const element = viewport.current;
       const whole = wholeView();
-      if (!element || !whole || whole.k >= READABLE_ZOOM) return whole;
+      if (!element || !whole || whole.k >= WHOLE_ZOOM) return whole;
       const { bounds, at } = scene.current.placed;
       const k = READABLE_ZOOM;
       const point = focus ? at.get(focus) : undefined;
