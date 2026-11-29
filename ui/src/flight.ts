@@ -63,6 +63,21 @@ export function zoomPath(from: Camera, to: Camera, width: number, height: number
   };
 }
 
+/** Pass through the whole view, slowing down there so it can be seen. */
+export function pathThrough(from: Camera, whole: Camera, to: Camera, width: number, height: number): Path & { turn: number } {
+  const out = zoomPath(from, whole, width, height);
+  const into = zoomPath(whole, to, width, height);
+  const seconds = out.seconds + into.seconds;
+  const turn = Math.max(0.35, Math.min(0.65, out.seconds / seconds));
+  return {
+    at: (part) => part < turn
+      ? out.at(easeInOut(part / turn))
+      : into.at(easeInOut((part - turn) / (1 - turn))),
+    seconds,
+    turn,
+  };
+}
+
 /** Slow at both ends, and not much faster in the middle, so what the map
     passes on the way can be seen. */
 export function easeInOut(part: number): number {
