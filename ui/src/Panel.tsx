@@ -58,7 +58,7 @@ export function Panel(props: Props) {
 const FEW = 5;
 
 const UNUSED_HELP =
-  "No code that ünd read uses these. Code can still be run in ways ünd does not read, like by a web address, a plugin, a command or a test tool.";
+  "No code that und read uses these. Code can still be run in ways und does not read, like by a web address, a plugin, a command or a test tool.";
 
 /** Code files that tools read, not other code: `vite.config.ts`,
     `eslint.config.js`, `.prettierrc.js`, `setup.py`, `conftest.py`. */
@@ -353,7 +353,7 @@ function FromStart({ trace, detail, onGoTo }: { trace: Trace | null; detail: Nod
     return (
       <Group title="From the start" help={START_HELP}>
         <p class="group-text">
-          ünd found no code that leads here from where the program starts. It may be started another way, like by a web address, a timer or another program.
+          und found no code that leads here from where the program starts. It may be started another way, like by a web address, a timer or another program.
         </p>
       </Group>
     );

@@ -503,7 +503,7 @@ export function App() {
   const projectName = project?.name ?? "";
   useEffect(() => {
     document.title =
-      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : projectName ? `${projectName} | ünd` : "ünd";
+      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : projectName ? `${projectName} | und` : "und";
   }, [view, projectName, onOverview]);
 
   const crumbs = onOverview ? [] : (view?.breadcrumb ?? []);
@@ -694,7 +694,7 @@ export function App() {
         <span class="status-space" />
         {viewLate && <span>Loading this part…</span>}
         {updated && (
-          <span class="status-news" title="ünd read the project again, or new descriptions were added. What you see is up to date.">
+          <span class="status-news" title="und read the project again, or new descriptions were added. What you see is up to date.">
             Map updated
           </span>
         )}
