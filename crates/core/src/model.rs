@@ -6,6 +6,8 @@
 //! 2. "Graph": nodes and edges for the whole project, built by linking the
 //!    facts of all files together.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -295,4 +297,17 @@ pub struct Edge {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// Names an AI gave to groups of files on the map, by the key of each
+    /// group (see `view.rs`). Empty until someone asks for them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_names: BTreeMap<String, GroupName>,
+}
+
+/// What an AI called a group of files that use each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupName {
+    /// A few plain words, like "Conversation display".
+    pub name: String,
+    /// One sentence about what the files do together.
+    pub about: Option<String>,
 }

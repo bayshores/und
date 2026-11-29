@@ -6,14 +6,14 @@
 //! - `edges`  the graph's edges
 //! - `meta`   small settings such as the extractor version
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 use crate::extract::EXTRACTOR_VERSION;
-use crate::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
+use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -108,6 +108,11 @@ impl Store {
                  path TEXT PRIMARY KEY,
                  hash TEXT NOT NULL,
                  lesson TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS group_names (
+                 key TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 about TEXT
              );",
         )?;
 
@@ -343,6 +348,52 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    /// Group key -> the name an AI gave that group of files.
+    pub fn group_names(&self) -> Result<BTreeMap<String, GroupName>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT key, name, about FROM group_names")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                GroupName {
+                    name: row.get(1)?,
+                    about: row.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
+    }
+
+    /// Save names of groups of files, and drop the names of groups that
+    /// no longer exist (`current` holds the keys of the groups there are).
+    pub fn save_group_names(
+        &mut self,
+        names: &[(String, GroupName)],
+        current: &BTreeSet<String>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO group_names (key, name, about) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET name = excluded.name, about = excluded.about",
+            )?;
+            for (key, name) in names {
+                upsert.execute(params![key, name.name, name.about])?;
+            }
+            let mut keys = tx.prepare("SELECT key FROM group_names")?;
+            let stored: Vec<String> = keys
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut delete = tx.prepare("DELETE FROM group_names WHERE key = ?1")?;
+            for key in stored.iter().filter(|key| !current.contains(*key)) {
+                delete.execute(params![key])?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
     /// Save descriptions as (path, hash of the file they describe, text).
     pub fn save_summaries(&mut self, summaries: &[(String, String, String)]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -428,7 +479,11 @@ impl Store {
             })
         })?;
         let edges = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Graph { nodes, edges })
+        Ok(Graph {
+            nodes,
+            edges,
+            group_names: self.group_names()?,
+        })
     }
 
     pub fn counts(&self) -> Result<(usize, usize)> {

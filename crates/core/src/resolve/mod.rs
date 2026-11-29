@@ -1811,6 +1811,7 @@ impl<'a> Linker<'a> {
             graph: Graph {
                 nodes,
                 edges: edges.into_vec(),
+                ..Graph::default()
             },
             stats,
             unlinked,

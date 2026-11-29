@@ -30,6 +30,9 @@ interface Props {
 
 const CLEAR = "Clear the selection";
 
+const GROUP_AI_HELP =
+  "An AI named this group and wrote this from the names and descriptions of its files. Both are thrown away when a file joins or leaves the group.";
+
 function isGroup(node: ViewNode): boolean {
   return holdsFiles(node.kind);
 }
@@ -154,10 +157,16 @@ function GroupDetails({ node, onSelect, onOpen, onGoTo }: Props & { node: ViewNo
         onClose={() => onSelect(null)}
       />
       <div class="dock-body">
-        {/* A group's description only names some of the files listed below. */}
-        {node.description && members.length === 0 && (
+        {/* Unless an AI wrote it, a group's description only names some of the files listed below. */}
+        {node.description && (members.length === 0 || node.named_by_ai) && (
           <p>
             <Coded text={node.description} />
+            {node.named_by_ai && (
+              <span class="faint" title={GROUP_AI_HELP}>
+                {" "}
+                AI-written
+              </span>
+            )}
           </p>
         )}
         {node.opens && (

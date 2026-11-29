@@ -92,6 +92,10 @@ enum Command {
         /// Print one work list: the text to give to an AI. Counted from 1.
         #[arg(long)]
         batch: Option<usize>,
+        /// Print the work list for naming the groups of files on the map.
+        /// Best after the files have descriptions.
+        #[arg(long, conflicts_with = "batch")]
+        groups: bool,
         /// Print the whole plan as JSON, for other programs to read.
         #[arg(long)]
         json: bool,
@@ -230,8 +234,9 @@ fn main() -> ExitCode {
             db,
             budget,
             batch,
+            groups,
             json,
-        } => run_enrich_plan(path, db, budget, batch, json),
+        } => run_enrich_plan(path, db, budget, batch, groups, json),
         Command::EnrichApply { path, db, file } => run_enrich_apply(path, db, file),
         Command::Tour { path, db, json } => run_tour(path, db, json),
         Command::Rehearse {
@@ -485,9 +490,17 @@ fn run_enrich_plan(
     db: Option<PathBuf>,
     budget: Option<usize>,
     batch: Option<usize>,
+    groups: bool,
     as_json: bool,
 ) -> Result<()> {
     let (plan, _) = make_plan(path, db, budget)?;
+    if groups {
+        match plan.group_prompt() {
+            Some(prompt) => print!("{prompt}"),
+            None => println!("Every group of files on the map has a name."),
+        }
+        return Ok(());
+    }
     if let Some(number) = batch {
         let Some(found) = plan.batches.iter().find(|batch| batch.number == number) else {
             bail!(
@@ -521,8 +534,15 @@ fn print_plan(plan: &Plan) {
         plan.skipped
     );
     println!("  {:>5}  pending", plan.pending);
+    println!(
+        "{} groups of files on the map: {} named by an AI, {} without a name",
+        plan.groups,
+        plan.groups_named,
+        plan.group_list.len()
+    );
     if plan.pending == 0 {
         println!("\n0 pending. Every source file that needs a description has one.");
+        print_group_step(plan);
         return;
     }
 
@@ -547,6 +567,22 @@ fn print_plan(plan: &Plan) {
         println!("\nNext: `und enrich-plan --batch 1` prints the first work list for an AI.");
         println!("Its answer goes to `und enrich-apply`.");
     }
+    print_group_step(plan);
+}
+
+/// What naming the groups costs, and how to start.
+fn print_group_step(plan: &Plan) {
+    if plan.group_list.is_empty() {
+        return;
+    }
+    println!(
+        "\nNaming the {} groups without a name takes 1 AI call, about {} tokens. Nothing has been spent on it yet.",
+        plan.group_list.len(),
+        plan.group_tokens
+    );
+    println!(
+        "`und enrich-plan --groups` prints its work list. Its answer goes to `und enrich-apply`."
+    );
 }
 
 fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -> Result<()> {
@@ -575,7 +611,20 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
     let report = enrich::apply(&mut Store::open(&db_path)?, &root, &answer)?;
-    if report.stored > 0 || (report.tour_steps.is_none() && report.lessons == 0) {
+    if report.groups > 0 {
+        println!(
+            "Stored {} {}.",
+            report.groups,
+            if report.groups == 1 {
+                "group name"
+            } else {
+                "group names"
+            }
+        );
+    }
+    if report.stored > 0
+        || (report.tour_steps.is_none() && report.lessons == 0 && report.groups == 0)
+    {
         println!(
             "Stored {} {}.",
             report.stored,
