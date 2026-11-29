@@ -18,7 +18,7 @@ const ROOT = "root";
 
 /** Files, functions and classes have details on the server. Layers,
     folders and groups of files are boxes of the map only. */
-const isNode = (id: string) => !id.startsWith("layer:") && !id.startsWith("group:");
+const isNode = (id: string) => !id.startsWith("layer:") && !id.startsWith("group:") && !id.startsWith("outside:");
 
 /** What the address bar remembers: the view, and the selected thing in it. */
 interface Route {
@@ -293,6 +293,11 @@ export function App() {
     [navigate, since, stop],
   );
 
+  const visit = useCallback(
+    (viewId: string, selected: string) => navigate({ view: viewId, selected, since, stop }),
+    [navigate, since, stop],
+  );
+
   /** How many stops the tour has. The number after the last one is its end screen. */
   const stops = tour?.steps.length ?? 0;
   /** What the map shows at a stop. At the end screen: the whole project. */
@@ -430,7 +435,8 @@ export function App() {
   }, [view, projectName]);
 
   const crumbs = view?.breadcrumb ?? [];
-  const node = view?.nodes.find((candidate) => candidate.id === route.selected) ?? null;
+  const node =
+    [...(view?.nodes ?? []), ...(view?.outside ?? [])].find((candidate) => candidate.id === route.selected) ?? null;
   // Details that were fetched ahead are shown in the same moment as the
   // selection, without a "Loading" row between.
   const shownDetail =
@@ -495,7 +501,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
+          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (
@@ -550,6 +556,7 @@ export function App() {
             onSelect={select}
             onOpen={open}
             onGoTo={goTo}
+            onVisit={visit}
           />
         )}
       </aside>

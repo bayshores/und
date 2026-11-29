@@ -438,3 +438,59 @@ fn the_route_leads_from_the_start_to_a_file_or_a_function() {
     assert_eq!(index.route("README.md", &view).unwrap().reason, "not_code");
     assert!(index.route("no/such/file.ts", &view).is_none());
 }
+
+#[test]
+fn a_view_shows_the_places_outside_it_that_it_is_linked_with() {
+    let mut project = PROJECT.to_vec();
+    project.push((
+        "tests/format.test.ts",
+        "import { format } from \"../src/utils/format\";\ntest(\"f\", () => format(1));\n",
+    ));
+    let index = index_of(&project);
+    // Nothing is outside the whole project.
+    assert!(index.view(ROOT_VIEW).unwrap().outside.is_empty());
+
+    let view = index.view("src/utils/format.ts").unwrap();
+    let top = view.nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+    let place = |id: &str| {
+        view.outside
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap_or_else(|| panic!("{id} in {:?}", view.outside))
+    };
+    // Button.tsx (in the UI layer) and the tests use format.ts, so their
+    // layers are in the row above, as boxes of the top view.
+    let button = place("outside:layer:ui");
+    assert_eq!(button.kind, "outside");
+    assert!(button.y < top);
+    assert_eq!(button.goes_to.as_deref(), Some(ROOT_VIEW));
+    let tests = place("outside:layer:test");
+    assert_eq!(tests.goes_to.as_deref(), Some(ROOT_VIEW));
+    // Every line joins a place outside to a box of the view.
+    let inside: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(view
+        .outside_edges
+        .iter()
+        .any(|e| e.src == button.id && inside.contains(&e.dst.as_str())));
+
+    // Seen from Button.tsx, format.ts is used: the row below. Page.tsx,
+    // in the same layer, uses Button.tsx: the row above, as a box of the
+    // layer's view.
+    let view = index.view("src/components/Button.tsx").unwrap();
+    let top = view.nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+    let bottom = view
+        .nodes
+        .iter()
+        .map(|n| n.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let find = |id: &str| {
+        view.outside
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap_or_else(|| panic!("{id} in {:?}", view.outside))
+    };
+    assert!(find("outside:layer:utility").y > bottom);
+    let page = find("outside:src/components/Page.tsx");
+    assert!(page.y < top);
+    assert_eq!(page.goes_to.as_deref(), Some("layer:ui"));
+}

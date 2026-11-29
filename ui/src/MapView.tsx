@@ -95,6 +95,8 @@ interface Props {
   onSelect: (id: string | null) => void;
   /** Show another view. `loaded` is that view, when the map has it already. */
   onOpen: (viewId: string, loaded?: View) => void;
+  /** Show another view with one of its boxes selected. */
+  onVisit: (viewId: string, selected: string) => void;
   /** Get a view that is not shown yet: the one inside a box, or the one around this view. */
   load: (viewId: string) => Promise<View | null>;
   /** The view that holds this one, if any. Zooming far out goes there. */
@@ -193,7 +195,7 @@ function tipShape(x: number, y: number, direction: number, length: number): stri
  * the lines of one box are spread along its top and bottom edge, in the
  * order of where they go, so they do not leave from one spot and cross.
  */
-function wire(view: View, at: Map<string, Point>, boxW: number, boxH: number): Wire[] {
+function wire(edges: ViewEdge[], at: Map<string, Point>, boxW: number, boxH: number): Wire[] {
   interface End {
     box: Point;
     /** The point the line goes to next from this box. */
@@ -204,7 +206,7 @@ function wire(view: View, at: Map<string, Point>, boxW: number, boxH: number): W
   const half = boxH / 2;
   const drafts = [];
   const slots = new Map<string, End[]>();
-  for (const edge of view.edges) {
+  for (const edge of edges) {
     const from = at.get(edge.src);
     const to = at.get(edge.dst);
     if (!from || !to || edge.src === edge.dst) continue;
@@ -294,7 +296,25 @@ function place(view: View) {
   // A box that many others use stands out before any line is read.
   const most = Math.max(0, ...view.nodes.map((node) => node.used_by));
   const hubs = new Set(view.nodes.filter((node) => node.used_by >= 3 && node.used_by >= most * 0.6).map((node) => node.id));
-  return { at, bounds, ordered, boxW, boxH, texts, hubs, wires: wire(view, at, boxW, boxH) };
+  // Places outside the view, in rows above and below it. They are left out
+  // of `bounds`, so zooming between views lines up the views' own boxes,
+  // and their lines are worked out apart so they do not move the others.
+  const outside = view.outside ?? [];
+  for (const node of outside) {
+    texts.set(node.id, outsideText(node));
+    at.set(node.id, { x: node.x * boxW, y: node.y * ROW });
+  }
+  const wires = wire(view.edges, at, boxW, boxH);
+  const outerWires = wire(view.outside_edges ?? [], at, boxW, boxH);
+  return { at, bounds, ordered, outside, boxW, boxH, texts, hubs, wires, outerWires };
+}
+
+/** What the box of a place outside the view says: the name of the box it
+    is where it is drawn. */
+function outsideText(node: ViewNode): { name: string; fact: string; about: string } {
+  const file = node.subkind === "file" || node.subkind === "document" || node.subkind === "config";
+  const name = file ? node.label.slice(node.label.lastIndexOf("/") + 1) : node.subkind === "function" ? `${node.label}()` : node.label;
+  return { name, fact: "", about: firstSentence(node.description) };
 }
 
 type Placed = ReturnType<typeof place>;
@@ -534,7 +554,7 @@ function StartMark() {
   );
 }
 
-export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, load, parent, known, guide, tools }: Props) {
+export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, onVisit, load, parent, known, guide, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -1255,6 +1275,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
     // First click shows the details. A click on the box that is already
     // selected goes inside it.
     if (node.id === selected && node.opens) onOpen(node.opens);
+    else if (node.id === selected && node.goes_to) onVisit(node.goes_to, node.id.slice("outside:".length));
     else onSelect(node.id);
   };
 
@@ -1269,12 +1290,12 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   const near = useMemo(() => {
     if (!active || !placed.at.has(active)) return null;
     const ids = new Set([active]);
-    for (const edge of view.edges) {
+    for (const edge of [...view.edges, ...(view.outside_edges ?? [])]) {
       if (edge.src === active) ids.add(edge.dst);
       if (edge.dst === active) ids.add(edge.src);
     }
     return ids;
-  }, [active, placed, view.edges]);
+  }, [active, placed, view.edges, view.outside_edges]);
 
   // The way from the start of the program to the selected thing: the boxes
   // of this view it passes, numbered in order, and the lines between them.
@@ -1331,11 +1352,14 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   // of that box's lines, colored by direction, and the rest stepped back.
   const lines = useMemo(() => {
     const drawn = [];
-    for (const one of placed.wires) {
+    const outer = new Set(placed.outerWires);
+    for (const one of [...placed.wires, ...placed.outerWires]) {
       const { edge } = one;
       const touches = edge.src === active || edge.dst === active;
       const hot = one.key === hotLine;
       const onWay = traced?.lines.has(one.key) ?? false;
+      // A line to a place outside the view shows only with one of its boxes.
+      if (outer.has(one) && !touches && !hot) continue;
       if (edge.implied && !allLinks && !touches && !hot && !onWay) continue;
       // Seen from the active box: a line to something it uses, or a line
       // from something that uses it. A two-way line takes its stronger side.
@@ -1470,6 +1494,34 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
                   </svg>
                   {about && <span class="node-about">{about}</span>}
                   {mark && <span class={`mark ${mark.changed ? "mark-changed" : "mark-affected"} node-mark`}>{badge}</span>}
+                </button>
+              );
+            })}
+
+            {placed.outside.map((node) => {
+              const point = placed.at.get(node.id)!;
+              const { name, about } = placed.texts.get(node.id)!;
+              const classes = ["node", "node-outside"];
+              if (about) classes.push("has-about");
+              if (node.id === selected) classes.push("is-selected");
+              if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  class={classes.join(" ")}
+                  style={`left:${point.x - placed.boxW / 2}px;top:${point.y - placed.boxH / 2}px;width:${placed.boxW}px;height:${placed.boxH}px`}
+                  title={`${node.label}\nOutside this view${node.goes_to ? ". Click again to go there" : ""}`}
+                  aria-pressed={node.id === selected}
+                  onClick={() => clickNode(node)}
+                  onPointerEnter={() => {
+                    if (drag.current?.moved || quiet.current) return;
+                    setHover(node.id);
+                  }}
+                  onPointerLeave={() => setHover(null)}
+                >
+                  <span class="node-name">{name}</span>
+                  {about && <span class="node-about">{about}</span>}
                 </button>
               );
             })}

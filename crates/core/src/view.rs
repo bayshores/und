@@ -27,6 +27,16 @@ const FLAT_LIMIT: usize = GROUP_LIMIT;
 /// The id of the top view.
 pub const ROOT_VIEW: &str = "root";
 
+/// At most this many boxes for places outside a view, in each row. A
+/// narrow view has fewer.
+const OUTSIDE_LIMIT: usize = 6;
+
+/// How far the rows of places outside a view are from its boxes, in rows.
+const OUTSIDE_GAP: f64 = 1.5;
+
+/// The space between two boxes of such a row, in box widths.
+const OUTSIDE_SPACE: f64 = 0.4;
+
 /// The id of the layer that holds the tests.
 const TEST_LAYER: &str = "test";
 
@@ -90,6 +100,10 @@ pub struct ViewNode {
     /// For a group of files: the ids of its files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
+    /// For a place outside the view: the view in which it is a box. Its
+    /// box there has the id of this one without `outside:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goes_to: Option<String>,
 }
 
 /// A line in a view: `src` uses `dst`. It can stand for many edges of the
@@ -132,6 +146,12 @@ pub struct View {
     pub breadcrumb: Vec<Crumb>,
     pub nodes: Vec<ViewNode>,
     pub edges: Vec<ViewEdge>,
+    /// Places outside the view that it is linked with, as boxes of kind
+    /// `outside`: those that use it in a row above, those it uses in a row
+    /// below. The boxes of `nodes` keep their places.
+    pub outside: Vec<ViewNode>,
+    /// The lines between `outside` and `nodes`.
+    pub outside_edges: Vec<ViewEdge>,
 }
 
 /// A node next to the one being inspected.
@@ -937,12 +957,15 @@ impl GraphIndex {
         let mut totals: BTreeMap<(usize, usize), Total> = BTreeMap::new();
         let mut outside_in = vec![0usize; children.len()];
         let mut outside_out = vec![0usize; children.len()];
+        // Edges with one end in the view: (child, other node, edge number,
+        // `true` when the other node uses the child).
+        let mut crossing: Vec<(usize, usize, usize, bool)> = Vec::new();
 
         // Membership is asked for many times per node, so remember answers.
         let mut cache: HashMap<usize, Option<usize>> = HashMap::new();
         let mut cached_member = |node: usize| *cache.entry(node).or_insert_with(|| member(node));
 
-        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+        for (number, (edge, &(src, dst))) in self.edges.iter().zip(&self.edge_ends).enumerate() {
             // "tested by" points the opposite way of the import it comes
             // from, so drawing both would just double every arrow.
             if edge.kind == EdgeKind::TestedBy {
@@ -961,8 +984,14 @@ impl GraphIndex {
                     }
                     total.any_exact |= edge.confidence == Confidence::Exact;
                 }
-                (Some(a), None) => outside_out[a] += 1,
-                (None, Some(b)) => outside_in[b] += 1,
+                (Some(a), None) => {
+                    outside_out[a] += 1;
+                    crossing.push((a, dst, number, false));
+                }
+                (None, Some(b)) => {
+                    outside_in[b] += 1;
+                    crossing.push((b, src, number, true));
+                }
                 _ => {}
             }
         }
@@ -1015,7 +1044,7 @@ impl GraphIndex {
                 }
             })
             .collect();
-        let nodes = children
+        let nodes: Vec<ViewNode> = children
             .into_iter()
             .enumerate()
             .map(|(i, child)| ViewNode {
@@ -1039,8 +1068,10 @@ impl GraphIndex {
                 x: positions[i].0,
                 y: positions[i].1,
                 members: child.members,
+                goes_to: None,
             })
             .collect();
+        let (outside, outside_edges) = self.outside_boxes(&breadcrumb, &nodes, &crossing);
 
         View {
             id,
@@ -1049,6 +1080,316 @@ impl GraphIndex {
             breadcrumb,
             nodes,
             edges,
+            outside,
+            outside_edges,
+        }
+    }
+
+    /// The places outside a view that it is linked with, and their lines.
+    /// A place is the box that holds the other end of a link in the
+    /// nearest view above this one: a folder or group next to it, another
+    /// layer, or the file a function sits in. `crossing` lists the links:
+    /// (box of the view, node outside, edge number, `true` when the node
+    /// outside uses the box).
+    fn outside_boxes(
+        &self,
+        breadcrumb: &[Crumb],
+        nodes: &[ViewNode],
+        crossing: &[(usize, usize, usize, bool)],
+    ) -> (Vec<ViewNode>, Vec<ViewEdge>) {
+        if crossing.is_empty() || breadcrumb.len() < 2 || nodes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        // The views above, nearest first, each with the view opened from it
+        // on the way here. Their boxes are worked out only when needed.
+        let above: Vec<(&str, &str)> = breadcrumb
+            .windows(2)
+            .rev()
+            .map(|pair| (pair[0].id.as_str(), pair[1].id.as_str()))
+            .collect();
+        let mut frames: Vec<Option<Option<Frame<'_>>>> = (0..above.len()).map(|_| None).collect();
+        // Node outside -> (view above, its box), or `None` when no view
+        // above shows it apart from this view.
+        let mut place_of: HashMap<usize, Option<(usize, usize)>> = HashMap::new();
+
+        #[derive(Default)]
+        struct Place {
+            files: BTreeSet<usize>,
+            /// Links from the place into the view, and back out.
+            into: usize,
+            out_of: usize,
+            /// Box of the view -> (place uses box, box uses place).
+            links: BTreeMap<usize, Link>,
+        }
+        #[derive(Default, Clone)]
+        struct Link {
+            into: usize,
+            out_of: usize,
+            into_kinds: Vec<&'static str>,
+            out_kinds: Vec<&'static str>,
+            exact: bool,
+        }
+        let mut places: BTreeMap<(usize, usize), Place> = BTreeMap::new();
+        for &(child, other, number, uses_child) in crossing {
+            let found = *place_of.entry(other).or_insert_with(|| {
+                for (level, (view_id, opened)) in above.iter().enumerate() {
+                    let frame = frames[level].get_or_insert_with(|| self.frame(view_id));
+                    let Some(frame) = frame else { continue };
+                    if let Some(at) = (frame.member)(other) {
+                        // The box this view was opened from holds the node
+                        // too: look further up.
+                        if frame.children[at].opens.as_deref() != Some(*opened) {
+                            return Some((level, at));
+                        }
+                    }
+                }
+                None
+            });
+            let Some(key) = found else { continue };
+            let place = places.entry(key).or_default();
+            if let Some(file) = self.file_of[other] {
+                place.files.insert(file);
+            }
+            let edge = &self.edges[number];
+            let link = place.links.entry(child).or_default();
+            let (count, kinds) = if uses_child {
+                place.into += 1;
+                (&mut link.into, &mut link.into_kinds)
+            } else {
+                place.out_of += 1;
+                (&mut link.out_of, &mut link.out_kinds)
+            };
+            *count += 1;
+            if !kinds.contains(&edge.kind.as_str()) {
+                kinds.push(edge.kind.as_str());
+            }
+            link.exact |= edge.confidence == Confidence::Exact;
+        }
+        if places.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let top = nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+        let bottom = nodes.iter().map(|n| n.y).fold(f64::NEG_INFINITY, f64::max);
+        // A row is not much wider than the view: one box more than the
+        // view has columns, at least 3 and at most `OUTSIDE_LIMIT`.
+        let left = nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        let right = nodes.iter().map(|n| n.x).fold(f64::NEG_INFINITY, f64::max);
+        let columns = ((right - left) / (1.0 + OUTSIDE_SPACE)).round() as usize + 1;
+        let limit = (columns + 1).clamp(3, OUTSIDE_LIMIT);
+        let mut boxes = Vec::new();
+        let mut lines = Vec::new();
+        // Users of the view above it, what it uses below.
+        for upper in [true, false] {
+            let mut band: Vec<(&(usize, usize), &Place)> = places
+                .iter()
+                .filter(|(_, place)| (place.into >= place.out_of) == upper)
+                .collect();
+            band.sort_by_key(|((level, at), place)| {
+                let label = frames[*level]
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|frame| frame.children[*at].label.clone());
+                (std::cmp::Reverse(place.files.len()), label)
+            });
+            // At most six boxes: past that, the smallest share one.
+            let kept = if band.len() > limit {
+                limit - 1
+            } else {
+                band.len()
+            };
+            let y = if upper {
+                top - OUTSIDE_GAP
+            } else {
+                bottom + OUTSIDE_GAP
+            };
+            let mut row: Vec<(ViewNode, BTreeMap<usize, Link>)> = Vec::new();
+            for ((level, at), place) in &band[..kept] {
+                let frame = frames[*level]
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .expect("worked out above");
+                let child = &frame.children[*at];
+                let boxes_here = place.links.len();
+                // The first sentence shows on the box when zoomed in.
+                let description = match (upper, boxes_here) {
+                    (true, 1) => "Uses one box here.".to_string(),
+                    (true, n) => format!("Uses {n} boxes here."),
+                    (false, 1) => "One box here uses it.".to_string(),
+                    (false, n) => format!("{n} boxes here use it."),
+                };
+                row.push((
+                    self.outside_node(
+                        format!("outside:{}", child.id),
+                        child.label.clone(),
+                        Some(child.kind.clone()),
+                        place.files.len(),
+                        description,
+                        Some(above[*level].0.to_string()),
+                        y,
+                    ),
+                    place.links.clone(),
+                ));
+            }
+            if band.len() > kept {
+                let rest = &band[kept..];
+                let names: Vec<String> = rest
+                    .iter()
+                    .take(3)
+                    .map(|((level, at), _)| {
+                        frames[*level]
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .expect("worked out above")
+                            .children[*at]
+                            .label
+                            .clone()
+                    })
+                    .collect();
+                let more = rest.len() - names.len();
+                let description = if more > 0 {
+                    format!("{} and {more} more.", names.join(", "))
+                } else {
+                    format!("{}.", names.join(", "))
+                };
+                let mut links: BTreeMap<usize, Link> = BTreeMap::new();
+                let mut files = BTreeSet::new();
+                for (_, place) in rest {
+                    files.extend(place.files.iter().copied());
+                    for (&child, link) in &place.links {
+                        let sum = links.entry(child).or_default();
+                        sum.into += link.into;
+                        sum.out_of += link.out_of;
+                        sum.exact |= link.exact;
+                        for kind in &link.into_kinds {
+                            if !sum.into_kinds.contains(kind) {
+                                sum.into_kinds.push(kind);
+                            }
+                        }
+                        for kind in &link.out_kinds {
+                            if !sum.out_kinds.contains(kind) {
+                                sum.out_kinds.push(kind);
+                            }
+                        }
+                    }
+                }
+                let id = format!("outside:other-{}", if upper { "above" } else { "below" });
+                row.push((
+                    self.outside_node(
+                        id,
+                        format!("{} other places", rest.len()),
+                        None,
+                        files.len(),
+                        description,
+                        None,
+                        y,
+                    ),
+                    links,
+                ));
+            }
+
+            // Each box over (or under) the boxes it is linked with, without
+            // two boxes overlapping.
+            let wanted: Vec<f64> = row
+                .iter()
+                .map(|(_, links)| {
+                    let weight: usize = links.values().map(|link| link.into + link.out_of).sum();
+                    links
+                        .iter()
+                        .map(|(&child, link)| nodes[child].x * (link.into + link.out_of) as f64)
+                        .sum::<f64>()
+                        / weight.max(1) as f64
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            order.sort_by(|&a, &b| wanted[a].total_cmp(&wanted[b]).then(a.cmp(&b)));
+            let mut xs = vec![0.0; row.len()];
+            let mut last = f64::NEG_INFINITY;
+            for &i in &order {
+                xs[i] = wanted[i].max(last + 1.0 + OUTSIDE_SPACE);
+                last = xs[i];
+            }
+            // Pushing apart moves boxes right only; move the row back.
+            let shift =
+                order.iter().map(|&i| xs[i] - wanted[i]).sum::<f64>() / row.len().max(1) as f64;
+            for ((mut node, links), x) in row.into_iter().zip(xs) {
+                node.x = x - shift;
+                for (child, link) in links {
+                    let inner = &nodes[child].id;
+                    let mut into_kinds = link.into_kinds.clone();
+                    let mut out_kinds = link.out_kinds.clone();
+                    into_kinds.sort_unstable();
+                    out_kinds.sort_unstable();
+                    // The stronger direction is the line's own.
+                    let (src, dst, count, back_count, kinds, back_kinds) =
+                        if link.into >= link.out_of {
+                            (
+                                node.id.clone(),
+                                inner.clone(),
+                                link.into,
+                                link.out_of,
+                                into_kinds,
+                                out_kinds,
+                            )
+                        } else {
+                            (
+                                inner.clone(),
+                                node.id.clone(),
+                                link.out_of,
+                                link.into,
+                                out_kinds,
+                                into_kinds,
+                            )
+                        };
+                    lines.push(ViewEdge {
+                        src,
+                        dst,
+                        count,
+                        back_count,
+                        kinds,
+                        back_kinds,
+                        inferred_only: !link.exact,
+                        implied: false,
+                        points: Vec::new(),
+                    });
+                }
+                boxes.push(node);
+            }
+        }
+        (boxes, lines)
+    }
+
+    /// A box for a place outside the view.
+    #[allow(clippy::too_many_arguments)]
+    fn outside_node(
+        &self,
+        id: String,
+        label: String,
+        subkind: Option<String>,
+        files: usize,
+        description: String,
+        goes_to: Option<String>,
+        y: f64,
+    ) -> ViewNode {
+        ViewNode {
+            id,
+            label,
+            kind: "outside".to_string(),
+            subkind,
+            weight: files,
+            opens: None,
+            path: None,
+            description: Some(description),
+            outside_in: 0,
+            outside_out: 0,
+            used_by: 0,
+            uses: 0,
+            users: 0,
+            starts: false,
+            x: 0.0,
+            y,
+            members: Vec::new(),
+            goes_to,
         }
     }
 

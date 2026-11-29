@@ -31,6 +31,9 @@ export interface ViewNode {
   y: number;
   /** For a group of files: the ids of its files. */
   members?: string[];
+  /** For a place outside the view (kind `outside`): the view in which it
+      is a box. That box's id is this one's without `outside:`. */
+  goes_to?: string;
 }
 
 /** A line of the map: `src` uses `dst`. It can stand for many links. */
@@ -65,6 +68,11 @@ export interface View {
   breadcrumb: Crumb[];
   nodes: ViewNode[];
   edges: ViewEdge[];
+  /** Places outside the view that it is linked with: users in a row above,
+      what it uses in a row below. */
+  outside?: ViewNode[];
+  /** The lines between `outside` and `nodes`. */
+  outside_edges?: ViewEdge[];
 }
 
 export interface Neighbor {
