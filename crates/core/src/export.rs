@@ -27,6 +27,8 @@ const BUNDLED_QUESTIONS: usize = 40;
 #[derive(Serialize)]
 pub struct Bundle {
     pub project: Value,
+    /// The first page: see `overview.rs`.
+    pub overview: crate::overview::Overview,
     pub views: BTreeMap<String, View>,
     pub nodes: BTreeMap<String, NodeDetail>,
     pub search: Vec<SearchHit>,
@@ -93,7 +95,7 @@ struct Overview {
 }
 
 impl GraphIndex {
-    fn overview(&self, files_per_layer: usize) -> Overview {
+    fn top_picture(&self, files_per_layer: usize) -> Overview {
         let view = self.view(ROOT_VIEW).expect("the top view always exists");
         let (used_by, uses) = self.file_links();
         let links = |file: usize| {
@@ -209,6 +211,7 @@ impl GraphIndex {
                 "edges": self.edge_count(),
                 "languages": self.languages(),
             }),
+            overview: self.overview(),
             views: self.all_views(),
             nodes,
             search,
@@ -356,7 +359,7 @@ impl GraphIndex {
     /// GitHub draws it when it is pasted into a README inside a
     /// ```mermaid block.
     pub fn mermaid(&self) -> String {
-        let overview = self.overview(0);
+        let overview = self.top_picture(0);
         let name = |id: &str| format!("l_{}", id.trim_start_matches("layer:").replace('-', "_"));
         let mut text = String::from("flowchart TD\n");
         for node in &overview.view.nodes {
@@ -400,7 +403,7 @@ impl GraphIndex {
         const HEADER: f64 = 78.0;
         const TIP: f64 = 9.0;
 
-        let overview = self.overview(FILES_SHOWN);
+        let overview = self.top_picture(FILES_SHOWN);
         let nodes = &overview.view.nodes;
         let most_files = nodes
             .iter()

@@ -584,3 +584,58 @@ fn a_group_shows_the_name_an_ai_gave_it_until_its_files_change() {
     };
     assert_ne!(index.group_key(&bigger), named.key);
 }
+
+#[test]
+fn the_first_page_says_what_the_project_is_and_where_each_program_starts() {
+    let mut graph = graph_of(&[
+        (
+            "web/main.tsx",
+            "import { App } from \"./App\";\nexport function start() { App(); }\n",
+        ),
+        ("web/App.tsx", "export function App() {}\n"),
+        ("api/main.py", "from .routes import upload\napp = upload\n"),
+        ("api/routes.py", "def upload():\n    pass\n"),
+        // A deployment script uses the server's start. It is still its start.
+        ("api/deploy.py", "from .main import app\n"),
+        ("README.md", "# Demo\n"),
+    ]);
+    let manifest = |folder: &str, family: Family, deps: &[&str]| Manifest {
+        folder: folder.to_string(),
+        file: format!("{folder}manifest"),
+        family,
+        name: None,
+        deps: deps.iter().map(|dep| dep.to_string()).collect(),
+        program: false,
+    };
+    graph.manifests = vec![
+        manifest("web/", Family::Js, &["react"]),
+        manifest("api/", Family::Python, &["fastapi"]),
+    ];
+    graph
+        .readmes
+        .insert(String::new(), "A demo app that stores uploads.".to_string());
+    let index = GraphIndex::new(graph);
+
+    let page = index.overview();
+    assert_eq!(
+        page.about.as_deref(),
+        Some("A demo app that stores uploads.")
+    );
+    assert_eq!(page.about_from.as_deref(), Some("README.md"));
+    assert_eq!(
+        page.summary,
+        "It holds a web app made with React and a server made with FastAPI."
+    );
+    let parts: Vec<(&str, bool)> = page
+        .parts
+        .iter()
+        .map(|part| (part.name.as_str(), part.program))
+        .collect();
+    assert_eq!(
+        parts,
+        [("Web app", true), ("Server", true), ("Docs", false)]
+    );
+    let starts: Vec<&str> = page.starts.iter().map(|start| start.id.as_str()).collect();
+    assert_eq!(starts, ["web/main.tsx", "api/main.py"]);
+    assert_eq!(page.starts[1].part, "Server");
+}

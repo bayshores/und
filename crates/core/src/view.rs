@@ -65,6 +65,8 @@ pub struct GraphIndex {
     listings: Mutex<HashMap<(String, String), Arc<LayerListing>>>,
     /// Names an AI gave to groups of files, by group key.
     group_names: BTreeMap<String, GroupName>,
+    /// Folder -> the first paragraph of its README. See `manifest.rs`.
+    pub(crate) readmes: BTreeMap<String, String>,
 }
 
 /// One thing drawn in a view.
@@ -407,12 +409,18 @@ impl GraphIndex {
             entries: OnceLock::new(),
             listings: Mutex::new(HashMap::new()),
             group_names,
+            readmes,
         }
     }
 
     /// The part of a file. `None` for a node that is not a file.
     pub(crate) fn layer_of(&self, file: usize) -> Option<&Part> {
         self.part_number[file].map(|number| &self.parts[number])
+    }
+
+    /// The number of a file's part in `parts`.
+    pub(crate) fn part_number_of(&self, file: usize) -> Option<usize> {
+        self.part_number[file]
     }
 
     /// The part with this id.
@@ -499,7 +507,7 @@ impl GraphIndex {
     }
 
     /// The files of a layer, sorted by path.
-    fn files_in_layer(&self, layer: &Part) -> &[usize] {
+    pub(crate) fn files_in_layer(&self, layer: &Part) -> &[usize] {
         self.layer_files.get(&layer.id).map_or(&[], Vec::as_slice)
     }
 
