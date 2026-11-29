@@ -226,13 +226,6 @@ jobs:
         run: |
           mkdir installers
           find "${{ matrix.bundles }}" -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*-setup.exe" \) -exec cp {} installers/ \;
-          # The app is named "ünd", and so are its installer files. GitHub
-          # replaces letters like "ü" in the names of release files, so the
-          # files are renamed with a plain "u" first.
-          for file in installers/*; do
-            plain="${file//ünd/und}"
-            if [ "$file" != "$plain" ]; then mv "$file" "$plain"; fi
-          done
           ls -la installers
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/')
@@ -260,4 +253,4 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" files/* --repo "${{ github.repository }}" --draft --title "ünd ${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" files/* --repo "${{ github.repository }}" --draft --title "und ${{ github.ref_name }}" --generate-notes
