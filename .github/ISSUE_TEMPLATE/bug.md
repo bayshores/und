@@ -14,4 +14,4 @@ labels: bug
 
 ## Where
 
-Version of ünd, operating system, and the kind of project you opened.
+Version of und, operating system, and the kind of project you opened.

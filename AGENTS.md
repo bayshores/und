@@ -1,6 +1,6 @@
 # Rules for work in this repo
 
-Several people work on ünd, and each of them may use a coding agent
+Several people work on und, and each of them may use a coding agent
 (Claude Code, Codex, Cursor, Copilot or another one). These rules are for
 all of them, people and agents alike. `CLAUDE.md` loads this file, so
 Claude Code reads it too.

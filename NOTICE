@@ -4,7 +4,7 @@ This project is a rewrite of Understand-Anything
 Some logic is ported from that project, including the import path
 resolution rules (crates/core/src/resolve/) and the layer name patterns.
 
-ünd as a whole is licensed under the GNU Affero General Public License,
+und as a whole is licensed under the GNU Affero General Public License,
 version 3 (see LICENSE). The ported parts are used under the license of
 Understand-Anything, which is copied here in full as that license requires:
 

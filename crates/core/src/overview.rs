@@ -141,7 +141,7 @@ impl GraphIndex {
             })
             .collect();
         match programs.as_slice() {
-            [] => "It holds no code that ünd reads, only documents and settings.".to_string(),
+            [] => "It holds no code that und reads, only documents and settings.".to_string(),
             [one] => format!("It holds {one}."),
             [first @ .., last] => format!("It holds {} and {last}.", first.join(", ")),
         }
