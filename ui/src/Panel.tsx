@@ -315,12 +315,14 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
         </div>
       )}
       <FromStart trace={trace} detail={detail} onGoTo={onGoTo} />
-      {/* A test file uses the code it tests: that code is listed under "Tests" only. */}
+      {/* A test file uses the code it tests: that code is listed under "Checks" only.
+          On a test, an empty "Uses" or "Used by" is left out: what it uses is under "Checks". */}
       <Links
         title="Uses"
         list={detail.uses.filter((link) => !isTest(link) && !detail.used_by.some((other) => isTest(other) && other.id === link.id))}
         direction="uses"
         onGoTo={onGoTo}
+        hideEmpty={detail.test}
       />
       {/* Tests that use this are listed under "Tested by", not here too. */}
       <Links
@@ -328,9 +330,11 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
         list={detail.used_by.filter((link) => !isTest(link) && (!link.test || detail.test))}
         direction="used_by"
         onGoTo={onGoTo}
+        hideEmpty={detail.test}
       />
       <Links title="Tested by" list={detail.uses.filter(isTest)} direction="uses" onGoTo={onGoTo} tests />
-      <Links title="Tests" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
+      {/* On a test: the code it checks. */}
+      <Links title="Checks" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
       {isCode && detail.path && hasLines && <Source path={detail.path} from={detail.start_line!} to={detail.end_line!} />}
       {detail.kind === "document" && detail.path && <Source path={detail.path} from={1} to={DOCUMENT_LINES} title="First lines" />}
       {detail.kind === "file" && detail.path && <Lesson path={detail.path} />}
@@ -415,12 +419,14 @@ interface LinksProps {
   /** A list of tests: the title already says how they are linked, and an
       empty list is left out. */
   tests?: boolean;
+  /** Leave the list out when it is empty. */
+  hideEmpty?: boolean;
 }
 
 function Links(props: LinksProps) {
   const [all, setAll] = useState(false);
   const linked = groupLinks(props.list);
-  if (props.tests && linked.length === 0) return null;
+  if ((props.tests || props.hideEmpty) && linked.length === 0) return null;
   const shown = all ? linked : linked.slice(0, SHORT_LIST);
   // The words on the right of a row, like "imports this, likely".
   const noteOf = ({ kinds, guess }: Linked) =>
