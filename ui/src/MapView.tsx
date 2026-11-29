@@ -55,6 +55,9 @@ const PASSAGE_MS = 300;
 /** A turn of the wheel is spread over a few frames, so a mouse wheel
     zooms as evenly as a trackpad. */
 const WHEEL_EASE_MS = 45;
+/** The most one wheel event may move, in pixels: one click of a mouse
+    wheel zooms by about 9 percent. */
+const WHEEL_STEP_MAX = 50;
 /** After this long without a wheel event, the turn is over. */
 const WHEEL_REST_MS = 140;
 /** During the tour the map goes to each stop by itself. In a big view it
@@ -268,6 +271,26 @@ function wire(edges: ViewEdge[], at: Map<string, Point>, boxW: number, boxH: num
     them, and its lines. */
 function place(view: View) {
   const texts = new Map(view.nodes.map((node) => [node.id, boxText(node)]));
+  // Boxes with the same name, like seven README.md, add their folder:
+  // "README.md · backend/".
+  const named = new Map<string, ViewNode[]>();
+  for (const node of view.nodes) {
+    if (node.kind !== "file" && node.kind !== "document") continue;
+    const name = texts.get(node.id)!.name;
+    named.set(name, [...(named.get(name) ?? []), node]);
+  }
+  for (const [name, same] of named) {
+    if (same.length < 2) continue;
+    const folderOf = (node: ViewNode, whole: boolean) => {
+      const dir = node.id.slice(0, node.id.lastIndexOf("/") + 1);
+      if (whole || !dir) return dir || "top folder";
+      return dir.slice(dir.lastIndexOf("/", dir.length - 2) + 1);
+    };
+    // The last folder is enough unless two share it too.
+    const last = same.map((node) => folderOf(node, false));
+    const whole = new Set(last).size < last.length;
+    for (const node of same) texts.get(node.id)!.name = `${name} · ${folderOf(node, whole)}`;
+  }
   const boxW = boxWidth(texts.values());
   const boxH = [...texts.values()].some((text) => text.about) ? TALL_BOX_H : BOX_H;
   const at = new Map<string, Point>();
@@ -306,7 +329,18 @@ function place(view: View) {
   }
   const wires = wire(view.edges, at, boxW, boxH);
   const outerWires = wire(view.outside_edges ?? [], at, boxW, boxH);
-  return { at, bounds, ordered, outside, boxW, boxH, texts, hubs, wires, outerWires };
+  // With those places too, for the Fit button: nothing is cut off.
+  let all = bounds;
+  if (outside.length > 0) {
+    const xs = outside.map((node) => node.x * boxW);
+    const ys = outside.map((node) => node.y * ROW);
+    const x = Math.min(bounds.x, ...xs.map((x) => x - boxW / 2));
+    const y = Math.min(bounds.y, ...ys.map((y) => y - boxH / 2));
+    const r = Math.max(bounds.x + bounds.w, ...xs.map((x) => x + boxW / 2));
+    const b = Math.max(bounds.y + bounds.h, ...ys.map((y) => y + boxH / 2));
+    all = { x, y, w: r - x, h: b - y };
+  }
+  return { at, bounds, all, ordered, outside, boxW, boxH, texts, hubs, wires, outerWires };
 }
 
 /** What the box of a place outside the view says: the name of the box it
@@ -340,9 +374,10 @@ interface Neighbor {
   door: string;
 }
 
-/** The zoom and place at which every box is visible, however small that makes them. */
-function fitOf(placed: Placed, element: HTMLElement): Camera | null {
-  const { bounds } = placed;
+/** The zoom and place at which every box is visible, however small that
+    makes them. With `all`, the places outside the view too. */
+function fitOf(placed: Placed, element: HTMLElement, all = false): Camera | null {
+  const bounds = all ? placed.all : placed.bounds;
   if (!(bounds.w > 0)) return null;
   const k = clamp(
     Math.min((element.clientWidth - MARGIN * 2) / bounds.w, (element.clientHeight - MARGIN * 2) / bounds.h),
@@ -402,6 +437,11 @@ function ramp(low: number, high: number, value: number): number {
 // are never both at full strength.
 const outerOpacity = (part: number) => 1 - ramp(0.15, 0.6, part);
 const innerOpacity = (part: number) => ramp(0.25, 0.75, part);
+// On the tour's trips the map moves by itself through several views. There
+// one view is gone before the next appears, so a see-through picture never
+// lies over the boxes the eye is following.
+const tripOuterOpacity = (part: number) => 1 - ramp(0.1, 0.4, part);
+const tripInnerOpacity = (part: number) => ramp(0.45, 0.8, part);
 
 /** The camera after zooming by `factor` around the screen point (px, py). */
 function around(from: Camera, px: number, py: number, factor: number): Camera {
@@ -653,13 +693,13 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       // On a trip, the camera of the top view leads, and every view on the
       // way follows it, like the views of a zoom into a box.
       const { trip, now: top } = going;
-      const topOpacity = trip.leaving.length + trip.entering.length > 0 ? outerOpacity(progress(top.k)) : 1;
+      const topOpacity = trip.leaving.length + trip.entering.length > 0 ? tripOuterOpacity(progress(top.k)) : 1;
       const side = (legs: Leg[], strength: number) => {
         let last = { at: top, opacity: topOpacity };
         legs.forEach((leg, index) => {
           const at = innerCamera(last.at, leg.point, leg.placed, element);
-          const inner = index < legs.length - 1 ? outerOpacity(progress(at.k)) : 1;
-          const opacity = innerOpacity(progress(last.at.k)) * inner * strength;
+          const inner = index < legs.length - 1 ? tripOuterOpacity(progress(at.k)) : 1;
+          const opacity = tripInnerOpacity(progress(last.at.k)) * inner * strength;
           if (leg.at.current) show(leg.at.current, at, opacity);
           last = { at, opacity };
         });
@@ -1121,20 +1161,46 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
         if (!element) return;
         // A second press during the move adds to the first.
         const from = motion.current?.to ?? camera.current;
+        // Out of a view that is a box in the view around it, a press goes
+        // all the way out, as a turn of the wheel does. A smaller step
+        // would be undone when the map settles: less than half of the way
+        // out goes back in.
+        const { placed, up } = scene.current;
+        if (factor < 1 && up) {
+          const door = up.placed.at.get(up.door)!;
+          const step = around(from, element.clientWidth / 2, element.clientHeight / 2, factor);
+          if (progress(outerCamera(step, door, placed, element).k) < 0.75) {
+            const outer = outerCamera(from, door, placed, element);
+            const middle = middleOf(placed);
+            glide(around(from, middle.x * from.k + from.x, middle.y * from.k + from.y, (OPEN_FROM / outer.k) * 0.999), PASSAGE_MS);
+            return;
+          }
+        }
         const { low, high } = limits();
         const to = clamp(from.k * factor, Math.min(low, from.k), Math.min(high, Math.max(OPEN_AT, from.k)));
         glide(around(from, element.clientWidth / 2, element.clientHeight / 2, to / from.k));
         settleSoon(GLIDE_MS + WHEEL_REST_MS);
       },
       fit: () => {
-        const to = wholeView();
-        if (to) glide(to);
+        const element = viewport.current;
+        const all = element && fitOf(scene.current.placed, element, true);
+        if (!all) return;
+        // A view too big for the window is first shown as small as its
+        // names can still be read (10 px). A second press shows every box,
+        // however small.
+        const readable = all.k >= WHOLE_ZOOM ? all : home(null, WHOLE_ZOOM);
+        const now = motion.current?.to ?? camera.current;
+        const there =
+          readable !== null &&
+          Math.abs(Math.log(now.k / readable.k)) < 0.01 &&
+          Math.hypot(now.x - readable.x, now.y - readable.y) < 2;
+        glide(there || !readable ? all : readable);
       },
     };
     return () => {
       tools.current = null;
     };
-  }, [tools, glide, wholeView, limits, settleSoon]);
+  }, [tools, glide, home, limits, settleSoon]);
 
   // The wheel listener is added by hand because it must be allowed to stop
   // the page from scrolling, which the normal `onWheel` is not.
@@ -1197,7 +1263,12 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       // A pinch on a trackpad arrives as a wheel event with ctrlKey set.
       // The fingers are on it, so it is followed at once.
       const pinch = event.ctrlKey;
-      const factor = Math.exp(-event.deltaY * (pinch ? 0.01 : 0.0018));
+      // A mouse wheel may count in lines or pages instead of pixels. One
+      // click of it is capped, so a fast spin does not dive through a
+      // level at once; a trackpad sends many small steps and is not.
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+      const delta = pinch ? event.deltaY : clamp(event.deltaY * unit, -WHEEL_STEP_MAX, WHEEL_STEP_MAX);
+      const factor = Math.exp(-delta * (pinch ? 0.01 : 0.0018));
       halt();
       lastWheel.current = performance.now();
       // The picture moves under the pointer. That is not pointing at things.

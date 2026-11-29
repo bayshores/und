@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 
 use crate::layout::layered_layout_below;
+use crate::manifest::is_readme;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
 
@@ -287,12 +288,26 @@ impl LayerListing {
 impl GraphIndex {
     pub fn new(graph: Graph) -> GraphIndex {
         let Graph {
-            nodes,
+            mut nodes,
             edges,
             group_names,
             manifests,
             readmes,
         } = graph;
+        // A README says what its folder is: its first sentence is what the
+        // README's box and panel say about it.
+        for node in &mut nodes {
+            if node.kind != NodeKind::Document || node.doc.is_some() || !is_readme(&node.id) {
+                continue;
+            }
+            let folder = node
+                .id
+                .rsplit_once('/')
+                .map_or(String::new(), |(folder, _)| format!("{folder}/"));
+            if let Some(paragraph) = readmes.get(&folder) {
+                node.doc = Some(crate::manifest::first_sentence(paragraph).to_string());
+            }
+        }
         let by_id: HashMap<String, usize> = nodes
             .iter()
             .enumerate()
@@ -819,6 +834,46 @@ impl GraphIndex {
         }
     }
 
+    /// What a folder box says: the first sentence of the folder's own
+    /// README, or else the files it holds, the biggest first.
+    fn folder_text(&self, layer: &Part, folder: &str) -> String {
+        if let Some(readme) = self.readmes.get(folder) {
+            return crate::manifest::first_sentence(readme).to_string();
+        }
+        let mut files: Vec<usize> = self
+            .files_in_layer(layer)
+            .iter()
+            .copied()
+            .filter(|&file| self.nodes[file].id.starts_with(folder))
+            .collect();
+        files.sort_by_key(|&file| {
+            (
+                std::cmp::Reverse(self.children[file].len()),
+                self.nodes[file].name.clone(),
+            )
+        });
+        let names: Vec<&str> = files
+            .iter()
+            .take(3)
+            .map(|&file| self.nodes[file].name.as_str())
+            .collect();
+        let more = files.len().saturating_sub(names.len());
+        match (names.as_slice(), more) {
+            ([], _) => "An empty folder.".to_string(),
+            ([one], 0) => format!("Holds {one}."),
+            (names, 0) => format!(
+                "Holds {} and {}.",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+            (names, more) => format!(
+                "Holds {} and {more} more file{}.",
+                names.join(", "),
+                if more == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
     fn layer_frame(&self, layer: &Part, prefix: &str) -> Frame<'_> {
         let listing = self.layer_listing(layer, prefix);
         let mut children = Vec::new();
@@ -841,7 +896,7 @@ impl GraphIndex {
                 weight: *count,
                 opens: Some(view_id),
                 path: Some(folder.clone()),
-                description: None,
+                description: Some(self.folder_text(layer, folder)),
                 members: Vec::new(),
                 named_by_ai: false,
             });
@@ -1340,6 +1395,33 @@ impl GraphIndex {
             out_kinds: Vec<&'static str>,
             exact: bool,
         }
+        // "Uses 3 boxes here, and 1 box here uses it.": the boxes of the
+        // view on each side of a place's lines.
+        let outside_words = |links: &BTreeMap<usize, Link>| {
+            let uses = links.values().filter(|link| link.into > 0).count();
+            let used = links.values().filter(|link| link.out_of > 0).count();
+            let boxes = |n: usize| {
+                if n == 1 {
+                    "1 box".to_string()
+                } else {
+                    format!("{n} boxes")
+                }
+            };
+            match (uses, used) {
+                (n, 0) => format!("Uses {} here.", boxes(n)),
+                (0, m) => format!(
+                    "{} here {} it.",
+                    boxes(m),
+                    if m == 1 { "uses" } else { "use" }
+                ),
+                (n, m) => format!(
+                    "Uses {} here, and {} here {} it.",
+                    boxes(n),
+                    boxes(m),
+                    if m == 1 { "uses" } else { "use" }
+                ),
+            }
+        };
         let mut places: BTreeMap<(usize, usize), Place> = BTreeMap::new();
         for &(child, other, number, uses_child) in crossing {
             let found = *place_of.entry(other).or_insert_with(|| {
@@ -1421,14 +1503,9 @@ impl GraphIndex {
                     .and_then(Option::as_ref)
                     .expect("worked out above");
                 let child = &frame.children[*at];
-                let boxes_here = place.links.len();
-                // The first sentence shows on the box when zoomed in.
-                let description = match (upper, boxes_here) {
-                    (true, 1) => "Uses one box here.".to_string(),
-                    (true, n) => format!("Uses {n} boxes here."),
-                    (false, 1) => "One box here uses it.".to_string(),
-                    (false, n) => format!("{n} boxes here use it."),
-                };
+                // The first sentence shows on the box when zoomed in. It
+                // counts the boxes on each side, as the arrows point.
+                let description = outside_words(&place.links);
                 row.push((
                     self.outside_node(
                         format!("outside:{}", child.id),
@@ -1458,7 +1535,7 @@ impl GraphIndex {
                     })
                     .collect();
                 let more = rest.len() - names.len();
-                let description = if more > 0 {
+                let named = if more > 0 {
                     format!("{} and {more} more.", names.join(", "))
                 } else {
                     format!("{}.", names.join(", "))
@@ -1484,6 +1561,7 @@ impl GraphIndex {
                         }
                     }
                 }
+                let description = format!("{} {named}", outside_words(&links));
                 let id = format!("outside:other-{}", if upper { "above" } else { "below" });
                 row.push((
                     self.outside_node(

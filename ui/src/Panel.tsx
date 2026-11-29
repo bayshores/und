@@ -58,7 +58,15 @@ export function Panel(props: Props) {
 const FEW = 5;
 
 const UNUSED_HELP =
-  "No other code in the project uses these. They may be left over, or used in a way the scan cannot see, like a web address or a plugin.";
+  "No code that ünd read uses these. Code can still be run in ways ünd does not read, like by a web address, a plugin, a command or a test tool.";
+
+/** Code files that tools read, not other code: `vite.config.ts`,
+    `eslint.config.js`, `.prettierrc.js`, `setup.py`, `conftest.py`. */
+const TOOL_FILE =
+  /(\.config\.\w+$)|(^\.\w+rc\.\w+$)|(^(eslint|vite|vitest|tailwind|postcss|jest|babel|webpack|rollup|prettier|tsup|playwright|svelte|astro|next|nuxt)\b)|(^(setup|conftest|manage|noxfile|tasks|fabfile|gulpfile|gruntfile)\.\w+$)/i;
+
+/** Parts whose files are run by hand or by tools, never used by code. */
+const NOT_USED_BY_CODE = ["layer:test", "layer:config", "layer:docs", "layer:scripts"];
 
 /** The words of a row: what the box itself says. */
 function rowName(node: ViewNode): string {
@@ -106,13 +114,14 @@ function Outline({ view, project, onSelect }: Props) {
   // Files that are entered from outside are never used by other code:
   // the front doors of programs and libraries, and scripts run by hand.
   const door = (node: ViewNode) =>
-    /^(lib|main|index|mod|__init__|__main__|build|setup|conftest)\.\w+$/.test(nameOf(node.label)) ||
+    /^(lib|main|index|mod|__init__|__main__|build)\.\w+$/.test(nameOf(node.label)) ||
+    TOOL_FILE.test(nameOf(node.label)) ||
     node.subkind === "shell" ||
     node.subkind === "bash";
   const code = (node: ViewNode) =>
     (node.kind === "file" && !door(node)) || node.kind === "function" || node.kind === "class";
-  // Tests and settings files are not used by code on purpose.
-  const unused = view.id.startsWith("layer:test")
+  // Tests, settings, documents and scripts are not used by code on purpose.
+  const unused = NOT_USED_BY_CODE.some((part) => view.id === part || view.id.startsWith(`${part}|`))
     ? []
     : view.nodes.filter((node) => code(node) && node.users === 0 && !node.starts).sort((a, b) => a.label.localeCompare(b.label));
   const languages = Object.entries(project?.languages ?? {}).sort((a, b) => b[1] - a[1]);
@@ -316,7 +325,13 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
         </div>
       )}
       <FromStart trace={trace} detail={detail} onGoTo={onGoTo} />
-      <Links title="Uses" list={detail.uses.filter((link) => !isTest(link))} direction="uses" onGoTo={onGoTo} />
+      {/* A test file uses the code it tests: that code is listed under "Tests" only. */}
+      <Links
+        title="Uses"
+        list={detail.uses.filter((link) => !isTest(link) && !detail.used_by.some((other) => isTest(other) && other.id === link.id))}
+        direction="uses"
+        onGoTo={onGoTo}
+      />
       {/* Tests that use this are listed under "Tested by", not here too. */}
       <Links
         title="Used by"
@@ -327,6 +342,7 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
       <Links title="Tested by" list={detail.uses.filter(isTest)} direction="uses" onGoTo={onGoTo} tests />
       <Links title="Tests" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
       {isCode && detail.path && hasLines && <Source path={detail.path} from={detail.start_line!} to={detail.end_line!} />}
+      {detail.kind === "document" && detail.path && <Source path={detail.path} from={1} to={DOCUMENT_LINES} title="First lines" />}
       {detail.kind === "file" && detail.path && <Lesson path={detail.path} />}
     </div>
   );
@@ -343,7 +359,7 @@ function FromStart({ trace, detail, onGoTo }: { trace: Trace | null; detail: Nod
     return (
       <Group title="From the start" help={START_HELP}>
         <p class="group-text">
-          Nothing at the start of the program leads here. It may be unused, or loaded in a way the scan cannot see.
+          ünd found no code that leads here from where the program starts. It may be started another way, like by a web address, a timer or another program.
         </p>
       </Group>
     );
@@ -521,9 +537,11 @@ function Lesson({ path }: { path: string }) {
 }
 
 const SHORT_SOURCE = 40;
+/** How much of a document its panel shows. */
+const DOCUMENT_LINES = 30;
 
 /** The lines of code of one function or class. */
-function Source({ path, from, to }: { path: string; from: number; to: number }) {
+function Source({ path, from, to, title = "Code" }: { path: string; from: number; to: number; title?: string }) {
   const [lines, setLines] = useState<string[] | null>(null);
   const [all, setAll] = useState(false);
 
@@ -542,7 +560,7 @@ function Source({ path, from, to }: { path: string; from: number; to: number }) 
 
   if (!lines) return null;
   return (
-    <Group title="Code" count={lines.length > SHORT_SOURCE ? `${lines.length} lines` : undefined}>
+    <Group title={title} count={lines.length > SHORT_SOURCE ? `${lines.length} lines` : undefined}>
       <div class="group-body">
         <Lines lines={all ? lines : lines.slice(0, SHORT_SOURCE)} from={from} />
       </div>

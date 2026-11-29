@@ -604,7 +604,9 @@ export function App() {
             onEnd={() => rehearse(false)}
           />
         )}
-        {since && !route.selected && (
+        {/* The changes stay in their place above the details of a selected
+            box, so they never vanish and come back when a part is opened. */}
+        {since && (
           <ChangesPanel since={since} answer={impact} onCompare={compare} onStop={() => compare(null)} onGoTo={goTo} />
         )}
         {view && !(since && !route.selected) && !((touring || rehearsing) && !route.selected) && (
@@ -653,6 +655,8 @@ export function App() {
             ) : (
               <span>{count(view.edges.length, "link")}</span>
             )}
+            {/* The lines to places outside the view are on screen too. */}
+            {(view.outside_edges?.length ?? 0) > 0 && <span>{count(view.outside_edges!.length, "line")} to other places</span>}
             <span class="status-hint">An arrow points at the thing that is used</span>
             {(crumbs.length > 1 || view.nodes.some((node) => node.opens)) && (
               <span class="status-hint">
@@ -675,7 +679,7 @@ export function App() {
         <button type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in" onClick={() => mapTools.current?.zoom(1.35)}>
           <PlusIcon />
         </button>
-        <button type="button" class="btn ghost" title="Show every box" onClick={() => mapTools.current?.fit()}>
+        <button type="button" class="btn ghost" title="Show the whole view, as small as names can still be read. Press again to show every box, however small." onClick={() => mapTools.current?.fit()}>
           Fit
         </button>
           </>
