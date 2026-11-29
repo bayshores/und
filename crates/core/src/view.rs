@@ -715,7 +715,10 @@ impl GraphIndex {
             .into_iter()
             .enumerate()
             .map(|(i, child)| ViewNode {
-                users: self.by_id.get(&child.id).map_or(0, |&node| self.users[node]),
+                users: self
+                    .by_id
+                    .get(&child.id)
+                    .map_or(0, |&node| self.users[node]),
                 id: child.id,
                 label: child.label,
                 kind: child.kind,
