@@ -9,22 +9,34 @@
 //! that add up all the connections between them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 
-use crate::layers::{layer_by_id, layer_of, Layer, LAYERS};
-use crate::layout::layered_layout;
-use crate::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
+use crate::layout::layered_layout_below;
+use crate::manifest::is_readme;
+use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
+use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
+
+mod groups;
+use groups::{group_files, FileGroup, GROUP_LIMIT};
 
 /// A layer view with this many files or fewer shows the files directly.
 /// Above it, files are grouped by folder.
-const FLAT_LIMIT: usize = 40;
+const FLAT_LIMIT: usize = GROUP_LIMIT;
 
 /// The id of the top view.
 pub const ROOT_VIEW: &str = "root";
 
-/// The id of the layer that holds the tests.
-const TEST_LAYER: &str = "test";
+/// At most this many boxes for places outside a view, in each row. A
+/// narrow view has fewer.
+const OUTSIDE_LIMIT: usize = 6;
+
+/// How far the rows of places outside a view are from its boxes, in rows.
+const OUTSIDE_GAP: f64 = 1.5;
+
+/// The space between two boxes of such a row, in box widths.
+const OUTSIDE_SPACE: f64 = 0.4;
 
 /// The whole graph held in memory, with lookup tables.
 pub struct GraphIndex {
@@ -38,12 +50,24 @@ pub struct GraphIndex {
     pub(crate) edge_ends: Vec<(usize, usize)>,
     /// Node number -> number of the file it is (or is inside).
     pub(crate) file_of: Vec<Option<usize>>,
-    /// Node number -> its layer (set for file nodes only).
-    pub(crate) layer_of: Vec<Option<&'static Layer>>,
+    /// The parts of the project: the boxes of its top view. See `parts.rs`.
+    pub(crate) parts: Vec<Part>,
+    /// Node number -> the number of its part (set for file nodes only).
+    part_number: Vec<Option<usize>>,
     /// Node number -> how many other things use it, not counting tests.
     /// The box on the map and the "Used by" list of the panel both show
     /// this number.
     pub(crate) users: Vec<usize>,
+    /// Part id -> its files, sorted by path.
+    layer_files: HashMap<String, Vec<usize>>,
+    /// The files where the program starts. See `route.rs`.
+    pub(crate) entries: OnceLock<Vec<usize>>,
+    /// (part id, folder) -> what its view shows. Worked out once each.
+    listings: Mutex<HashMap<(String, String), Arc<LayerListing>>>,
+    /// Names an AI gave to groups of files, by group key.
+    group_names: BTreeMap<String, GroupName>,
+    /// Folder -> the first paragraph of its README. See `manifest.rs`.
+    pub(crate) readmes: BTreeMap<String, String>,
 }
 
 /// One thing drawn in a view.
@@ -71,9 +95,26 @@ pub struct ViewNode {
     /// For a file or symbol: how many things in the whole project use it,
     /// not counting tests. The same number as the panel's "Used by".
     pub users: usize,
+    /// `true` when the program starts in this box: it is, or holds, one
+    /// of the files where the program starts.
+    pub starts: bool,
     /// The middle of the box: `x` in box widths, `y` in rows.
     pub x: f64,
     pub y: f64,
+    /// For a group of files: the ids of its files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    /// For a place outside the view: the view in which it is a box. Its
+    /// box there has the id of this one without `outside:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goes_to: Option<String>,
+    /// `true` for a group of files whose name and description an AI wrote.
+    #[serde(skip_serializing_if = "is_false")]
+    pub named_by_ai: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A line in a view: `src` uses `dst`. It can stand for many edges of the
@@ -116,6 +157,12 @@ pub struct View {
     pub breadcrumb: Vec<Crumb>,
     pub nodes: Vec<ViewNode>,
     pub edges: Vec<ViewEdge>,
+    /// Places outside the view that it is linked with, as boxes of kind
+    /// `outside`: those that use it in a row above, those it uses in a row
+    /// below. The boxes of `nodes` keep their places.
+    pub outside: Vec<ViewNode>,
+    /// The lines between `outside` and `nodes`.
+    pub outside_edges: Vec<ViewEdge>,
 }
 
 /// A node next to the one being inspected.
@@ -137,7 +184,8 @@ pub struct Neighbor {
 pub struct NodeDetail {
     #[serde(flatten)]
     pub node: Node,
-    pub layer: Option<&'static str>,
+    /// The name of the part it is in.
+    pub layer: Option<String>,
     /// The view in which this node is drawn.
     pub home_view: String,
     /// The view that shows what is inside this node, if anything is.
@@ -169,22 +217,97 @@ struct Child {
     opens: Option<String>,
     path: Option<String>,
     description: Option<String>,
+    /// For a group of files: the ids of its files.
+    members: Vec<String>,
+    /// `true` when an AI named this group of files.
+    named_by_ai: bool,
+}
+
+/// The boxes of one view before they are laid out.
+struct Frame<'a> {
+    id: String,
+    title: String,
+    description: Option<String>,
+    breadcrumb: Vec<Crumb>,
+    children: Vec<Child>,
+    /// Which child holds a graph node. `None` when the view does not show it.
+    member: Box<dyn Fn(usize) -> Option<usize> + 'a>,
+}
+
+/// A part of the project is listed for an AI with this many of its files.
+const PART_FILES_LISTED: usize = 20;
+
+/// The key under which an AI's name for a part is kept.
+fn part_key(part: &Part) -> String {
+    format!("part:{}", part.id)
+}
+
+/// A group of files on the map, for asking an AI to name it.
+pub(crate) struct GroupInfo {
+    /// Made from its files: see `group_key`.
+    pub key: String,
+    /// The view that shows it, in words: "Core / src".
+    pub place: String,
+    /// The id of that view. Groups of one view need different names.
+    pub view: String,
+    /// What its box says now.
+    pub label: String,
+    /// Its files, the most linked first.
+    pub files: Vec<usize>,
+    /// `true` when an AI named it already.
+    pub named: bool,
 }
 
 /// What a layer view contains at one folder: sub-folders and files.
 struct LayerListing {
-    /// The folder actually shown, after skipping folders that hold nothing
-    /// but one sub-folder.
+    /// The folder the view is for.
+    base: String,
+    /// The folder whose contents are shown, after skipping levels that
+    /// would teach nothing (see `layer_listing`).
     prefix: String,
     /// (folder path ending in `/`, number of files inside), sorted.
     folders: Vec<(String, usize)>,
     /// File node numbers shown directly, sorted by path.
     files: Vec<usize>,
+    /// Files that use each other, shown as one box per group when the view
+    /// would have too many boxes. Their files are not in `files`.
+    groups: Vec<FileGroup>,
+}
+
+impl LayerListing {
+    /// The words on the box of a folder or file of this listing: its path
+    /// from the folder shown, or from the folder of the view for the few
+    /// boxes kept beside it.
+    fn label_of<'p>(&self, path: &'p str) -> &'p str {
+        path.strip_prefix(self.prefix.as_str())
+            .or_else(|| path.strip_prefix(self.base.as_str()))
+            .unwrap_or(path)
+    }
 }
 
 impl GraphIndex {
     pub fn new(graph: Graph) -> GraphIndex {
-        let Graph { nodes, edges } = graph;
+        let Graph {
+            mut nodes,
+            edges,
+            group_names,
+            manifests,
+            readmes,
+        } = graph;
+        // A README says what its folder is: its first sentence is what the
+        // README's box and panel say about it.
+        for node in &mut nodes {
+            if node.kind != NodeKind::Document || node.doc.is_some() || !is_readme(&node.id) {
+                continue;
+            }
+            let folder = node
+                .id
+                .rsplit_once('/')
+                .map_or(String::new(), |(folder, _)| format!("{folder}/"));
+            if let Some(paragraph) = readmes.get(&folder) {
+                node.doc = Some(crate::manifest::first_sentence(paragraph).to_string());
+            }
+        }
         let by_id: HashMap<String, usize> = nodes
             .iter()
             .enumerate()
@@ -211,14 +334,37 @@ impl GraphIndex {
             )
         };
         let mut file_of = vec![None; nodes.len()];
-        let mut layers = vec![None; nodes.len()];
+        let mut file_list = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
             if is_file(node) {
                 file_of[index] = Some(index);
-                layers[index] = Some(layer_of(&node.id, node.kind));
+                file_list.push(index);
             } else if let Some(path) = &node.path {
                 file_of[index] = by_id.get(path).copied();
             }
+        }
+        let part_files: Vec<PartFile> = file_list
+            .iter()
+            .map(|&index| PartFile {
+                path: &nodes[index].id,
+                kind: nodes[index].kind,
+                language: nodes[index].subkind.as_deref(),
+            })
+            .collect();
+        let (mut parts, numbers) = find_parts(&part_files, &manifests, &readmes);
+        // Names an AI gave to parts (`und enrich`), kept by the part's id.
+        for part in &mut parts {
+            if let Some(named) = group_names.get(&part_key(part)) {
+                part.name = named.name.clone();
+                if let Some(about) = &named.about {
+                    part.description = about.clone();
+                }
+                part.named_by_ai = true;
+            }
+        }
+        let mut part_number = vec![None; nodes.len()];
+        for (&index, number) in file_list.iter().zip(numbers) {
+            part_number[index] = Some(number);
         }
 
         let mut kept_edges = Vec::new();
@@ -236,8 +382,8 @@ impl GraphIndex {
 
         let is_test = |index: usize| {
             file_of[index]
-                .and_then(|file| layers[file])
-                .is_some_and(|layer| layer.id == TEST_LAYER)
+                .and_then(|file| part_number[file])
+                .is_some_and(|number| parts[number].id == TEST_PART)
         };
         let mut user_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         for (edge, &(src, dst)) in kept_edges.iter().zip(&edge_ends) {
@@ -251,6 +397,19 @@ impl GraphIndex {
             users[dst] += 1;
         }
 
+        let mut layer_files: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, number) in part_number.iter().enumerate() {
+            if let Some(number) = number {
+                layer_files
+                    .entry(parts[*number].id.clone())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for files in layer_files.values_mut() {
+            files.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
+        }
+
         GraphIndex {
             nodes,
             by_id,
@@ -258,16 +417,37 @@ impl GraphIndex {
             edges: kept_edges,
             edge_ends,
             file_of,
-            layer_of: layers,
+            parts,
+            part_number,
             users,
+            layer_files,
+            entries: OnceLock::new(),
+            listings: Mutex::new(HashMap::new()),
+            group_names,
+            readmes,
         }
+    }
+
+    /// The part of a file. `None` for a node that is not a file.
+    pub(crate) fn layer_of(&self, file: usize) -> Option<&Part> {
+        self.part_number[file].map(|number| &self.parts[number])
+    }
+
+    /// The number of a file's part in `parts`.
+    pub(crate) fn part_number_of(&self, file: usize) -> Option<usize> {
+        self.part_number[file]
+    }
+
+    /// The part with this id.
+    pub(crate) fn part_by_id(&self, id: &str) -> Option<&Part> {
+        self.parts.iter().find(|part| part.id == id)
     }
 
     /// `true` when the node is a test file or sits inside one.
     pub(crate) fn is_test(&self, index: usize) -> bool {
         self.file_of[index]
-            .and_then(|file| self.layer_of[file])
-            .is_some_and(|layer| layer.id == TEST_LAYER)
+            .and_then(|file| self.layer_of(file))
+            .is_some_and(|layer| layer.id == TEST_PART)
     }
 
     pub fn node_count(&self) -> usize {
@@ -304,33 +484,57 @@ impl GraphIndex {
 
     /// Build the view with this id. `None` when nothing has that id.
     pub fn view(&self, id: &str) -> Option<View> {
+        self.frame(id).map(|frame| self.finish_view(frame))
+    }
+
+    /// The boxes of the view with this id, before they are laid out.
+    fn frame(&self, id: &str) -> Option<Frame<'_>> {
         if id == ROOT_VIEW {
-            return Some(self.root_view());
+            return Some(self.root_frame());
         }
         if let Some(rest) = id.strip_prefix("layer:") {
             let (layer_id, prefix) = rest.split_once('|').unwrap_or((rest, ""));
-            return Some(self.layer_view(layer_by_id(layer_id)?, prefix));
+            return Some(self.layer_frame(self.part_by_id(layer_id)?, prefix));
         }
-        self.by_id.get(id).map(|&index| self.node_view(index))
+        if let Some(rest) = id.strip_prefix("group:") {
+            let (layer_id, anchor) = rest.split_once('|')?;
+            return self.group_frame(self.part_by_id(layer_id)?, anchor);
+        }
+        self.by_id.get(id).map(|&index| self.node_frame(index))
     }
 
-    fn files_in_layer(&self, layer: &Layer) -> Vec<usize> {
-        let mut files: Vec<usize> = (0..self.nodes.len())
-            .filter(|&index| self.layer_of[index].is_some_and(|l| l.id == layer.id))
-            .collect();
-        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
-        files
+    /// The id of the box of view `view_id` that holds graph node `node`:
+    /// the node itself, or the folder, layer, file or class it is inside.
+    /// `None` when the view does not show the node.
+    pub fn box_in_view(&self, view_id: &str, node: usize) -> Option<String> {
+        self.boxes_of(view_id, &[node]).pop().flatten()
     }
 
-    fn root_view(&self) -> View {
+    /// `box_in_view` for many nodes, with the view worked out once.
+    pub(crate) fn boxes_of(&self, view_id: &str, nodes: &[usize]) -> Vec<Option<String>> {
+        let Some(frame) = self.frame(view_id) else {
+            return vec![None; nodes.len()];
+        };
+        nodes
+            .iter()
+            .map(|&node| (frame.member)(node).map(|child| frame.children[child].id.clone()))
+            .collect()
+    }
+
+    /// The files of a layer, sorted by path.
+    pub(crate) fn files_in_layer(&self, layer: &Part) -> &[usize] {
+        self.layer_files.get(&layer.id).map_or(&[], Vec::as_slice)
+    }
+
+    fn root_frame(&self) -> Frame<'_> {
         let mut children = Vec::new();
         let mut child_of_layer: HashMap<&str, usize> = HashMap::new();
-        for layer in LAYERS {
+        for layer in &self.parts {
             let count = self.files_in_layer(layer).len();
             if count == 0 {
                 continue;
             }
-            child_of_layer.insert(layer.id, children.len());
+            child_of_layer.insert(layer.id.as_str(), children.len());
             children.push(Child {
                 id: format!("layer:{}", layer.id),
                 label: layer.name.to_string(),
@@ -340,41 +544,62 @@ impl GraphIndex {
                 opens: Some(format!("layer:{}", layer.id)),
                 path: None,
                 description: Some(layer.description.to_string()),
+                members: Vec::new(),
+                named_by_ai: layer.named_by_ai,
             });
         }
-        let member = |node: usize| {
-            let layer = self.layer_of[self.file_of[node]?]?;
-            child_of_layer.get(layer.id).copied()
-        };
-        self.finish_view(
-            ROOT_VIEW.to_string(),
-            "Project".to_string(),
-            Some("The layers of this project. Open a layer to see its files.".to_string()),
-            vec![Crumb {
+        Frame {
+            id: ROOT_VIEW.to_string(),
+            title: "Project".to_string(),
+            description: Some(
+                "The parts of this project. Open a part to see its files.".to_string(),
+            ),
+            breadcrumb: vec![Crumb {
                 id: ROOT_VIEW.to_string(),
                 label: "Project".to_string(),
             }],
             children,
-            member,
-        )
+            member: Box::new(move |node: usize| {
+                let layer = self.layer_of(self.file_of[node]?)?;
+                child_of_layer.get(layer.id.as_str()).copied()
+            }),
+        }
     }
 
-    /// Work out what a layer view shows at `prefix`.
-    fn layer_listing(&self, layer: &Layer, prefix: &str) -> LayerListing {
-        let all: Vec<usize> = self
-            .files_in_layer(layer)
-            .into_iter()
-            .filter(|&index| self.nodes[index].id.starts_with(prefix))
-            .collect();
-        let mut prefix = prefix.to_string();
+    /// Work out what the layer view of the folder `base` shows.
+    ///
+    /// A level that would teach nothing is skipped: a folder that holds
+    /// only one sub-folder, or one where a single sub-folder holds four
+    /// fifths of the files and at most three other boxes are left. Then
+    /// that sub-folder's contents are shown in place, with the few other
+    /// boxes beside them.
+    fn layer_listing(&self, layer: &Part, base: &str) -> Arc<LayerListing> {
+        let key = (layer.id.clone(), base.to_string());
+        let mut known = self
+            .listings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known
+            .entry(key)
+            .or_insert_with(|| Arc::new(self.make_listing(layer, base)))
+            .clone()
+    }
 
-        loop {
+    fn make_listing(&self, layer: &Part, base: &str) -> LayerListing {
+        let mut prefix = base.to_string();
+        let mut all: Vec<usize> = self
+            .files_in_layer(layer)
+            .iter()
+            .copied()
+            .filter(|&index| self.nodes[index].id.starts_with(base))
+            .collect();
+        // Boxes kept from the levels that were skipped.
+        let mut kept_folders: Vec<(String, usize)> = Vec::new();
+        let mut kept_files: Vec<usize> = Vec::new();
+
+        let (mut folders, mut files) = loop {
             if all.len() <= FLAT_LIMIT {
-                return LayerListing {
-                    prefix,
-                    folders: Vec::new(),
-                    files: all,
-                };
+                break (Vec::new(), all);
             }
             let mut folders: BTreeMap<String, usize> = BTreeMap::new();
             let mut files = Vec::new();
@@ -387,20 +612,269 @@ impl GraphIndex {
                     None => files.push(index),
                 }
             }
-            // A folder that holds only one sub-folder is skipped.
-            if files.is_empty() && folders.len() == 1 {
-                prefix = folders.into_keys().next().unwrap_or_default();
-                continue;
+            // The biggest folder; of two the same size, the first by name.
+            let biggest = folders
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+                .map(|(folder, &count)| (folder.clone(), count));
+            if let Some((big, count)) = biggest {
+                let others = folders.len() - 1 + files.len();
+                let kept = kept_folders.len() + kept_files.len();
+                if others == 0 || (count * 5 >= all.len() * 4 && kept + others <= 3) {
+                    kept_folders.extend(folders.into_iter().filter(|(folder, _)| *folder != big));
+                    kept_files.extend(files);
+                    all.retain(|&index| self.nodes[index].id.starts_with(big.as_str()));
+                    prefix = big;
+                    continue;
+                }
             }
-            return LayerListing {
-                prefix,
-                folders: folders.into_iter().collect(),
-                files,
-            };
+            break (folders.into_iter().collect(), files);
+        };
+        folders.extend(kept_folders);
+        folders.sort();
+        files.extend(kept_files);
+        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
+        // A file where the program starts keeps a box of its own, so the
+        // map can always point at the start.
+        let (alone, groupable): (Vec<usize>, Vec<usize>) = files
+            .iter()
+            .partition(|file| self.entry_files().contains(file));
+        let door = |file: usize| {
+            let name = self.nodes[file].name.as_str();
+            let stem = name.split('.').next().unwrap_or(name);
+            matches!(
+                stem,
+                "lib" | "mod" | "main" | "index" | "__init__" | "__main__"
+            )
+        };
+        let groups = group_files(
+            &groupable,
+            folders.len() + alone.len(),
+            &self.file_links().1,
+            &self.users,
+            &door,
+        );
+        let grouped: BTreeSet<usize> = groups
+            .iter()
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
+        files.retain(|file| !grouped.contains(file));
+        LayerListing {
+            base: base.to_string(),
+            prefix,
+            folders,
+            files,
+            groups,
         }
     }
 
-    fn layer_view(&self, layer: &'static Layer, prefix: &str) -> View {
+    /// The id of the view of a group of files.
+    fn group_id(&self, layer: &Part, group: &FileGroup) -> String {
+        format!("group:{}|{}", layer.id, self.nodes[group.anchor].id)
+    }
+
+    /// The key of a group: made from its files, so a name an AI gave it
+    /// is dropped when a file joins or leaves.
+    fn group_key(&self, group: &FileGroup) -> String {
+        let mut paths: Vec<&str> = group
+            .members
+            .iter()
+            .map(|&file| self.nodes[file].id.as_str())
+            .collect();
+        paths.sort_unstable();
+        blake3::hash(paths.join("\n").as_bytes()).to_hex()[..16].to_string()
+    }
+
+    /// Every group of files on the map that can get a name, in the order
+    /// of the views that show them.
+    pub(crate) fn all_groups(&self) -> Vec<GroupInfo> {
+        let mut found = Vec::new();
+        // The programs of the project first, with their most used files.
+        for part in &self.parts {
+            if !part.kind.is_program() && part.kind != PartKind::Extras {
+                continue;
+            }
+            let mut files: Vec<usize> = self
+                .files_in_layer(part)
+                .iter()
+                .copied()
+                .filter(|&file| self.nodes[file].kind == NodeKind::File)
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            files.sort_by_key(|&file| std::cmp::Reverse(self.users[file]));
+            files.truncate(PART_FILES_LISTED);
+            found.push(GroupInfo {
+                key: part_key(part),
+                place: "The whole project".to_string(),
+                view: ROOT_VIEW.to_string(),
+                label: part.name.clone(),
+                files,
+                named: part.named_by_ai,
+            });
+        }
+        for layer in &self.parts {
+            if self.files_in_layer(layer).is_empty() {
+                continue;
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut todo = vec![String::new()];
+            while let Some(base) = todo.pop() {
+                if !seen.insert(base.clone()) {
+                    continue;
+                }
+                let listing = self.layer_listing(layer, &base);
+                let place = if listing.prefix.is_empty() {
+                    layer.name.to_string()
+                } else {
+                    format!("{} / {}", layer.name, listing.prefix.trim_end_matches('/'))
+                };
+                for group in listing.groups.iter().filter(|group| !group.loose) {
+                    found.push(GroupInfo {
+                        key: self.group_key(group),
+                        place: place.clone(),
+                        view: format!("layer:{}|{}", layer.id, base),
+                        label: self.group_label(&listing, group),
+                        files: group.members.clone(),
+                        named: self.group_name(group).is_some(),
+                    });
+                }
+                // Deeper folders after this one, in name order.
+                todo.extend(
+                    listing
+                        .folders
+                        .iter()
+                        .rev()
+                        .map(|(folder, _)| folder.clone()),
+                );
+            }
+        }
+        found
+    }
+
+    /// The name an AI gave a group, if it has one. Groups of files left on
+    /// their own get none.
+    fn group_name(&self, group: &FileGroup) -> Option<&GroupName> {
+        if group.loose {
+            return None;
+        }
+        self.group_names.get(&self.group_key(group))
+    }
+
+    /// The words on the box of a group: its AI name, or "transcript.rs + 8".
+    fn group_label(&self, listing: &LayerListing, group: &FileGroup) -> String {
+        if let Some(named) = self.group_name(group) {
+            return named.name.clone();
+        }
+        if group.loose {
+            // Several such boxes are told apart by the names they hold.
+            let parts = listing.groups.iter().filter(|group| group.loose).count();
+            if parts > 1 {
+                let name = |file: usize| listing.label_of(&self.nodes[file].id).to_string();
+                let last = *group.members.last().expect("a group has files");
+                return format!("{} to {}", name(group.members[0]), name(last));
+            }
+            return format!("{} other files", group.members.len());
+        }
+        format!(
+            "{} + {}",
+            listing.label_of(&self.nodes[group.anchor].id),
+            group.members.len() - 1
+        )
+    }
+
+    /// What a group's box says when zoomed in: the files it holds besides
+    /// the one it is named after.
+    fn group_text(&self, listing: &LayerListing, group: &FileGroup) -> String {
+        if group.loose {
+            return "Files with few or no links to the other files here.".to_string();
+        }
+        let rest = &group.members[1..];
+        let names: Vec<&str> = rest
+            .iter()
+            .take(3)
+            .map(|&file| listing.label_of(&self.nodes[file].id))
+            .collect();
+        let more = rest.len() - names.len();
+        match (names.as_slice(), more) {
+            ([one], 0) => format!("With {one}."),
+            (_, 0) => format!(
+                "With {} and {}.",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+            _ => format!("With {} and {more} more.", names.join(", ")),
+        }
+    }
+
+    /// The box of a group in its folder's view.
+    fn group_child(&self, layer: &Part, listing: &LayerListing, group: &FileGroup) -> Child {
+        let id = self.group_id(layer, group);
+        let mut members: Vec<String> = group
+            .members
+            .iter()
+            .map(|&file| self.nodes[file].id.clone())
+            .collect();
+        members.sort();
+        Child {
+            id: id.clone(),
+            label: self.group_label(listing, group),
+            kind: "group".to_string(),
+            subkind: None,
+            weight: group.members.len(),
+            opens: Some(id),
+            path: None,
+            description: self
+                .group_name(group)
+                .and_then(|named| named.about.clone())
+                .or_else(|| Some(self.group_text(listing, group))),
+            members,
+            named_by_ai: self.group_name(group).is_some(),
+        }
+    }
+
+    /// What a folder box says: the first sentence of the folder's own
+    /// README, or else the files it holds, the biggest first.
+    fn folder_text(&self, layer: &Part, folder: &str) -> String {
+        if let Some(readme) = self.readmes.get(folder) {
+            return crate::manifest::first_sentence(readme).to_string();
+        }
+        let mut files: Vec<usize> = self
+            .files_in_layer(layer)
+            .iter()
+            .copied()
+            .filter(|&file| self.nodes[file].id.starts_with(folder))
+            .collect();
+        files.sort_by_key(|&file| {
+            (
+                std::cmp::Reverse(self.children[file].len()),
+                self.nodes[file].name.clone(),
+            )
+        });
+        let names: Vec<&str> = files
+            .iter()
+            .take(3)
+            .map(|&file| self.nodes[file].name.as_str())
+            .collect();
+        let more = files.len().saturating_sub(names.len());
+        match (names.as_slice(), more) {
+            ([], _) => "An empty folder.".to_string(),
+            ([one], 0) => format!("Holds {one}."),
+            (names, 0) => format!(
+                "Holds {} and {}.",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+            (names, more) => format!(
+                "Holds {} and {more} more file{}.",
+                names.join(", "),
+                if more == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
+    fn layer_frame(&self, layer: &Part, prefix: &str) -> Frame<'_> {
         let listing = self.layer_listing(layer, prefix);
         let mut children = Vec::new();
         // File node number -> child number.
@@ -408,7 +882,7 @@ impl GraphIndex {
 
         for (folder, count) in &listing.folders {
             let child = children.len();
-            for index in self.files_in_layer(layer) {
+            for &index in self.files_in_layer(layer) {
                 if self.nodes[index].id.starts_with(folder.as_str()) {
                     child_of_file.insert(index, child);
                 }
@@ -416,18 +890,28 @@ impl GraphIndex {
             let view_id = format!("layer:{}|{}", layer.id, folder);
             children.push(Child {
                 id: view_id.clone(),
-                label: folder[listing.prefix.len()..].to_string(),
+                label: listing.label_of(folder).to_string(),
                 kind: "folder".to_string(),
                 subkind: None,
                 weight: *count,
                 opens: Some(view_id),
                 path: Some(folder.clone()),
-                description: None,
+                description: Some(self.folder_text(layer, folder)),
+                members: Vec::new(),
+                named_by_ai: false,
             });
+        }
+        for group in &listing.groups {
+            for &file in &group.members {
+                child_of_file.insert(file, children.len());
+            }
+            children.push(self.group_child(layer, &listing, group));
         }
         for &index in &listing.files {
             child_of_file.insert(index, children.len());
-            children.push(self.child_for_node(index, &listing.prefix));
+            let id = &self.nodes[index].id;
+            let shown_from = &id[..id.len() - listing.label_of(id).len()];
+            children.push(self.child_for_node(index, shown_from));
         }
 
         let mut breadcrumb = vec![
@@ -461,20 +945,92 @@ impl GraphIndex {
         } else {
             format!("{} / {}", layer.name, prefix)
         };
+        let mut description = layer.description.to_string();
+        if listing.prefix != listing.base {
+            // The folder that was skipped is not in the breadcrumb, so say it.
+            description = format!(
+                "{}. Shown here: what is inside {}.",
+                description.trim_end_matches('.'),
+                &listing.prefix[listing.base.len()..]
+            );
+        }
 
-        let member = |node: usize| child_of_file.get(&self.file_of[node]?).copied();
-        self.finish_view(
+        Frame {
             id,
             title,
-            Some(layer.description.to_string()),
+            description: Some(description),
             breadcrumb,
             children,
-            member,
-        )
+            member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
+        }
+    }
+
+    /// The view of the files of one group. `anchor` is the file the group
+    /// is named after. When a new scan has put that file in another group,
+    /// or in none, the view of where it is now is given instead, with its
+    /// own id.
+    fn group_frame(&self, layer: &Part, anchor: &str) -> Option<Frame<'_>> {
+        let &file = self.by_id.get(anchor)?;
+        if self.layer_of(file).map(|l| &l.id) != Some(&layer.id) {
+            return None;
+        }
+        let (folders, inside) = self.folder_crumbs(layer, anchor);
+        let listing = self.layer_listing(layer, &inside);
+        let Some(group) = listing
+            .groups
+            .iter()
+            .find(|group| group.members.contains(&file))
+        else {
+            return Some(self.layer_frame(layer, &inside));
+        };
+        let mut files = group.members.clone();
+        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
+        let child_of_file: HashMap<usize, usize> =
+            files.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+        let children = files
+            .iter()
+            .map(|&index| {
+                let id = &self.nodes[index].id;
+                let shown_from = &id[..id.len() - listing.label_of(id).len()];
+                self.child_for_node(index, shown_from)
+            })
+            .collect();
+        let mut breadcrumb = vec![
+            Crumb {
+                id: ROOT_VIEW.to_string(),
+                label: "Project".to_string(),
+            },
+            Crumb {
+                id: format!("layer:{}", layer.id),
+                label: layer.name.to_string(),
+            },
+        ];
+        breadcrumb.extend(folders);
+        let label = self.group_label(&listing, group);
+        let about = self.group_name(group).and_then(|named| named.about.clone());
+        let description = if let Some(about) = about {
+            about
+        } else if group.loose {
+            "Files with few or no links to the files next to them.".to_string()
+        } else {
+            format!(
+                "{} and the {} files that work most closely with it.",
+                listing.label_of(&self.nodes[group.anchor].id),
+                group.members.len() - 1
+            )
+        };
+        Some(Frame {
+            id: self.group_id(layer, group),
+            title: label,
+            description: Some(description),
+            breadcrumb,
+            children,
+            member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
+        })
     }
 
     /// The view of what is inside one file or one symbol.
-    fn node_view(&self, container: usize) -> View {
+    fn node_frame(&self, container: usize) -> Frame<'_> {
         let node = &self.nodes[container];
         let children: Vec<Child> = self.children[container]
             .iter()
@@ -486,44 +1042,55 @@ impl GraphIndex {
             .map(|(i, &n)| (n, i))
             .collect();
 
-        // A node belongs to the child that it is, or that it sits inside.
-        let member = |mut current: usize| loop {
-            if let Some(&child) = child_number.get(&current) {
-                return Some(child);
-            }
-            let parent = self.nodes[current].parent.as_ref()?;
-            current = *self.by_id.get(parent)?;
-        };
-
-        self.finish_view(
-            node.id.clone(),
-            node.name.clone(),
-            node.doc.clone().or_else(|| node.signature.clone()),
-            self.breadcrumb_for(container),
+        Frame {
+            id: node.id.clone(),
+            title: node.name.clone(),
+            description: node.doc.clone().or_else(|| node.signature.clone()),
+            breadcrumb: self.breadcrumb_for(container),
             children,
-            member,
-        )
+            // A node belongs to the child that it is, or that it sits inside.
+            member: Box::new(move |mut current: usize| loop {
+                if let Some(&child) = child_number.get(&current) {
+                    return Some(child);
+                }
+                let parent = self.nodes[current].parent.as_ref()?;
+                current = *self.by_id.get(parent)?;
+            }),
+        }
     }
 
     /// The folder views that lead from a layer down to `path` (a folder
     /// or a file), outermost first: every view the user would open on the
-    /// way there. Also gives the folder of the last of them.
-    fn folder_crumbs(&self, layer: &Layer, path: &str) -> (Vec<Crumb>, String) {
+    /// way there, ending with the group a file is in, if any. Also gives
+    /// the folder of the last folder view.
+    fn folder_crumbs(&self, layer: &Part, path: &str) -> (Vec<Crumb>, String) {
         let mut crumbs = Vec::new();
         let mut inside = String::new();
         loop {
             let listing = self.layer_listing(layer, &inside);
             let Some((folder, _)) = listing
                 .folders
-                .into_iter()
+                .iter()
                 .find(|(folder, _)| path.starts_with(folder.as_str()))
+                .cloned()
             else {
+                let file = self.by_id.get(path);
+                let group = listing
+                    .groups
+                    .iter()
+                    .find(|group| file.is_some_and(|file| group.members.contains(file)));
+                if let Some(group) = group {
+                    crumbs.push(Crumb {
+                        id: self.group_id(layer, group),
+                        label: self.group_label(&listing, group),
+                    });
+                }
                 return (crumbs, inside);
             };
             crumbs.push(Crumb {
                 id: format!("layer:{}|{}", layer.id, folder),
                 // The same words as on the folder's box.
-                label: folder[listing.prefix.len()..].to_string(),
+                label: listing.label_of(&folder).to_string(),
             });
             inside = folder;
         }
@@ -550,7 +1117,7 @@ impl GraphIndex {
             id: ROOT_VIEW.to_string(),
             label: "Project".to_string(),
         }];
-        if let Some(layer) = self.file_of[index].and_then(|file| self.layer_of[file]) {
+        if let Some(layer) = self.file_of[index].and_then(|file| self.layer_of(file)) {
             crumbs.push(Crumb {
                 id: format!("layer:{}", layer.id),
                 label: layer.name.to_string(),
@@ -562,7 +1129,9 @@ impl GraphIndex {
         // The folders are steps of their own, so a file is called by its
         // name, like on its box.
         let inside = crumbs
-            .last()
+            .iter()
+            .rev()
+            .find(|crumb| crumb.id.starts_with("layer:"))
             .and_then(|crumb| crumb.id.split_once('|'))
             .map(|(_, folder)| folder.to_string())
             .unwrap_or_default();
@@ -604,11 +1173,10 @@ impl GraphIndex {
             weight: 1 + self.descendant_count(index),
             opens: has_children.then(|| node.id.clone()),
             path: node.path.clone(),
-            description: node
-                .doc
-                .clone()
-                .or_else(|| node.summary.clone())
-                .or_else(|| node.signature.clone()),
+            // Words for people only: a signature tells a beginner nothing.
+            description: node.doc.clone().or_else(|| node.summary.clone()),
+            members: Vec::new(),
+            named_by_ai: false,
         }
     }
 
@@ -622,15 +1190,15 @@ impl GraphIndex {
     /// Add up the edges between the children, lay the view out, and build
     /// the final `View`. `member` says which child a graph node belongs to
     /// (`None` when the node is outside this view).
-    fn finish_view(
-        &self,
-        id: String,
-        title: String,
-        description: Option<String>,
-        breadcrumb: Vec<Crumb>,
-        children: Vec<Child>,
-        member: impl Fn(usize) -> Option<usize>,
-    ) -> View {
+    fn finish_view(&self, frame: Frame<'_>) -> View {
+        let Frame {
+            id,
+            title,
+            description,
+            breadcrumb,
+            children,
+            member,
+        } = frame;
         struct Total {
             count: usize,
             kinds: Vec<&'static str>,
@@ -639,12 +1207,15 @@ impl GraphIndex {
         let mut totals: BTreeMap<(usize, usize), Total> = BTreeMap::new();
         let mut outside_in = vec![0usize; children.len()];
         let mut outside_out = vec![0usize; children.len()];
+        // Edges with one end in the view: (child, other node, edge number,
+        // `true` when the other node uses the child).
+        let mut crossing: Vec<(usize, usize, usize, bool)> = Vec::new();
 
         // Membership is asked for many times per node, so remember answers.
         let mut cache: HashMap<usize, Option<usize>> = HashMap::new();
         let mut cached_member = |node: usize| *cache.entry(node).or_insert_with(|| member(node));
 
-        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+        for (number, (edge, &(src, dst))) in self.edges.iter().zip(&self.edge_ends).enumerate() {
             // "tested by" points the opposite way of the import it comes
             // from, so drawing both would just double every arrow.
             if edge.kind == EdgeKind::TestedBy {
@@ -663,8 +1234,14 @@ impl GraphIndex {
                     }
                     total.any_exact |= edge.confidence == Confidence::Exact;
                 }
-                (Some(a), None) => outside_out[a] += 1,
-                (None, Some(b)) => outside_in[b] += 1,
+                (Some(a), None) => {
+                    outside_out[a] += 1;
+                    crossing.push((a, dst, number, false));
+                }
+                (None, Some(b)) => {
+                    outside_in[b] += 1;
+                    crossing.push((b, src, number, true));
+                }
                 _ => {}
             }
         }
@@ -679,7 +1256,28 @@ impl GraphIndex {
             uses[a] += 1;
             used_by[b] += 1;
         }
-        let layout = layered_layout(children.len(), &links);
+        let mut starts = vec![false; children.len()];
+        for &entry in self.entry_files() {
+            if let Some(child) = member(entry) {
+                starts[child] = true;
+            }
+        }
+        // In the top view, tests, scripts, settings and documents go
+        // under the programs.
+        let below: Vec<usize> = children
+            .iter()
+            .enumerate()
+            .filter(|(_, child)| {
+                child.kind == "layer"
+                    && child
+                        .id
+                        .strip_prefix("layer:")
+                        .and_then(|id| self.part_by_id(id))
+                        .is_some_and(|part| !part.kind.is_program())
+            })
+            .map(|(number, _)| number)
+            .collect();
+        let layout = layered_layout_below(children.len(), &links, &below);
         let positions = layout.positions;
 
         let edges = layout
@@ -711,7 +1309,7 @@ impl GraphIndex {
                 }
             })
             .collect();
-        let nodes = children
+        let nodes: Vec<ViewNode> = children
             .into_iter()
             .enumerate()
             .map(|(i, child)| ViewNode {
@@ -731,10 +1329,15 @@ impl GraphIndex {
                 outside_out: outside_out[i],
                 used_by: used_by[i],
                 uses: uses[i],
+                starts: starts[i],
                 x: positions[i].0,
                 y: positions[i].1,
+                members: child.members,
+                goes_to: None,
+                named_by_ai: child.named_by_ai,
             })
             .collect();
+        let (outside, outside_edges) = self.outside_boxes(&breadcrumb, &nodes, &crossing);
 
         View {
             id,
@@ -743,6 +1346,340 @@ impl GraphIndex {
             breadcrumb,
             nodes,
             edges,
+            outside,
+            outside_edges,
+        }
+    }
+
+    /// The places outside a view that it is linked with, and their lines.
+    /// A place is the box that holds the other end of a link in the
+    /// nearest view above this one: a folder or group next to it, another
+    /// layer, or the file a function sits in. `crossing` lists the links:
+    /// (box of the view, node outside, edge number, `true` when the node
+    /// outside uses the box).
+    fn outside_boxes(
+        &self,
+        breadcrumb: &[Crumb],
+        nodes: &[ViewNode],
+        crossing: &[(usize, usize, usize, bool)],
+    ) -> (Vec<ViewNode>, Vec<ViewEdge>) {
+        if crossing.is_empty() || breadcrumb.len() < 2 || nodes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        // The views above, nearest first, each with the view opened from it
+        // on the way here. Their boxes are worked out only when needed.
+        let above: Vec<(&str, &str)> = breadcrumb
+            .windows(2)
+            .rev()
+            .map(|pair| (pair[0].id.as_str(), pair[1].id.as_str()))
+            .collect();
+        let mut frames: Vec<Option<Option<Frame<'_>>>> = (0..above.len()).map(|_| None).collect();
+        // Node outside -> (view above, its box), or `None` when no view
+        // above shows it apart from this view.
+        let mut place_of: HashMap<usize, Option<(usize, usize)>> = HashMap::new();
+
+        #[derive(Default)]
+        struct Place {
+            files: BTreeSet<usize>,
+            /// Links from the place into the view, and back out.
+            into: usize,
+            out_of: usize,
+            /// Box of the view -> (place uses box, box uses place).
+            links: BTreeMap<usize, Link>,
+        }
+        #[derive(Default, Clone)]
+        struct Link {
+            into: usize,
+            out_of: usize,
+            into_kinds: Vec<&'static str>,
+            out_kinds: Vec<&'static str>,
+            exact: bool,
+        }
+        // "Uses 3 boxes here, and 1 box here uses it.": the boxes of the
+        // view on each side of a place's lines.
+        let outside_words = |links: &BTreeMap<usize, Link>| {
+            let uses = links.values().filter(|link| link.into > 0).count();
+            let used = links.values().filter(|link| link.out_of > 0).count();
+            let boxes = |n: usize| {
+                if n == 1 {
+                    "1 box".to_string()
+                } else {
+                    format!("{n} boxes")
+                }
+            };
+            match (uses, used) {
+                (n, 0) => format!("Uses {} here.", boxes(n)),
+                (0, m) => format!(
+                    "{} here {} it.",
+                    boxes(m),
+                    if m == 1 { "uses" } else { "use" }
+                ),
+                (n, m) => format!(
+                    "Uses {} here, and {} here {} it.",
+                    boxes(n),
+                    boxes(m),
+                    if m == 1 { "uses" } else { "use" }
+                ),
+            }
+        };
+        let mut places: BTreeMap<(usize, usize), Place> = BTreeMap::new();
+        for &(child, other, number, uses_child) in crossing {
+            let found = *place_of.entry(other).or_insert_with(|| {
+                for (level, (view_id, opened)) in above.iter().enumerate() {
+                    let frame = frames[level].get_or_insert_with(|| self.frame(view_id));
+                    let Some(frame) = frame else { continue };
+                    if let Some(at) = (frame.member)(other) {
+                        // The box this view was opened from holds the node
+                        // too: look further up.
+                        if frame.children[at].opens.as_deref() != Some(*opened) {
+                            return Some((level, at));
+                        }
+                    }
+                }
+                None
+            });
+            let Some(key) = found else { continue };
+            let place = places.entry(key).or_default();
+            if let Some(file) = self.file_of[other] {
+                place.files.insert(file);
+            }
+            let edge = &self.edges[number];
+            let link = place.links.entry(child).or_default();
+            let (count, kinds) = if uses_child {
+                place.into += 1;
+                (&mut link.into, &mut link.into_kinds)
+            } else {
+                place.out_of += 1;
+                (&mut link.out_of, &mut link.out_kinds)
+            };
+            *count += 1;
+            if !kinds.contains(&edge.kind.as_str()) {
+                kinds.push(edge.kind.as_str());
+            }
+            link.exact |= edge.confidence == Confidence::Exact;
+        }
+        if places.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let top = nodes.iter().map(|n| n.y).fold(f64::INFINITY, f64::min);
+        let bottom = nodes.iter().map(|n| n.y).fold(f64::NEG_INFINITY, f64::max);
+        // A row is not much wider than the view: one box more than the
+        // view has columns, at least 3 and at most `OUTSIDE_LIMIT`.
+        let left = nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        let right = nodes.iter().map(|n| n.x).fold(f64::NEG_INFINITY, f64::max);
+        let columns = ((right - left) / (1.0 + OUTSIDE_SPACE)).round() as usize + 1;
+        let limit = (columns + 1).clamp(3, OUTSIDE_LIMIT);
+        let mut boxes = Vec::new();
+        let mut lines = Vec::new();
+        // Users of the view above it, what it uses below.
+        for upper in [true, false] {
+            let mut band: Vec<(&(usize, usize), &Place)> = places
+                .iter()
+                .filter(|(_, place)| (place.into >= place.out_of) == upper)
+                .collect();
+            band.sort_by_key(|((level, at), place)| {
+                let label = frames[*level]
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .map(|frame| frame.children[*at].label.clone());
+                (std::cmp::Reverse(place.files.len()), label)
+            });
+            // At most six boxes: past that, the smallest share one.
+            let kept = if band.len() > limit {
+                limit - 1
+            } else {
+                band.len()
+            };
+            let y = if upper {
+                top - OUTSIDE_GAP
+            } else {
+                bottom + OUTSIDE_GAP
+            };
+            let mut row: Vec<(ViewNode, BTreeMap<usize, Link>)> = Vec::new();
+            for ((level, at), place) in &band[..kept] {
+                let frame = frames[*level]
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .expect("worked out above");
+                let child = &frame.children[*at];
+                // The first sentence shows on the box when zoomed in. It
+                // counts the boxes on each side, as the arrows point.
+                let description = outside_words(&place.links);
+                row.push((
+                    self.outside_node(
+                        format!("outside:{}", child.id),
+                        child.label.clone(),
+                        Some(child.kind.clone()),
+                        place.files.len(),
+                        description,
+                        Some(above[*level].0.to_string()),
+                        y,
+                    ),
+                    place.links.clone(),
+                ));
+            }
+            if band.len() > kept {
+                let rest = &band[kept..];
+                let names: Vec<String> = rest
+                    .iter()
+                    .take(3)
+                    .map(|((level, at), _)| {
+                        frames[*level]
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .expect("worked out above")
+                            .children[*at]
+                            .label
+                            .clone()
+                    })
+                    .collect();
+                let more = rest.len() - names.len();
+                let named = if more > 0 {
+                    format!("{} and {more} more.", names.join(", "))
+                } else {
+                    format!("{}.", names.join(", "))
+                };
+                let mut links: BTreeMap<usize, Link> = BTreeMap::new();
+                let mut files = BTreeSet::new();
+                for (_, place) in rest {
+                    files.extend(place.files.iter().copied());
+                    for (&child, link) in &place.links {
+                        let sum = links.entry(child).or_default();
+                        sum.into += link.into;
+                        sum.out_of += link.out_of;
+                        sum.exact |= link.exact;
+                        for kind in &link.into_kinds {
+                            if !sum.into_kinds.contains(kind) {
+                                sum.into_kinds.push(kind);
+                            }
+                        }
+                        for kind in &link.out_kinds {
+                            if !sum.out_kinds.contains(kind) {
+                                sum.out_kinds.push(kind);
+                            }
+                        }
+                    }
+                }
+                let description = format!("{} {named}", outside_words(&links));
+                let id = format!("outside:other-{}", if upper { "above" } else { "below" });
+                row.push((
+                    self.outside_node(
+                        id,
+                        format!("{} other places", rest.len()),
+                        None,
+                        files.len(),
+                        description,
+                        None,
+                        y,
+                    ),
+                    links,
+                ));
+            }
+
+            // Each box over (or under) the boxes it is linked with, without
+            // two boxes overlapping.
+            let wanted: Vec<f64> = row
+                .iter()
+                .map(|(_, links)| {
+                    let weight: usize = links.values().map(|link| link.into + link.out_of).sum();
+                    links
+                        .iter()
+                        .map(|(&child, link)| nodes[child].x * (link.into + link.out_of) as f64)
+                        .sum::<f64>()
+                        / weight.max(1) as f64
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            order.sort_by(|&a, &b| wanted[a].total_cmp(&wanted[b]).then(a.cmp(&b)));
+            let mut xs = vec![0.0; row.len()];
+            let mut last = f64::NEG_INFINITY;
+            for &i in &order {
+                xs[i] = wanted[i].max(last + 1.0 + OUTSIDE_SPACE);
+                last = xs[i];
+            }
+            // Pushing apart moves boxes right only; move the row back.
+            let shift =
+                order.iter().map(|&i| xs[i] - wanted[i]).sum::<f64>() / row.len().max(1) as f64;
+            for ((mut node, links), x) in row.into_iter().zip(xs) {
+                node.x = x - shift;
+                for (child, link) in links {
+                    let inner = &nodes[child].id;
+                    let mut into_kinds = link.into_kinds.clone();
+                    let mut out_kinds = link.out_kinds.clone();
+                    into_kinds.sort_unstable();
+                    out_kinds.sort_unstable();
+                    // The stronger direction is the line's own.
+                    let (src, dst, count, back_count, kinds, back_kinds) =
+                        if link.into >= link.out_of {
+                            (
+                                node.id.clone(),
+                                inner.clone(),
+                                link.into,
+                                link.out_of,
+                                into_kinds,
+                                out_kinds,
+                            )
+                        } else {
+                            (
+                                inner.clone(),
+                                node.id.clone(),
+                                link.out_of,
+                                link.into,
+                                out_kinds,
+                                into_kinds,
+                            )
+                        };
+                    lines.push(ViewEdge {
+                        src,
+                        dst,
+                        count,
+                        back_count,
+                        kinds,
+                        back_kinds,
+                        inferred_only: !link.exact,
+                        implied: false,
+                        points: Vec::new(),
+                    });
+                }
+                boxes.push(node);
+            }
+        }
+        (boxes, lines)
+    }
+
+    /// A box for a place outside the view.
+    #[allow(clippy::too_many_arguments)]
+    fn outside_node(
+        &self,
+        id: String,
+        label: String,
+        subkind: Option<String>,
+        files: usize,
+        description: String,
+        goes_to: Option<String>,
+        y: f64,
+    ) -> ViewNode {
+        ViewNode {
+            id,
+            label,
+            kind: "outside".to_string(),
+            subkind,
+            weight: files,
+            opens: None,
+            path: None,
+            description: Some(description),
+            outside_in: 0,
+            outside_out: 0,
+            used_by: 0,
+            uses: 0,
+            users: 0,
+            starts: false,
+            x: 0.0,
+            y,
+            members: Vec::new(),
+            goes_to,
+            named_by_ai: false,
         }
     }
 
@@ -755,27 +1692,14 @@ impl GraphIndex {
         let node = &self.nodes[index];
         if self.file_of[index] == Some(index) {
             // A file: walk down the layer's folders until the file shows.
-            let Some(layer) = self.layer_of[index] else {
+            // A file: the last view on the way down to it.
+            let Some(layer) = self.layer_of(index) else {
                 return ROOT_VIEW.to_string();
             };
-            let mut prefix = String::new();
-            loop {
-                let listing = self.layer_listing(layer, &prefix);
-                let next = listing
-                    .folders
-                    .iter()
-                    .find(|(folder, _)| node.id.starts_with(folder.as_str()))
-                    .map(|(folder, _)| folder.clone());
-                match next {
-                    Some(folder) if !listing.files.contains(&index) => prefix = folder,
-                    _ => break,
-                }
-            }
-            return if prefix.is_empty() {
-                format!("layer:{}", layer.id)
-            } else {
-                format!("layer:{}|{}", layer.id, prefix)
-            };
+            let (crumbs, _) = self.folder_crumbs(layer, &node.id);
+            return crumbs
+                .last()
+                .map_or_else(|| format!("layer:{}", layer.id), |crumb| crumb.id.clone());
         }
         // A symbol is drawn in the view of whatever contains it.
         node.parent.clone().unwrap_or_else(|| ROOT_VIEW.to_string())
@@ -805,8 +1729,8 @@ impl GraphIndex {
         Some(NodeDetail {
             node: self.nodes[index].clone(),
             layer: self.file_of[index]
-                .and_then(|file| self.layer_of[file])
-                .map(|l| l.name),
+                .and_then(|file| self.layer_of(file))
+                .map(|l| l.name.clone()),
             home_view: self.home_view_of(index),
             opens: (!self.children[index].is_empty()).then(|| id.to_string()),
             test: self.is_test(index),

@@ -3,18 +3,31 @@
 // shown, so the browser's Back button and shared links work.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { api, saved, type ImpactAnswer, type NodeDetail, type Project, type Tour, type View } from "./api";
+import { api, saved, type ImpactAnswer, type NodeDetail, type Project, type Tour, type Trace, type View } from "./api";
 import { marksFor } from "./changes";
 import { ChangesPanel } from "./ChangesPanel";
 import { MinusIcon, MoonIcon, PlusIcon, SunIcon } from "./Icons";
 import { MapView, type MapTools } from "./MapView";
+import { Intro } from "./Intro";
 import { Panel } from "./Panel";
 import { RehearsePanel } from "./RehearsePanel";
 import { isTyping, Search } from "./Search";
 import { TourPanel } from "./TourPanel";
+import { useLate } from "./late";
 import { count, kindName } from "./words";
 
 const ROOT = "root";
+/** Not a view of the map: the first steps of the tour, shown as whole
+    pages (`Intro`). An empty address shows the first. */
+const OVERVIEW = "overview";
+
+/** Remembers, per project, that someone has been past the first steps:
+    later visits open on the map. */
+const seenKey = (project: Project) => `und-intro-seen:${project.root}`;
+
+/** Files, functions and classes have details on the server. Layers,
+    folders and groups of files are boxes of the map only. */
+const isNode = (id: string) => !id.startsWith("layer:") && !id.startsWith("group:") && !id.startsWith("outside:");
 
 /** What the address bar remembers: the view, and the selected thing in it. */
 interface Route {
@@ -30,7 +43,10 @@ function readRoute(): Route {
   const params = new URLSearchParams(location.hash.slice(1));
   const stop = Number.parseInt(params.get("t") ?? "", 10);
   return {
-    view: params.get("v") || ROOT,
+    // An address without a view is one of the first steps (`#t=2`), or
+    // the first one when it is empty. A selection without a view is on the
+    // map's top view.
+    view: params.get("v") || (params.has("s") || params.has("d") ? ROOT : OVERVIEW),
     selected: params.get("s"),
     since: params.get("d"),
     stop: stop >= 1 ? stop : null,
@@ -39,7 +55,7 @@ function readRoute(): Route {
 
 function writeRoute(route: Route, replace: boolean) {
   const params = new URLSearchParams();
-  if (route.view !== ROOT) params.set("v", route.view);
+  if (route.view !== OVERVIEW) params.set("v", route.view);
   if (route.selected) params.set("s", route.selected);
   if (route.since) params.set("d", route.since);
   if (route.stop) params.set("t", String(route.stop));
@@ -54,6 +70,8 @@ export function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [view, setView] = useState<View | null>(null);
   const [detail, setDetail] = useState<NodeDetail | null>(null);
+  /** The way from the start of the program to the selected thing. */
+  const [trace, setTrace] = useState<Trace | null>(null);
   /** What changed since `route.since`. `null` while the server works. */
   const [impact, setImpact] = useState<ImpactAnswer | null>(null);
   const [tour, setTour] = useState<Tour | null>(null);
@@ -87,6 +105,8 @@ export function App() {
     details.current.clear();
   }
   const loadView = useCallback(async (id: string) => {
+    // The first page is not a view of the map.
+    if (id === OVERVIEW) return null;
     const kept = views.current.get(id);
     if (kept) return kept;
     const loaded = await api.view(id);
@@ -161,25 +181,50 @@ export function App() {
     };
   }, []);
 
+  const onOverview = route.view === OVERVIEW;
+
+  // After a new scan (or new descriptions), the status bar says so for a
+  // few seconds, so the change is not a silent jump. The first scan the
+  // page learns of is not new.
+  const [updated, setUpdated] = useState(false);
+  const lastScan = useRef<string | null>(null);
   useEffect(() => {
+    const before = lastScan.current;
+    lastScan.current = scan;
+    if (!before || !scan || before === scan) return;
+    setUpdated(true);
+    const timer = setTimeout(() => setUpdated(false), 4000);
+    return () => clearTimeout(timer);
+  }, [scan]);
+
+  useEffect(() => {
+    if (route.view === OVERVIEW) return;
     let alive = true;
     loadView(route.view)
       .then((loaded) => {
         if (!alive) return;
         setMissing(!loaded);
-        if (loaded) setView(loaded);
+        if (!loaded) return;
+        // A group can be named after another file after a new scan. The
+        // server then answers with the group the file is in now.
+        if (loaded.id !== route.view) {
+          views.current.set(loaded.id, loaded);
+          navigate({ ...route, view: loaded.id }, true);
+          return;
+        }
+        setView(loaded);
       })
       .catch(() => alive && setOffline(true));
     return () => {
       alive = false;
     };
-  }, [route.view, scan, loadView]);
+  }, [route.view, scan, loadView, navigate]);
 
   // Layers and folders are described by the map itself. Files, functions
   // and classes have more details on the server.
   useEffect(() => {
     const id = route.selected;
-    if (!id || id.startsWith("layer:")) {
+    if (!id || !isNode(id)) {
       setDetail(null);
       return;
     }
@@ -193,6 +238,27 @@ export function App() {
       alive = false;
     };
   }, [route.selected, scan, loadDetail]);
+
+  // The way from the start of the program to the selected file, function
+  // or class, with the boxes of this view it passes.
+  const viewId = view?.id ?? null;
+  useEffect(() => {
+    const id = route.selected;
+    if (!id || !viewId || !isNode(id)) {
+      setTrace(null);
+      return;
+    }
+    let alive = true;
+    // The way to the last selected thing is not shown for this one.
+    setTrace(null);
+    api
+      .route(id, viewId)
+      .then((found) => alive && setTrace(found))
+      .catch(() => alive && setTrace(null));
+    return () => {
+      alive = false;
+    };
+  }, [route.selected, viewId, scan]);
 
   // The server scans the project again before it answers, so the map is
   // reloaded afterward to match.
@@ -213,10 +279,12 @@ export function App() {
     };
   }, [route.since, compareCount]);
 
-  // The tour is fetched when it starts, and again after a new scan.
+  // The tour is fetched when it starts or its first steps show, and again
+  // after a new scan.
   const touring = route.stop !== null;
+  const wantsTour = touring || onOverview;
   useEffect(() => {
-    if (!touring) return;
+    if (!wantsTour) return;
     let alive = true;
     api
       .tour()
@@ -225,7 +293,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [touring, scan]);
+  }, [wantsTour, scan]);
 
   const marks = useMemo(
     () => (view && route.since && impact && !("error" in impact) ? marksFor(view, impact) : null),
@@ -240,6 +308,12 @@ export function App() {
     localStorage.setItem("und-theme", dark ? "light" : "dark");
     setDark(!dark);
   };
+
+  // A view that takes a moment to arrive says so. The first one says it
+  // over the empty map; a later one in the status bar, while the view
+  // before it stays on screen.
+  const firstLoadLate = useLate(!view && !onOverview && !offline && !missing);
+  const viewLate = useLate(!!view && !onOverview && view.id !== route.view && !offline && !missing);
 
   const { since, stop } = route;
   const select = useCallback(
@@ -258,20 +332,31 @@ export function App() {
     [navigate, since, stop],
   );
 
+  const visit = useCallback(
+    (viewId: string, selected: string) => navigate({ view: viewId, selected, since, stop }),
+    [navigate, since, stop],
+  );
+
   /** How many stops the tour has. The number after the last one is its end screen. */
   const stops = tour?.steps.length ?? 0;
   /** What the map shows at a stop. At the end screen: the whole project. */
   const placeOf = useCallback(
     (at: number) => {
       const step = tour?.steps[at - 1];
+      // The first steps are whole pages, not places on the map.
+      if (step?.page) return { view: OVERVIEW, selected: null };
       return step ? { view: step.view, selected: step.node } : { view: ROOT, selected: null };
     },
     [tour],
   );
 
+  /** True while the tour waits for the views on the way to its next stop. */
+  const [waitingStop, setWaitingStop] = useState(false);
+  const tourBusy = useLate(waitingStop, 150);
   /** Go to a stop of the tour (counted from 1), or end the tour (`null`). */
   const goToStop = useCallback(
     (next: number | null) => {
+      setWaitingStop(false);
       if (next === null) {
         navigate({ view: route.view, selected: route.selected, since: null, stop: null }, true);
         return;
@@ -287,6 +372,7 @@ export function App() {
       const ask = ++asked.current;
       const go = () => {
         if (ask !== asked.current) return;
+        setWaitingStop(false);
         // The stop's view is shown in the same moment as its address, so
         // the map travels there straight from the view before.
         const kept = views.current.get(place.view);
@@ -295,8 +381,11 @@ export function App() {
       };
       // The views on the way are usually fetched already. If not, the map
       // waits a moment for them, so it can travel instead of jump.
-      if (knowsWay(place.view)) go();
-      else Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
+      if (place.view === OVERVIEW || knowsWay(place.view)) go();
+      else {
+        setWaitingStop(true);
+        Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
+      }
     },
     [navigate, route.view, route.selected, stops, placeOf, loadWay],
   );
@@ -322,12 +411,12 @@ export function App() {
   // on the way to them and to this one, so that going there does not wait.
   useEffect(() => {
     if (stop === null || !tour) return;
-    loadWay(route.view);
+    if (route.view !== OVERVIEW) loadWay(route.view);
     loadWay(ROOT);
     for (const step of [tour.steps[stop], tour.steps[stop - 2]]) {
-      if (!step) continue;
+      if (!step || step.page) continue;
       loadWay(step.view);
-      if (step.node && !step.node.startsWith("layer:")) loadDetail(step.node).catch(() => {});
+      if (step.node && isNode(step.node)) loadDetail(step.node).catch(() => {});
     }
   }, [tour, stop, route.view, loadWay, loadDetail]);
 
@@ -340,20 +429,20 @@ export function App() {
   /** Show the changes since a commit, or stop showing them (`null`). */
   const compare = useCallback(
     (commit: string | null) => {
-      navigate({ view: route.view, selected: null, since: commit, stop: null }, true);
+      navigate({ view: onOverview ? ROOT : route.view, selected: null, since: commit, stop: null }, !onOverview);
       setCompareCount((n) => n + 1);
       if (commit) setRehearsing(false);
     },
-    [navigate, route.view],
+    [navigate, route.view, onOverview],
   );
 
   /** Start or stop Rehearse. It takes the place of the tour and the changes. */
   const rehearse = useCallback(
     (on: boolean) => {
       setRehearsing(on);
-      if (on) navigate({ view: route.view, selected: null, since: null, stop: null }, true);
+      if (on) navigate({ view: onOverview ? ROOT : route.view, selected: null, since: null, stop: null }, !onOverview);
     },
-    [navigate, route.view],
+    [navigate, route.view, onOverview],
   );
 
   /** Go to the view in which a file, function or class is drawn. */
@@ -372,30 +461,51 @@ export function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (isTyping(event.target)) return;
-      if (stop === null) {
+      // The first steps are the tour too: an empty address is step 1.
+      const at = stop ?? (onOverview ? 1 : null);
+      if (at === null) {
         if (event.key === "Escape" && route.selected) select(null);
         return;
       }
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       if (event.key !== "Escape" && event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+      // On the first steps there is no tour to end.
+      if (event.key === "Escape" && onOverview) return;
       event.preventDefault();
       // A key that is held down moves the tour once.
       if (event.repeat) return;
       if (event.key === "Escape") goToStop(null);
-      else if (event.key === "ArrowRight" && stops > 0 && stop <= stops) goToStop(stop + 1);
-      else if (event.key === "ArrowLeft" && stop > 1) goToStop(stop - 1);
+      else if (event.key === "ArrowRight" && stops > 0 && at <= stops) goToStop(at + 1);
+      else if (event.key === "ArrowLeft" && at > 1) goToStop(at - 1);
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [route.selected, select, stop, stops, goToStop]);
+  }, [route.selected, select, stop, stops, goToStop, onOverview]);
 
-  const projectName = project?.name ?? "Project";
+  // Once someone has been past the first steps, later visits to this
+  // project open on the map. Only the address the page opened with is
+  // sent on: the project's name and "Tour" still lead to step 1.
+  const opened = useRef(true);
   useEffect(() => {
-    document.title = view && view.id !== ROOT ? `${view.title} | ${projectName}` : `${projectName} | ünd`;
-  }, [view, projectName]);
+    if (!project) return;
+    if (!onOverview) {
+      localStorage.setItem(seenKey(project), "1");
+    } else if (opened.current && route.stop === null && localStorage.getItem(seenKey(project))) {
+      navigate({ view: ROOT, selected: null, since: null, stop: null }, true);
+    }
+    opened.current = false;
+  }, [project, onOverview, route.stop, navigate]);
 
-  const crumbs = view?.breadcrumb ?? [];
-  const node = view?.nodes.find((candidate) => candidate.id === route.selected) ?? null;
+  // Empty until the server has said it, so a wrong name never flashes.
+  const projectName = project?.name ?? "";
+  useEffect(() => {
+    document.title =
+      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : projectName ? `${projectName} | ünd` : "ünd";
+  }, [view, projectName, onOverview]);
+
+  const crumbs = onOverview ? [] : (view?.breadcrumb ?? []);
+  const node =
+    [...(view?.nodes ?? []), ...(view?.outside ?? [])].find((candidate) => candidate.id === route.selected) ?? null;
   // Details that were fetched ahead are shown in the same moment as the
   // selection, without a "Loading" row between.
   const shownDetail =
@@ -417,8 +527,18 @@ export function App() {
       <header class="titlebar">
         <nav class="crumbs" aria-label="Where you are">
           <ol>
+            {/* The project's name leads to its first page; "Map" to the map's top. */}
+            <li>
+              {onOverview ? (
+                <span aria-current="page">{projectName}</span>
+              ) : (
+                <button type="button" title="The first steps: what the project is, its parts, where it starts" onClick={() => goToStop(1)}>
+                  {projectName}
+                </button>
+              )}
+            </li>
             {crumbs.map((crumb, index) => {
-              const label = crumb.id === ROOT ? projectName : crumb.label;
+              const label = crumb.id === ROOT ? "Map" : crumb.label;
               return (
                 <li key={crumb.id}>
                   {index < crumbs.length - 1 ? (
@@ -435,7 +555,14 @@ export function App() {
         </nav>
         <Search onPick={(hit) => navigate({ view: hit.home_view, selected: hit.id, since, stop })} />
         <div class="toolbar">
-          <button type="button" class="btn ghost" aria-pressed={touring} onClick={() => goToStop(touring ? null : 1)}>
+          <button
+            type="button"
+            class="btn ghost"
+            aria-pressed={touring || onOverview}
+            onClick={() =>
+              onOverview ? navigate({ view: ROOT, selected: null, since: null, stop: null }) : goToStop(touring ? null : 1)
+            }
+          >
             Tour
           </button>
           <button type="button" class="btn ghost" aria-pressed={rehearsing} onClick={() => rehearse(!rehearsing)}>
@@ -458,11 +585,23 @@ export function App() {
         </div>
       </header>
 
-      <main class="stage">
-        {view && (
-          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
+      {onOverview && (
+        <main class="intro-page">
+          <Intro
+            name={projectName}
+            tour={tour}
+            step={stop ?? 1}
+            scan={scan}
+            onStep={goToStop}
+            onSkip={() => navigate({ view: ROOT, selected: null, since: null, stop: null })}
+          />
+        </main>
+      )}
+      <main class="stage" hidden={onOverview}>
+        {view && !onOverview && (
+          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
-        {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
+        {firstLoadLate && <p class="notice">Loading the map…</p>}
         {missing && (
           <div class="notice" role="alert">
             <p>This part of the project is not in the map. It may have been renamed or deleted since the last scan.</p>
@@ -481,7 +620,7 @@ export function App() {
         )}
       </main>
 
-      <aside class="dock" aria-label="Details" ref={dock}>
+      <aside class="dock" aria-label="Details" ref={dock} hidden={onOverview}>
         {stop !== null && (
           <TourPanel
             tour={tour}
@@ -491,6 +630,7 @@ export function App() {
             onStop={goToStop}
             onEnd={() => goToStop(null)}
             onRehearse={() => rehearse(true)}
+            busy={tourBusy}
           />
         )}
         {rehearsing && (
@@ -499,7 +639,9 @@ export function App() {
             onEnd={() => rehearse(false)}
           />
         )}
-        {since && !route.selected && (
+        {/* The changes stay in their place above the details of a selected
+            box, so they never vanish and come back when a part is opened. */}
+        {since && (
           <ChangesPanel since={since} answer={impact} onCompare={compare} onStop={() => compare(null)} onGoTo={goTo} />
         )}
         {view && !(since && !route.selected) && !((touring || rehearsing) && !route.selected) && (
@@ -507,38 +649,32 @@ export function App() {
             // During the tour, the details of each stop come in after its words.
             key={touring ? `stop:${stop}` : "details"}
             view={view}
+            project={project}
             selected={route.selected}
             node={node}
             detail={shownDetail}
+            trace={trace}
             onSelect={select}
             onOpen={open}
             onGoTo={goTo}
+            onVisit={visit}
           />
         )}
       </aside>
 
+      {/* Words on the left; buttons on the right, which never move: a note
+          that comes and goes ("Map updated") sits left of them. */}
       <footer class="statusbar">
-        {view && (
+        {view && !onOverview && (
           <>
             <span>{count(view.nodes.length, boxWord)}</span>
-            {hiddenLinks > 0 ? (
-              <>
-                <span>
-                  {allLinks ? count(view.edges.length, "link") : `${view.edges.length - hiddenLinks} of ${count(view.edges.length, "link")} shown`}
-                </span>
-                <button
-                  type="button"
-                  class="btn ghost"
-                  aria-pressed={allLinks}
-                  title="A link is left out when other links already lead the same way: with A to B and B to C drawn, A to C is left out. Point at a box to see all of its links."
-                  onClick={() => setAllLinks(!allLinks)}
-                >
-                  All links
-                </button>
-              </>
-            ) : (
-              <span>{count(view.edges.length, "link")}</span>
-            )}
+            <span>
+              {hiddenLinks > 0 && !allLinks
+                ? `${view.edges.length - hiddenLinks} of ${count(view.edges.length, "link")} shown`
+                : count(view.edges.length, "link")}
+            </span>
+            {/* The lines to places outside the view are on screen too. */}
+            {(view.outside_edges?.length ?? 0) > 0 && <span>{count(view.outside_edges!.length, "line")} to other places</span>}
             <span class="status-hint">An arrow points at the thing that is used</span>
             {(crumbs.length > 1 || view.nodes.some((node) => node.opens)) && (
               <span class="status-hint">
@@ -548,20 +684,46 @@ export function App() {
               </span>
             )}
             {view.edges.some((edge) => edge.inferred_only) && (
-              <span class="status-hint">Dashed line: a likely link, matched by name only</span>
+              <span class="status-hint">Dashed line: a likely link, matched by a name or a web address</span>
             )}
           </>
         )}
         <span class="status-space" />
-        <button type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out" onClick={() => mapTools.current?.zoom(1 / 1.35)}>
-          <MinusIcon />
-        </button>
-        <button type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in" onClick={() => mapTools.current?.zoom(1.35)}>
-          <PlusIcon />
-        </button>
-        <button type="button" class="btn ghost" title="Show every box" onClick={() => mapTools.current?.fit()}>
-          Fit
-        </button>
+        {viewLate && <span>Loading this part…</span>}
+        {updated && (
+          <span class="status-news" title="ünd read the project again, or new descriptions were added. What you see is up to date.">
+            Map updated
+          </span>
+        )}
+        {!onOverview && (
+          <>
+            {view && hiddenLinks > 0 && (
+              <button
+                type="button"
+                class="btn ghost"
+                aria-pressed={allLinks}
+                title="A link is left out when other links already lead the same way: with A to B and B to C drawn, A to C is left out. Point at a box to see all of its links."
+                onClick={() => setAllLinks(!allLinks)}
+              >
+                All links
+              </button>
+            )}
+            <button type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out" onClick={() => mapTools.current?.zoom(1 / 1.35)}>
+              <MinusIcon />
+            </button>
+            <button type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in" onClick={() => mapTools.current?.zoom(1.35)}>
+              <PlusIcon />
+            </button>
+            <button
+              type="button"
+              class="btn ghost"
+              title="Show the whole view, as small as names can still be read. Press again to show every box, however small."
+              onClick={() => mapTools.current?.fit()}
+            >
+              Fit
+            </button>
+          </>
+        )}
       </footer>
     </div>
   );

@@ -14,9 +14,12 @@ interface HeadProps {
   /** What the close button does, in words. Without it there is no button. */
   closeLabel?: string;
   onClose?: () => void;
+  /** One button beside the close button, like "Open". In the title row it
+      is in the same place for every box, whatever the panel says below. */
+  action?: { label: string; title?: string; onClick: () => void };
 }
 
-export function DockHead({ title, note, noteHelp, closeLabel, onClose }: HeadProps) {
+export function DockHead({ title, note, noteHelp, closeLabel, onClose, action }: HeadProps) {
   return (
     <header class="dock-head">
       <h2 class="dock-title">{title}</h2>
@@ -24,6 +27,11 @@ export function DockHead({ title, note, noteHelp, closeLabel, onClose }: HeadPro
         <span class="dock-note" title={noteHelp} aria-live="polite">
           {note}
         </span>
+      )}
+      {action && (
+        <button type="button" class="btn dock-action" title={action.title} onClick={action.onClick}>
+          {action.label}
+        </button>
       )}
       {onClose && (
         <button type="button" class="icon-btn" aria-label={closeLabel} title={closeLabel} onClick={onClose}>

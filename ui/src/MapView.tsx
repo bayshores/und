@@ -6,13 +6,18 @@
 // the same world.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { View, ViewEdge, ViewNode } from "./api";
+import type { Trace, View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
 import { easeInOut, pathThrough, zoomPath } from "./flight";
-import { count, linkSentence } from "./words";
+import { count, holdsFiles, linkSentence } from "./words";
 
 /** Height of one box in pixels (before zooming). */
 const BOX_H = 34;
+/** Height of a box in a view where boxes have a description, which shows
+    on a second line when the map is zoomed in. */
+const TALL_BOX_H = 46;
+/** From this zoom on, the description of each box can be read. */
+const DETAIL_ZOOM = 1;
 /** One width for all boxes of a view, fitted to its longest name. */
 const MIN_BOX_W = 140;
 const MAX_BOX_W = 240;
@@ -50,6 +55,9 @@ const PASSAGE_MS = 300;
 /** A turn of the wheel is spread over a few frames, so a mouse wheel
     zooms as evenly as a trackpad. */
 const WHEEL_EASE_MS = 45;
+/** The most one wheel event may move, in pixels: one click of a mouse
+    wheel zooms by about 9 percent. */
+const WHEEL_STEP_MAX = 50;
 /** After this long without a wheel event, the turn is over. */
 const WHEEL_REST_MS = 140;
 /** During the tour the map goes to each stop by itself. In a big view it
@@ -81,6 +89,8 @@ interface Camera {
 interface Props {
   view: View;
   selected: string | null;
+  /** The way from the start of the program to the selected thing. */
+  trace: Trace | null;
   /** Set while changes are shown: the boxes that hold changed code. */
   marks: Map<string, Mark> | null;
   /** Also draw the lines that a path of other lines already explains. */
@@ -88,6 +98,8 @@ interface Props {
   onSelect: (id: string | null) => void;
   /** Show another view. `loaded` is that view, when the map has it already. */
   onOpen: (viewId: string, loaded?: View) => void;
+  /** Show another view with one of its boxes selected. */
+  onVisit: (viewId: string, selected: string) => void;
   /** Get a view that is not shown yet: the one inside a box, or the one around this view. */
   load: (viewId: string) => Promise<View | null>;
   /** The view that holds this one, if any. Zooming far out goes there. */
@@ -114,18 +126,29 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
-/** What a box says: its name, and one small fact that differs per box. */
-function boxText(node: ViewNode): { name: string; fact: string } {
-  if (node.kind === "layer" || node.kind === "folder") {
-    return { name: node.label, fact: count(node.weight, "file") };
-  }
-  // The same number as the panel's "Used by" list.
-  const fact = node.users > 0 ? `used by ${node.users}` : "";
+/** The first sentence of a description, as plain words. */
+function firstSentence(text: string | null): string {
+  if (!text) return "";
+  const plain = text.replace(/`/g, "").replace(/\s+/g, " ").trim();
+  const end = plain.search(/[.!?](\s|$)/);
+  return end < 0 ? plain : plain.slice(0, end + 1);
+}
+
+/** What a box says: its name, one small fact that differs per box, and
+    the first sentence of what it is, shown when zoomed in. */
+function boxText(node: ViewNode): { name: string; fact: string; about: string } {
+  const about = firstSentence(node.description);
+  // A group's name says how many files it holds: "transcript.rs + 6".
+  if (node.kind === "group") return { name: node.label, fact: "", about };
+  if (holdsFiles(node.kind)) return { name: node.label, fact: count(node.weight, "file"), about };
+  // The same number as the panel's "Used by" list. Where the program
+  // starts, nothing uses the file, so that place says so instead.
+  const fact = node.starts ? "starts here" : node.users > 0 ? `used by ${node.users}` : "";
   // The name says what kind of thing it is: `name()` is a function.
-  if (node.kind === "function") return { name: `${node.label}()`, fact };
+  if (node.kind === "function") return { name: `${node.label}()`, fact, about };
   // A file's label can be a whole path. The box shows the name; the
   // whole path is in its tooltip and in the panel.
-  return { name: node.label.slice(node.label.lastIndexOf("/") + 1), fact };
+  return { name: node.label.slice(node.label.lastIndexOf("/") + 1), fact, about };
 }
 
 /** The width that fits the longest text of a view's boxes. */
@@ -175,7 +198,7 @@ function tipShape(x: number, y: number, direction: number, length: number): stri
  * the lines of one box are spread along its top and bottom edge, in the
  * order of where they go, so they do not leave from one spot and cross.
  */
-function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
+function wire(edges: ViewEdge[], at: Map<string, Point>, boxW: number, boxH: number): Wire[] {
   interface End {
     box: Point;
     /** The point the line goes to next from this box. */
@@ -183,10 +206,10 @@ function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
     slot: string;
     offset: number;
   }
-  const half = BOX_H / 2;
+  const half = boxH / 2;
   const drafts = [];
   const slots = new Map<string, End[]>();
-  for (const edge of view.edges) {
+  for (const edge of edges) {
     const from = at.get(edge.src);
     const to = at.get(edge.dst);
     if (!from || !to || edge.src === edge.dst) continue;
@@ -248,7 +271,28 @@ function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
     them, and its lines. */
 function place(view: View) {
   const texts = new Map(view.nodes.map((node) => [node.id, boxText(node)]));
+  // Boxes with the same name, like seven README.md, add their folder:
+  // "README.md · backend/".
+  const named = new Map<string, ViewNode[]>();
+  for (const node of view.nodes) {
+    if (node.kind !== "file" && node.kind !== "document") continue;
+    const name = texts.get(node.id)!.name;
+    named.set(name, [...(named.get(name) ?? []), node]);
+  }
+  for (const [name, same] of named) {
+    if (same.length < 2) continue;
+    const folderOf = (node: ViewNode, whole: boolean) => {
+      const dir = node.id.slice(0, node.id.lastIndexOf("/") + 1);
+      if (whole || !dir) return dir || "top folder";
+      return dir.slice(dir.lastIndexOf("/", dir.length - 2) + 1);
+    };
+    // The last folder is enough unless two share it too.
+    const last = same.map((node) => folderOf(node, false));
+    const whole = new Set(last).size < last.length;
+    for (const node of same) texts.get(node.id)!.name = `${name} · ${folderOf(node, whole)}`;
+  }
   const boxW = boxWidth(texts.values());
+  const boxH = [...texts.values()].some((text) => text.about) ? TALL_BOX_H : BOX_H;
   const at = new Map<string, Point>();
   let left = Infinity;
   let right = -Infinity;
@@ -269,13 +313,42 @@ function place(view: View) {
       right = Math.max(right, x * boxW + LANE_ROOM);
     }
   }
-  const bounds = { x: left, y: top - BOX_H / 2, w: right - left, h: bottom - top + BOX_H };
+  const bounds = { x: left, y: top - boxH / 2, w: right - left, h: bottom - top + boxH };
   // Keyboard order: left to right, top to bottom.
   const ordered = [...view.nodes].sort((a, b) => a.y - b.y || a.x - b.x);
   // A box that many others use stands out before any line is read.
   const most = Math.max(0, ...view.nodes.map((node) => node.used_by));
   const hubs = new Set(view.nodes.filter((node) => node.used_by >= 3 && node.used_by >= most * 0.6).map((node) => node.id));
-  return { at, bounds, ordered, boxW, texts, hubs, wires: wire(view, at, boxW) };
+  // Places outside the view, in rows above and below it. They are left out
+  // of `bounds`, so zooming between views lines up the views' own boxes,
+  // and their lines are worked out apart so they do not move the others.
+  const outside = view.outside ?? [];
+  for (const node of outside) {
+    texts.set(node.id, outsideText(node));
+    at.set(node.id, { x: node.x * boxW, y: node.y * ROW });
+  }
+  const wires = wire(view.edges, at, boxW, boxH);
+  const outerWires = wire(view.outside_edges ?? [], at, boxW, boxH);
+  // With those places too, for the Fit button: nothing is cut off.
+  let all = bounds;
+  if (outside.length > 0) {
+    const xs = outside.map((node) => node.x * boxW);
+    const ys = outside.map((node) => node.y * ROW);
+    const x = Math.min(bounds.x, ...xs.map((x) => x - boxW / 2));
+    const y = Math.min(bounds.y, ...ys.map((y) => y - boxH / 2));
+    const r = Math.max(bounds.x + bounds.w, ...xs.map((x) => x + boxW / 2));
+    const b = Math.max(bounds.y + bounds.h, ...ys.map((y) => y + boxH / 2));
+    all = { x, y, w: r - x, h: b - y };
+  }
+  return { at, bounds, all, ordered, outside, boxW, boxH, texts, hubs, wires, outerWires };
+}
+
+/** What the box of a place outside the view says: the name of the box it
+    is where it is drawn. */
+function outsideText(node: ViewNode): { name: string; fact: string; about: string } {
+  const file = node.subkind === "file" || node.subkind === "document" || node.subkind === "config";
+  const name = file ? node.label.slice(node.label.lastIndexOf("/") + 1) : node.subkind === "function" ? `${node.label}()` : node.label;
+  return { name, fact: "", about: firstSentence(node.description) };
 }
 
 type Placed = ReturnType<typeof place>;
@@ -301,9 +374,10 @@ interface Neighbor {
   door: string;
 }
 
-/** The zoom and place at which every box is visible, however small that makes them. */
-function fitOf(placed: Placed, element: HTMLElement): Camera | null {
-  const { bounds } = placed;
+/** The zoom and place at which every box is visible, however small that
+    makes them. With `all`, the places outside the view too. */
+function fitOf(placed: Placed, element: HTMLElement, all = false): Camera | null {
+  const bounds = all ? placed.all : placed.bounds;
   if (!(bounds.w > 0)) return null;
   const k = clamp(
     Math.min((element.clientWidth - MARGIN * 2) / bounds.w, (element.clientHeight - MARGIN * 2) / bounds.h),
@@ -363,6 +437,11 @@ function ramp(low: number, high: number, value: number): number {
 // are never both at full strength.
 const outerOpacity = (part: number) => 1 - ramp(0.15, 0.6, part);
 const innerOpacity = (part: number) => ramp(0.25, 0.75, part);
+// On the tour's trips the map moves by itself through several views. There
+// one view is gone before the next appears, so a see-through picture never
+// lies over the boxes the eye is following.
+const tripOuterOpacity = (part: number) => 1 - ramp(0.1, 0.4, part);
+const tripInnerOpacity = (part: number) => ramp(0.45, 0.8, part);
 
 /** The camera after zooming by `factor` around the screen point (px, py). */
 function around(from: Camera, px: number, py: number, factor: number): Camera {
@@ -371,6 +450,13 @@ function around(from: Camera, px: number, py: number, factor: number): Camera {
 
 function transformOf({ k, x, y }: Camera): string {
   return `translate(${x}px, ${y}px) scale(${k})`;
+}
+
+/** Close enough to read the descriptions under the names: the boxes show
+    them. The class only changes when the zoom crosses the line. */
+function closeUp(element: HTMLElement, k: number) {
+  const close = k >= DETAIL_ZOOM;
+  if (element.classList.contains("is-close") !== close) element.classList.toggle("is-close", close);
 }
 
 /** Place a neighbor's picture and set how strongly it shows. */
@@ -421,16 +507,18 @@ function Ghost({
       </svg>
       {placed.ordered.map((node) => {
         const point = placed.at.get(node.id)!;
-        const { name, fact } = placed.texts.get(node.id)!;
+        const { name, fact, about } = placed.texts.get(node.id)!;
         return (
           <div
             key={node.id}
-            class={`node${placed.hubs.has(node.id) ? " is-hub" : ""}${node.id === mark ? " is-selected" : ""}${!mark ? "" : near.has(node.id) ? " is-near" : " is-far"}`}
-            style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
+            class={`node${about ? " has-about" : ""}${placed.hubs.has(node.id) ? " is-hub" : ""}${node.id === mark ? " is-selected" : ""}${!mark ? "" : near.has(node.id) ? " is-near" : " is-far"}`}
+            style={`left:${point.x - placed.boxW / 2}px;top:${point.y - placed.boxH / 2}px;width:${placed.boxW}px;height:${placed.boxH}px`}
           >
+            {node.starts && <StartMark />}
             <span class="node-name">{name}</span>
             {fact && <span class="node-fact">{fact}</span>}
             <svg class="node-open" viewBox="0 0 12 12" />
+            {about && <span class="node-about">{about}</span>}
           </div>
         );
       })}
@@ -496,7 +584,17 @@ function cameraAbove(camera: Camera, legs: Leg[], element: HTMLElement): Camera 
   return legs.reduceRight((now, leg) => outerCamera(now, leg.point, leg.placed, element), camera);
 }
 
-export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, load, parent, known, guide, tools }: Props) {
+/** The small triangle on a box where the program starts, or that holds it. */
+function StartMark() {
+  return (
+    <svg class="node-start" viewBox="0 0 8 8" aria-label="The program starts here">
+      <title>The program starts here</title>
+      <path d="M1.5 1 7 4 1.5 7z" />
+    </svg>
+  );
+}
+
+export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, onVisit, load, parent, known, guide, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -595,13 +693,13 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       // On a trip, the camera of the top view leads, and every view on the
       // way follows it, like the views of a zoom into a box.
       const { trip, now: top } = going;
-      const topOpacity = trip.leaving.length + trip.entering.length > 0 ? outerOpacity(progress(top.k)) : 1;
+      const topOpacity = trip.leaving.length + trip.entering.length > 0 ? tripOuterOpacity(progress(top.k)) : 1;
       const side = (legs: Leg[], strength: number) => {
         let last = { at: top, opacity: topOpacity };
         legs.forEach((leg, index) => {
           const at = innerCamera(last.at, leg.point, leg.placed, element);
-          const inner = index < legs.length - 1 ? outerOpacity(progress(at.k)) : 1;
-          const opacity = innerOpacity(progress(last.at.k)) * inner * strength;
+          const inner = index < legs.length - 1 ? tripOuterOpacity(progress(at.k)) : 1;
+          const opacity = tripInnerOpacity(progress(last.at.k)) * inner * strength;
           if (leg.at.current) show(leg.at.current, at, opacity);
           last = { at, opacity };
         });
@@ -612,6 +710,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       if (trip.entering.length > 0 && trip.top.at.current) show(trip.top.at.current, top, topOpacity);
       camera.current = here.at;
       main.style.transform = transformOf(here.at);
+      closeUp(element, here.at.k);
       main.style.opacity = here.opacity < 1 ? String(here.opacity) : "";
       for (const ghost of [upWorld.current, downWorld.current]) if (ghost) ghost.style.visibility = "hidden";
       return;
@@ -619,6 +718,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
     const now = camera.current;
     const { placed, up, down } = scene.current;
     main.style.transform = transformOf(now);
+    closeUp(element, now.k);
     let opacity = 1;
     if (up && upWorld.current) {
       const outer = outerCamera(now, up.placed.at.get(up.door)!, placed, element);
@@ -813,10 +913,14 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       const whole = wholeView();
       if (!element || !whole || whole.k >= WHOLE_ZOOM) return whole;
       const { bounds, at } = scene.current.placed;
-      const point = focus ? at.get(focus) : undefined;
-      return point
-        ? { k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k }
-        : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
+      // Without a box to show, the map opens where the program starts.
+      const start = scene.current.view.nodes.find((node) => node.starts)?.id;
+      const point = at.get(focus ?? start ?? "");
+      const top = MARGIN - bounds.y * k;
+      if (!point) return { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: top };
+      // The top of the picture when the box is seen from there, else the box in the middle.
+      const seen = point.y * k + top + scene.current.placed.boxH * k <= element.clientHeight - MARGIN;
+      return { k, x: element.clientWidth / 2 - point.x * k, y: seen ? top : element.clientHeight / 2 - point.y * k };
     },
     [wholeView],
   );
@@ -1044,7 +1148,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
     const left = point.x * k + x;
     const top = point.y * k + y;
     const padX = (placed.boxW / 2) * k + 24;
-    const padY = (BOX_H / 2) * k + 24;
+    const padY = (placed.boxH / 2) * k + 24;
     const inside =
       left - padX >= 0 && left + padX <= element.clientWidth && top - padY >= 0 && top + padY <= element.clientHeight;
     if (!inside) glide({ k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k });
@@ -1057,20 +1161,55 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
         if (!element) return;
         // A second press during the move adds to the first.
         const from = motion.current?.to ?? camera.current;
+        // Out of a view that is a box in the view around it, a press goes
+        // all the way out, as a turn of the wheel does. A smaller step
+        // would be undone when the map settles: less than half of the way
+        // out goes back in.
+        const { placed, up } = scene.current;
+        if (factor < 1 && up) {
+          const door = up.placed.at.get(up.door)!;
+          const step = around(from, element.clientWidth / 2, element.clientHeight / 2, factor);
+          if (progress(outerCamera(step, door, placed, element).k) < 0.75) {
+            const outer = outerCamera(from, door, placed, element);
+            const middle = middleOf(placed);
+            glide(around(from, middle.x * from.k + from.x, middle.y * from.k + from.y, (OPEN_FROM / outer.k) * 0.999), PASSAGE_MS);
+            return;
+          }
+        }
         const { low, high } = limits();
         const to = clamp(from.k * factor, Math.min(low, from.k), Math.min(high, Math.max(OPEN_AT, from.k)));
         glide(around(from, element.clientWidth / 2, element.clientHeight / 2, to / from.k));
         settleSoon(GLIDE_MS + WHEEL_REST_MS);
       },
       fit: () => {
-        const to = wholeView();
-        if (to) glide(to);
+        const element = viewport.current;
+        const { placed, up } = scene.current;
+        let all = element && fitOf(placed, element, true);
+        if (!element || !all) return;
+        // Below the zoom that shows this view whole, the view around it
+        // starts to show through, or takes over. Fit never goes there: the
+        // places outside the view may then stay partly off screen.
+        const whole = fitOf(placed, element);
+        if ((up || asked.current.parent) && whole && all.k < whole.k) {
+          const middle = { x: placed.all.x + placed.all.w / 2, y: placed.all.y + placed.all.h / 2 };
+          all = { k: whole.k, x: element.clientWidth / 2 - middle.x * whole.k, y: element.clientHeight / 2 - middle.y * whole.k };
+        }
+        // A view too big for the window is first shown as small as its
+        // names can still be read (10 px). A second press shows every box,
+        // however small.
+        const readable = all.k >= WHOLE_ZOOM ? all : home(null, WHOLE_ZOOM);
+        const now = motion.current?.to ?? camera.current;
+        const there =
+          readable !== null &&
+          Math.abs(Math.log(now.k / readable.k)) < 0.01 &&
+          Math.hypot(now.x - readable.x, now.y - readable.y) < 2;
+        glide(there || !readable ? all : readable);
       },
     };
     return () => {
       tools.current = null;
     };
-  }, [tools, glide, wholeView, limits, settleSoon]);
+  }, [tools, glide, home, limits, settleSoon]);
 
   // The wheel listener is added by hand because it must be allowed to stop
   // the page from scrolling, which the normal `onWheel` is not.
@@ -1085,7 +1224,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       // While the inside of a box is showing, the zoom stays with that box.
       if (down && k > OPEN_FROM) return;
       const reachX = placed.boxW / 2 + 28 / k;
-      const reachY = BOX_H / 2 + 28 / k;
+      const reachY = placed.boxH / 2 + 28 / k;
       const under = view.nodes.find((node) => {
         const point = placed.at.get(node.id)!;
         return node.opens && Math.abs((px - x) / k - point.x) <= reachX && Math.abs((py - y) / k - point.y) <= reachY;
@@ -1133,7 +1272,12 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       // A pinch on a trackpad arrives as a wheel event with ctrlKey set.
       // The fingers are on it, so it is followed at once.
       const pinch = event.ctrlKey;
-      const factor = Math.exp(-event.deltaY * (pinch ? 0.01 : 0.0018));
+      // A mouse wheel may count in lines or pages instead of pixels. One
+      // click of it is capped, so a fast spin does not dive through a
+      // level at once; a trackpad sends many small steps and is not.
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+      const delta = pinch ? event.deltaY : clamp(event.deltaY * unit, -WHEEL_STEP_MAX, WHEEL_STEP_MAX);
+      const factor = Math.exp(-delta * (pinch ? 0.01 : 0.0018));
       halt();
       lastWheel.current = performance.now();
       // The picture moves under the pointer. That is not pointing at things.
@@ -1211,6 +1355,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
     // First click shows the details. A click on the box that is already
     // selected goes inside it.
     if (node.id === selected && node.opens) onOpen(node.opens);
+    else if (node.id === selected && node.goes_to) onVisit(node.goes_to, node.id.slice("outside:".length));
     else onSelect(node.id);
   };
 
@@ -1225,23 +1370,77 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
   const near = useMemo(() => {
     if (!active || !placed.at.has(active)) return null;
     const ids = new Set([active]);
-    for (const edge of view.edges) {
+    for (const edge of [...view.edges, ...(view.outside_edges ?? [])]) {
       if (edge.src === active) ids.add(edge.dst);
       if (edge.dst === active) ids.add(edge.src);
     }
     return ids;
-  }, [active, placed, view.edges]);
+  }, [active, placed, view.edges, view.outside_edges]);
+
+  // The way from the start of the program to the selected thing: the boxes
+  // of this view it passes, numbered in order, and the lines between them.
+  const traced = useMemo(() => {
+    if (!trace) return null;
+    const boxes: string[] = [];
+    // Each box is numbered like its first step in the panel's line, which
+    // starts at the start of the program even when this view does not.
+    const number = new Map<string, number>();
+    trace.steps.forEach((step, index) => {
+      if (!step.box_id || !placed.at.has(step.box_id) || boxes[boxes.length - 1] === step.box_id) return;
+      boxes.push(step.box_id);
+      if (!number.has(step.box_id)) number.set(step.box_id, index + 1);
+    });
+    // All of it inside one box: there is no way across this view to show.
+    if (boxes.length < 2) return null;
+    const lines = new Set<string>();
+    for (let index = 1; index < boxes.length; index++) {
+      lines.add(`${boxes[index - 1]}>${boxes[index]}`);
+      lines.add(`${boxes[index]}>${boxes[index - 1]}`);
+    }
+    return { step: number, lines };
+  }, [trace, placed]);
+
+  // When part of that way is outside the window, the map moves to show all
+  // of it, zooming out only as far as names stay easy to read.
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element || !traced || guided.current !== null) return;
+    const points = [...traced.step.keys()].map((id) => placed.at.get(id)!);
+    const left = Math.min(...points.map((p) => p.x)) - placed.boxW / 2;
+    const right = Math.max(...points.map((p) => p.x)) + placed.boxW / 2;
+    const top = Math.min(...points.map((p) => p.y)) - placed.boxH / 2;
+    const bottom = Math.max(...points.map((p) => p.y)) + placed.boxH / 2;
+    const now = motion.current?.to ?? camera.current;
+    const pad = 24;
+    const inside =
+      left * now.k + now.x >= pad &&
+      right * now.k + now.x <= element.clientWidth - pad &&
+      top * now.k + now.y >= pad &&
+      bottom * now.k + now.y <= element.clientHeight - pad;
+    if (inside) return;
+    const fits = Math.min((element.clientWidth - MARGIN * 2) / (right - left), (element.clientHeight - MARGIN * 2) / (bottom - top));
+    const k = clamp(fits, WHOLE_ZOOM, Math.max(now.k, WHOLE_ZOOM));
+    glide({
+      k,
+      x: element.clientWidth / 2 - ((left + right) / 2) * k,
+      y: element.clientHeight / 2 - ((top + bottom) / 2) * k,
+    });
+  }, [traced, placed, glide]);
 
   // Which lines are drawn, and how. At rest: the lines that no path of
   // other lines explains, in gray. With a box pointed at or selected: all
   // of that box's lines, colored by direction, and the rest stepped back.
   const lines = useMemo(() => {
     const drawn = [];
-    for (const one of placed.wires) {
+    const outer = new Set(placed.outerWires);
+    for (const one of [...placed.wires, ...placed.outerWires]) {
       const { edge } = one;
       const touches = edge.src === active || edge.dst === active;
       const hot = one.key === hotLine;
-      if (edge.implied && !allLinks && !touches && !hot) continue;
+      const onWay = traced?.lines.has(one.key) ?? false;
+      // A line to a place outside the view shows only with one of its boxes.
+      if (outer.has(one) && !touches && !hot) continue;
+      if (edge.implied && !allLinks && !touches && !hot && !onWay) continue;
       // Seen from the active box: a line to something it uses, or a line
       // from something that uses it. A two-way line takes its stronger side.
       const state = !near ? "" : !touches ? "-off" : edge.src === active ? "-uses" : "-used";
@@ -1250,12 +1449,12 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
         state: !near || !touches ? state : tip.at === active ? "-used" : "-uses",
       }));
       // Only the lines being looked at are drawn at full strength.
-      const width = hot || touches ? one.width : one.quietWidth;
-      drawn.push({ ...one, state, tips, hot, width, order: Number(touches) + 2 * Number(hot) });
+      const width = hot || touches || onWay ? one.width : one.quietWidth;
+      drawn.push({ ...one, state, tips, hot, onWay, width, order: Number(touches) + 2 * Number(onWay) + 4 * Number(hot) });
     }
     // Highlighted lines are drawn last, so they lie on top.
     return drawn.sort((a, b) => a.order - b.order);
-  }, [placed, active, near, allLinks, hotLine]);
+  }, [placed, active, near, allLinks, hotLine, traced]);
   const hot = lines.find((line) => line.hot);
 
   return (
@@ -1290,8 +1489,11 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
             key={view.id}
           >
             <svg class="edges" aria-hidden="true">
-              {lines.map(({ key, edge, d, tips, state, hot, width }) => (
-                <g key={key} class={`edge edge${state}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}>
+              {lines.map(({ key, edge, d, tips, state, hot, onWay, width }) => (
+                <g
+                  key={key}
+                  class={`edge edge${state}${onWay ? " edge-way" : ""}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}
+                >
                   <path class="edge-line" d={d} stroke-width={width} />
                   {tips.map((tip) => (
                     <path class={`edge-tip edge-tip${tip.state}`} d={tip.d} />
@@ -1331,15 +1533,18 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
 
             {placed.ordered.map((node) => {
               const point = placed.at.get(node.id)!;
-              const { name, fact } = placed.texts.get(node.id)!;
+              const { name, fact, about } = placed.texts.get(node.id)!;
               const classes = ["node"];
+              if (about) classes.push("has-about");
               if (placed.hubs.has(node.id)) classes.push("is-hub");
               if (node.id === selected) classes.push("is-selected");
               if (node.id === cameFrom) classes.push("is-from");
               if (node.id === landed) classes.push("is-stop");
-              if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
+              const step = traced?.step.get(node.id);
+              if (step !== undefined) classes.push("is-on-way");
+              if (near) classes.push(near.has(node.id) || step !== undefined ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
-              const badge = mark ? markWords(mark, node.kind === "layer" || node.kind === "folder") : null;
+              const badge = mark ? markWords(mark, holdsFiles(node.kind)) : null;
               if (mark) classes.push(mark.changed ? "is-changed" : "is-affected");
               else if (marks && marks.size > 0) classes.push("is-plain");
               return (
@@ -1347,7 +1552,7 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
                   key={node.id}
                   type="button"
                   class={classes.join(" ")}
-                  style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
+                  style={`left:${point.x - placed.boxW / 2}px;top:${point.y - placed.boxH / 2}px;width:${placed.boxW}px;height:${placed.boxH}px`}
                   title={(badge ? `${node.label} (${badge})` : node.label) + (node.opens ? "\nClick again, or zoom in, to look inside" : "")}
                   aria-pressed={node.id === selected}
                   onClick={() => clickNode(node)}
@@ -1359,13 +1564,44 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
                   }}
                   onPointerLeave={() => setHover(null)}
                 >
+                  {step !== undefined && <span class="node-step">{step}</span>}
+                  {node.starts && step === undefined && <StartMark />}
                   <span class="node-name">{name}</span>
                   {fact && <span class="node-fact">{fact}</span>}
                   {/* Shown while the box is pointed at or selected: it can be opened. */}
                   <svg class="node-open" viewBox="0 0 12 12" aria-hidden="true">
                     {node.opens && <path d="M4.5 2.5 8 6l-3.5 3.5" />}
                   </svg>
+                  {about && <span class="node-about">{about}</span>}
                   {mark && <span class={`mark ${mark.changed ? "mark-changed" : "mark-affected"} node-mark`}>{badge}</span>}
+                </button>
+              );
+            })}
+
+            {placed.outside.map((node) => {
+              const point = placed.at.get(node.id)!;
+              const { name, about } = placed.texts.get(node.id)!;
+              const classes = ["node", "node-outside"];
+              if (about) classes.push("has-about");
+              if (node.id === selected) classes.push("is-selected");
+              if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  class={classes.join(" ")}
+                  style={`left:${point.x - placed.boxW / 2}px;top:${point.y - placed.boxH / 2}px;width:${placed.boxW}px;height:${placed.boxH}px`}
+                  title={`${node.label}\nOutside this view${node.goes_to ? ". Click again to go there" : ""}`}
+                  aria-pressed={node.id === selected}
+                  onClick={() => clickNode(node)}
+                  onPointerEnter={() => {
+                    if (drag.current?.moved || quiet.current) return;
+                    setHover(node.id);
+                  }}
+                  onPointerLeave={() => setHover(null)}
+                >
+                  <span class="node-name">{name}</span>
+                  {about && <span class="node-about">{about}</span>}
                 </button>
               );
             })}

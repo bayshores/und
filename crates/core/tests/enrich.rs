@@ -123,3 +123,83 @@ fn descriptions_are_planned_stored_and_asked_again_only_after_a_change() {
 
     fs::remove_dir_all(&work).unwrap();
 }
+
+/// Write a project of 26 files: a program and three sets of files that
+/// use each other in a ring, too many for one view, so the map groups them.
+fn write_rings(project: &Path) {
+    let src = project.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("main.ts"),
+        "import { a0 } from \"./a0\";\nimport { b0 } from \"./b0\";\nimport { c0 } from \"./c0\";\nexport function main() { a0(); b0(); c0(); }\n",
+    )
+    .unwrap();
+    for (set, size) in [("a", 10), ("b", 10), ("c", 5)] {
+        for n in 0..size {
+            let next = (n + 1) % size;
+            fs::write(
+                src.join(format!("{set}{n}.ts")),
+                format!("import {{ {set}{next} }} from \"./{set}{next}\";\nexport function {set}{n}() {{ {set}{next}(); }}\n"),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn groups_of_files_get_names_that_are_checked_and_kept() {
+    let work = std::env::temp_dir().join(format!("und-groups-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let project = work.join("rings");
+    write_rings(&project);
+    let db_path = work.join("graph.db");
+
+    let first = plan(&project, &db_path, None);
+    assert!(first.groups >= 3, "{} groups", first.groups);
+    assert_eq!(first.groups_named, 0);
+    assert_eq!(first.group_list.len(), first.groups);
+    assert!(first.group_tokens > 0);
+    // The work list names every group once, by its key, with its files.
+    let prompt = first.group_prompt().unwrap();
+    for group in &first.group_list {
+        assert_eq!(prompt.matches(&format!("## {}", group.key)).count(), 1);
+        assert!(prompt.contains(&group.files[0].0));
+    }
+
+    // The project's part comes first; the groups of files after it.
+    assert!(first.group_list[0].key.starts_with("part:"));
+    let keys: Vec<&str> = first.group_list[1..]
+        .iter()
+        .map(|g| g.key.as_str())
+        .collect();
+    let answer = format!(
+        r#"{{"groups":[
+            {{"key":"{}","name":"Order handling","about":"They pass an order from one step to the next."}},
+            {{"key":"{}","name":"Order handling"}},
+            {{"key":"{}","name":"transcript.rs"}},
+            {{"key":"{}","name":"A name that is far too long to fit on a box"}},
+            {{"key":"nothing","name":"Ghosts"}}
+        ]}}"#,
+        keys[0], keys[1], keys[1], keys[2]
+    );
+    let mut store = Store::open(&db_path).unwrap();
+    let report = apply(&mut store, &project, &answer).unwrap();
+    assert_eq!(report.groups, 1);
+    let reasons: Vec<&str> = report
+        .rejected
+        .iter()
+        .map(|(_, reason)| reason.as_str())
+        .collect();
+    assert_eq!(reasons.len(), 4, "{reasons:?}");
+    assert!(reasons[0].contains("already called"));
+    assert!(reasons[1].contains("file name"));
+    assert!(reasons[2].contains("too long"));
+    assert!(reasons[3].contains("no group"));
+
+    // A new plan asks only for the groups that still have no name.
+    let second = plan(&project, &db_path, None);
+    assert_eq!(second.groups_named, 1);
+    assert_eq!(second.group_list.len(), first.groups - 1);
+    assert!(second.group_list.iter().all(|group| group.key != keys[0]));
+    let _ = fs::remove_dir_all(&work);
+}

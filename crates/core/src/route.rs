@@ -1,0 +1,313 @@
+//! Where the program starts, and the way from there to any file.
+//!
+//! People who did not write their code ask "what happens, from the start,
+//! to get here?" more than anything else. The start is guessed from the
+//! graph alone: a file that nothing else uses, with a `main` function or
+//! a name like `main` or `index`. The way is the shortest chain of files
+//! that use each other, from a start to the file asked about.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::Serialize;
+
+use crate::model::{EdgeKind, NodeKind};
+use crate::parts::PartKind;
+use crate::tour::ENTRY_NAMES;
+use crate::view::GraphIndex;
+
+/// The way from the start of the program to one node.
+#[derive(Debug, Clone, Serialize)]
+pub struct Route {
+    /// `ok`: `steps` leads from a start to the node.
+    /// `not_reached`: no start leads to it, so it may be unused.
+    /// `no_entry`: no start was found in the project.
+    /// `test`: the node is a test, which the program itself never runs.
+    /// `not_code`: the node is not code, like a document.
+    pub reason: &'static str,
+    /// From the start to the node, both included. Empty unless `ok`.
+    pub steps: Vec<RouteStep>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteStep {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    /// The box of the view asked about that holds this step, if the view
+    /// shows it. Several steps can share one box.
+    pub box_id: Option<String>,
+}
+
+impl GraphIndex {
+    /// The files where the program starts, best guess first. Worked out
+    /// once per graph.
+    pub fn entry_files(&self) -> &[usize] {
+        self.entries.get_or_init(|| self.find_entries())
+    }
+
+    /// The starts of each program of the project (see `parts.rs`), the
+    /// programs first, then the examples, developer tools and scripts.
+    ///
+    /// A start is a Rust binary, has a `main` function, says it is an
+    /// entry point in its top comment, or has a start's name (`main`,
+    /// `index`, `app`...) and is used by no other code. A program with no
+    /// such file starts in the file with a start's name nearest its top,
+    /// even when other code uses it, like a server's `main.py` that its
+    /// deployment script imports.
+    fn find_entries(&self) -> Vec<usize> {
+        let (used_by, uses) = self.file_links();
+        let used_by_code = |file: usize| {
+            used_by
+                .get(&file)
+                .is_some_and(|users| users.iter().any(|&user| !self.is_test(user)))
+        };
+        let has_main = |file: usize| {
+            self.children[file].iter().any(|&child| {
+                self.nodes[child].name == "main" && self.nodes[child].kind == NodeKind::Function
+            })
+        };
+        // Part number -> (strong, score, file) of its candidates.
+        let mut candidates: BTreeMap<usize, Vec<(bool, usize, usize)>> = BTreeMap::new();
+        for file in 0..self.nodes.len() {
+            let node = &self.nodes[file];
+            // A Rust build script has `main`, but it runs while building,
+            // not when the program does. A web page, a style sheet or a
+            // shell script is not where the program's code starts.
+            let read = matches!(
+                node.subkind.as_deref(),
+                Some("typescript" | "javascript" | "python" | "rust" | "go")
+            );
+            if node.kind != NodeKind::File
+                || !read
+                || self.file_of[file] != Some(file)
+                || self.is_test(file)
+                || node.name == "build.rs"
+            {
+                continue;
+            }
+            let Some(part) = self.part_number_of(file) else {
+                continue;
+            };
+            let name = node.name.to_lowercase();
+            let stem = name.split('.').next().unwrap_or("");
+            let is_bin = node.id.ends_with("src/main.rs") || node.id.contains("src/bin/");
+            let main = has_main(file);
+            let says_so = node.doc.as_deref().is_some_and(|doc| {
+                let doc = doc.to_lowercase();
+                doc.contains("entrypoint") || doc.contains("entry point")
+            });
+            let named = ENTRY_NAMES
+                .iter()
+                .position(|entry| *entry == stem)
+                .map(|at| 100 - at);
+            // `lib.rs` is where a library starts, never a program: it
+            // counts only in a part that is a library.
+            let library_root = stem == "lib" && !is_bin && !main && !says_so;
+            if library_root && self.parts[part].kind != PartKind::Library {
+                continue;
+            }
+            let strong = is_bin || main || says_so || (named.is_some() && !used_by_code(file));
+            // A library's `lib.rs` is used by the programs, so it is not
+            // where any of them starts.
+            if !strong && (named.is_none() || stem == "lib") {
+                continue;
+            }
+            let depth = node.id.matches('/').count();
+            let score = if is_bin { 300 } else { 0 }
+                + if main { 60 } else { 0 }
+                + if says_so { 40 } else { 0 }
+                + named.unwrap_or(0)
+                + uses.get(&file).map_or(0, BTreeSet::len).min(40)
+                + 20usize.saturating_sub(depth * 4);
+            candidates
+                .entry(part)
+                .or_default()
+                .push((strong, score, file));
+        }
+
+        let mut programs = Vec::new();
+        let mut extras = Vec::new();
+        let mut libraries = Vec::new();
+        for (part, mut found) in candidates {
+            let kind = self.parts[part].kind;
+            // Strong ones first, then the best score; among equals, the
+            // file nearest the top of the project.
+            found.sort_by_key(|&(strong, score, file)| {
+                (
+                    std::cmp::Reverse(strong),
+                    std::cmp::Reverse(score),
+                    self.nodes[file].id.matches('/').count(),
+                    file,
+                )
+            });
+            // A program can start in two ways, like a server's web
+            // address (`main.py`) and its background worker. The file with
+            // a start's name comes first.
+            let named = |file: usize| {
+                let name = self.nodes[file].name.to_lowercase();
+                let stem = name.split('.').next().unwrap_or("").to_string();
+                ENTRY_NAMES.contains(&stem.as_str())
+            };
+            let mut picked: Vec<usize> = found.iter().take(1).map(|&(_, _, file)| file).collect();
+            if let (Some(&first), Some(&(strong, _, second))) = (picked.first(), found.get(1)) {
+                // `App.tsx` used by `main.tsx` is not a second start.
+                let reached = uses.get(&first).is_some_and(|used| used.contains(&second));
+                if !reached && (strong || (!named(first) && named(second))) {
+                    picked.push(second);
+                }
+            }
+            picked.sort_by_key(|&file| {
+                let name = self.nodes[file].name.to_lowercase();
+                let stem = name.split('.').next().unwrap_or("").to_string();
+                ENTRY_NAMES
+                    .iter()
+                    .position(|entry| *entry == stem)
+                    .unwrap_or(ENTRY_NAMES.len())
+            });
+            match kind {
+                PartKind::Library => libraries.extend(picked),
+                // A script is run by hand, so it is a start of its own.
+                PartKind::Extras | PartKind::Scripts => extras.extend(picked),
+                PartKind::Tests | PartKind::Settings | PartKind::Docs => {}
+                _ => programs.extend(picked),
+            }
+        }
+        // A library is where the code starts only when there is no program.
+        if programs.is_empty() {
+            programs = libraries;
+        }
+        programs.extend(extras);
+        programs
+    }
+
+    /// The way from the start of the program to the node `to`, with the
+    /// boxes of view `view_id` it passes. `None` when no node has that id.
+    pub fn route(&self, to: &str, view_id: &str) -> Option<Route> {
+        let &target = self.by_id.get(to)?;
+        let none = |reason| {
+            Some(Route {
+                reason,
+                steps: Vec::new(),
+            })
+        };
+        if self.is_test(target) {
+            return none("test");
+        }
+        let Some(file) = self.file_of[target] else {
+            return none("not_code");
+        };
+        if self.nodes[file].kind != NodeKind::File {
+            return none("not_code");
+        }
+        let entries = self.entry_files();
+        if entries.is_empty() {
+            return none("no_entry");
+        }
+
+        // First along calls, which say what runs. A Rust `main.rs` declares
+        // every module with `mod`, which reads as an import of each, so a
+        // way along imports alone would always be one step long. Imports
+        // are used only when calls do not lead there.
+        //
+        // The way from a program's start comes first: from the web app,
+        // not from a developer's test page that reaches the same file.
+        let programs: Vec<usize> = entries
+            .iter()
+            .copied()
+            .filter(|&entry| {
+                self.layer_of(entry)
+                    .is_some_and(|part| part.kind.is_program())
+            })
+            .collect();
+        let (calls, imports) = (self.call_links(), self.file_links().1);
+        let Some(mut chain) = [programs.as_slice(), entries]
+            .into_iter()
+            .filter(|starts| !starts.is_empty())
+            .find_map(|starts| {
+                self.shortest_way(starts, file, &calls)
+                    .or_else(|| self.shortest_way(starts, file, &imports))
+            })
+        else {
+            return none("not_reached");
+        };
+        // Inside the file, down to the function or class asked about.
+        let mut inside = Vec::new();
+        let mut current = target;
+        while current != file {
+            inside.push(current);
+            current = *self.by_id.get(self.nodes[current].parent.as_ref()?)?;
+        }
+        chain.extend(inside.into_iter().rev());
+
+        let boxes = self.boxes_of(view_id, &chain);
+        let steps = chain
+            .iter()
+            .zip(boxes)
+            .map(|(&node, box_id)| RouteStep {
+                id: self.nodes[node].id.clone(),
+                name: self.nodes[node].name.clone(),
+                kind: self.nodes[node].kind.as_str(),
+                box_id,
+            })
+            .collect();
+        Some(Route {
+            reason: "ok",
+            steps,
+        })
+    }
+
+    /// For every file: the files whose code it runs (calls, or builds on
+    /// with `extends` or `implements`).
+    fn call_links(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut runs: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+            if !matches!(
+                edge.kind,
+                EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Implements | EdgeKind::Requests
+            ) {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (self.file_of[src], self.file_of[dst]) {
+                if from != to {
+                    runs.entry(from).or_default().insert(to);
+                }
+            }
+        }
+        runs
+    }
+
+    /// One of the shortest chains of files from any of `starts` to `goal`
+    /// along `links`, without passing tests. Breadth first from every
+    /// start at once, neighbors in a fixed order.
+    fn shortest_way(
+        &self,
+        starts: &[usize],
+        goal: usize,
+        links: &BTreeMap<usize, BTreeSet<usize>>,
+    ) -> Option<Vec<usize>> {
+        let mut came_from: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for &start in starts {
+            came_from.insert(start, None);
+            queue.push_back(start);
+        }
+        while let Some(current) = queue.pop_front() {
+            if current == goal {
+                break;
+            }
+            for &next in links.get(&current).into_iter().flatten() {
+                if !self.is_test(next) && !came_from.contains_key(&next) {
+                    came_from.insert(next, Some(current));
+                    queue.push_back(next);
+                }
+            }
+        }
+        came_from.get(&goal)?;
+        let mut chain = vec![goal];
+        while let Some(&Some(before)) = came_from.get(chain.last()?) {
+            chain.push(before);
+        }
+        chain.reverse();
+        Some(chain)
+    }
+}

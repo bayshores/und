@@ -63,7 +63,9 @@ function FileName({ path }: { path: string }) {
 }
 
 export function ChangesPanel({ since, answer, onCompare, onStop, onGoTo }: Props) {
-  const [draft, setDraft] = useState(since);
+  // Your last commit (HEAD) is the usual choice, so the box shows it in
+  // words instead of git's name for it.
+  const [draft, setDraft] = useState(since === "HEAD" ? "" : since);
   useEffect(() => setDraft(since), [since]);
 
   const failed = answer && "error" in answer ? answer.error : null;
@@ -85,6 +87,7 @@ export function ChangesPanel({ since, answer, onCompare, onStop, onGoTo }: Props
         <input
           id="since"
           value={draft}
+          placeholder="your last commit"
           title={COMMIT_HELP}
           spellcheck={false}
           autocomplete="off"

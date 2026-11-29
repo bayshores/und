@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{bail, Context, Result};
 use tauri::menu::{Menu, MenuItemBuilder};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
-use und_core::{scan, ScanOptions};
+use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 use und_server::{ServeOptions, Server};
 
 /// The name Tauri knows the welcome window by.
@@ -98,12 +98,17 @@ fn open(app: &AppHandle, folder: &Path) -> Result<()> {
     }
 
     // A scan only re-reads changed files, so opening a project a second
-    // time is fast.
-    let report = scan(&ScanOptions {
-        root: root.clone(),
-        db_path: None,
-        force: false,
-    })?;
+    // time is fast. The welcome window shows how far it has come.
+    let report = scan_with_progress(
+        &ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        },
+        &|progress: ScanProgress| {
+            let _ = app.emit_to(WELCOME, "scan-progress", progress);
+        },
+    )?;
     let server = Server::bind(ServeOptions {
         root: root.clone(),
         db_path: report.db_path,

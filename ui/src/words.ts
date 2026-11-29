@@ -1,9 +1,10 @@
 // Plain-language names and explanations. The people using this may not
-// know what a "class" or a "layer" is, so every kind gets one sentence.
+// know what a "class" or a "part" is, so every kind gets one sentence.
 
 const KIND_NAMES: Record<string, string> = {
-  layer: "Layer",
+  layer: "Part",
   folder: "Folder",
+  group: "Group of files",
   file: "File",
   document: "Document",
   config: "Settings file",
@@ -16,8 +17,11 @@ const KIND_NAMES: Record<string, string> = {
 };
 
 const KIND_HELP: Record<string, string> = {
-  layer: "A layer is a group of files that do the same kind of job.",
+  layer:
+    "A part is one program of the project, like its web app or its server, or the tests, settings or documents beside them.",
   folder: "A folder of files on your disk.",
+  group:
+    "Files that use each other a lot. They share one box so the map stays readable. Open it to see them. On your disk they stay where they are.",
   file: "One file of source code.",
   document: "A text file for people to read, not code that runs.",
   config: "A file of settings that other tools read.",
@@ -43,19 +47,9 @@ const LANGUAGES: Record<string, string> = {
   markdown: "Markdown",
 };
 
-const KIND_PLURALS: Record<string, string> = {
-  layer: "Layers",
-  folder: "Folders",
-  file: "Files",
-  document: "Documents",
-  config: "Settings files",
-  function: "Functions",
-  class: "Classes",
-};
-
-/** The heading for a list of things of one kind. */
-export function kindPlural(kind: string): string {
-  return KIND_PLURALS[kind] ?? "Contents";
+/** Boxes that hold files: they show how many, and open to show them. */
+export function holdsFiles(kind: string): boolean {
+  return kind === "layer" || kind === "folder" || kind === "group";
 }
 
 /** The most specific word for a node: "Method" rather than "Function". */
@@ -86,6 +80,7 @@ const USES: Record<string, string> = {
   calls: "calls",
   inherits: "extends",
   implements: "implements",
+  requests: "sends requests to",
   tested_by: "tested by",
   contains: "contains",
 };
@@ -96,6 +91,7 @@ const USED_BY: Record<string, string> = {
   calls: "calls this",
   inherits: "extends this",
   implements: "implements this",
+  requests: "sends requests here",
   tested_by: "tests",
   contains: "contains this",
 };

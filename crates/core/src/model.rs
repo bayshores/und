@@ -6,7 +6,11 @@
 //! 2. "Graph": nodes and edges for the whole project, built by linking the
 //!    facts of all files together.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::manifest::Manifest;
 
 // ---------------------------------------------------------------------------
 // Facts (per file)
@@ -30,6 +34,27 @@ pub struct FileFacts {
     /// has one. Used as a description that costs nothing.
     #[serde(default)]
     pub doc: Option<String>,
+    /// Requests the code sends to a server: `fetch("/scans")`.
+    #[serde(default)]
+    pub requests: Vec<HttpUse>,
+    /// Web addresses the code answers: `@router.post("/scans")`.
+    #[serde(default)]
+    pub routes: Vec<HttpUse>,
+}
+
+/// A web address in the code: a request it sends, or one it answers.
+/// See `extract/http.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpUse {
+    /// `GET`, `POST`... `None` when the code does not say.
+    pub method: Option<String>,
+    /// The address, with each part that changes written `*`:
+    /// `/scans/*/video`.
+    pub path: String,
+    pub line: u32,
+    /// For a request: the definition it sits in. For an address: the
+    /// definition that answers it.
+    pub in_def: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,6 +271,9 @@ pub enum EdgeKind {
     Inherits,
     Implements,
     TestedBy,
+    /// A web app's request answered by this server code: matched by its
+    /// web address, so always `Inferred`.
+    Requests,
 }
 
 impl EdgeKind {
@@ -257,6 +285,7 @@ impl EdgeKind {
             EdgeKind::Inherits => "inherits",
             EdgeKind::Implements => "implements",
             EdgeKind::TestedBy => "tested_by",
+            EdgeKind::Requests => "requests",
         }
     }
 }
@@ -295,4 +324,25 @@ pub struct Edge {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// Names an AI gave to groups of files on the map, by the key of each
+    /// group (see `view.rs`). Empty until someone asks for them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_names: BTreeMap<String, GroupName>,
+    /// What the project's manifests (`package.json`, `Cargo.toml`...) say
+    /// about its programs. See `manifest.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<Manifest>,
+    /// Folder -> the first paragraph of its README, as plain text. The
+    /// project's own folder is the empty text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readmes: BTreeMap<String, String>,
+}
+
+/// What an AI called a group of files that use each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupName {
+    /// A few plain words, like "Conversation display".
+    pub name: String,
+    /// One sentence about what the files do together.
+    pub about: Option<String>,
 }
