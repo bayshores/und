@@ -64,4 +64,38 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
         ["main.tsx", "api.ts", "scans.py", "upload_video"],
         "{route:?}"
     );
+
+    // The tour tells it as a story, and its end says it in one paragraph.
+    let tour = index.generated_tour();
+    let titles: Vec<&str> = tour.steps.iter().map(|step| step.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "What this project is",
+            "Its parts",
+            "Where the web app starts: main.tsx",
+            "Where the server starts: main.py",
+            "From the web app to the server",
+        ],
+        "{tour:#?}"
+    );
+    let story = &tour.steps[4];
+    assert_eq!(
+        story.node.as_deref(),
+        Some("backend/app/api/scans.py#create_scan")
+    );
+    assert_eq!(story.view, "root");
+    assert!(
+        tour.explain
+            .starts_with("A small web app that uploads videos of scans to its server"),
+        "{}",
+        tour.explain
+    );
+    assert!(
+        tour.explain.contains(
+            "When someone uses the web app, createScan in api.ts sends a request to the server, and create_scan in scans.py answers it."
+        ),
+        "{}",
+        tour.explain
+    );
 }

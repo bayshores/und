@@ -1027,6 +1027,12 @@ code {
   padding: 0 12px 12px;
 }
 
+/* The project in one paragraph, at the end of the tour: to be read out loud. */
+.tour-explain {
+  color: var(--text);
+  line-height: 1.55;
+}
+
 /* The details of the stop come in just after its words. */
 .tour ~ .dock-pane {
   animation: tour-details 220ms 80ms ease-out backwards;

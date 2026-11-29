@@ -11,7 +11,7 @@ It is for people who build with AI coding agents and later find they cannot say 
 ## What it does
 
 - **Map.** Shows the project as its parts (each program, like a web app and its server, then its tests, settings and documents), then folders, then files, then functions. An arrow from A to B means A uses B. Search finds any file, function or class.
-- **Tour.** Walks you through the project in a sensible order, one stop at a time.
+- **Tour.** Tells the project as a story, one stop at a time: what it is, its parts, where each program starts, what happens when someone uses it, what most of the code relies on and how it is checked. It ends with the whole project in one paragraph you can say out loud.
 - **Rehearse.** Asks you questions about your own project, such as "which of these does `Store.open` call?". Every answer is a link the scan found in the code, never a guess.
 - **Changes.** Lists what changed since a commit, what else uses the changed code, and which tests to run.
 

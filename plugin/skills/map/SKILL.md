@@ -12,7 +12,7 @@ The scan reads the code itself. It uses no AI and takes seconds.
 2. Read the line `The map is at http://127.0.0.1:<port>/` from its output and give the user that address. Their browser opens by itself.
 3. Tell the user, in one line each:
    - Click a box to see what it is. Click it again to go inside.
-   - **Take the tour** walks through the project in about 6 stops.
+   - **Take the tour** tells the project as a story in about 7 stops, from what it is to what happens when someone uses it, and ends with it in one paragraph.
    - **Show changes** marks what differs from the last commit and what uses it.
 
 For facts in the terminal instead: `und scan` prints counts per language, `und tour` prints the tour.

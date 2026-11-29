@@ -682,6 +682,9 @@ fn run_tour(path: PathBuf, db: Option<PathBuf>, as_json: bool) -> Result<()> {
         }
         println!("   {}\n", step.text);
     }
+    if !tour.explain.is_empty() {
+        println!("Explain it in 30 seconds\n   {}", tour.explain);
+    }
     Ok(())
 }
 
