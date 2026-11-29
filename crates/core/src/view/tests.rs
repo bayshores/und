@@ -158,3 +158,35 @@ fn details_and_search() {
     assert!(index.has_file("README.md"));
     assert!(!index.has_file("../etc/passwd"));
 }
+
+#[test]
+fn a_box_and_its_panel_count_the_same_users_and_leave_tests_out() {
+    let mut project = PROJECT.to_vec();
+    project.push((
+        "tests/format.test.ts",
+        "import { format } from \"../src/utils/format\";\ntest(\"f\", () => format(1));\n",
+    ));
+    let index = index_of(&project);
+    for id in ["src/utils/format.ts", "src/components/Button.tsx"] {
+        let view = index.view(&index.home_view_of(index.by_id[id])).unwrap();
+        let shown = view.nodes.iter().find(|n| n.id == id).unwrap().users;
+        let detail = index.node_detail(id).unwrap();
+        let mut listed: Vec<&str> = detail
+            .used_by
+            .iter()
+            .filter(|n| n.edge_kind != "tested_by" && (!n.test || detail.test))
+            .map(|n| n.id.as_str())
+            .collect();
+        listed.sort_unstable();
+        listed.dedup();
+        assert_eq!(shown, listed.len(), "{id}: box and panel agree");
+    }
+    // format.ts is used by Button.tsx; the test that imports it is not counted.
+    let format = index.by_id["src/utils/format.ts"];
+    assert_eq!(index.users[format], 1);
+    let detail = index.node_detail("src/utils/format.ts").unwrap();
+    assert!(detail
+        .used_by
+        .iter()
+        .any(|n| n.id == "tests/format.test.ts" && n.test));
+}

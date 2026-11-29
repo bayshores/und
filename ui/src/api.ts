@@ -20,6 +20,9 @@ export interface ViewNode {
   used_by: number;
   /** How many other boxes of this view this one uses. */
   uses: number;
+  /** For a file or symbol: how many things in the whole project use it,
+      not counting tests. The panel's "Used by" shows the same number. */
+  users: number;
   /** The middle of the box: `x` in box widths, `y` in rows. */
   x: number;
   y: number;
@@ -67,6 +70,8 @@ export interface Neighbor {
   edge_kind: string;
   confidence: "exact" | "inferred";
   line: number | null;
+  /** True when the neighbor is a test. Tests have lists of their own. */
+  test: boolean;
 }
 
 /** Everything the side panel shows about one file, function or class. */
@@ -87,6 +92,8 @@ export interface NodeDetail {
   layer: string | null;
   home_view: string;
   opens: string | null;
+  /** True when this is a test, or sits inside one. */
+  test: boolean;
   uses: Neighbor[];
   used_by: Neighbor[];
 }

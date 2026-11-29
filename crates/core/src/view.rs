@@ -8,7 +8,7 @@
 //! Each view lists the things directly inside one container, plus arrows
 //! that add up all the connections between them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -22,6 +22,9 @@ const FLAT_LIMIT: usize = 40;
 
 /// The id of the top view.
 pub const ROOT_VIEW: &str = "root";
+
+/// The id of the layer that holds the tests.
+const TEST_LAYER: &str = "test";
 
 /// The whole graph held in memory, with lookup tables.
 pub struct GraphIndex {
@@ -37,6 +40,10 @@ pub struct GraphIndex {
     pub(crate) file_of: Vec<Option<usize>>,
     /// Node number -> its layer (set for file nodes only).
     pub(crate) layer_of: Vec<Option<&'static Layer>>,
+    /// Node number -> how many other things use it, not counting tests.
+    /// The box on the map and the "Used by" list of the panel both show
+    /// this number.
+    pub(crate) users: Vec<usize>,
 }
 
 /// One thing drawn in a view.
@@ -61,6 +68,9 @@ pub struct ViewNode {
     /// How many other boxes of this view use this one, and how many it uses.
     pub used_by: usize,
     pub uses: usize,
+    /// For a file or symbol: how many things in the whole project use it,
+    /// not counting tests. The same number as the panel's "Used by".
+    pub users: usize,
     /// The middle of the box: `x` in box widths, `y` in rows.
     pub x: f64,
     pub y: f64,
@@ -118,6 +128,8 @@ pub struct Neighbor {
     pub edge_kind: &'static str,
     pub confidence: &'static str,
     pub line: Option<u32>,
+    /// `true` when the neighbor is a test. Tests have lists of their own.
+    pub test: bool,
 }
 
 /// Everything the side panel shows about one node.
@@ -130,6 +142,8 @@ pub struct NodeDetail {
     pub home_view: String,
     /// The view that shows what is inside this node, if anything is.
     pub opens: Option<String>,
+    /// `true` when this node is a test or sits inside one.
+    pub test: bool,
     pub uses: Vec<Neighbor>,
     pub used_by: Vec<Neighbor>,
 }
@@ -220,6 +234,23 @@ impl GraphIndex {
             kept_edges.push(edge);
         }
 
+        let is_test = |index: usize| {
+            file_of[index]
+                .and_then(|file| layers[file])
+                .is_some_and(|layer| layer.id == TEST_LAYER)
+        };
+        let mut user_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (edge, &(src, dst)) in kept_edges.iter().zip(&edge_ends) {
+            // A test counts as a user only of other tests.
+            if edge.kind != EdgeKind::TestedBy && (!is_test(src) || is_test(dst)) {
+                user_pairs.insert((dst, src));
+            }
+        }
+        let mut users = vec![0usize; nodes.len()];
+        for (dst, _) in user_pairs {
+            users[dst] += 1;
+        }
+
         GraphIndex {
             nodes,
             by_id,
@@ -228,7 +259,15 @@ impl GraphIndex {
             edge_ends,
             file_of,
             layer_of: layers,
+            users,
         }
+    }
+
+    /// `true` when the node is a test file or sits inside one.
+    pub(crate) fn is_test(&self, index: usize) -> bool {
+        self.file_of[index]
+            .and_then(|file| self.layer_of[file])
+            .is_some_and(|layer| layer.id == TEST_LAYER)
     }
 
     pub fn node_count(&self) -> usize {
@@ -676,6 +715,7 @@ impl GraphIndex {
             .into_iter()
             .enumerate()
             .map(|(i, child)| ViewNode {
+                users: self.by_id.get(&child.id).map_or(0, |&node| self.users[node]),
                 id: child.id,
                 label: child.label,
                 kind: child.kind,
@@ -748,6 +788,7 @@ impl GraphIndex {
             edge_kind: edge.kind.as_str(),
             confidence: edge.confidence.as_str(),
             line: edge.line,
+            test: self.is_test(other),
         };
         let mut uses = Vec::new();
         let mut used_by = Vec::new();
@@ -765,6 +806,7 @@ impl GraphIndex {
                 .map(|l| l.name),
             home_view: self.home_view_of(index),
             opens: (!self.children[index].is_empty()).then(|| id.to_string()),
+            test: self.is_test(index),
             uses,
             used_by,
         })
