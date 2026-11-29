@@ -4,10 +4,11 @@ use super::groups::FileGroup;
 use super::{GraphIndex, ROOT_VIEW};
 use crate::extract::extract;
 use crate::lang::{classify, FileClass};
-use crate::model::GroupName;
+use crate::manifest::{Family, Manifest};
+use crate::model::{Graph, GroupName};
 use crate::resolve::{build_graph, ProjectFile};
 
-fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
+fn graph_of(sources: &[(&str, &str)]) -> Graph {
     let mut files: Vec<ProjectFile> = sources
         .iter()
         .map(|(path, source)| {
@@ -24,7 +25,41 @@ fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
         })
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    GraphIndex::new(build_graph(Path::new("/does/not/exist"), &files).graph)
+    let mut graph = build_graph(Path::new("/does/not/exist"), &files).graph;
+    // The components are a web app, the helpers a library. Code in other
+    // folders has no manifest, so it gets a part per top folder.
+    let manifest = |folder: &str, deps: &[&str]| Manifest {
+        folder: folder.to_string(),
+        file: format!("{folder}package.json"),
+        family: Family::Js,
+        name: None,
+        deps: deps.iter().map(|dep| dep.to_string()).collect(),
+        program: false,
+    };
+    graph.manifests = vec![
+        manifest("src/components/", &["react"]),
+        manifest("src/utils/", &[]),
+    ];
+    graph
+}
+
+fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
+    GraphIndex::new(graph_of(sources))
+}
+
+/// `index_of` with one manifest for the whole project, so all its code
+/// is one part: "Library".
+fn index_in_one_part(sources: &[(&str, &str)]) -> GraphIndex {
+    let mut graph = graph_of(sources);
+    graph.manifests.push(Manifest {
+        folder: String::new(),
+        file: "package.json".to_string(),
+        family: Family::Js,
+        name: None,
+        deps: Vec::new(),
+        program: false,
+    });
+    GraphIndex::new(graph)
 }
 
 const PROJECT: &[(&str, &str)] = &[
@@ -44,17 +79,17 @@ const PROJECT: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn the_root_view_shows_layers_and_the_arrows_between_them() {
+fn the_root_view_shows_parts_and_the_arrows_between_them() {
     let index = index_of(PROJECT);
     let view = index.view(ROOT_VIEW).unwrap();
     let ids: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
-    assert_eq!(ids, vec!["layer:ui", "layer:utility", "layer:docs"]);
+    assert_eq!(ids, vec!["layer:web-app", "layer:library", "layer:docs"]);
 
     // Button imports format and calls it: two graph edges, one arrow.
     let arrow = view
         .edges
         .iter()
-        .find(|e| e.src == "layer:ui" && e.dst == "layer:utility")
+        .find(|e| e.src == "layer:web-app" && e.dst == "layer:library")
         .unwrap();
     assert_eq!(arrow.count, 2);
     assert_eq!(arrow.kinds, vec!["calls", "imports"]);
@@ -62,13 +97,13 @@ fn the_root_view_shows_layers_and_the_arrows_between_them() {
 
     // The UI layer uses the utility layer, so it is drawn above it.
     let y = |id: &str| view.nodes.iter().find(|n| n.id == id).unwrap().y;
-    assert!(y("layer:ui") < y("layer:utility"));
+    assert!(y("layer:web-app") < y("layer:library"));
 }
 
 #[test]
 fn a_layer_view_shows_its_files() {
     let index = index_of(PROJECT);
-    let view = index.view("layer:ui").unwrap();
+    let view = index.view("layer:web-app").unwrap();
     let ids: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -89,7 +124,7 @@ fn a_file_view_shows_its_symbols() {
     assert_eq!(labels, vec!["format", "pad"]);
     assert_eq!(view.edges.len(), 1, "format -> pad");
     let crumbs: Vec<&str> = view.breadcrumb.iter().map(|c| c.label.as_str()).collect();
-    assert_eq!(crumbs, vec!["Project", "Utility Layer", "format.ts"]);
+    assert_eq!(crumbs, vec!["Project", "Library", "format.ts"]);
 }
 
 #[test]
@@ -110,7 +145,7 @@ fn big_layers_are_grouped_by_folder() {
         .collect();
     let index = index_of(&borrowed);
 
-    let view = index.view("layer:core").unwrap();
+    let view = index.view("layer:code-pkg").unwrap();
     let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
     // `pkg/` and `pkg/src/` hold nothing but one folder each, so they are skipped.
     assert_eq!(labels, vec!["alpha/", "beta/"]);
@@ -121,7 +156,7 @@ fn big_layers_are_grouped_by_folder() {
     assert_eq!(inner.nodes[0].label, "f00.ts");
 
     let detail = index.node_detail("pkg/src/beta/f07.ts").unwrap();
-    assert_eq!(detail.home_view, "layer:core|pkg/src/beta/");
+    assert_eq!(detail.home_view, "layer:code-pkg|pkg/src/beta/");
 
     // The way back up names every view that was opened on the way down.
     let steps = |id: &str| -> Vec<(String, String)> {
@@ -134,10 +169,10 @@ fn big_layers_are_grouped_by_folder() {
     let pair = |id: &str, label: &str| (id.to_string(), label.to_string());
     let folder = vec![
         pair(ROOT_VIEW, "Project"),
-        pair("layer:core", "Core"),
-        pair("layer:core|pkg/src/beta/", "beta/"),
+        pair("layer:code-pkg", "pkg/"),
+        pair("layer:code-pkg|pkg/src/beta/", "beta/"),
     ];
-    assert_eq!(steps("layer:core|pkg/src/beta/"), folder);
+    assert_eq!(steps("layer:code-pkg|pkg/src/beta/"), folder);
     let mut file = folder;
     file.push(pair("pkg/src/beta/f07.ts", "f07.ts"));
     assert_eq!(steps("pkg/src/beta/f07.ts"), file);
@@ -148,7 +183,7 @@ fn details_and_search() {
     let index = index_of(PROJECT);
     let detail = index.node_detail("src/utils/format.ts#format").unwrap();
     assert_eq!(detail.home_view, "src/utils/format.ts");
-    assert_eq!(detail.layer, Some("Utility Layer"));
+    assert_eq!(detail.layer.as_deref(), Some("Library"));
     let uses: Vec<&str> = detail.uses.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(uses, vec!["pad"]);
     let used_by: Vec<&str> = detail.used_by.iter().map(|n| n.name.as_str()).collect();
@@ -206,7 +241,7 @@ fn mostly_src() -> GraphIndex {
         }
     }
     sources.push((
-        "npm/install.js".to_string(),
+        "site/install.js".to_string(),
         "export function i() {}\n".to_string(),
     ));
     sources.push(("check.sh".to_string(), "echo ok\n".to_string()));
@@ -214,17 +249,17 @@ fn mostly_src() -> GraphIndex {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    index_of(&borrowed)
+    index_in_one_part(&borrowed)
 }
 
 #[test]
 fn a_level_where_one_folder_holds_nearly_everything_is_skipped() {
     let index = mostly_src();
-    let view = index.view("layer:core").unwrap();
+    let view = index.view("layer:library").unwrap();
     let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
-    // `src/` is shown in place; `npm/` stays beside its folders.
+    // `src/` is shown in place; `site/` stays beside its folders.
     assert!(
-        labels.contains(&"alpha/") && labels.contains(&"npm/"),
+        labels.contains(&"alpha/") && labels.contains(&"site/"),
         "{labels:?}"
     );
     assert!(!labels.contains(&"src/"), "{labels:?}");
@@ -232,7 +267,7 @@ fn a_level_where_one_folder_holds_nearly_everything_is_skipped() {
 
     // The way back up does not name the skipped folder either.
     let detail = index.node_detail("src/beta/f07.ts").unwrap();
-    assert_eq!(detail.home_view, "layer:core|src/beta/");
+    assert_eq!(detail.home_view, "layer:library|src/beta/");
     let crumbs: Vec<String> = index
         .view(&detail.home_view)
         .unwrap()
@@ -240,9 +275,9 @@ fn a_level_where_one_folder_holds_nearly_everything_is_skipped() {
         .into_iter()
         .map(|c| c.label)
         .collect();
-    assert_eq!(crumbs, vec!["Project", "Core", "beta/"]);
+    assert_eq!(crumbs, vec!["Project", "Library", "beta/"]);
     // An address typed by hand still works.
-    assert!(index.view("layer:core|src/").is_some());
+    assert!(index.view("layer:library|src/").is_some());
 }
 
 #[test]
@@ -260,8 +295,8 @@ fn an_even_split_is_not_skipped() {
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    let index = index_of(&borrowed);
-    let view = index.view("layer:core").unwrap();
+    let index = index_in_one_part(&borrowed);
+    let view = index.view("layer:library").unwrap();
     let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
     assert_eq!(labels, vec!["server/", "web/"]);
 }
@@ -293,7 +328,7 @@ fn three_sets() -> GraphIndex {
 #[test]
 fn a_view_with_too_many_files_shows_groups_of_files_that_use_each_other() {
     let index = three_sets();
-    let view = index.view("layer:core").unwrap();
+    let view = index.view("layer:code-src").unwrap();
     assert!(view.nodes.len() <= 12, "{} boxes", view.nodes.len());
     // The program's start keeps a box of its own.
     let main = view.nodes.iter().find(|n| n.id == "src/main.ts").unwrap();
@@ -317,11 +352,11 @@ fn a_view_with_too_many_files_shows_groups_of_files_that_use_each_other() {
     assert_eq!(inner.id, c.id);
     assert_eq!(inner.nodes.len(), c.weight);
     let crumbs: Vec<&str> = inner.breadcrumb.iter().map(|c| c.label.as_str()).collect();
-    assert_eq!(crumbs, vec!["Project", "Core", c.label.as_str()]);
+    assert_eq!(crumbs, vec!["Project", "src/", c.label.as_str()]);
     assert_eq!(index.node_detail(&c.members[0]).unwrap().home_view, c.id);
 
     // The same files give the same groups.
-    let again = three_sets().view("layer:core").unwrap();
+    let again = three_sets().view("layer:code-src").unwrap();
     assert_eq!(
         serde_json::to_string(&view.nodes).unwrap(),
         serde_json::to_string(&again.nodes).unwrap()
@@ -462,7 +497,7 @@ fn a_view_shows_the_places_outside_it_that_it_is_linked_with() {
     };
     // Button.tsx (in the UI layer) and the tests use format.ts, so their
     // layers are in the row above, as boxes of the top view.
-    let button = place("outside:layer:ui");
+    let button = place("outside:layer:web-app");
     assert_eq!(button.kind, "outside");
     assert!(button.y < top);
     assert_eq!(button.goes_to.as_deref(), Some(ROOT_VIEW));
@@ -491,16 +526,19 @@ fn a_view_shows_the_places_outside_it_that_it_is_linked_with() {
             .find(|n| n.id == id)
             .unwrap_or_else(|| panic!("{id} in {:?}", view.outside))
     };
-    assert!(find("outside:layer:utility").y > bottom);
+    assert!(find("outside:layer:library").y > bottom);
     let page = find("outside:src/components/Page.tsx");
     assert!(page.y < top);
-    assert_eq!(page.goes_to.as_deref(), Some("layer:ui"));
+    assert_eq!(page.goes_to.as_deref(), Some("layer:web-app"));
 }
 
 #[test]
 fn a_group_shows_the_name_an_ai_gave_it_until_its_files_change() {
     let mut index = three_sets();
-    let groups = index.all_groups();
+    // The first entry is the part all the files are in; then the groups.
+    let all = index.all_groups();
+    assert_eq!(all[0].key, "part:code-src");
+    let groups: Vec<_> = all.into_iter().skip(1).collect();
     assert!(groups.len() >= 3 && groups.iter().all(|group| !group.named));
     let named = &groups[0];
     index.group_names.insert(
@@ -512,7 +550,7 @@ fn a_group_shows_the_name_an_ai_gave_it_until_its_files_change() {
     );
 
     // The box, the view inside it and the way back all use the name.
-    let view = index.view("layer:core").unwrap();
+    let view = index.view("layer:code-src").unwrap();
     let first = &index.nodes[named.files[0]].id;
     let node = view
         .nodes
@@ -528,7 +566,7 @@ fn a_group_shows_the_name_an_ai_gave_it_until_its_files_change() {
     let inner = index.view(node.opens.as_deref().unwrap()).unwrap();
     assert_eq!(inner.title, "Ring of work");
     assert_eq!(inner.breadcrumb.last().unwrap().label, "Ring of work");
-    assert!(index.all_groups()[0].named);
+    assert!(index.all_groups()[1].named);
     // The other groups keep the names of their files.
     assert!(view
         .nodes

@@ -48,6 +48,7 @@ Answer with JSON only, in this shape:\n\
 const TASK_GROUPS: &str = "Name each group of files listed below. The files of a group use each other a lot, so the map shows them as one box.\n\
 A name is 1 to 4 plain words that say what the files do together, like a chapter title (\"Conversation display\", \"Settings\"). \
 Write for someone who is new to programming: no jargon, no file names. Groups listed under the same place need different names.\n\
+A group whose key starts with `part:` is a whole part of the project: say what that program is for, and keep its kind in the name (\"Scan server\", \"Scan app for the web\").\n\
 Also write `about`: one plain sentence (at most 160 characters) about what the files do together.\n\
 Do not open the files. Everything you need is listed.\n\
 Answer with JSON only, in this shape:\n\
@@ -73,7 +74,7 @@ fn tokens(text: &str) -> usize {
 pub struct PlanFile {
     pub path: String,
     pub language: String,
-    pub layer: Option<&'static str>,
+    pub layer: Option<String>,
     /// How many other files use this one.
     pub used_by: usize,
     /// The files this one imports.
@@ -86,8 +87,8 @@ impl PlanFile {
     /// The file as it is written in a work list.
     fn block(&self) -> String {
         let mut text = format!("\n## {}\n{}", self.path, self.language);
-        if let Some(layer) = self.layer {
-            text.push_str(&format!(", {layer} layer"));
+        if let Some(layer) = &self.layer {
+            text.push_str(&format!(", in {layer}"));
         }
         let files = if self.used_by == 1 { "file" } else { "files" };
         text.push_str(&format!(", used by {} other {files}\n", self.used_by));
@@ -292,7 +293,7 @@ impl GraphIndex {
         PlanFile {
             path: node.id.clone(),
             language: node.subkind.clone().unwrap_or_default(),
-            layer: self.layer_of[file].map(|layer| layer.id),
+            layer: self.layer_of(file).map(|layer| layer.name.clone()),
             used_by: used_by.len(),
             uses: uses
                 .into_iter()

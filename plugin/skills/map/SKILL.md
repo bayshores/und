@@ -1,6 +1,6 @@
 ---
 name: map
-description: Scan the current project and open its map in the browser - layers, files, functions and what uses what. Use when the user wants to see, explore or understand how a codebase is put together, or asks for a project overview, architecture picture or guided tour.
+description: Scan the current project and open its map in the browser - its parts (each program, its tests and documents), files, functions and what uses what. Use when the user wants to see, explore or understand how a codebase is put together, or asks for a project overview, architecture picture or guided tour.
 ---
 
 # Open the map

@@ -250,11 +250,19 @@ impl Store {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('scanned_at', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![now.to_string()],
-            )?;
+            // What the manifests and READMEs say. See `manifest.rs`.
+            let facts = [
+                ("scanned_at", now.to_string()),
+                ("manifests", serde_json::to_string(&graph.manifests)?),
+                ("readmes", serde_json::to_string(&graph.readmes)?),
+            ];
+            for (key, value) in facts {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -479,10 +487,17 @@ impl Store {
             })
         })?;
         let edges = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let json = |key: &str| -> Result<Option<String>> { self.meta(key) };
         Ok(Graph {
             nodes,
             edges,
             group_names: self.group_names()?,
+            manifests: json("manifests")?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            readmes: json("readmes")?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
         })
     }
 

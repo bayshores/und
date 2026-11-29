@@ -7,7 +7,8 @@
 //! 3. `resolve`  link the facts of all files into one graph
 //! 4. `store`    save the facts and the graph in `.und/graph.db`
 //!
-//! For showing the result: `layers` sorts files into architecture layers,
+//! For showing the result: `parts` splits the project into its programs,
+//! found from their manifests (`manifest`), and its tests and documents.
 //! `view` cuts the graph into small pictures, `layout` places their nodes.
 //! `impact` lists what changed since a commit and what uses it.
 //! `enrich` is the only place AI comes in: it prepares short work lists
@@ -18,9 +19,10 @@ pub mod export;
 pub mod extract;
 pub mod impact;
 pub mod lang;
-pub mod layers;
 pub mod layout;
+pub mod manifest;
 pub mod model;
+pub mod parts;
 pub mod rehearse;
 pub mod resolve;
 pub mod route;

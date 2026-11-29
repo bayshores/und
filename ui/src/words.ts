@@ -1,8 +1,8 @@
 // Plain-language names and explanations. The people using this may not
-// know what a "class" or a "layer" is, so every kind gets one sentence.
+// know what a "class" or a "part" is, so every kind gets one sentence.
 
 const KIND_NAMES: Record<string, string> = {
-  layer: "Layer",
+  layer: "Part",
   folder: "Folder",
   group: "Group of files",
   file: "File",
@@ -17,7 +17,8 @@ const KIND_NAMES: Record<string, string> = {
 };
 
 const KIND_HELP: Record<string, string> = {
-  layer: "A layer is a group of files that do the same kind of job.",
+  layer:
+    "A part is one program of the project, like its web app or its server, or the tests, settings or documents beside them.",
   folder: "A folder of files on your disk.",
   group:
     "Files that use each other a lot. They share one box so the map stays readable. Open it to see them. On your disk they stay where they are.",

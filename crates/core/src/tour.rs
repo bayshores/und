@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::lang::is_test_path;
-use crate::layers::LAYERS;
 use crate::model::{EdgeKind, NodeKind};
 use crate::view::{GraphIndex, ROOT_VIEW};
 
@@ -189,13 +188,17 @@ impl GraphIndex {
         let mut steps: Vec<TourStep> = Vec::new();
         let mut visited: HashSet<usize> = HashSet::new();
         // Stop 1: the whole project.
-        let mut layer_counts: Vec<(&str, usize)> = LAYERS
+        let mut layer_counts: Vec<(&str, usize)> = self
+            .parts
             .iter()
             .map(|layer| {
                 let files = (0..self.nodes.len())
-                    .filter(|&index| self.layer_of[index].is_some_and(|found| found.id == layer.id))
+                    .filter(|&index| {
+                        self.layer_of(index)
+                            .is_some_and(|found| found.id == layer.id)
+                    })
                     .count();
-                (layer.name, files)
+                (layer.name.as_str(), files)
             })
             .filter(|(_, files)| *files > 0)
             .collect();
@@ -207,9 +210,9 @@ impl GraphIndex {
         steps.push(self.step_for(
             "The whole project".to_string(),
             format!(
-                "This map shows {} sorted into {}: {}. A layer is a group of files that do the same kind of job. An arrow from one box to another means the first uses the second.",
+                "This map shows {} sorted into {}: {}. A part is one program of the project, or the tests, settings or documents beside them. An arrow from one box to another means the first uses the second.",
                 count(layer_counts.iter().map(|(_, files)| files).sum(), "file"),
-                count(parts.len(), "layer"),
+                count(parts.len(), "part"),
                 parts.join(", ")
             ),
             None,
@@ -246,7 +249,7 @@ impl GraphIndex {
         }
 
         // One stop per layer, top to bottom: its most connected file.
-        for layer in LAYERS {
+        for layer in &self.parts {
             if layer.id == "test" {
                 continue;
             }
@@ -254,7 +257,8 @@ impl GraphIndex {
                 .iter()
                 .copied()
                 .filter(|&file| {
-                    self.layer_of[file].is_some_and(|found| found.id == layer.id)
+                    self.layer_of(file)
+                        .is_some_and(|found| found.id == layer.id)
                         && !visited.contains(&file)
                 })
                 .max_by_key(|&file| {
