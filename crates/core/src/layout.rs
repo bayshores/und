@@ -301,7 +301,11 @@ pub fn layered_layout(node_count: usize, links: &[(usize, usize, usize)]) -> Lay
 /// linked boxes (or 5 when there are none).
 fn block_columns(count: usize, widest_linked: usize) -> usize {
     let square = (count as f64).sqrt().ceil() as usize;
-    let most = if widest_linked > 0 { widest_linked.max(3) } else { 5 };
+    let most = if widest_linked > 0 {
+        widest_linked.max(3)
+    } else {
+        5
+    };
     square.clamp(3, most).min(count).max(1)
 }
 
@@ -1114,11 +1118,17 @@ mod tests {
         let layout = layered_layout(19, &links);
         let width = |nodes: std::ops::Range<usize>| {
             let xs: Vec<f64> = nodes.map(|node| layout.positions[node].0).collect();
-            xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+            xs.iter().copied().fold(f64::MIN, f64::max)
+                - xs.iter().copied().fold(f64::MAX, f64::min)
         };
-        assert!(width(7..19) <= width(1..7) + 1e-9, "the block is not wider than the linked rows");
+        assert!(
+            width(7..19) <= width(1..7) + 1e-9,
+            "the block is not wider than the linked rows"
+        );
         // Every box of the block is under the linked boxes.
-        let lowest_linked = (0..7).map(|node| layout.positions[node].1).fold(f64::MIN, f64::max);
+        let lowest_linked = (0..7)
+            .map(|node| layout.positions[node].1)
+            .fold(f64::MIN, f64::max);
         assert!((7..19).all(|node| layout.positions[node].1 > lowest_linked));
         assert_eq!(block_columns(12, 6), 4);
         assert_eq!(block_columns(19, 0), 5);
