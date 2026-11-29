@@ -66,7 +66,7 @@ pub struct Tour {
 }
 
 /// "1 file", "3 files"
-pub(crate) fn count(n: usize, one: &str) -> String {
+fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
