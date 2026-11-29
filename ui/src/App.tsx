@@ -14,6 +14,7 @@ import { RehearsePanel } from "./RehearsePanel";
 import { isTyping, Search } from "./Search";
 import { TourPanel } from "./TourPanel";
 import { useLate } from "./late";
+import { readStorage, writeStorage } from "./storage";
 import { count, kindName } from "./words";
 
 const ROOT = "root";
@@ -86,7 +87,7 @@ export function App() {
   /** The address points at a view that is not in the graph (any more). */
   const [missing, setMissing] = useState(false);
   // Dark is the default. Light is used only after the user picks it.
-  const [dark, setDark] = useState(() => localStorage.getItem("und-theme") !== "light");
+  const [dark, setDark] = useState(() => readStorage("und-theme") !== "light");
   /** Also draw the links that a path of other links already explains. */
   const [allLinks, setAllLinks] = useState(false);
 
@@ -305,7 +306,7 @@ export function App() {
   }, [dark]);
 
   const toggleTheme = () => {
-    localStorage.setItem("und-theme", dark ? "light" : "dark");
+    writeStorage("und-theme", dark ? "light" : "dark");
     setDark(!dark);
   };
 
@@ -491,8 +492,8 @@ export function App() {
   useEffect(() => {
     if (!project) return;
     if (!onOverview) {
-      localStorage.setItem(seenKey(project), "1");
-    } else if (opened.current && route.stop === null && localStorage.getItem(seenKey(project))) {
+      writeStorage(seenKey(project), "1");
+    } else if (opened.current && route.stop === null && readStorage(seenKey(project))) {
       navigate({ view: ROOT, selected: null, since: null, stop: null }, true);
     }
     opened.current = false;
