@@ -21,7 +21,7 @@ pub const TITLE_LIMIT: usize = 80;
 pub const TEXT_LIMIT: usize = 600;
 
 /// File names that usually hold the start of a program.
-const ENTRY_NAMES: &[&str] = &[
+pub(crate) const ENTRY_NAMES: &[&str] = &[
     "main", "index", "app", "cli", "server", "__main__", "manage", "lib",
 ];
 
@@ -215,22 +215,26 @@ impl GraphIndex {
             None,
         ));
 
-        // Stop 2: where the program starts.
-        let entry = sources.iter().copied().max_by_key(|&file| {
-            let name = self.nodes[file].name.to_lowercase();
-            let stem = name.split('.').next().unwrap_or("");
-            let named = ENTRY_NAMES
-                .iter()
-                .position(|entry| *entry == stem)
-                .map_or(0, |at| 100 - at);
-            let unused = if degree(&used_by, file) == 0 { 50 } else { 0 };
-            // Among equals, the file nearest the top of the project.
-            let depth = self.nodes[file].id.matches('/').count();
-            (
-                named + unused + degree(&uses, file).min(40),
-                std::cmp::Reverse(depth),
-                std::cmp::Reverse(file),
-            )
+        // Stop 2: where the program starts. The same file the map marks,
+        // else the most likely one.
+        let marked = self.entry_files().first().copied();
+        let entry = marked.or_else(|| {
+            sources.iter().copied().max_by_key(|&file| {
+                let name = self.nodes[file].name.to_lowercase();
+                let stem = name.split('.').next().unwrap_or("");
+                let named = ENTRY_NAMES
+                    .iter()
+                    .position(|entry| *entry == stem)
+                    .map_or(0, |at| 100 - at);
+                let unused = if degree(&used_by, file) == 0 { 50 } else { 0 };
+                // Among equals, the file nearest the top of the project.
+                let depth = self.nodes[file].id.matches('/').count();
+                (
+                    named + unused + degree(&uses, file).min(40),
+                    std::cmp::Reverse(depth),
+                    std::cmp::Reverse(file),
+                )
+            })
         });
         if let Some(file) = entry {
             visited.insert(file);

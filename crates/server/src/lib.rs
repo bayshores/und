@@ -272,6 +272,14 @@ impl Server {
                 None => Ok(None),
             },
             "search" => to_json(&index.search(param("q").unwrap_or(""), 30)),
+            // The way from the start of the program to a node, with the
+            // boxes of one view it passes.
+            "route" => match param("to")
+                .and_then(|to| index.route(to, param("view").unwrap_or(ROOT_VIEW)))
+            {
+                Some(route) => to_json(&route),
+                None => Ok(None),
+            },
             "tour" => to_json(&index.tour(tour.as_deref())),
             "rehearse" => {
                 // Without a seed, every round asks different questions.

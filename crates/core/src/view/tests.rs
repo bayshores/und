@@ -287,3 +287,92 @@ fn every_node_sits_where_its_home_view_says() {
         }
     }
 }
+
+/// Two programs, a chain of files, a test, and a file nothing uses.
+const PROGRAMS: &[(&str, &str)] = &[
+    (
+        "src/main.ts",
+        "import { open } from \"./session\";\nexport function main() { open(); }\n",
+    ),
+    (
+        "src/session.ts",
+        "import { add } from \"./transcript\";\nexport function open() { add(); }\n",
+    ),
+    (
+        "src/transcript.ts",
+        "import { color } from \"./theme\";\nexport function add() { color(); }\nexport class Entry {}\n",
+    ),
+    ("src/theme.ts", "export function color() {}\n"),
+    ("src/unused.ts", "export function lonely() {}\n"),
+    (
+        "tools/cli.ts",
+        "import { color } from \"../src/theme\";\ncolor();\n",
+    ),
+    (
+        "tests/session.test.ts",
+        "import { open } from \"../src/session\";\nopen();\n",
+    ),
+    ("README.md", "# Demo\n"),
+];
+
+#[test]
+fn the_program_starts_in_files_that_nothing_else_uses() {
+    let index = index_of(PROGRAMS);
+    let entries: Vec<&str> = index
+        .entry_files()
+        .iter()
+        .map(|&file| index.nodes[file].id.as_str())
+        .collect();
+    assert_eq!(entries, vec!["src/main.ts", "tools/cli.ts"]);
+    // The box that holds a start says so, at every level.
+    let root = index.view(ROOT_VIEW).unwrap();
+    assert!(root.nodes.iter().any(|n| n.starts));
+    let home = index.home_view_of(index.by_id["src/main.ts"]);
+    let view = index.view(&home).unwrap();
+    let starts: Vec<&str> = view
+        .nodes
+        .iter()
+        .filter(|n| n.starts)
+        .map(|n| n.id.as_str())
+        .collect();
+    assert!(starts.contains(&"src/main.ts"), "{starts:?}");
+    assert!(!starts.contains(&"src/session.ts"));
+}
+
+#[test]
+fn the_route_leads_from_the_start_to_a_file_or_a_function() {
+    let index = index_of(PROGRAMS);
+    let view = index.home_view_of(index.by_id["src/transcript.ts"]);
+    let route = index.route("src/transcript.ts", &view).unwrap();
+    assert_eq!(route.reason, "ok");
+    let ids: Vec<&str> = route.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["src/main.ts", "src/session.ts", "src/transcript.ts"]
+    );
+    assert_eq!(route.steps[2].box_id.as_deref(), Some("src/transcript.ts"));
+
+    // Down to a class inside the file.
+    let route = index.route("src/transcript.ts#Entry", &view).unwrap();
+    assert_eq!(route.steps.last().unwrap().id, "src/transcript.ts#Entry");
+    assert_eq!(
+        route.steps.last().unwrap().box_id.as_deref(),
+        Some("src/transcript.ts")
+    );
+
+    // The shortest way: the second program uses theme.ts directly.
+    let route = index.route("src/theme.ts", &view).unwrap();
+    let ids: Vec<&str> = route.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["tools/cli.ts", "src/theme.ts"]);
+
+    assert_eq!(
+        index.route("src/unused.ts", &view).unwrap().reason,
+        "not_reached"
+    );
+    assert_eq!(
+        index.route("tests/session.test.ts", &view).unwrap().reason,
+        "test"
+    );
+    assert_eq!(index.route("README.md", &view).unwrap().reason, "not_code");
+    assert!(index.route("no/such/file.ts", &view).is_none());
+}
