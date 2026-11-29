@@ -701,11 +701,8 @@ impl GraphIndex {
             weight: 1 + self.descendant_count(index),
             opens: has_children.then(|| node.id.clone()),
             path: node.path.clone(),
-            description: node
-                .doc
-                .clone()
-                .or_else(|| node.summary.clone())
-                .or_else(|| node.signature.clone()),
+            // Words for people only: a signature tells a beginner nothing.
+            description: node.doc.clone().or_else(|| node.summary.clone()),
         }
     }
 
