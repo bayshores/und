@@ -70,12 +70,16 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 
 The same map in its own window, built with [Tauri](https://tauri.app/).
 
-```sh
-cargo install tauri-cli
-cd crates/app && cargo tauri build
-```
+1. Build the map page first (step 2 of "Build it"). The app packs in the page as it is when the app is built, so after a change to `ui/`, build the page and then the app again.
+2. Build the app:
+   ```sh
+   cargo install tauri-cli
+   cd crates/app && cargo tauri build --bundles app
+   ```
 
-The app is written to `target/release/bundle/`.
+The app is written to `target/release/bundle/macos/ünd.app`. That command is for a Mac. On Linux and Windows, leave out `--bundles app`: the app is then written to `target/release/bundle/`.
+
+On a Mac, a plain `cargo tauri build` also packs the app into a `.dmg` installer. That step opens Finder to arrange the installer's window and sometimes fails. You do not need the `.dmg` to run the app; the releases make it.
 
 ## Claude Code plugin
 
