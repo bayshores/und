@@ -3,7 +3,7 @@
 // shown, so the browser's Back button and shared links work.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { api, saved, type ImpactAnswer, type NodeDetail, type Project, type Tour, type View } from "./api";
+import { api, saved, type ImpactAnswer, type NodeDetail, type Project, type Tour, type Trace, type View } from "./api";
 import { marksFor } from "./changes";
 import { ChangesPanel } from "./ChangesPanel";
 import { MinusIcon, MoonIcon, PlusIcon, SunIcon } from "./Icons";
@@ -54,6 +54,8 @@ export function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [view, setView] = useState<View | null>(null);
   const [detail, setDetail] = useState<NodeDetail | null>(null);
+  /** The way from the start of the program to the selected thing. */
+  const [trace, setTrace] = useState<Trace | null>(null);
   /** What changed since `route.since`. `null` while the server works. */
   const [impact, setImpact] = useState<ImpactAnswer | null>(null);
   const [tour, setTour] = useState<Tour | null>(null);
@@ -193,6 +195,27 @@ export function App() {
       alive = false;
     };
   }, [route.selected, scan, loadDetail]);
+
+  // The way from the start of the program to the selected file, function
+  // or class, with the boxes of this view it passes.
+  const viewId = view?.id ?? null;
+  useEffect(() => {
+    const id = route.selected;
+    if (!id || !viewId || id.startsWith("layer:")) {
+      setTrace(null);
+      return;
+    }
+    let alive = true;
+    // The way to the last selected thing is not shown for this one.
+    setTrace(null);
+    api
+      .route(id, viewId)
+      .then((found) => alive && setTrace(found))
+      .catch(() => alive && setTrace(null));
+    return () => {
+      alive = false;
+    };
+  }, [route.selected, viewId, scan]);
 
   // The server scans the project again before it answers, so the map is
   // reloaded afterward to match.
@@ -460,7 +483,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
+          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (
@@ -510,6 +533,7 @@ export function App() {
             selected={route.selected}
             node={node}
             detail={shownDetail}
+            trace={trace}
             onSelect={select}
             onOpen={open}
             onGoTo={goTo}

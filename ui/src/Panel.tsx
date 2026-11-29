@@ -3,7 +3,7 @@
 // lives, what it uses and what uses it.
 
 import { useEffect, useState } from "preact/hooks";
-import { api, type LessonPart, type Neighbor, type NodeDetail, type View, type ViewNode } from "./api";
+import { api, type LessonPart, type Neighbor, type NodeDetail, type Trace, type View, type ViewNode } from "./api";
 import { Coded } from "./Coded";
 import { dirOf, DockHead, Group, nameOf } from "./Dock";
 import { count, kindHelp, kindName, kindPlural, linkWords } from "./words";
@@ -16,6 +16,8 @@ interface Props {
   node: ViewNode | null;
   /** Details from the server. Layers and folders have none. */
   detail: NodeDetail | null;
+  /** The way from the start of the program to the selected thing. */
+  trace: Trace | null;
   onSelect: (id: string | null) => void;
   onOpen: (viewId: string) => void;
   /** Go to wherever a file, function or class is drawn, and select it. */
@@ -144,7 +146,7 @@ function Outside({ node }: { node: ViewNode }) {
 
 const AI_HELP = "An AI wrote this from the names in the file. It is thrown away when the file changes.";
 
-function Details({ view, node, detail, onSelect, onOpen, onGoTo }: Props & { detail: NodeDetail }) {
+function Details({ view, node, detail, trace, onSelect, onOpen, onGoTo }: Props & { detail: NodeDetail }) {
   const hasLines = detail.start_line !== null && detail.end_line !== null;
   const isCode = detail.kind === "function" || detail.kind === "class";
   const help =
@@ -194,6 +196,7 @@ function Details({ view, node, detail, onSelect, onOpen, onGoTo }: Props & { det
           )}
         </div>
       )}
+      <FromStart trace={trace} detail={detail} onGoTo={onGoTo} />
       <Links title="Uses" list={detail.uses.filter((link) => !isTest(link))} direction="uses" onGoTo={onGoTo} />
       {/* Tests that use this are listed under "Tested by", not here too. */}
       <Links
@@ -208,6 +211,48 @@ function Details({ view, node, detail, onSelect, onOpen, onGoTo }: Props & { det
       {isCode && detail.path && hasLines && <Source path={detail.path} from={detail.start_line!} to={detail.end_line!} />}
       {detail.kind === "file" && detail.path && <Lesson path={detail.path} />}
     </div>
+  );
+}
+
+const START_HELP =
+  "The shortest chain of files that use each other, from the file where the program starts. The map lights it.";
+
+/** The way from the start of the program to this thing, as one line of
+    links. It ends in "this file", because the title already names it. */
+function FromStart({ trace, detail, onGoTo }: { trace: Trace | null; detail: NodeDetail; onGoTo: (id: string) => void }) {
+  if (!trace) return null;
+  if (trace.reason === "not_reached") {
+    return (
+      <Group title="From the start" help={START_HELP}>
+        <p class="dock-text">
+          Nothing at the start of the program leads here. It may be unused, or loaded in a way the scan cannot see.
+        </p>
+      </Group>
+    );
+  }
+  const steps = trace.steps;
+  if (trace.reason !== "ok" || steps[steps.length - 1]?.id !== detail.id) return null;
+  return (
+    <Group title="From the start" help={START_HELP}>
+      <p class="dock-text trace-line">
+        {steps.length === 1
+          ? "The program starts here."
+          : steps.map((step, index) =>
+              index === steps.length - 1 ? (
+                <span key={step.id}>this {kindName(detail.kind, detail.subkind).toLowerCase().replace(/^\w+ file$/, "file")}</span>
+              ) : (
+                <span key={step.id}>
+                  <button type="button" class="text-link" onClick={() => onGoTo(step.id)}>
+                    {step.name}
+                  </button>
+                  <span class="trace-arrow" aria-label="uses">
+                    {" → "}
+                  </span>
+                </span>
+              ),
+            )}
+      </p>
+    </Group>
   );
 }
 

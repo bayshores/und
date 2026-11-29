@@ -23,6 +23,9 @@ export interface ViewNode {
   /** For a file or symbol: how many things in the whole project use it,
       not counting tests. The panel's "Used by" shows the same number. */
   users: number;
+  /** True when the program starts in this box: it is, or holds, a file
+      where the program starts. */
+  starts: boolean;
   /** The middle of the box: `x` in box widths, `y` in rows. */
   x: number;
   y: number;
@@ -96,6 +99,24 @@ export interface NodeDetail {
   test: boolean;
   uses: Neighbor[];
   used_by: Neighbor[];
+}
+
+/** The way from the start of the program to one thing. */
+export interface Trace {
+  /** `ok`: `steps` leads there. `not_reached`: nothing at the start leads
+      there, so it may be unused. The others mean there is no way to show:
+      `no_entry` (no start found), `test`, `not_code`. */
+  reason: "ok" | "not_reached" | "no_entry" | "test" | "not_code";
+  /** From the start to the thing, both included. */
+  steps: TraceStep[];
+}
+
+export interface TraceStep {
+  id: string;
+  name: string;
+  kind: string;
+  /** The box of the current view that holds this step, if it shows it. */
+  box_id: string | null;
 }
 
 export interface SearchHit {
@@ -263,6 +284,8 @@ const server = {
   view: (id: string) => get<View>("view", { id }),
   node: (id: string) => get<NodeDetail>("node", { id }),
   search: (q: string) => get<SearchHit[]>("search", { q }),
+  /** The way from the start of the program to `to`, with the boxes of `view` it passes. */
+  route: (to: string, view: string) => get<Trace>("route", { to, view }),
   tour: () => get<Tour>("tour"),
   lesson: (path: string) => get<LessonPart[]>("lesson", { path }),
   /** Five new questions each time. */
@@ -279,6 +302,8 @@ function fromBundle(data: Bundle): typeof server {
     view: (id) => answer(data.views[id]),
     node: (id) => answer(data.nodes[id]),
     search: (q) => answer(searchBundle(data.search, q)),
+    // Finding the way needs the whole graph, which a saved copy does not hold.
+    route: () => Promise.resolve(null),
     tour: () => answer(data.tour),
     lesson: (path) => answer(data.lessons[path]),
     rehearse: () => answer(nextQuestions(data.questions)),
