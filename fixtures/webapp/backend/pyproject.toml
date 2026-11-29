@@ -1,0 +1,6 @@
+[project]
+name = "scan-server"
+version = "0.1.0"
+dependencies = [
+    "fastapi>=0.115",
+]

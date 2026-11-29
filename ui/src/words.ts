@@ -80,6 +80,7 @@ const USES: Record<string, string> = {
   calls: "calls",
   inherits: "extends",
   implements: "implements",
+  requests: "sends requests to",
   tested_by: "tested by",
   contains: "contains",
 };
@@ -90,6 +91,7 @@ const USED_BY: Record<string, string> = {
   calls: "calls this",
   inherits: "extends this",
   implements: "implements this",
+  requests: "sends requests here",
   tested_by: "tests",
   contains: "contains this",
 };

@@ -34,6 +34,27 @@ pub struct FileFacts {
     /// has one. Used as a description that costs nothing.
     #[serde(default)]
     pub doc: Option<String>,
+    /// Requests the code sends to a server: `fetch("/scans")`.
+    #[serde(default)]
+    pub requests: Vec<HttpUse>,
+    /// Web addresses the code answers: `@router.post("/scans")`.
+    #[serde(default)]
+    pub routes: Vec<HttpUse>,
+}
+
+/// A web address in the code: a request it sends, or one it answers.
+/// See `extract/http.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpUse {
+    /// `GET`, `POST`... `None` when the code does not say.
+    pub method: Option<String>,
+    /// The address, with each part that changes written `*`:
+    /// `/scans/*/video`.
+    pub path: String,
+    pub line: u32,
+    /// For a request: the definition it sits in. For an address: the
+    /// definition that answers it.
+    pub in_def: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -250,6 +271,9 @@ pub enum EdgeKind {
     Inherits,
     Implements,
     TestedBy,
+    /// A web app's request answered by this server code: matched by its
+    /// web address, so always `Inferred`.
+    Requests,
 }
 
 impl EdgeKind {
@@ -261,6 +285,7 @@ impl EdgeKind {
             EdgeKind::Inherits => "inherits",
             EdgeKind::Implements => "implements",
             EdgeKind::TestedBy => "tested_by",
+            EdgeKind::Requests => "requests",
         }
     }
 }

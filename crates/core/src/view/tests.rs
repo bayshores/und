@@ -459,10 +459,19 @@ fn the_route_leads_from_the_start_to_a_file_or_a_function() {
         Some("src/transcript.ts")
     );
 
-    // The shortest way: the second program uses theme.ts directly.
+    // The way from the program's start comes before a shorter one from a
+    // script in `tools/`, which uses theme.ts directly.
     let route = index.route("src/theme.ts", &view).unwrap();
     let ids: Vec<&str> = route.steps.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, vec!["tools/cli.ts", "src/theme.ts"]);
+    assert_eq!(
+        ids,
+        vec![
+            "src/main.ts",
+            "src/session.ts",
+            "src/transcript.ts",
+            "src/theme.ts"
+        ]
+    );
 
     assert_eq!(
         index.route("src/unused.ts", &view).unwrap().reason,

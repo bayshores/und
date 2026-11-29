@@ -530,6 +530,7 @@ fn edge_kind_from(text: &str) -> EdgeKind {
         "inherits" => EdgeKind::Inherits,
         "implements" => EdgeKind::Implements,
         "tested_by" => EdgeKind::TestedBy,
+        "requests" => EdgeKind::Requests,
         _ => EdgeKind::Imports,
     }
 }

@@ -624,7 +624,7 @@ export function App() {
               </span>
             )}
             {view.edges.some((edge) => edge.inferred_only) && (
-              <span class="status-hint">Dashed line: a likely link, matched by name only</span>
+              <span class="status-hint">Dashed line: a likely link, matched by a name or a web address</span>
             )}
           </>
         )}
