@@ -151,12 +151,20 @@ function boxText(node: ViewNode): { name: string; fact: string; about: string } 
   return { name: node.label.slice(node.label.lastIndexOf("/") + 1), fact, about };
 }
 
+/** A description this short is a few words, like "Checks the server.",
+    and the box is made wide enough to show it whole. A longer one is a
+    sentence, and is cut off where the box ends. */
+const SHORT_ABOUT = 34;
+
 /** The width that fits the longest text of a view's boxes. */
-function boxWidth(texts: Iterable<{ name: string; fact: string }>): number {
+function boxWidth(texts: Iterable<{ name: string; fact: string; about: string }>): number {
   let widest = 0;
-  for (const { name, fact } of texts) {
+  for (const { name, fact, about } of texts) {
     // About 7.3 pixels per letter of a name and 6.3 per letter of a fact.
     widest = Math.max(widest, name.length * 7.3 + (fact ? fact.length * 6.3 + 10 : 0));
+    // About 6.2 pixels per letter of a description. It has 23 pixels of
+    // padding and border, and no marker beside it.
+    if (about.length <= SHORT_ABOUT) widest = Math.max(widest, about.length * 6.2 + 23 - 38);
   }
   // 38 pixels for the padding and the marker of a box that opens.
   return clamp(Math.ceil(widest + 38), MIN_BOX_W, MAX_BOX_W);
