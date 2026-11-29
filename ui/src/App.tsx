@@ -381,13 +381,15 @@ export function App() {
       };
       // The views on the way are usually fetched already. If not, the map
       // waits a moment for them, so it can travel instead of jump.
-      if (place.view === OVERVIEW || knowsWay(place.view)) go();
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (place.view === OVERVIEW || (reduced ? knownView(place.view) : knowsWay(place.view))) go();
       else {
         setWaitingStop(true);
-        Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
+        const loadStop = reduced ? peekView(place.view) : loadWay(place.view);
+        Promise.race([loadStop, new Promise((done) => setTimeout(done, 400))]).then(go);
       }
     },
-    [navigate, route.view, route.selected, stops, placeOf, loadWay],
+    [navigate, route.view, route.selected, stops, placeOf, knownView, loadWay, peekView],
   );
 
   // A tour opened from a link starts at its stop once the tour has loaded.

@@ -504,7 +504,7 @@ code {
 
 /* A stop of the tour arrives a little more slowly. */
 .world-inner.is-guided {
-  animation-duration: 240ms;
+  animation-duration: var(--tour-fade-time);
 }
 
 /* The picture of the view around this one, or of the view inside a box.
@@ -512,6 +512,25 @@ code {
 .world-ghost {
   visibility: hidden;
   pointer-events: none;
+}
+
+/* Let the new view come in quickly while the old picture fades slowly. */
+.world-fading {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  animation: fade-away var(--tour-fade-time) ease-in forwards;
+}
+
+.world-fading > .world-ghost {
+  visibility: visible;
+}
+
+@keyframes fade-away {
+  to {
+    opacity: 0;
+    transform: scale(var(--end-scale));
+  }
 }
 
 @keyframes arrive {
@@ -673,6 +692,11 @@ code {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* The door the tour came out of. */
+.node.is-trip-from:not(.is-selected) {
+  border-color: var(--muted);
+}
+
 /* The box of the tour's stop, when the map gets there: one ring that
    widens and fades. */
 .node.is-stop {
@@ -769,7 +793,7 @@ code {
   transition: opacity 0.16s ease;
 }
 
-.is-close .node-about {
+:is(.is-close > .world, .world-fading.is-close) .node-about {
   opacity: 1;
 }
 
@@ -777,7 +801,7 @@ code {
   transition: transform 0.16s ease;
 }
 
-.is-close .node.has-about > :not(.node-about, .node-mark) {
+:is(.is-close > .world, .world-fading.is-close) .node.has-about > :not(.node-about, .node-mark) {
   transform: translateY(-8px);
 }
 
@@ -1426,6 +1450,9 @@ code {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .world-fading > .world-ghost {
+    visibility: hidden;
+  }
   .world-inner,
   .node.is-from,
   .node.is-stop,
