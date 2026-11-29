@@ -16,6 +16,7 @@
 //! A missing edge is better than a wrong one.
 
 pub mod go;
+mod http;
 pub mod python;
 pub mod rust;
 pub mod tsjs;
@@ -1806,6 +1807,17 @@ impl<'a> Linker<'a> {
                 }
             }
         }
+
+        // ---- requests: a web app's request -> the server code that answers it ----
+        http::link_requests(self.files, &self.def_ids, &mut |from, to, line| {
+            edges.add(
+                from,
+                to,
+                EdgeKind::Requests,
+                Confidence::Inferred,
+                Some(line),
+            );
+        });
 
         Linked {
             graph: Graph {

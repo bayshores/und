@@ -7,6 +7,7 @@
 //! this code what each match means.
 
 mod go;
+mod http;
 mod python;
 mod rust;
 mod typescript;
@@ -21,7 +22,7 @@ use crate::model::{Def, DefKind, FileFacts, Ref, RefKind, VarType};
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 5;
+pub const EXTRACTOR_VERSION: u32 = 6;
 
 /// What a capture in the query means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +364,16 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
     }
     for raw in &mut raw_binds {
         raw.bind.in_def = innermost_def(raw.byte);
+    }
+    // Web addresses: the requests the code sends and the ones it answers.
+    for raw in http::find(grammar, tree.root_node(), bytes) {
+        let mut found = raw.found;
+        found.in_def = innermost_def(raw.byte);
+        if raw.answered {
+            facts.routes.push(found);
+        } else {
+            facts.requests.push(found);
+        }
     }
     raw_binds.sort_by_key(|raw| raw.byte);
     raw_binds.dedup_by(|b, a| a.byte == b.byte && a.bind.field == b.bind.field);

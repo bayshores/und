@@ -208,9 +208,25 @@ impl GraphIndex {
         // every module with `mod`, which reads as an import of each, so a
         // way along imports alone would always be one step long. Imports
         // are used only when calls do not lead there.
-        let Some(mut chain) = self
-            .shortest_way(entries, file, &self.call_links())
-            .or_else(|| self.shortest_way(entries, file, &self.file_links().1))
+        //
+        // The way from a program's start comes first: from the web app,
+        // not from a developer's test page that reaches the same file.
+        let programs: Vec<usize> = entries
+            .iter()
+            .copied()
+            .filter(|&entry| {
+                self.layer_of(entry)
+                    .is_some_and(|part| part.kind.is_program())
+            })
+            .collect();
+        let (calls, imports) = (self.call_links(), self.file_links().1);
+        let Some(mut chain) = [programs.as_slice(), entries]
+            .into_iter()
+            .filter(|starts| !starts.is_empty())
+            .find_map(|starts| {
+                self.shortest_way(starts, file, &calls)
+                    .or_else(|| self.shortest_way(starts, file, &imports))
+            })
         else {
             return none("not_reached");
         };
@@ -247,7 +263,7 @@ impl GraphIndex {
         for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
             if !matches!(
                 edge.kind,
-                EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Implements
+                EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Implements | EdgeKind::Requests
             ) {
                 continue;
             }

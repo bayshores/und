@@ -1,0 +1,67 @@
+//! A web app and the server it talks to (`fixtures/webapp`): the map must
+//! show them as two programs, and link each request of the app to the
+//! server code that answers it.
+
+use std::path::PathBuf;
+
+use und_core::model::EdgeKind;
+use und_core::store::Store;
+use und_core::view::GraphIndex;
+use und_core::{scan, ScanOptions};
+
+#[test]
+fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-webapp-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    let mut requests: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Requests)
+        .map(|edge| (edge.src.clone(), edge.dst.clone()))
+        .collect();
+    requests.sort();
+    let pair = |from: &str, to: &str| {
+        (
+            format!("src/api.ts#{from}"),
+            format!("backend/app/api/scans.py#{to}"),
+        )
+    };
+    // `await postJson<T>("/scans")` is POST /scans under the router's
+    // prefix; a template with the server's address in front still counts;
+    // GET /scans is not POST /scans.
+    assert_eq!(
+        requests,
+        [
+            pair("createScan", "create_scan"),
+            pair("getScan", "get_scan"),
+            pair("listScans", "list_scans"),
+            pair("uploadVideo", "upload_video"),
+        ]
+    );
+
+    let index = GraphIndex::new(graph);
+    let page = index.overview();
+    assert_eq!(
+        page.summary,
+        "It holds a web app made with React and a server made with FastAPI."
+    );
+    // The way from the app's start reaches the server's code.
+    let route = index
+        .route("backend/app/api/scans.py#upload_video", "root")
+        .unwrap();
+    let names: Vec<&str> = route.steps.iter().map(|step| step.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["main.tsx", "api.ts", "scans.py", "upload_video"],
+        "{route:?}"
+    );
+}
