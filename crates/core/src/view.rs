@@ -77,8 +77,11 @@ pub struct ViewEdge {
     /// How many lead back from `dst` to `src`. Never more than `count`;
     /// zero for a one-way line.
     pub back_count: usize,
-    /// The kinds of those edges, e.g. `["calls", "imports"]`.
+    /// The kinds of the edges from `src` to `dst`, e.g. `["calls", "imports"]`.
     pub kinds: Vec<&'static str>,
+    /// The kinds of the edges back from `dst` to `src`. Empty for a
+    /// one-way line.
+    pub back_kinds: Vec<&'static str>,
     /// `true` when none of those edges is proven.
     pub inferred_only: bool,
     /// `true` when other lines of the view already lead from `src` to
@@ -645,25 +648,24 @@ impl GraphIndex {
             .into_iter()
             .map(|line| {
                 // One line can stand for both directions between two boxes.
-                let mut kinds: Vec<&'static str> = Vec::new();
                 let mut any_exact = false;
-                for pair in [(line.from, line.to), (line.to, line.from)] {
-                    if let Some(total) = totals.get(&pair) {
-                        any_exact |= total.any_exact;
-                        for kind in &total.kinds {
-                            if !kinds.contains(kind) {
-                                kinds.push(kind);
-                            }
-                        }
-                    }
-                }
-                kinds.sort_unstable();
+                let mut kinds_of = |pair| {
+                    let total = totals.get(&pair);
+                    any_exact |= total.is_some_and(|total| total.any_exact);
+                    let mut kinds: Vec<&'static str> =
+                        total.map(|total| total.kinds.clone()).unwrap_or_default();
+                    kinds.sort_unstable();
+                    kinds
+                };
+                let kinds = kinds_of((line.from, line.to));
+                let back_kinds = kinds_of((line.to, line.from));
                 ViewEdge {
                     src: children[line.from].id.clone(),
                     dst: children[line.to].id.clone(),
                     count: line.count,
                     back_count: line.back_count,
                     kinds,
+                    back_kinds,
                     inferred_only: !any_exact,
                     implied: line.implied,
                     points: line.points,

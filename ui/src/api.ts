@@ -33,7 +33,10 @@ export interface ViewEdge {
   count: number;
   /** How many times `dst` uses `src` back. 0 for a one-way line. */
   back_count: number;
+  /** How `src` uses `dst`, e.g. `["calls", "imports"]`. */
   kinds: string[];
+  /** How `dst` uses `src` back. Empty for a one-way line. */
+  back_kinds: string[];
   /** True when every link behind this line was matched by name only. */
   inferred_only: boolean;
   /** True when other lines already lead from `src` to `dst`. */

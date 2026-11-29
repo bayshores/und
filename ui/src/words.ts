@@ -104,3 +104,16 @@ export function linkWords(kinds: string[], direction: "uses" | "used_by"): strin
   const words = direction === "uses" ? USES : USED_BY;
   return kinds.map((kind) => words[kind] ?? kind).join(", ");
 }
+
+/** The words of a line on the map, read from the box that uses the
+    other: "main.rs imports and calls session/, 4 links". */
+export function linkSentence(user: string, used: string, kinds: string[], links: number): string {
+  // In the order of the list above: "imports and calls", not "calls and imports".
+  const order = Object.keys(USES);
+  const verbs = kinds
+    .filter((kind) => kind !== "tested_by")
+    .sort((a, b) => order.indexOf(a) - order.indexOf(b))
+    .map((kind) => USES[kind] ?? kind);
+  const said = verbs.length === 0 ? "uses" : verbs.length === 1 ? verbs[0] : `${verbs.slice(0, -1).join(", ")} and ${verbs[verbs.length - 1]}`;
+  return `${user} ${said} ${used}` + (links > 1 ? `, ${count(links, "link")}` : "");
+}
