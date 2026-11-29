@@ -1,15 +1,17 @@
-// The panel on the right. With nothing selected it lists what is in the
-// current view. With a box selected it shows that one thing: where it
+// The panel on the right. With nothing selected it says what is worth
+// knowing about the current view. With a box selected it shows that one thing: where it
 // lives, what it uses and what uses it.
 
 import { useEffect, useState } from "preact/hooks";
-import { api, type LessonPart, type Neighbor, type NodeDetail, type Trace, type View, type ViewNode } from "./api";
+import { api, type LessonPart, type Neighbor, type NodeDetail, type Project, type Trace, type View, type ViewNode } from "./api";
 import { Coded } from "./Coded";
 import { dirOf, DockHead, Group, nameOf } from "./Dock";
-import { count, kindHelp, kindName, kindPlural, linkWords } from "./words";
+import { count, kindHelp, kindName, linkWords } from "./words";
 
 interface Props {
   view: View;
+  /** The project, for the facts shown on its top view. */
+  project: Project | null;
   /** The id of the selected thing, if any. */
   selected: string | null;
   /** The selected box, when it is drawn in the current view. */
@@ -43,43 +45,92 @@ export function Panel(props: Props) {
 }
 
 // ---------------------------------------------------------------------------
-// Nothing selected: the list of what is on the map
+// Nothing selected: what is worth knowing about this view
 // ---------------------------------------------------------------------------
 
-function Outline({ view, onSelect }: Props) {
-  const items = [...view.nodes].sort((a, b) => b.weight - a.weight || a.label.localeCompare(b.label));
-  const kinds = [...new Set(view.nodes.map((node) => node.kind))];
+/** How many rows a list shows before "Show all". */
+const FEW = 5;
+
+const UNUSED_HELP =
+  "No other code in the project uses these. They may be left over, or used in a way the scan cannot see, like a web address or a plugin.";
+
+/** The words of a row: what the box itself says. */
+function rowName(node: ViewNode): string {
+  return isGroup(node) ? node.label : nameOf(node.label);
+}
+
+/** A short list of boxes of the view. A click selects the box on the map. */
+function BoxList({ title, help, nodes, onSelect }: { title: string; help?: string; nodes: ViewNode[]; onSelect: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  if (nodes.length === 0) return null;
+  const shown = all ? nodes : nodes.slice(0, FEW);
+  return (
+    <Group title={title} help={help} count={nodes.length > FEW ? nodes.length : undefined}>
+      <ul class="rows">
+        {shown.map((node) => (
+          <li key={node.id}>
+            <button type="button" class="row" onClick={() => onSelect(node.id)}>
+              <span class="row-main">
+                <span class="row-name">{rowName(node)}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+        {!all && nodes.length > FEW && (
+          <li>
+            <button type="button" class="row row-more" onClick={() => setAll(true)}>
+              <span class="row-main">Show all {nodes.length}</span>
+            </button>
+          </li>
+        )}
+      </ul>
+    </Group>
+  );
+}
+
+/** The few things a newcomer should know about the view, instead of a
+    list of the boxes the map already shows. */
+function Outline({ view, project, onSelect }: Props) {
+  const starts = view.nodes.filter((node) => node.starts);
+  // The files, functions and classes the most other code uses.
+  const most = view.nodes
+    .filter((node) => !isGroup(node) && node.users > 0)
+    .sort((a, b) => b.users - a.users || a.label.localeCompare(b.label))
+    .slice(0, 3);
+  // Files that are entered from outside are never used by other code:
+  // the front doors of programs and libraries, and scripts run by hand.
+  const door = (node: ViewNode) =>
+    /^(lib|main|index|mod|__init__|__main__|build|setup|conftest)\.\w+$/.test(nameOf(node.label)) ||
+    node.subkind === "shell" ||
+    node.subkind === "bash";
+  const code = (node: ViewNode) =>
+    (node.kind === "file" && !door(node)) || node.kind === "function" || node.kind === "class";
+  // Tests and settings files are not used by code on purpose.
+  const unused = view.id.startsWith("layer:test")
+    ? []
+    : view.nodes.filter((node) => code(node) && node.users === 0 && !node.starts).sort((a, b) => a.label.localeCompare(b.label));
+  const languages = Object.entries(project?.languages ?? {}).sort((a, b) => b[1] - a[1]);
   return (
     <div class="dock-pane">
-      <DockHead title={kinds.length === 1 ? kindPlural(kinds[0]) : "Contents"} note={String(items.length)} />
-      {view.id !== "root" && view.description && (
-        <p class="dock-text">
-          <Coded text={view.description} />
-        </p>
+      {/* The breadcrumb names the project and the view already. */}
+      <DockHead title={view.id === "root" ? "In this project" : "In this view"} />
+      {view.id === "root" ? (
+        languages.length > 0 && (
+          <p class="dock-text">
+            {count(languages.reduce((sum, [, files]) => sum + files, 0), "file")} of code:{" "}
+            {languages.map(([language, files]) => `${kindName("file", language).replace(/ file$/, "")} ${files}`).join(", ")}.
+          </p>
+        )
+      ) : (
+        view.description && (
+          <p class="dock-text">
+            <Coded text={view.description} />
+          </p>
+        )
       )}
-      <ul class="rows">
-        {items.map((item) => {
-          const isPath = !isGroup(item) && item.label.includes("/");
-          return (
-            <li key={item.id}>
-              <button type="button" class="row" onClick={() => onSelect(item.id)}>
-                <span class="row-main">
-                  <span class="row-name">{isPath ? nameOf(item.label) : item.label}</span>
-                  {isPath && <span class="row-dir">{dirOf(item.label)}</span>}
-                </span>
-                {isGroup(item) && (
-                  <span class="row-note" title={count(item.weight, "file")}>
-                    {item.weight}
-                  </span>
-                )}
-                {(item.kind === "function" || item.kind === "class") && (
-                  <span class="row-note">{kindName(item.kind, item.subkind).toLowerCase()}</span>
-                )}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      <BoxList title="Starts here" help="Where the program starts, or the part that holds it." nodes={starts} onSelect={onSelect} />
+      <BoxList title="Most used" help="Used by more of the project than anything else here." nodes={most} onSelect={onSelect} />
+      <BoxList title="Nothing uses these" help={UNUSED_HELP} nodes={unused} onSelect={onSelect} />
     </div>
   );
 }

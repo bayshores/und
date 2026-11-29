@@ -530,6 +530,7 @@ export function App() {
             // During the tour, the details of each stop come in after its words.
             key={touring ? `stop:${stop}` : "details"}
             view={view}
+            project={project}
             selected={route.selected}
             node={node}
             detail={shownDetail}
