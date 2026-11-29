@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Overview as Data, type OverviewStart, type Tour } from "./api";
 import { Coded } from "./Coded";
+import { StepBar } from "./StepBar";
 import { useLate } from "./late";
 import { count } from "./words";
 
@@ -80,11 +81,14 @@ export function Intro({ name, tour, step, scan, onStep, onSkip }: Props) {
       .catch(() => open.current && setFailed(true));
   }, [scan]);
 
-  // Each step starts at the top of the page.
+  // Each step starts at the top of the page, with the keyboard on Next, so
+  // Enter or Space goes on, also from the last page into the map.
   const page = useRef<HTMLElement>(null);
+  const onward = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     page.current?.closest(".intro-page")?.scrollTo({ top: 0 });
-  }, [step]);
+    onward.current?.focus({ preventScroll: true });
+  }, [step, tour]);
 
   const waiting = useLate(!data && !failed);
   const total = tour?.steps.length ?? 0;
@@ -226,27 +230,28 @@ export function Intro({ name, tour, step, scan, onStep, onSkip }: Props) {
         )}
       </div>
 
-      <div class="intro-actions">
-        {pages > 0 && (
-          <button type="button" class="btn" title="Previous step (←)" disabled={step <= 1} onClick={() => onStep(step - 1)}>
-            Back
-          </button>
-        )}
-        <button
-          type="button"
-          class="btn accent"
-          title={lastPage ? "Go on with the tour on the map (→)" : "Next step (→)"}
-          disabled={!tour || total === 0}
-          onClick={() => onStep(next)}
-        >
-          {pages === 0 ? "Take the tour" : lastPage ? "See it on the map" : "Next"}
-        </button>
-        {pages === 0 && (
-          <button type="button" class="btn" onClick={onSkip}>
-            Open the map
-          </button>
-        )}
-      </div>
+      {/* The same bar as the tour on the map, in the same place: Next is
+          always at the bottom right of the window. */}
+      <StepBar
+        wide
+        extra={
+          pages === 0 ? (
+            <button type="button" class="btn" onClick={onSkip}>
+              Open the map
+            </button>
+          ) : (
+            lastPage && <span class="step-bar-hint">Next: the rest of the tour, on the map</span>
+          )
+        }
+        back={{ disabled: step <= 1 || pages === 0, title: "Previous step (←)", onClick: () => onStep(step - 1) }}
+        next={{
+          label: pages === 0 ? "Take the tour" : "Next",
+          title: lastPage ? "Go on with the tour on the map (→)" : "Next step (→)",
+          disabled: !tour || total === 0,
+          onClick: () => onStep(next),
+          ref: onward,
+        }}
+      />
     </article>
   );
 }

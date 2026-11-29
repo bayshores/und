@@ -33,12 +33,15 @@ function setBusy(busy) {
 
 function say(text, isProblem = false) {
   status.textContent = text;
+  // A long message is cut to two lines; the whole of it shows on hover.
+  status.title = text;
   status.className = isProblem ? "problem" : "";
 }
 
-/** Fill the thin line to `share`, from 0 to 1. `null` hides it. */
+/** Fill the thin line to `share`, from 0 to 1. `null` hides it, but keeps
+    its place, so the list under it does not move. */
 function showShare(share) {
-  progress.hidden = share === null;
+  progress.style.visibility = share === null ? "hidden" : "visible";
   progressDone.style.width = `${Math.round((share ?? 0) * 100)}%`;
 }
 

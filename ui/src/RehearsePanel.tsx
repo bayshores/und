@@ -6,6 +6,7 @@ import { api, type Question } from "./api";
 import { Coded } from "./Coded";
 import { DockHead } from "./Dock";
 import { isTyping } from "./Search";
+import { StepBar } from "./StepBar";
 
 /** A long name may wrap only after a `/`, `.` or `_`, never inside a word:
     "src/features/" + "OswellExperience.tsx". */
@@ -87,6 +88,7 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
             other.
           </p>
         )}
+        <StepBar next={{ label: "Next", disabled: true, onClick: () => {} }} />
       </div>
     );
   }
@@ -100,12 +102,8 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
           <h3 class="lead" aria-live="polite">
             {right} of {total} right
           </h3>
-          <div class="actions">
-            <button type="button" class="btn accent" onClick={() => setRound(round + 1)}>
-              New questions
-            </button>
-          </div>
         </div>
+        <StepBar next={{ label: "New questions", onClick: () => setRound(round + 1) }} />
       </section>
     );
   }
@@ -146,17 +144,24 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
             </p>
           )}
         </div>
-        {answered && (
-          <div class="actions">
-            <button type="button" class="btn accent" onClick={next}>
-              {at + 1 < total ? "Next" : "Score"}
-            </button>
+      </div>
+      {/* Next is there from the start, in the same place, and can be pressed
+          once an answer is picked. */}
+      <StepBar
+        extra={
+          answered && (
             <button type="button" class="btn" onClick={() => onShow(question.view, question.node)}>
               Show on map
             </button>
-          </div>
-        )}
-      </div>
+          )
+        }
+        next={{
+          label: at + 1 < total ? "Next" : "Score",
+          title: answered ? "Next question (Enter)" : "Pick an answer first (A to D)",
+          disabled: !answered,
+          onClick: next,
+        }}
+      />
     </section>
   );
 }

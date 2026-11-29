@@ -132,9 +132,13 @@ code {
 /* ------------------------------------------------------------------ */
 
 .app {
+  /* The side panel's width and the status bar's height. The bar of
+     Back and Next (`.step-bar`) is placed by them. */
+  --dock-width: 340px;
+  --status-height: 26px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
-  grid-template-rows: 36px minmax(0, 1fr) 26px;
+  grid-template-columns: minmax(0, 1fr) var(--dock-width);
+  grid-template-rows: 36px minmax(0, 1fr) var(--status-height);
   height: 100dvh;
 }
 
@@ -1028,14 +1032,91 @@ code {
   }
 }
 
-.tour-actions {
-  padding: 0 12px 12px;
+/* ------------------------------------------------------------------ */
+/* Back and Next: the first pages, the tour and Rehearse               */
+/* ------------------------------------------------------------------ */
+
+/* Always in the same place, the bottom right of the window, above the
+   status bar: Next is the right-most button and Back is left of it, both
+   with a fixed width. Under the side panel the bar is as wide as the
+   panel; on the first pages it spans the window, with the buttons in the
+   same place. Buttons that come and go sit on its left. */
+:root {
+  --step-bar-height: 52px;
+}
+
+.step-bar {
+  position: fixed;
+  right: 0;
+  bottom: var(--status-height, 26px);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: var(--dock-width, 340px);
+  height: var(--step-bar-height);
+  padding: 0 12px;
+  border-top: 1px solid var(--border);
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.step-bar.is-wide {
+  left: 0;
+  width: auto;
+  border-left: 0;
+}
+
+.step-bar-space {
+  flex: 1;
+}
+
+.step-bar .btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 14px;
+}
+
+.step-bar .step-back {
+  width: 80px;
+}
+
+.step-bar .step-next {
+  width: 124px;
+}
+
+.step-bar-hint {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Next while the map fetches the views on the way to the next stop. */
-.tour-actions .is-busy {
+.step-bar .is-busy {
   cursor: progress;
   opacity: 0.7;
+}
+
+/* The side panel keeps room at its bottom, so the bar covers nothing. */
+.dock:has(.step-bar) {
+  padding-bottom: var(--step-bar-height);
+}
+
+/* In a narrow window the side panel is under the map: the bar spans the
+   window there, still at its bottom. */
+@media (max-width: 820px) {
+  .step-bar {
+    left: 0;
+    width: auto;
+    border-left: 0;
+  }
+}
+
+/* A button in a panel's title row, like "Open": the same place for every box. */
+.dock-action {
+  flex: none;
 }
 
 /* The project in one paragraph, at the end of the tour: to be read out loud. */
@@ -1487,17 +1568,9 @@ code {
   line-height: 1.5;
 }
 
-/* Right under the words, where the eye is when it has read them. */
-.intro-actions {
-  display: flex;
-  gap: 10px;
-  margin-top: 36px;
-}
-
-.intro-actions .btn {
-  height: 38px;
-  padding: 0 18px;
-  font-size: 15px;
+/* Room for the bar of Back and Next, which stays over the page's bottom. */
+.intro-page {
+  padding-bottom: var(--step-bar-height);
 }
 
 /* Lines in the page's own layout while it loads. */
