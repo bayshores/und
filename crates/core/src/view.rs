@@ -44,6 +44,8 @@ pub struct GraphIndex {
     /// The box on the map and the "Used by" list of the panel both show
     /// this number.
     pub(crate) users: Vec<usize>,
+    /// Layer id -> its files, sorted by path.
+    layer_files: HashMap<&'static str, Vec<usize>>,
 }
 
 /// One thing drawn in a view.
@@ -171,15 +173,39 @@ struct Child {
     description: Option<String>,
 }
 
+/// The boxes of one view before they are laid out.
+struct Frame<'a> {
+    id: String,
+    title: String,
+    description: Option<String>,
+    breadcrumb: Vec<Crumb>,
+    children: Vec<Child>,
+    /// Which child holds a graph node. `None` when the view does not show it.
+    member: Box<dyn Fn(usize) -> Option<usize> + 'a>,
+}
+
 /// What a layer view contains at one folder: sub-folders and files.
 struct LayerListing {
-    /// The folder actually shown, after skipping folders that hold nothing
-    /// but one sub-folder.
+    /// The folder the view is for.
+    base: String,
+    /// The folder whose contents are shown, after skipping levels that
+    /// would teach nothing (see `layer_listing`).
     prefix: String,
     /// (folder path ending in `/`, number of files inside), sorted.
     folders: Vec<(String, usize)>,
     /// File node numbers shown directly, sorted by path.
     files: Vec<usize>,
+}
+
+impl LayerListing {
+    /// The words on the box of a folder or file of this listing: its path
+    /// from the folder shown, or from the folder of the view for the few
+    /// boxes kept beside it.
+    fn label_of<'p>(&self, path: &'p str) -> &'p str {
+        path.strip_prefix(self.prefix.as_str())
+            .or_else(|| path.strip_prefix(self.base.as_str()))
+            .unwrap_or(path)
+    }
 }
 
 impl GraphIndex {
@@ -251,6 +277,16 @@ impl GraphIndex {
             users[dst] += 1;
         }
 
+        let mut layer_files: HashMap<&'static str, Vec<usize>> = HashMap::new();
+        for (index, layer) in layers.iter().enumerate() {
+            if let Some(layer) = layer {
+                layer_files.entry(layer.id).or_default().push(index);
+            }
+        }
+        for files in layer_files.values_mut() {
+            files.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
+        }
+
         GraphIndex {
             nodes,
             by_id,
@@ -260,6 +296,7 @@ impl GraphIndex {
             file_of,
             layer_of: layers,
             users,
+            layer_files,
         }
     }
 
@@ -304,25 +341,36 @@ impl GraphIndex {
 
     /// Build the view with this id. `None` when nothing has that id.
     pub fn view(&self, id: &str) -> Option<View> {
+        self.frame(id).map(|frame| self.finish_view(frame))
+    }
+
+    /// The boxes of the view with this id, before they are laid out.
+    fn frame(&self, id: &str) -> Option<Frame<'_>> {
         if id == ROOT_VIEW {
-            return Some(self.root_view());
+            return Some(self.root_frame());
         }
         if let Some(rest) = id.strip_prefix("layer:") {
             let (layer_id, prefix) = rest.split_once('|').unwrap_or((rest, ""));
-            return Some(self.layer_view(layer_by_id(layer_id)?, prefix));
+            return Some(self.layer_frame(layer_by_id(layer_id)?, prefix));
         }
-        self.by_id.get(id).map(|&index| self.node_view(index))
+        self.by_id.get(id).map(|&index| self.node_frame(index))
     }
 
-    fn files_in_layer(&self, layer: &Layer) -> Vec<usize> {
-        let mut files: Vec<usize> = (0..self.nodes.len())
-            .filter(|&index| self.layer_of[index].is_some_and(|l| l.id == layer.id))
-            .collect();
-        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
-        files
+    /// The id of the box of view `view_id` that holds graph node `node`:
+    /// the node itself, or the folder, layer, file or class it is inside.
+    /// `None` when the view does not show the node.
+    pub fn box_in_view(&self, view_id: &str, node: usize) -> Option<String> {
+        let frame = self.frame(view_id)?;
+        let child = (frame.member)(node)?;
+        Some(frame.children[child].id.clone())
     }
 
-    fn root_view(&self) -> View {
+    /// The files of a layer, sorted by path.
+    fn files_in_layer(&self, layer: &Layer) -> &[usize] {
+        self.layer_files.get(layer.id).map_or(&[], Vec::as_slice)
+    }
+
+    fn root_frame(&self) -> Frame<'_> {
         let mut children = Vec::new();
         let mut child_of_layer: HashMap<&str, usize> = HashMap::new();
         for layer in LAYERS {
@@ -342,39 +390,46 @@ impl GraphIndex {
                 description: Some(layer.description.to_string()),
             });
         }
-        let member = |node: usize| {
-            let layer = self.layer_of[self.file_of[node]?]?;
-            child_of_layer.get(layer.id).copied()
-        };
-        self.finish_view(
-            ROOT_VIEW.to_string(),
-            "Project".to_string(),
-            Some("The layers of this project. Open a layer to see its files.".to_string()),
-            vec![Crumb {
+        Frame {
+            id: ROOT_VIEW.to_string(),
+            title: "Project".to_string(),
+            description: Some(
+                "The layers of this project. Open a layer to see its files.".to_string(),
+            ),
+            breadcrumb: vec![Crumb {
                 id: ROOT_VIEW.to_string(),
                 label: "Project".to_string(),
             }],
             children,
-            member,
-        )
+            member: Box::new(move |node: usize| {
+                let layer = self.layer_of[self.file_of[node]?]?;
+                child_of_layer.get(layer.id).copied()
+            }),
+        }
     }
 
-    /// Work out what a layer view shows at `prefix`.
-    fn layer_listing(&self, layer: &Layer, prefix: &str) -> LayerListing {
-        let all: Vec<usize> = self
+    /// Work out what the layer view of the folder `base` shows.
+    ///
+    /// A level that would teach nothing is skipped: a folder that holds
+    /// only one sub-folder, or one where a single sub-folder holds four
+    /// fifths of the files and at most three other boxes are left. Then
+    /// that sub-folder's contents are shown in place, with the few other
+    /// boxes beside them.
+    fn layer_listing(&self, layer: &Layer, base: &str) -> LayerListing {
+        let mut prefix = base.to_string();
+        let mut all: Vec<usize> = self
             .files_in_layer(layer)
-            .into_iter()
-            .filter(|&index| self.nodes[index].id.starts_with(prefix))
+            .iter()
+            .copied()
+            .filter(|&index| self.nodes[index].id.starts_with(base))
             .collect();
-        let mut prefix = prefix.to_string();
+        // Boxes kept from the levels that were skipped.
+        let mut kept_folders: Vec<(String, usize)> = Vec::new();
+        let mut kept_files: Vec<usize> = Vec::new();
 
-        loop {
+        let (mut folders, mut files) = loop {
             if all.len() <= FLAT_LIMIT {
-                return LayerListing {
-                    prefix,
-                    folders: Vec::new(),
-                    files: all,
-                };
+                break (Vec::new(), all);
             }
             let mut folders: BTreeMap<String, usize> = BTreeMap::new();
             let mut files = Vec::new();
@@ -387,20 +442,37 @@ impl GraphIndex {
                     None => files.push(index),
                 }
             }
-            // A folder that holds only one sub-folder is skipped.
-            if files.is_empty() && folders.len() == 1 {
-                prefix = folders.into_keys().next().unwrap_or_default();
-                continue;
+            // The biggest folder; of two the same size, the first by name.
+            let biggest = folders
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+                .map(|(folder, &count)| (folder.clone(), count));
+            if let Some((big, count)) = biggest {
+                let others = folders.len() - 1 + files.len();
+                let kept = kept_folders.len() + kept_files.len();
+                if others == 0 || (count * 5 >= all.len() * 4 && kept + others <= 3) {
+                    kept_folders.extend(folders.into_iter().filter(|(folder, _)| *folder != big));
+                    kept_files.extend(files);
+                    all.retain(|&index| self.nodes[index].id.starts_with(big.as_str()));
+                    prefix = big;
+                    continue;
+                }
             }
-            return LayerListing {
-                prefix,
-                folders: folders.into_iter().collect(),
-                files,
-            };
+            break (folders.into_iter().collect(), files);
+        };
+        folders.extend(kept_folders);
+        folders.sort();
+        files.extend(kept_files);
+        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
+        LayerListing {
+            base: base.to_string(),
+            prefix,
+            folders,
+            files,
         }
     }
 
-    fn layer_view(&self, layer: &'static Layer, prefix: &str) -> View {
+    fn layer_frame(&self, layer: &'static Layer, prefix: &str) -> Frame<'_> {
         let listing = self.layer_listing(layer, prefix);
         let mut children = Vec::new();
         // File node number -> child number.
@@ -408,7 +480,7 @@ impl GraphIndex {
 
         for (folder, count) in &listing.folders {
             let child = children.len();
-            for index in self.files_in_layer(layer) {
+            for &index in self.files_in_layer(layer) {
                 if self.nodes[index].id.starts_with(folder.as_str()) {
                     child_of_file.insert(index, child);
                 }
@@ -416,7 +488,7 @@ impl GraphIndex {
             let view_id = format!("layer:{}|{}", layer.id, folder);
             children.push(Child {
                 id: view_id.clone(),
-                label: folder[listing.prefix.len()..].to_string(),
+                label: listing.label_of(folder).to_string(),
                 kind: "folder".to_string(),
                 subkind: None,
                 weight: *count,
@@ -427,7 +499,9 @@ impl GraphIndex {
         }
         for &index in &listing.files {
             child_of_file.insert(index, children.len());
-            children.push(self.child_for_node(index, &listing.prefix));
+            let id = &self.nodes[index].id;
+            let shown_from = &id[..id.len() - listing.label_of(id).len()];
+            children.push(self.child_for_node(index, shown_from));
         }
 
         let mut breadcrumb = vec![
@@ -461,20 +535,28 @@ impl GraphIndex {
         } else {
             format!("{} / {}", layer.name, prefix)
         };
+        let mut description = layer.description.to_string();
+        if listing.prefix != listing.base {
+            // The folder that was skipped is not in the breadcrumb, so say it.
+            description = format!(
+                "{}. Shown here: what is inside {}.",
+                description.trim_end_matches('.'),
+                &listing.prefix[listing.base.len()..]
+            );
+        }
 
-        let member = |node: usize| child_of_file.get(&self.file_of[node]?).copied();
-        self.finish_view(
+        Frame {
             id,
             title,
-            Some(layer.description.to_string()),
+            description: Some(description),
             breadcrumb,
             children,
-            member,
-        )
+            member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
+        }
     }
 
     /// The view of what is inside one file or one symbol.
-    fn node_view(&self, container: usize) -> View {
+    fn node_frame(&self, container: usize) -> Frame<'_> {
         let node = &self.nodes[container];
         let children: Vec<Child> = self.children[container]
             .iter()
@@ -486,23 +568,21 @@ impl GraphIndex {
             .map(|(i, &n)| (n, i))
             .collect();
 
-        // A node belongs to the child that it is, or that it sits inside.
-        let member = |mut current: usize| loop {
-            if let Some(&child) = child_number.get(&current) {
-                return Some(child);
-            }
-            let parent = self.nodes[current].parent.as_ref()?;
-            current = *self.by_id.get(parent)?;
-        };
-
-        self.finish_view(
-            node.id.clone(),
-            node.name.clone(),
-            node.doc.clone().or_else(|| node.signature.clone()),
-            self.breadcrumb_for(container),
+        Frame {
+            id: node.id.clone(),
+            title: node.name.clone(),
+            description: node.doc.clone().or_else(|| node.signature.clone()),
+            breadcrumb: self.breadcrumb_for(container),
             children,
-            member,
-        )
+            // A node belongs to the child that it is, or that it sits inside.
+            member: Box::new(move |mut current: usize| loop {
+                if let Some(&child) = child_number.get(&current) {
+                    return Some(child);
+                }
+                let parent = self.nodes[current].parent.as_ref()?;
+                current = *self.by_id.get(parent)?;
+            }),
+        }
     }
 
     /// The folder views that lead from a layer down to `path` (a folder
@@ -515,15 +595,16 @@ impl GraphIndex {
             let listing = self.layer_listing(layer, &inside);
             let Some((folder, _)) = listing
                 .folders
-                .into_iter()
+                .iter()
                 .find(|(folder, _)| path.starts_with(folder.as_str()))
+                .cloned()
             else {
                 return (crumbs, inside);
             };
             crumbs.push(Crumb {
                 id: format!("layer:{}|{}", layer.id, folder),
                 // The same words as on the folder's box.
-                label: folder[listing.prefix.len()..].to_string(),
+                label: listing.label_of(&folder).to_string(),
             });
             inside = folder;
         }
@@ -622,15 +703,15 @@ impl GraphIndex {
     /// Add up the edges between the children, lay the view out, and build
     /// the final `View`. `member` says which child a graph node belongs to
     /// (`None` when the node is outside this view).
-    fn finish_view(
-        &self,
-        id: String,
-        title: String,
-        description: Option<String>,
-        breadcrumb: Vec<Crumb>,
-        children: Vec<Child>,
-        member: impl Fn(usize) -> Option<usize>,
-    ) -> View {
+    fn finish_view(&self, frame: Frame<'_>) -> View {
+        let Frame {
+            id,
+            title,
+            description,
+            breadcrumb,
+            children,
+            member,
+        } = frame;
         struct Total {
             count: usize,
             kinds: Vec<&'static str>,
