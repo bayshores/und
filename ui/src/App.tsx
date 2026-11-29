@@ -77,10 +77,14 @@ export function App() {
   // The views that were fetched since the last scan. The map asks for the
   // views next to the one it shows, so that zooming into them does not wait.
   const views = useRef(new Map<string, View>());
+  /** The details that were fetched since the last scan. The tour asks for
+      those of the stops next to the one it shows. */
+  const details = useRef(new Map<string, NodeDetail>());
   const viewsOf = useRef(scan);
   if (viewsOf.current !== scan) {
     viewsOf.current = scan;
     views.current.clear();
+    details.current.clear();
   }
   const loadView = useCallback(async (id: string) => {
     const kept = views.current.get(id);
@@ -89,8 +93,34 @@ export function App() {
     if (loaded) views.current.set(id, loaded);
     return loaded;
   }, []);
+  const loadDetail = useCallback(async (id: string) => {
+    const kept = details.current.get(id);
+    if (kept) return kept;
+    const loaded = await api.node(id);
+    if (loaded) details.current.set(id, loaded);
+    return loaded;
+  }, []);
   /** For the map: the same, and `null` when the server does not answer. */
   const peekView = useCallback((id: string) => loadView(id).catch(() => null), [loadView]);
+  /** A view that was fetched already, or nothing. */
+  const knownView = useCallback((id: string) => views.current.get(id), []);
+  /** Fetch a view and every view on the way to it from the whole project.
+      The map's trips pass through them. */
+  const loadWay = useCallback(
+    async (id: string) => {
+      const found = await peekView(id);
+      if (found) await Promise.all(found.breadcrumb.map((crumb) => peekView(crumb.id)));
+      return found;
+    },
+    [peekView],
+  );
+  /** True when a view and every view on the way to it were fetched. */
+  const knowsWay = (id: string) => {
+    const found = views.current.get(id);
+    return !!found && found.breadcrumb.every((crumb) => views.current.has(crumb.id));
+  };
+  /** Goes up by one with each stop asked for, so only the newest is shown. */
+  const asked = useRef(0);
 
   /** Show another view or selection. Moving to another view adds a Back step. */
   const navigate = useCallback((next: Route, replace = false) => {
@@ -154,15 +184,15 @@ export function App() {
       return;
     }
     let alive = true;
-    setDetail((old) => (old?.id === id ? old : null));
-    api
-      .node(id)
+    // Details that were fetched ahead are shown at once.
+    setDetail((old) => (old?.id === id ? old : (details.current.get(id) ?? null)));
+    loadDetail(id)
       .then((loaded) => alive && setDetail(loaded))
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [route.selected, scan]);
+  }, [route.selected, scan, loadDetail]);
 
   // The server scans the project again before it answers, so the map is
   // reloaded afterward to match.
@@ -228,6 +258,17 @@ export function App() {
     [navigate, since, stop],
   );
 
+  /** How many stops the tour has. The number after the last one is its end screen. */
+  const stops = tour?.steps.length ?? 0;
+  /** What the map shows at a stop. At the end screen: the whole project. */
+  const placeOf = useCallback(
+    (at: number) => {
+      const step = tour?.steps[at - 1];
+      return step ? { view: step.view, selected: step.node } : { view: ROOT, selected: null };
+    },
+    [tour],
+  );
+
   /** Go to a stop of the tour (counted from 1), or end the tour (`null`). */
   const goToStop = useCallback(
     (next: number | null) => {
@@ -236,23 +277,65 @@ export function App() {
         return;
       }
       setRehearsing(false);
-      const step = tour?.steps[next - 1];
       // Before the tour has loaded, only the stop number is known.
-      navigate({ view: step?.view ?? route.view, selected: step ? step.node : route.selected, since: null, stop: next });
+      if (stops === 0) {
+        navigate({ view: route.view, selected: route.selected, since: null, stop: next });
+        return;
+      }
+      const at = Math.min(next, stops + 1);
+      const place = placeOf(at);
+      const ask = ++asked.current;
+      const go = () => {
+        if (ask !== asked.current) return;
+        // The stop's view is shown in the same moment as its address, so
+        // the map travels there straight from the view before.
+        const kept = views.current.get(place.view);
+        if (kept) setView(kept);
+        navigate({ ...place, since: null, stop: at });
+      };
+      // The views on the way are usually fetched already. If not, the map
+      // waits a moment for them, so it can travel instead of jump.
+      if (knowsWay(place.view)) go();
+      else Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
     },
-    [navigate, route.view, route.selected, tour],
+    [navigate, route.view, route.selected, stops, placeOf, loadWay],
   );
 
   // A tour opened from a link starts at its stop once the tour has loaded.
+  // A number past the end of the tour is its end screen.
   const arrivedAt = useMemo(() => ({ stop: null as number | null }), []);
   useEffect(() => {
-    if (!tour || stop === null || arrivedAt.stop === stop) return;
-    arrivedAt.stop = stop;
-    const step = tour.steps[stop - 1];
-    if (step && (step.view !== route.view || step.node !== route.selected)) {
-      navigate({ view: step.view, selected: step.node, since: null, stop }, true);
+    if (stops === 0 || stop === null || arrivedAt.stop === stop) return;
+    const at = Math.min(stop, stops + 1);
+    arrivedAt.stop = at;
+    const place = placeOf(at);
+    if (at !== stop || place.view !== route.view || place.selected !== route.selected) {
+      navigate({ ...place, since: null, stop: at }, true);
     }
-  }, [tour, stop, arrivedAt, navigate, route.view, route.selected]);
+  }, [stops, stop, arrivedAt, navigate, placeOf, route.view, route.selected]);
+
+  // True when the user has moved the map away from the stop.
+  const stopPlace = stop !== null && stops > 0 ? placeOf(stop) : null;
+  const away = !!stopPlace && (stopPlace.view !== route.view || stopPlace.selected !== route.selected);
+
+  // The stops before and after this one are fetched ahead, with the views
+  // on the way to them and to this one, so that going there does not wait.
+  useEffect(() => {
+    if (stop === null || !tour) return;
+    loadWay(route.view);
+    loadWay(ROOT);
+    for (const step of [tour.steps[stop], tour.steps[stop - 2]]) {
+      if (!step) continue;
+      loadWay(step.view);
+      if (step.node && !step.node.startsWith("layer:")) loadDetail(step.node).catch(() => {});
+    }
+  }, [tour, stop, route.view, loadWay, loadDetail]);
+
+  // Each stop starts with the top of the side panel in view.
+  const dock = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (dock.current) dock.current.scrollTop = 0;
+  }, [stop]);
 
   /** Show the changes since a commit, or stop showing them (`null`). */
   const compare = useCallback(
@@ -284,14 +367,27 @@ export function App() {
     [navigate, since, stop],
   );
 
-  // Escape lets go of the selection.
+  // Escape lets go of the selection. During the tour it ends the tour, and
+  // the arrow keys go to the next stop and the one before.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isTyping(event.target) && route.selected) select(null);
+      if (isTyping(event.target)) return;
+      if (stop === null) {
+        if (event.key === "Escape" && route.selected) select(null);
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.key !== "Escape" && event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+      event.preventDefault();
+      // A key that is held down moves the tour once.
+      if (event.repeat) return;
+      if (event.key === "Escape") goToStop(null);
+      else if (event.key === "ArrowRight" && stops > 0 && stop <= stops) goToStop(stop + 1);
+      else if (event.key === "ArrowLeft" && stop > 1) goToStop(stop - 1);
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [route.selected, select]);
+  }, [route.selected, select, stop, stops, goToStop]);
 
   const projectName = project?.name ?? "Project";
   useEffect(() => {
@@ -300,6 +396,10 @@ export function App() {
 
   const crumbs = view?.breadcrumb ?? [];
   const node = view?.nodes.find((candidate) => candidate.id === route.selected) ?? null;
+  // Details that were fetched ahead are shown in the same moment as the
+  // selection, without a "Loading" row between.
+  const shownDetail =
+    detail?.id === route.selected ? detail : ((route.selected && details.current.get(route.selected)) || null);
   const kinds = view ? [...new Set(view.nodes.map((candidate) => candidate.kind))] : [];
   // What the boxes of this view are, said once: "10 Rust files".
   const languages = view ? [...new Set(view.nodes.map((candidate) => candidate.subkind))] : [];
@@ -360,7 +460,7 @@ export function App() {
 
       <main class="stage">
         {view && (
-          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} tools={mapTools} />
+          <MapView view={view} selected={route.selected} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
         {missing && (
@@ -381,14 +481,16 @@ export function App() {
         )}
       </main>
 
-      <aside class="dock" aria-label="Details">
+      <aside class="dock" aria-label="Details" ref={dock}>
         {stop !== null && (
           <TourPanel
             tour={tour}
             stop={stop}
             described={!!route.selected && tour?.steps[stop - 1]?.node === route.selected}
+            away={away}
             onStop={goToStop}
             onEnd={() => goToStop(null)}
+            onRehearse={() => rehearse(true)}
           />
         )}
         {rehearsing && (
@@ -402,10 +504,12 @@ export function App() {
         )}
         {view && !(since && !route.selected) && !((touring || rehearsing) && !route.selected) && (
           <Panel
+            // During the tour, the details of each stop come in after its words.
+            key={touring ? `stop:${stop}` : "details"}
             view={view}
             selected={route.selected}
             node={node}
-            detail={detail}
+            detail={shownDetail}
             onSelect={select}
             onOpen={open}
             onGoTo={goTo}
