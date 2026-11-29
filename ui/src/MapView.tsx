@@ -128,7 +128,10 @@ interface Wire {
   tips: { d: string; at: string }[];
   /** Where the words about this line are written. */
   mid: Point;
+  /** How thick the line is while it is looked at: thicker for more links. */
   width: number;
+  /** How thick it is the rest of the time: thin, so many lines stay calm. */
+  quietWidth: number;
 }
 
 /** A smooth piece of line between two points, vertical at both ends. */
@@ -215,6 +218,7 @@ function wire(view: View, at: Map<string, Point>, boxW: number): Wire[] {
       tips,
       mid: middle ?? { x: (first.x + last.x) / 2, y: (first.y + last.y) / 2 },
       width: 1.2 + Math.min(4, Math.log2(edge.count + edge.back_count)) * 0.5,
+      quietWidth: 1 + Math.min(2, Math.log2(edge.count + edge.back_count)) * 0.2,
     };
   });
 }
@@ -364,9 +368,9 @@ function Ghost({ shown, allLinks, at }: { shown: Neighbor; allLinks: boolean; at
       <svg class="edges">
         {placed.wires
           .filter(({ edge }) => allLinks || !edge.implied)
-          .map(({ key, edge, d, tips, width }) => (
+          .map(({ key, edge, d, tips, quietWidth }) => (
             <g key={key} class={`edge${edge.inferred_only ? " edge-guess" : ""}`}>
-              <path class="edge-line" d={d} stroke-width={width} />
+              <path class="edge-line" d={d} stroke-width={quietWidth} />
               {tips.map((tip) => (
                 <path class="edge-tip" d={tip.d} />
               ))}
@@ -946,7 +950,9 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
         d: tip.d,
         state: !near || !touches ? state : tip.at === active ? "-used" : "-uses",
       }));
-      drawn.push({ ...one, state, tips, hot, order: Number(touches) + 2 * Number(hot) });
+      // Only the lines being looked at are drawn at full strength.
+      const width = hot || touches ? one.width : one.quietWidth;
+      drawn.push({ ...one, state, tips, hot, width, order: Number(touches) + 2 * Number(hot) });
     }
     // Highlighted lines are drawn last, so they lie on top.
     return drawn.sort((a, b) => a.order - b.order);
