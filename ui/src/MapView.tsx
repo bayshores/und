@@ -6,7 +6,7 @@
 // the same world.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { View, ViewEdge, ViewNode } from "./api";
+import type { Trace, View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
 import { easeInOut, pathThrough, zoomPath } from "./flight";
 import { count, linkSentence } from "./words";
@@ -81,6 +81,8 @@ interface Camera {
 interface Props {
   view: View;
   selected: string | null;
+  /** The way from the start of the program to the selected thing. */
+  trace: Trace | null;
   /** Set while changes are shown: the boxes that hold changed code. */
   marks: Map<string, Mark> | null;
   /** Also draw the lines that a path of other lines already explains. */
@@ -119,8 +121,9 @@ function boxText(node: ViewNode): { name: string; fact: string } {
   if (node.kind === "layer" || node.kind === "folder") {
     return { name: node.label, fact: count(node.weight, "file") };
   }
-  // The same number as the panel's "Used by" list.
-  const fact = node.users > 0 ? `used by ${node.users}` : "";
+  // The same number as the panel's "Used by" list. Where the program
+  // starts, nothing uses the file, so that place says so instead.
+  const fact = node.starts ? "starts here" : node.users > 0 ? `used by ${node.users}` : "";
   // The name says what kind of thing it is: `name()` is a function.
   if (node.kind === "function") return { name: `${node.label}()`, fact };
   // A file's label can be a whole path. The box shows the name; the
@@ -428,6 +431,7 @@ function Ghost({
             class={`node${placed.hubs.has(node.id) ? " is-hub" : ""}${node.id === mark ? " is-selected" : ""}${!mark ? "" : near.has(node.id) ? " is-near" : " is-far"}`}
             style={`left:${point.x - placed.boxW / 2}px;top:${point.y - BOX_H / 2}px;width:${placed.boxW}px`}
           >
+            {node.starts && <StartMark />}
             <span class="node-name">{name}</span>
             {fact && <span class="node-fact">{fact}</span>}
             <svg class="node-open" viewBox="0 0 12 12" />
@@ -496,7 +500,17 @@ function cameraAbove(camera: Camera, legs: Leg[], element: HTMLElement): Camera 
   return legs.reduceRight((now, leg) => outerCamera(now, leg.point, leg.placed, element), camera);
 }
 
-export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, load, parent, known, guide, tools }: Props) {
+/** The small triangle on a box where the program starts, or that holds it. */
+function StartMark() {
+  return (
+    <svg class="node-start" viewBox="0 0 8 8" aria-label="The program starts here">
+      <title>The program starts here</title>
+      <path d="M1.5 1 7 4 1.5 7z" />
+    </svg>
+  );
+}
+
+export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, load, parent, known, guide, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -813,7 +827,9 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       const whole = wholeView();
       if (!element || !whole || whole.k >= WHOLE_ZOOM) return whole;
       const { bounds, at } = scene.current.placed;
-      const point = focus ? at.get(focus) : undefined;
+      // Without a box to show, the map opens where the program starts.
+      const start = scene.current.view.nodes.find((node) => node.starts)?.id;
+      const point = at.get(focus ?? start ?? "");
       return point
         ? { k, x: element.clientWidth / 2 - point.x * k, y: element.clientHeight / 2 - point.y * k }
         : { k, x: (element.clientWidth - bounds.w * k) / 2 - bounds.x * k, y: MARGIN - bounds.y * k };
@@ -1232,6 +1248,51 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
     return ids;
   }, [active, placed, view.edges]);
 
+  // The way from the start of the program to the selected thing: the boxes
+  // of this view it passes, numbered in order, and the lines between them.
+  const traced = useMemo(() => {
+    if (!trace) return null;
+    const boxes: string[] = [];
+    for (const step of trace.steps) {
+      if (step.box_id && placed.at.has(step.box_id) && boxes[boxes.length - 1] !== step.box_id) boxes.push(step.box_id);
+    }
+    // All of it inside one box: there is no way across this view to show.
+    if (boxes.length < 2) return null;
+    const lines = new Set<string>();
+    for (let index = 1; index < boxes.length; index++) {
+      lines.add(`${boxes[index - 1]}>${boxes[index]}`);
+      lines.add(`${boxes[index]}>${boxes[index - 1]}`);
+    }
+    return { step: new Map(boxes.map((id, index) => [id, index + 1])), lines };
+  }, [trace, placed]);
+
+  // When part of that way is outside the window, the map moves to show all
+  // of it, zooming out only as far as names stay easy to read.
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element || !traced || guided.current !== null) return;
+    const points = [...traced.step.keys()].map((id) => placed.at.get(id)!);
+    const left = Math.min(...points.map((p) => p.x)) - placed.boxW / 2;
+    const right = Math.max(...points.map((p) => p.x)) + placed.boxW / 2;
+    const top = Math.min(...points.map((p) => p.y)) - BOX_H / 2;
+    const bottom = Math.max(...points.map((p) => p.y)) + BOX_H / 2;
+    const now = motion.current?.to ?? camera.current;
+    const pad = 24;
+    const inside =
+      left * now.k + now.x >= pad &&
+      right * now.k + now.x <= element.clientWidth - pad &&
+      top * now.k + now.y >= pad &&
+      bottom * now.k + now.y <= element.clientHeight - pad;
+    if (inside) return;
+    const fits = Math.min((element.clientWidth - MARGIN * 2) / (right - left), (element.clientHeight - MARGIN * 2) / (bottom - top));
+    const k = clamp(fits, WHOLE_ZOOM, Math.max(now.k, WHOLE_ZOOM));
+    glide({
+      k,
+      x: element.clientWidth / 2 - ((left + right) / 2) * k,
+      y: element.clientHeight / 2 - ((top + bottom) / 2) * k,
+    });
+  }, [traced, placed, glide]);
+
   // Which lines are drawn, and how. At rest: the lines that no path of
   // other lines explains, in gray. With a box pointed at or selected: all
   // of that box's lines, colored by direction, and the rest stepped back.
@@ -1241,7 +1302,8 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
       const { edge } = one;
       const touches = edge.src === active || edge.dst === active;
       const hot = one.key === hotLine;
-      if (edge.implied && !allLinks && !touches && !hot) continue;
+      const onWay = traced?.lines.has(one.key) ?? false;
+      if (edge.implied && !allLinks && !touches && !hot && !onWay) continue;
       // Seen from the active box: a line to something it uses, or a line
       // from something that uses it. A two-way line takes its stronger side.
       const state = !near ? "" : !touches ? "-off" : edge.src === active ? "-uses" : "-used";
@@ -1250,12 +1312,12 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
         state: !near || !touches ? state : tip.at === active ? "-used" : "-uses",
       }));
       // Only the lines being looked at are drawn at full strength.
-      const width = hot || touches ? one.width : one.quietWidth;
-      drawn.push({ ...one, state, tips, hot, width, order: Number(touches) + 2 * Number(hot) });
+      const width = hot || touches || onWay ? one.width : one.quietWidth;
+      drawn.push({ ...one, state, tips, hot, onWay, width, order: Number(touches) + 2 * Number(onWay) + 4 * Number(hot) });
     }
     // Highlighted lines are drawn last, so they lie on top.
     return drawn.sort((a, b) => a.order - b.order);
-  }, [placed, active, near, allLinks, hotLine]);
+  }, [placed, active, near, allLinks, hotLine, traced]);
   const hot = lines.find((line) => line.hot);
 
   return (
@@ -1290,8 +1352,11 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
             key={view.id}
           >
             <svg class="edges" aria-hidden="true">
-              {lines.map(({ key, edge, d, tips, state, hot, width }) => (
-                <g key={key} class={`edge edge${state}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}>
+              {lines.map(({ key, edge, d, tips, state, hot, onWay, width }) => (
+                <g
+                  key={key}
+                  class={`edge edge${state}${onWay ? " edge-way" : ""}${hot ? " edge-hot" : ""}${edge.inferred_only ? " edge-guess" : ""}`}
+                >
                   <path class="edge-line" d={d} stroke-width={width} />
                   {tips.map((tip) => (
                     <path class={`edge-tip edge-tip${tip.state}`} d={tip.d} />
@@ -1337,7 +1402,9 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
               if (node.id === selected) classes.push("is-selected");
               if (node.id === cameFrom) classes.push("is-from");
               if (node.id === landed) classes.push("is-stop");
-              if (near) classes.push(near.has(node.id) ? "is-near" : "is-far");
+              const step = traced?.step.get(node.id);
+              if (step !== undefined) classes.push("is-on-way");
+              if (near) classes.push(near.has(node.id) || step !== undefined ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
               const badge = mark ? markWords(mark, node.kind === "layer" || node.kind === "folder") : null;
               if (mark) classes.push(mark.changed ? "is-changed" : "is-affected");
@@ -1359,6 +1426,8 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
                   }}
                   onPointerLeave={() => setHover(null)}
                 >
+                  {step !== undefined && <span class="node-step">{step}</span>}
+                  {node.starts && step === undefined && <StartMark />}
                   <span class="node-name">{name}</span>
                   {fact && <span class="node-fact">{fact}</span>}
                   {/* Shown while the box is pointed at or selected: it can be opened. */}
