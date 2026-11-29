@@ -13,6 +13,7 @@ import { Panel } from "./Panel";
 import { RehearsePanel } from "./RehearsePanel";
 import { isTyping, Search } from "./Search";
 import { TourPanel } from "./TourPanel";
+import { useLate } from "./late";
 import { count, kindName } from "./words";
 
 const ROOT = "root";
@@ -175,6 +176,21 @@ export function App() {
   }, []);
 
   const onOverview = route.view === OVERVIEW;
+
+  // After a new scan (or new descriptions), the status bar says so for a
+  // few seconds, so the change is not a silent jump. The first scan the
+  // page learns of is not new.
+  const [updated, setUpdated] = useState(false);
+  const lastScan = useRef<string | null>(null);
+  useEffect(() => {
+    const before = lastScan.current;
+    lastScan.current = scan;
+    if (!before || !scan || before === scan) return;
+    setUpdated(true);
+    const timer = setTimeout(() => setUpdated(false), 4000);
+    return () => clearTimeout(timer);
+  }, [scan]);
+
   useEffect(() => {
     if (route.view === OVERVIEW) return;
     let alive = true;
@@ -285,6 +301,12 @@ export function App() {
     setDark(!dark);
   };
 
+  // A view that takes a moment to arrive says so. The first one says it
+  // over the empty map; a later one in the status bar, while the view
+  // before it stays on screen.
+  const firstLoadLate = useLate(!view && !onOverview && !offline && !missing);
+  const viewLate = useLate(!!view && !onOverview && view.id !== route.view && !offline && !missing);
+
   const { since, stop } = route;
   const select = useCallback(
     (id: string | null) => navigate({ view: route.view, selected: id, since, stop }, true),
@@ -318,9 +340,13 @@ export function App() {
     [tour],
   );
 
+  /** True while the tour waits for the views on the way to its next stop. */
+  const [waitingStop, setWaitingStop] = useState(false);
+  const tourBusy = useLate(waitingStop, 150);
   /** Go to a stop of the tour (counted from 1), or end the tour (`null`). */
   const goToStop = useCallback(
     (next: number | null) => {
+      setWaitingStop(false);
       if (next === null) {
         navigate({ view: route.view, selected: route.selected, since: null, stop: null }, true);
         return;
@@ -336,6 +362,7 @@ export function App() {
       const ask = ++asked.current;
       const go = () => {
         if (ask !== asked.current) return;
+        setWaitingStop(false);
         // The stop's view is shown in the same moment as its address, so
         // the map travels there straight from the view before.
         const kept = views.current.get(place.view);
@@ -345,7 +372,10 @@ export function App() {
       // The views on the way are usually fetched already. If not, the map
       // waits a moment for them, so it can travel instead of jump.
       if (knowsWay(place.view)) go();
-      else Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
+      else {
+        setWaitingStop(true);
+        Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
+      }
     },
     [navigate, route.view, route.selected, stops, placeOf, loadWay],
   );
@@ -438,10 +468,11 @@ export function App() {
     return () => removeEventListener("keydown", onKey);
   }, [route.selected, select, stop, stops, goToStop]);
 
-  const projectName = project?.name ?? "Project";
+  // Empty until the server has said it, so a wrong name never flashes.
+  const projectName = project?.name ?? "";
   useEffect(() => {
     document.title =
-      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : `${projectName} | ünd`;
+      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : projectName ? `${projectName} | ünd` : "ünd";
   }, [view, projectName, onOverview]);
 
   const crumbs = onOverview ? [] : (view?.breadcrumb ?? []);
@@ -535,7 +566,7 @@ export function App() {
         {view && !onOverview && (
           <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
-        {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
+        {firstLoadLate && <p class="notice">Loading the map…</p>}
         {missing && (
           <div class="notice" role="alert">
             <p>This part of the project is not in the map. It may have been renamed or deleted since the last scan.</p>
@@ -564,6 +595,7 @@ export function App() {
             onStop={goToStop}
             onEnd={() => goToStop(null)}
             onRehearse={() => rehearse(true)}
+            busy={tourBusy}
           />
         )}
         {rehearsing && (
@@ -594,7 +626,13 @@ export function App() {
       </aside>
 
       <footer class="statusbar">
-        {view && !onOverview && (
+        {viewLate && <span>Loading this part…</span>}
+        {updated && (
+          <span class="status-news" title="ünd read the project again, or new descriptions were added. What you see is up to date.">
+            Map updated
+          </span>
+        )}
+        {view && !onOverview && !viewLate && (
           <>
             <span>{count(view.nodes.length, boxWord)}</span>
             {hiddenLinks > 0 ? (

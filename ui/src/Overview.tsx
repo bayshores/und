@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Overview as Data } from "./api";
+import { useLate } from "./late";
 import { count } from "./words";
 
 interface Props {
@@ -60,13 +61,27 @@ export function Overview({ name, onOpenPart, onShowFile, onTour, onMap, scan }: 
       .catch(() => {});
   }, [scan]);
 
+  // Placeholder lines in the page's own layout, only when loading takes
+  // a moment.
+  const waiting = useLate(!data && !failed);
   const programs = data?.parts.filter((part) => part.program) ?? [];
   const others = data?.parts.filter((part) => !part.program) ?? [];
 
   return (
     <article class="overview" aria-labelledby="overview-name">
-      <h1 id="overview-name">{name}</h1>
+      <h1 id="overview-name">{name || (waiting && <span class="overview-ghost is-name" />)}</h1>
       {failed && <p class="overview-faint">This page could not be loaded. The map still works.</p>}
+      {waiting && (
+        <div class="overview-waiting" role="status" aria-label="Loading">
+          <span class="overview-ghost" style={{ width: "94%" }} />
+          <span class="overview-ghost" style={{ width: "88%" }} />
+          <span class="overview-ghost" style={{ width: "52%" }} />
+          <span class="overview-ghost is-gap" style={{ width: "22%" }} />
+          <span class="overview-ghost" style={{ width: "100%" }} />
+          <span class="overview-ghost" style={{ width: "100%" }} />
+          <span class="overview-ghost" style={{ width: "100%" }} />
+        </div>
+      )}
       {data && (
         <>
           {data.about ? (

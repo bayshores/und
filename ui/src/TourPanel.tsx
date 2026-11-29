@@ -19,6 +19,8 @@ interface Props {
   onStop: (stop: number) => void;
   onEnd: () => void;
   onRehearse: () => void;
+  /** True while the map waits for the views on the way to the next stop. */
+  busy: boolean;
 }
 
 const END = "End the tour (Esc)";
@@ -28,7 +30,7 @@ const once = (event: KeyboardEvent) => {
   if (event.repeat) event.preventDefault();
 };
 
-export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehearse }: Props) {
+export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehearse, busy }: Props) {
   /** The button that goes on: Next, Finish or Rehearse. */
   const onward = useRef<HTMLButtonElement>(null);
   // "Copied" shows on the Copy button for a moment.
@@ -141,7 +143,8 @@ export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehear
             key="next"
             ref={onward}
             type="button"
-            class="btn accent"
+            class={busy ? "btn accent is-busy" : "btn accent"}
+            aria-busy={busy}
             title={stop === total ? "Finish the tour (→)" : "Next stop (→)"}
             onKeyDown={once}
             onClick={() => onStop(stop + 1)}
