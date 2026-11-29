@@ -129,18 +129,8 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
     assert_eq!(
         folders,
         [
-            (
-                "backend/",
-                "folder",
-                1,
-                Some("1 test file that checks the server.")
-            ),
-            (
-                "src/",
-                "folder",
-                1,
-                Some("1 test file that checks the web app.")
-            ),
+            ("backend/", "folder", 1, Some("Checks the server.")),
+            ("src/", "folder", 1, Some("Checks the web app.")),
         ]
     );
     assert_eq!(

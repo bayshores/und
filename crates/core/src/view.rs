@@ -17,7 +17,7 @@ use crate::layout::layered_layout_below;
 use crate::manifest::is_readme;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
-use crate::tour::{count, plain_name, FileLinks};
+use crate::tour::{plain_name, FileLinks};
 
 mod groups;
 use groups::{group_files, FileGroup, GROUP_LIMIT};
@@ -843,25 +843,28 @@ impl GraphIndex {
         }
     }
 
-    /// What a folder box says. For tests, say what they check.
+    /// What a folder box says. A folder of tests says which program its
+    /// tests check (the box already shows how many files it holds). Other
+    /// folders: the first sentence of the folder's own README. Else the
+    /// files it holds, the biggest first.
     fn folder_text(
         &self,
         folder: &str,
         mut files: Vec<usize>,
         test_uses: Option<&FileLinks>,
     ) -> String {
-        if let Some(uses) = test_uses {
-            let tests = count(files.len(), "test file");
-            return match self.program_checked(&files, uses) {
-                Some(part) => {
-                    let verb = if files.len() == 1 { "checks" } else { "check" };
-                    format!("{tests} that {verb} the {}.", plain_name(part))
+        match test_uses {
+            // A README beside tests describes the program, not its tests.
+            Some(uses) => {
+                if let Some(part) = self.program_checked(&files, uses) {
+                    return format!("Checks the {}.", plain_name(part));
                 }
-                None => format!("{tests}."),
-            };
-        }
-        if let Some(readme) = self.readmes.get(folder) {
-            return crate::manifest::first_sentence(readme).to_string();
+            }
+            None => {
+                if let Some(readme) = self.readmes.get(folder) {
+                    return crate::manifest::first_sentence(readme).to_string();
+                }
+            }
         }
         files.sort_by_key(|&file| {
             (

@@ -143,10 +143,14 @@ fn the_tests_view_describes_what_its_folders_check() {
     assert_eq!(tests.nodes[0].label, "checks/");
     assert_eq!(
         tests.nodes[0].description.as_deref(),
-        Some("2 test files that check the web app.")
+        Some("Checks the web app.")
     );
+    // Tests that use no program's files list what they hold.
     assert_eq!(tests.nodes[1].label, "other/");
-    assert_eq!(tests.nodes[1].description.as_deref(), Some("1 test file."));
+    assert_eq!(
+        tests.nodes[1].description.as_deref(),
+        Some("Holds alone.test.ts.")
+    );
 }
 
 #[test]
