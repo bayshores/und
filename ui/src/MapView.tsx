@@ -1183,8 +1183,17 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       },
       fit: () => {
         const element = viewport.current;
-        const all = element && fitOf(scene.current.placed, element, true);
-        if (!all) return;
+        const { placed, up } = scene.current;
+        let all = element && fitOf(placed, element, true);
+        if (!element || !all) return;
+        // Below the zoom that shows this view whole, the view around it
+        // starts to show through, or takes over. Fit never goes there: the
+        // places outside the view may then stay partly off screen.
+        const whole = fitOf(placed, element);
+        if ((up || asked.current.parent) && whole && all.k < whole.k) {
+          const middle = { x: placed.all.x + placed.all.w / 2, y: placed.all.y + placed.all.h / 2 };
+          all = { k: whole.k, x: element.clientWidth / 2 - middle.x * whole.k, y: element.clientHeight / 2 - middle.y * whole.k };
+        }
         // A view too big for the window is first shown as small as its
         // names can still be read (10 px). A second press shows every box,
         // however small.
