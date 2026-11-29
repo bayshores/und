@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::layers::{layer_by_id, layer_of, Layer, LAYERS};
 use crate::layout::layered_layout;
-use crate::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
+use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 
 mod groups;
 use groups::{group_files, FileGroup, GROUP_LIMIT};
@@ -64,6 +64,8 @@ pub struct GraphIndex {
     pub(crate) entries: OnceLock<Vec<usize>>,
     /// (layer id, folder) -> what its view shows. Worked out once each.
     listings: Mutex<HashMap<(&'static str, String), Arc<LayerListing>>>,
+    /// Names an AI gave to groups of files, by group key.
+    group_names: BTreeMap<String, GroupName>,
 }
 
 /// One thing drawn in a view.
@@ -104,6 +106,13 @@ pub struct ViewNode {
     /// box there has the id of this one without `outside:`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goes_to: Option<String>,
+    /// `true` for a group of files whose name and description an AI wrote.
+    #[serde(skip_serializing_if = "is_false")]
+    pub named_by_ai: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A line in a view: `src` uses `dst`. It can stand for many edges of the
@@ -207,6 +216,8 @@ struct Child {
     description: Option<String>,
     /// For a group of files: the ids of its files.
     members: Vec<String>,
+    /// `true` when an AI named this group of files.
+    named_by_ai: bool,
 }
 
 /// The boxes of one view before they are laid out.
@@ -218,6 +229,22 @@ struct Frame<'a> {
     children: Vec<Child>,
     /// Which child holds a graph node. `None` when the view does not show it.
     member: Box<dyn Fn(usize) -> Option<usize> + 'a>,
+}
+
+/// A group of files on the map, for asking an AI to name it.
+pub(crate) struct GroupInfo {
+    /// Made from its files: see `group_key`.
+    pub key: String,
+    /// The view that shows it, in words: "Core / src".
+    pub place: String,
+    /// The id of that view. Groups of one view need different names.
+    pub view: String,
+    /// What its box says now.
+    pub label: String,
+    /// Its files, the most linked first.
+    pub files: Vec<usize>,
+    /// `true` when an AI named it already.
+    pub named: bool,
 }
 
 /// What a layer view contains at one folder: sub-folders and files.
@@ -249,7 +276,11 @@ impl LayerListing {
 
 impl GraphIndex {
     pub fn new(graph: Graph) -> GraphIndex {
-        let Graph { nodes, edges } = graph;
+        let Graph {
+            nodes,
+            edges,
+            group_names,
+        } = graph;
         let by_id: HashMap<String, usize> = nodes
             .iter()
             .enumerate()
@@ -338,6 +369,7 @@ impl GraphIndex {
             layer_files,
             entries: OnceLock::new(),
             listings: Mutex::new(HashMap::new()),
+            group_names,
         }
     }
 
@@ -443,6 +475,7 @@ impl GraphIndex {
                 path: None,
                 description: Some(layer.description.to_string()),
                 members: Vec::new(),
+                named_by_ai: false,
             });
         }
         Frame {
@@ -570,8 +603,75 @@ impl GraphIndex {
         format!("group:{}|{}", layer.id, self.nodes[group.anchor].id)
     }
 
-    /// The words on the box of a group: "transcript.rs + 8".
+    /// The key of a group: made from its files, so a name an AI gave it
+    /// is dropped when a file joins or leaves.
+    fn group_key(&self, group: &FileGroup) -> String {
+        let mut paths: Vec<&str> = group
+            .members
+            .iter()
+            .map(|&file| self.nodes[file].id.as_str())
+            .collect();
+        paths.sort_unstable();
+        blake3::hash(paths.join("\n").as_bytes()).to_hex()[..16].to_string()
+    }
+
+    /// Every group of files on the map that can get a name, in the order
+    /// of the views that show them.
+    pub(crate) fn all_groups(&self) -> Vec<GroupInfo> {
+        let mut found = Vec::new();
+        for layer in LAYERS {
+            if self.files_in_layer(layer).is_empty() {
+                continue;
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut todo = vec![String::new()];
+            while let Some(base) = todo.pop() {
+                if !seen.insert(base.clone()) {
+                    continue;
+                }
+                let listing = self.layer_listing(layer, &base);
+                let place = if listing.prefix.is_empty() {
+                    layer.name.to_string()
+                } else {
+                    format!("{} / {}", layer.name, listing.prefix.trim_end_matches('/'))
+                };
+                for group in listing.groups.iter().filter(|group| !group.loose) {
+                    found.push(GroupInfo {
+                        key: self.group_key(group),
+                        place: place.clone(),
+                        view: format!("layer:{}|{}", layer.id, base),
+                        label: self.group_label(&listing, group),
+                        files: group.members.clone(),
+                        named: self.group_name(group).is_some(),
+                    });
+                }
+                // Deeper folders after this one, in name order.
+                todo.extend(
+                    listing
+                        .folders
+                        .iter()
+                        .rev()
+                        .map(|(folder, _)| folder.clone()),
+                );
+            }
+        }
+        found
+    }
+
+    /// The name an AI gave a group, if it has one. Groups of files left on
+    /// their own get none.
+    fn group_name(&self, group: &FileGroup) -> Option<&GroupName> {
+        if group.loose {
+            return None;
+        }
+        self.group_names.get(&self.group_key(group))
+    }
+
+    /// The words on the box of a group: its AI name, or "transcript.rs + 8".
     fn group_label(&self, listing: &LayerListing, group: &FileGroup) -> String {
+        if let Some(named) = self.group_name(group) {
+            return named.name.clone();
+        }
         if group.loose {
             // Several such boxes are told apart by the names they hold.
             let parts = listing.groups.iter().filter(|group| group.loose).count();
@@ -630,8 +730,12 @@ impl GraphIndex {
             weight: group.members.len(),
             opens: Some(id),
             path: None,
-            description: Some(self.group_text(listing, group)),
+            description: self
+                .group_name(group)
+                .and_then(|named| named.about.clone())
+                .or_else(|| Some(self.group_text(listing, group))),
             members,
+            named_by_ai: self.group_name(group).is_some(),
         }
     }
 
@@ -659,6 +763,7 @@ impl GraphIndex {
                 path: Some(folder.clone()),
                 description: None,
                 members: Vec::new(),
+                named_by_ai: false,
             });
         }
         for group in &listing.groups {
@@ -767,7 +872,10 @@ impl GraphIndex {
         ];
         breadcrumb.extend(folders);
         let label = self.group_label(&listing, group);
-        let description = if group.loose {
+        let about = self.group_name(group).and_then(|named| named.about.clone());
+        let description = if let Some(about) = about {
+            about
+        } else if group.loose {
             "Files with few or no links to the files next to them.".to_string()
         } else {
             format!(
@@ -933,6 +1041,7 @@ impl GraphIndex {
             // Words for people only: a signature tells a beginner nothing.
             description: node.doc.clone().or_else(|| node.summary.clone()),
             members: Vec::new(),
+            named_by_ai: false,
         }
     }
 
@@ -1075,6 +1184,7 @@ impl GraphIndex {
                 y: positions[i].1,
                 members: child.members,
                 goes_to: None,
+                named_by_ai: child.named_by_ai,
             })
             .collect();
         let (outside, outside_edges) = self.outside_boxes(&breadcrumb, &nodes, &crossing);
@@ -1396,6 +1506,7 @@ impl GraphIndex {
             y,
             members: Vec::new(),
             goes_to,
+            named_by_ai: false,
         }
     }
 

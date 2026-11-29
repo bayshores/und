@@ -34,6 +34,8 @@ export interface ViewNode {
   /** For a place outside the view (kind `outside`): the view in which it
       is a box. That box's id is this one's without `outside:`. */
   goes_to?: string;
+  /** True for a group of files whose name and description an AI wrote. */
+  named_by_ai?: boolean;
 }
 
 /** A line of the map: `src` uses `dst`. It can stand for many links. */

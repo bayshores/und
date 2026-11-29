@@ -1,8 +1,10 @@
 use std::path::Path;
 
+use super::groups::FileGroup;
 use super::{GraphIndex, ROOT_VIEW};
 use crate::extract::extract;
 use crate::lang::{classify, FileClass};
+use crate::model::GroupName;
 use crate::resolve::{build_graph, ProjectFile};
 
 fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
@@ -493,4 +495,54 @@ fn a_view_shows_the_places_outside_it_that_it_is_linked_with() {
     let page = find("outside:src/components/Page.tsx");
     assert!(page.y < top);
     assert_eq!(page.goes_to.as_deref(), Some("layer:ui"));
+}
+
+#[test]
+fn a_group_shows_the_name_an_ai_gave_it_until_its_files_change() {
+    let mut index = three_sets();
+    let groups = index.all_groups();
+    assert!(groups.len() >= 3 && groups.iter().all(|group| !group.named));
+    let named = &groups[0];
+    index.group_names.insert(
+        named.key.clone(),
+        GroupName {
+            name: "Ring of work".to_string(),
+            about: Some("These files pass the work around in a circle.".to_string()),
+        },
+    );
+
+    // The box, the view inside it and the way back all use the name.
+    let view = index.view("layer:core").unwrap();
+    let first = &index.nodes[named.files[0]].id;
+    let node = view
+        .nodes
+        .iter()
+        .find(|n| n.members.contains(first))
+        .unwrap();
+    assert_eq!(node.label, "Ring of work");
+    assert!(node.named_by_ai);
+    assert_eq!(
+        node.description.as_deref(),
+        Some("These files pass the work around in a circle.")
+    );
+    let inner = index.view(node.opens.as_deref().unwrap()).unwrap();
+    assert_eq!(inner.title, "Ring of work");
+    assert_eq!(inner.breadcrumb.last().unwrap().label, "Ring of work");
+    assert!(index.all_groups()[0].named);
+    // The other groups keep the names of their files.
+    assert!(view
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "group" && n.id != node.id)
+        .all(|n| !n.named_by_ai));
+
+    // With one more file, it is another group, which has no name yet.
+    let mut members = named.files.clone();
+    members.push(index.by_id["src/main.ts"]);
+    let bigger = FileGroup {
+        anchor: members[0],
+        members,
+        loose: false,
+    };
+    assert_ne!(index.group_key(&bigger), named.key);
 }
