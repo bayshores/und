@@ -27,7 +27,8 @@ pub(super) struct FileGroup {
     pub anchor: usize,
     /// The files of the group, the most linked first.
     pub members: Vec<usize>,
-    /// `true` for the group of files that have no links in this view.
+    /// `true` for the group of the files left on their own: with no links
+    /// in this view, or only to groups that were full.
     pub loose: bool,
 }
 
@@ -37,7 +38,9 @@ pub(super) struct FileGroup {
 /// `users` how much the whole project uses each file. Returns the groups;
 /// files in none of them keep a box of their own. Empty when grouping
 /// would not help. A file for which `door` is true (like `lib.rs`, which
-/// lists every module) never names a group, unless it is all there is.
+/// lists every module) is a front door: its links say nothing about which
+/// files belong together, so they are not counted, and it never names a
+/// group unless it is all there is.
 pub(super) fn group_files(
     files: &[usize],
     others: usize,
@@ -55,9 +58,12 @@ pub(super) fn group_files(
     // both use each other.
     let mut adjacent: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); count];
     for (i, &file) in files.iter().enumerate() {
+        if door(file) {
+            continue;
+        }
         for used in uses.get(&file).into_iter().flatten() {
             if let Some(&j) = position.get(used) {
-                if i != j {
+                if i != j && !door(*used) {
                     *adjacent[i].entry(j).or_insert(0) += 1;
                     *adjacent[j].entry(i).or_insert(0) += 1;
                 }
@@ -125,11 +131,12 @@ pub(super) fn group_files(
     if groups.len() < 2 {
         return Vec::new();
     }
-    // Still too many boxes: the files with no links here share one box.
+    // Still too many boxes: the files left on their own, with no links
+    // here or only to groups that are full, share one box.
     let mut loose_files: Vec<usize> = Vec::new();
     if boxes > GROUP_LIMIT {
         loose_files = (0..count)
-            .filter(|&i| alive[i] && members[i].len() == 1 && degree[i] == 0)
+            .filter(|&i| alive[i] && members[i].len() == 1)
             .collect();
         if loose_files.len() < 2 {
             loose_files.clear();
@@ -167,12 +174,18 @@ pub(super) fn group_files(
             }
         })
         .collect();
+    // In parts of at most `GROUP_MOST` files, by name, so each one can
+    // be read when opened.
     if !loose_files.is_empty() {
-        result.push(FileGroup {
-            anchor: files[loose_files[0]],
-            members: loose_files.iter().map(|&i| files[i]).collect(),
-            loose: true,
-        });
+        let parts = loose_files.len().div_ceil(GROUP_MOST);
+        let size = loose_files.len().div_ceil(parts);
+        for part in loose_files.chunks(size) {
+            result.push(FileGroup {
+                anchor: files[part[0]],
+                members: part.iter().map(|&i| files[i]).collect(),
+                loose: true,
+            });
+        }
     }
     result
 }
@@ -217,12 +230,13 @@ mod tests {
             .iter()
             .filter(|group| !group.loose)
             .all(|group| group.members.len() <= GROUP_MOST));
-        // The 22 files with no links share one box.
-        let loose = groups
+        // The 22 files with no links share two boxes of at most 20.
+        let loose: Vec<usize> = groups
             .iter()
-            .find(|group| group.loose)
-            .expect("a box for files with no links");
-        assert_eq!(loose.members.len(), 22);
+            .filter(|group| group.loose)
+            .map(|group| group.members.len())
+            .collect();
+        assert_eq!(loose, vec![11, 11]);
         // The most used file names its group.
         assert!(groups.iter().any(|group| group.anchor == 0));
     }

@@ -573,7 +573,14 @@ impl GraphIndex {
     /// The words on the box of a group: "transcript.rs + 8".
     fn group_label(&self, listing: &LayerListing, group: &FileGroup) -> String {
         if group.loose {
-            return format!("{} files on their own", group.members.len());
+            // Several such boxes are told apart by the names they hold.
+            let parts = listing.groups.iter().filter(|group| group.loose).count();
+            if parts > 1 {
+                let name = |file: usize| listing.label_of(&self.nodes[file].id).to_string();
+                let last = *group.members.last().expect("a group has files");
+                return format!("{} to {}", name(group.members[0]), name(last));
+            }
+            return format!("{} other files", group.members.len());
         }
         format!(
             "{} + {}",
@@ -586,8 +593,7 @@ impl GraphIndex {
     /// the one it is named after.
     fn group_text(&self, listing: &LayerListing, group: &FileGroup) -> String {
         if group.loose {
-            return "These files do not use, and are not used by, the other files here."
-                .to_string();
+            return "Files with few or no links to the other files here.".to_string();
         }
         let rest = &group.members[1..];
         let names: Vec<&str> = rest
@@ -762,7 +768,7 @@ impl GraphIndex {
         breadcrumb.extend(folders);
         let label = self.group_label(&listing, group);
         let description = if group.loose {
-            "Files that do not use, and are not used by, the other files next to them.".to_string()
+            "Files with few or no links to the files next to them.".to_string()
         } else {
             format!(
                 "{} and the {} files that work most closely with it.",
