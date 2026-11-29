@@ -1,7 +1,7 @@
 // Rehearse: questions about your own project, one at a time. Every right
 // answer is a link the scan proved in the code, so no answer is a guess.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api, type Question } from "./api";
 import { Coded } from "./Coded";
 import { DockHead } from "./Dock";
@@ -33,6 +33,11 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
   /** The choice the user picked for it, or `null` before they pick. */
   const [picked, setPicked] = useState<number | null>(null);
   const [right, setRight] = useState(0);
+  /** The Rehearse pane itself, so focus enters it when opened and stays here
+      between questions while Next is disabled. */
+  const pane = useRef<HTMLElement>(null);
+  /** The button that goes on: Next, Score or New questions. */
+  const onward = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     let alive = true;
@@ -51,6 +56,8 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
   }, [round]);
 
   const question = questions?.[at] ?? null;
+  const answered = question !== null && picked !== null;
+  const done = questions !== null && questions.length > 0 && question === null;
   const pick = (choice: number) => {
     if (!question || picked !== null) return;
     setPicked(choice);
@@ -61,16 +68,40 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
     setAt(at + 1);
   };
 
+  // Move keyboard focus into Rehearse when it opens and back onto the pane
+  // when a new question or round starts (where Next is disabled). Once an
+  // answer is picked, or on the Done screen, focus goes to the onward button
+  // so Enter goes on.
+  useEffect(() => {
+    if (answered || done) onward.current?.focus({ preventScroll: true });
+    else pane.current?.focus({ preventScroll: true });
+  }, [answered, done, at, round]);
+
   // The keys A to D pick an answer, Enter goes on to the next question.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!question || isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (picked === null) {
-        const choice = LETTERS.indexOf(event.key.toLowerCase());
-        if (choice >= 0 && choice < question.choices.length) pick(choice);
-      } else if (event.key === "Enter" && !(event.target as HTMLElement).closest?.("button")) {
-        // On a button, Enter already presses that button.
-        next();
+      if (event.repeat || isTyping(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as Element | null;
+      const button = target?.closest?.("button");
+      if (question) {
+        if (picked === null) {
+          const choice = LETTERS.indexOf(event.key.toLowerCase());
+          if (choice >= 0 && choice < question.choices.length) {
+            event.preventDefault();
+            pick(choice);
+          }
+        } else if (
+          event.key === "Enter" &&
+          (!button || (button.classList.contains("choice") && button.getAttribute("aria-disabled") === "true"))
+        ) {
+          // On a live button (Next, Show on map, Close), Enter presses that
+          // button. On a disabled answer choice or no button, Enter goes on.
+          event.preventDefault();
+          next();
+        }
+      } else if (done && event.key === "Enter" && !button && target && pane.current?.contains(target)) {
+        event.preventDefault();
+        setRound(round + 1);
       }
     };
     addEventListener("keydown", onKey);
@@ -79,7 +110,7 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
 
   if (failed || !questions || questions.length === 0) {
     return (
-      <div class="dock-pane">
+      <section class="dock-pane" aria-label="Rehearse" ref={pane} tabIndex={-1}>
         <DockHead title="Rehearse" note={!failed && !questions ? "Loading…" : undefined} closeLabel={END} onClose={onEnd} />
         {failed && <p class="dock-text">The questions could not be loaded. Update the und program and try again.</p>}
         {questions?.length === 0 && (
@@ -89,28 +120,27 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
           </p>
         )}
         <StepBar next={{ label: "Next", disabled: true, onClick: () => {} }} />
-      </div>
+      </section>
     );
   }
 
   const total = questions.length;
   if (!question) {
     return (
-      <section class="dock-pane" aria-label="Rehearse">
+      <section class="dock-pane" aria-label="Rehearse" ref={pane} tabIndex={-1}>
         <DockHead title="Rehearse" note="Done" closeLabel={END} onClose={onEnd} />
         <div class="dock-body">
           <h3 class="lead" aria-live="polite">
             {right} of {total} right
           </h3>
         </div>
-        <StepBar next={{ label: "New questions", onClick: () => setRound(round + 1) }} />
+        <StepBar next={{ label: "New questions", onClick: () => setRound(round + 1), ref: onward }} />
       </section>
     );
   }
 
-  const answered = picked !== null;
   return (
-    <section class="dock-pane" aria-label="Rehearse">
+    <section class="dock-pane" aria-label="Rehearse" ref={pane} tabIndex={-1}>
       <DockHead title="Rehearse" note={`${at + 1} / ${total}`} closeLabel={END} onClose={onEnd} />
       <div class="dock-body">
         <h3 class="lead">
@@ -160,6 +190,7 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
           title: answered ? "Next question (Enter)" : "Pick an answer first (A to D)",
           disabled: !answered,
           onClick: next,
+          ref: onward,
         }}
       />
     </section>
