@@ -405,7 +405,8 @@ impl Maker<'_> {
 impl GraphIndex {
     /// The files the generated tour stops at or passes on its way.
     fn toured_files(&self) -> HashSet<usize> {
-        let mut files = HashSet::new();
+        // The tour's page about where each program starts names these.
+        let mut files: HashSet<usize> = self.entry_files().iter().copied().collect();
         for step in self.generated_tour().steps {
             let Some(&node) = step.node.as_ref().and_then(|id| self.by_id.get(id)) else {
                 continue;
