@@ -73,13 +73,22 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
         [
             "What this project is",
             "Its parts",
-            "Where the web app starts: main.tsx",
-            "Where the server starts: main.py",
+            "Where it starts",
             "From the web app to the server",
         ],
         "{tour:#?}"
     );
-    let story = &tour.steps[4];
+    // The first three are whole pages before the map.
+    let pages: Vec<Option<&str>> = tour.steps.iter().map(|step| step.page.as_deref()).collect();
+    assert_eq!(pages, [Some("about"), Some("parts"), Some("starts"), None]);
+    assert!(
+        tour.steps[2].text.starts_with(
+            "The web app starts in `src/main.tsx`. The server starts in `backend/app/main.py`."
+        ),
+        "{}",
+        tour.steps[2].text
+    );
+    let story = &tour.steps[3];
     assert_eq!(
         story.node.as_deref(),
         Some("backend/app/api/scans.py#create_scan")

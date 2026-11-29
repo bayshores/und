@@ -200,6 +200,9 @@ export interface TourStep {
   node: string | null;
   /** The view of the map that shows it. */
   view: string;
+  /** The first stops are whole pages before the map: what the project is,
+      its parts, where it starts. Missing for a stop on the map. */
+  page?: "about" | "parts" | "starts";
 }
 
 export interface Tour {

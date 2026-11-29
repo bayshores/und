@@ -47,6 +47,11 @@ pub struct TourStep {
     /// read, never stored.
     #[serde(default)]
     pub view: String,
+    /// For the first stops, which are shown as whole pages before the map:
+    /// `about` (what the project is), `parts` (its parts) or `starts`
+    /// (where each program starts). `None` for a stop on the map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,80 +135,6 @@ impl GraphIndex {
         (used_by, uses)
     }
 
-    /// What a file is, in one or two sentences, from the graph alone.
-    fn describe_file(&self, file: usize, used_by: usize, uses: usize) -> String {
-        let node = &self.nodes[file];
-        let mut text = match node.doc.as_ref().or(node.summary.as_ref()) {
-            Some(known) => known.trim_end_matches('.').to_string() + ".",
-            None => {
-                let names: Vec<&str> = self.children[file]
-                    .iter()
-                    .take(4)
-                    .map(|&child| self.nodes[child].name.as_str())
-                    .collect();
-                if names.is_empty() {
-                    format!("`{}` has no functions or classes of its own.", node.name)
-                } else {
-                    let more = self.children[file].len() - names.len();
-                    let rest = if more > 0 {
-                        format!(" and {more} more")
-                    } else {
-                        String::new()
-                    };
-                    format!("`{}` holds {}{rest}.", node.name, names.join(", "))
-                }
-            }
-        };
-        let users = if used_by == 1 {
-            "1 file uses".to_string()
-        } else {
-            format!("{used_by} files use")
-        };
-        text.push_str(&match (used_by, uses) {
-            (0, 0) => {
-                " It stands alone: it uses no other file and no other file uses it.".to_string()
-            }
-            (0, uses) => format!(
-                " It uses {} and no file uses it.",
-                count(uses, "other file")
-            ),
-            (_, 0) => format!(" {users} it, and it uses no other file."),
-            (_, uses) => format!(" {users} it, and it uses {}.", count(uses, "other file")),
-        });
-        text
-    }
-
-    /// How many other things use a file and how many it uses, counted
-    /// the way the panel of the map lists them: links of the file itself,
-    /// each neighbor once, tests left out.
-    fn listed_links(&self, file: usize) -> (usize, usize) {
-        let mut used_by = BTreeSet::new();
-        let mut uses = BTreeSet::new();
-        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
-            if edge.kind == EdgeKind::TestedBy {
-                continue;
-            }
-            if src == file {
-                uses.insert(dst);
-            } else if dst == file {
-                used_by.insert(src);
-            }
-        }
-        (used_by.len(), uses.len())
-    }
-
-    /// A stop about one file: what the file is, then why the tour stops there.
-    fn file_step(&self, title: String, file: usize, why: String) -> TourStep {
-        let (used_by, uses) = self.listed_links(file);
-        let mut step = self.step_for(
-            title,
-            format!("{} {why}", self.describe_file(file, used_by, uses)),
-            Some(file),
-        );
-        step.why = why;
-        step
-    }
-
     fn step_for(&self, title: String, text: String, node: Option<usize>) -> TourStep {
         TourStep {
             title,
@@ -213,6 +144,7 @@ impl GraphIndex {
             view: node
                 .map(|index| self.home_view_of(index))
                 .unwrap_or_else(|| ROOT_VIEW.to_string()),
+            page: None,
         }
     }
 
@@ -254,23 +186,63 @@ impl GraphIndex {
         let mut steps: Vec<TourStep> = Vec::new();
         let mut visited: HashSet<usize> = HashSet::new();
 
+        // The first three stops are whole pages before the map.
+        let page = |mut step: TourStep, name: &str| {
+            step.page = Some(name.to_string());
+            step
+        };
         // 1. What the project is, in its own words when it has a README.
-        steps.push(self.step_for(
-            "What this project is".to_string(),
-            match about {
-                Some(about) => format!("{} {summary}", shorten(about, 420)),
-                None => summary.clone(),
-            },
-            None,
+        steps.push(page(
+            self.step_for(
+                "What this project is".to_string(),
+                match about {
+                    Some(about) => format!("{} {summary}", shorten(about, 420)),
+                    None => summary.clone(),
+                },
+                None,
+            ),
+            "about",
         ));
 
         // 2. Its parts.
         if !self.parts.is_empty() {
-            steps.push(self.step_for("Its parts".to_string(), self.parts_text(&programs), None));
+            steps.push(page(
+                self.step_for("Its parts".to_string(), self.parts_text(&programs), None),
+                "parts",
+            ));
         }
 
-        // 3. Where each program starts: the first two programs that have
-        //    a start.
+        // 3. Where each program starts, on one page.
+        let mut where_text: Vec<String> = Vec::new();
+        for part in &programs {
+            let files: Vec<String> = self
+                .entry_files()
+                .iter()
+                .copied()
+                .filter(|&file| self.layer_of(file).is_some_and(|found| found.id == part.id))
+                .map(|file| {
+                    visited.insert(file);
+                    format!("`{}`", self.nodes[file].id)
+                })
+                .collect();
+            if !files.is_empty() {
+                where_text.push(format!(
+                    "The {} starts in {}.",
+                    plain_name(part),
+                    join_words(&files)
+                ));
+            }
+        }
+        if !where_text.is_empty() {
+            where_text.push("A start is a good first file to read: the rest of the program is reached from there.".to_string());
+            steps.push(page(
+                self.step_for("Where it starts".to_string(), where_text.join(" "), None),
+                "starts",
+            ));
+        }
+
+        // For the paragraph at the end: the first two programs that have a
+        // start.
         let starts: Vec<(usize, &Part)> = programs
             .iter()
             .filter_map(|part| {
@@ -282,28 +254,6 @@ impl GraphIndex {
             })
             .take(2)
             .collect();
-        for &(file, part) in &starts {
-            visited.insert(file);
-            let (title, why) = if starts.len() == 1 {
-                (
-                    format!("Where it starts: {}", self.nodes[file].name),
-                    "A good first file to read, because the rest is reached from here.".to_string(),
-                )
-            } else {
-                (
-                    format!(
-                        "Where the {} starts: {}",
-                        plain_name(part),
-                        self.nodes[file].name
-                    ),
-                    format!(
-                        "The {} starts here: the rest of its code is reached from this file.",
-                        plain_name(part)
-                    ),
-                )
-            };
-            steps.push(self.file_step(title, file, why));
-        }
         if !starts.is_empty() {
             let said: Vec<String> = starts
                 .iter()
@@ -705,6 +655,7 @@ impl GraphIndex {
                 why: String::new(),
                 node: step.node,
                 view: String::new(),
+                page: None,
             });
         }
         Ok(checked)

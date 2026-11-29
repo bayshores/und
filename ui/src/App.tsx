@@ -8,7 +8,7 @@ import { marksFor } from "./changes";
 import { ChangesPanel } from "./ChangesPanel";
 import { MinusIcon, MoonIcon, PlusIcon, SunIcon } from "./Icons";
 import { MapView, type MapTools } from "./MapView";
-import { Overview } from "./Overview";
+import { Intro } from "./Intro";
 import { Panel } from "./Panel";
 import { RehearsePanel } from "./RehearsePanel";
 import { isTyping, Search } from "./Search";
@@ -17,8 +17,13 @@ import { useLate } from "./late";
 import { count, kindName } from "./words";
 
 const ROOT = "root";
-/** Not a view of the map: the project's first page. An empty address shows it. */
+/** Not a view of the map: the first steps of the tour, shown as whole
+    pages (`Intro`). An empty address shows the first. */
 const OVERVIEW = "overview";
+
+/** Remembers, per project, that someone has been past the first steps:
+    later visits open on the map. */
+const seenKey = (project: Project) => `und-intro-seen:${project.root}`;
 
 /** Files, functions and classes have details on the server. Layers,
     folders and groups of files are boxes of the map only. */
@@ -38,9 +43,10 @@ function readRoute(): Route {
   const params = new URLSearchParams(location.hash.slice(1));
   const stop = Number.parseInt(params.get("t") ?? "", 10);
   return {
-    // An address with nothing in it is the first page. Any other address
-    // without a view is the map's top view, like a tour's `#t=2`.
-    view: params.get("v") || (params.toString() ? ROOT : OVERVIEW),
+    // An address without a view is one of the first steps (`#t=2`), or
+    // the first one when it is empty. A selection without a view is on the
+    // map's top view.
+    view: params.get("v") || (params.has("s") || params.has("d") ? ROOT : OVERVIEW),
     selected: params.get("s"),
     since: params.get("d"),
     stop: stop >= 1 ? stop : null,
@@ -273,10 +279,12 @@ export function App() {
     };
   }, [route.since, compareCount]);
 
-  // The tour is fetched when it starts, and again after a new scan.
+  // The tour is fetched when it starts or its first steps show, and again
+  // after a new scan.
   const touring = route.stop !== null;
+  const wantsTour = touring || onOverview;
   useEffect(() => {
-    if (!touring) return;
+    if (!wantsTour) return;
     let alive = true;
     api
       .tour()
@@ -285,7 +293,7 @@ export function App() {
     return () => {
       alive = false;
     };
-  }, [touring, scan]);
+  }, [wantsTour, scan]);
 
   const marks = useMemo(
     () => (view && route.since && impact && !("error" in impact) ? marksFor(view, impact) : null),
@@ -335,6 +343,8 @@ export function App() {
   const placeOf = useCallback(
     (at: number) => {
       const step = tour?.steps[at - 1];
+      // The first steps are whole pages, not places on the map.
+      if (step?.page) return { view: OVERVIEW, selected: null };
       return step ? { view: step.view, selected: step.node } : { view: ROOT, selected: null };
     },
     [tour],
@@ -371,7 +381,7 @@ export function App() {
       };
       // The views on the way are usually fetched already. If not, the map
       // waits a moment for them, so it can travel instead of jump.
-      if (knowsWay(place.view)) go();
+      if (place.view === OVERVIEW || knowsWay(place.view)) go();
       else {
         setWaitingStop(true);
         Promise.race([loadWay(place.view).catch(() => null), new Promise((done) => setTimeout(done, 400))]).then(go);
@@ -401,10 +411,10 @@ export function App() {
   // on the way to them and to this one, so that going there does not wait.
   useEffect(() => {
     if (stop === null || !tour) return;
-    loadWay(route.view);
+    if (route.view !== OVERVIEW) loadWay(route.view);
     loadWay(ROOT);
     for (const step of [tour.steps[stop], tour.steps[stop - 2]]) {
-      if (!step) continue;
+      if (!step || step.page) continue;
       loadWay(step.view);
       if (step.node && isNode(step.node)) loadDetail(step.node).catch(() => {});
     }
@@ -451,22 +461,40 @@ export function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (isTyping(event.target)) return;
-      if (stop === null) {
+      // The first steps are the tour too: an empty address is step 1.
+      const at = stop ?? (onOverview ? 1 : null);
+      if (at === null) {
         if (event.key === "Escape" && route.selected) select(null);
         return;
       }
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       if (event.key !== "Escape" && event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+      // On the first steps there is no tour to end.
+      if (event.key === "Escape" && onOverview) return;
       event.preventDefault();
       // A key that is held down moves the tour once.
       if (event.repeat) return;
       if (event.key === "Escape") goToStop(null);
-      else if (event.key === "ArrowRight" && stops > 0 && stop <= stops) goToStop(stop + 1);
-      else if (event.key === "ArrowLeft" && stop > 1) goToStop(stop - 1);
+      else if (event.key === "ArrowRight" && stops > 0 && at <= stops) goToStop(at + 1);
+      else if (event.key === "ArrowLeft" && at > 1) goToStop(at - 1);
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [route.selected, select, stop, stops, goToStop]);
+  }, [route.selected, select, stop, stops, goToStop, onOverview]);
+
+  // Once someone has been past the first steps, later visits to this
+  // project open on the map. Only the address the page opened with is
+  // sent on: the project's name and "Tour" still lead to step 1.
+  const opened = useRef(true);
+  useEffect(() => {
+    if (!project) return;
+    if (!onOverview) {
+      localStorage.setItem(seenKey(project), "1");
+    } else if (opened.current && route.stop === null && localStorage.getItem(seenKey(project))) {
+      navigate({ view: ROOT, selected: null, since: null, stop: null }, true);
+    }
+    opened.current = false;
+  }, [project, onOverview, route.stop, navigate]);
 
   // Empty until the server has said it, so a wrong name never flashes.
   const projectName = project?.name ?? "";
@@ -504,7 +532,7 @@ export function App() {
               {onOverview ? (
                 <span aria-current="page">{projectName}</span>
               ) : (
-                <button type="button" onClick={() => navigate({ view: OVERVIEW, selected: null, since: null, stop: null })}>
+                <button type="button" title="The first steps: what the project is, its parts, where it starts" onClick={() => goToStop(1)}>
                   {projectName}
                 </button>
               )}
@@ -527,7 +555,14 @@ export function App() {
         </nav>
         <Search onPick={(hit) => navigate({ view: hit.home_view, selected: hit.id, since, stop })} />
         <div class="toolbar">
-          <button type="button" class="btn ghost" aria-pressed={touring} onClick={() => goToStop(touring ? null : 1)}>
+          <button
+            type="button"
+            class="btn ghost"
+            aria-pressed={touring || onOverview}
+            onClick={() =>
+              onOverview ? navigate({ view: ROOT, selected: null, since: null, stop: null }) : goToStop(touring ? null : 1)
+            }
+          >
             Tour
           </button>
           <button type="button" class="btn ghost" aria-pressed={rehearsing} onClick={() => rehearse(!rehearsing)}>
@@ -551,14 +586,14 @@ export function App() {
       </header>
 
       {onOverview && (
-        <main class="overview-page">
-          <Overview
+        <main class="intro-page">
+          <Intro
             name={projectName}
+            tour={tour}
+            step={stop ?? 1}
             scan={scan}
-            onOpenPart={(viewId) => open(viewId)}
-            onShowFile={(viewId, id) => navigate({ view: viewId, selected: id, since: null, stop: null })}
-            onTour={() => goToStop(1)}
-            onMap={() => open(ROOT)}
+            onStep={goToStop}
+            onSkip={() => navigate({ view: ROOT, selected: null, since: null, stop: null })}
           />
         </main>
       )}
