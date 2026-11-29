@@ -206,6 +206,8 @@ export interface Tour {
   /** `generated`: worked out from the code. `ai`: worded by an AI. */
   source: "generated" | "ai";
   steps: TourStep[];
+  /** The project in one short paragraph, shown at the end of the tour. */
+  explain: string;
 }
 
 /** One part of a lesson: some lines of a file, and what they do. */

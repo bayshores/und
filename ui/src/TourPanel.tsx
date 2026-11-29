@@ -1,7 +1,8 @@
 // The guided tour: one stop at a time. Each stop moves the map to the
-// thing it talks about. After the last stop comes an end screen.
+// thing it talks about. After the last stop comes an end screen with the
+// project in one paragraph, to say out loud or copy.
 
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { Tour } from "./api";
 import { Coded } from "./Coded";
 import { DockHead } from "./Dock";
@@ -30,6 +31,19 @@ const once = (event: KeyboardEvent) => {
 export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehearse }: Props) {
   /** The button that goes on: Next, Finish or Rehearse. */
   const onward = useRef<HTMLButtonElement>(null);
+  // "Copied" shows on the Copy button for a moment.
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const copy = (text: string) => {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => setCopied(true))
+      .catch(() => {});
+  };
   // Which way the tour moved to reach this stop. The new words come in
   // from that side.
   const seen = useRef({ stop, back: false });
@@ -86,14 +100,17 @@ export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehear
       <div aria-live="polite">
         {/* The key makes a fresh element per stop, which replays the short arrival animation. */}
         <div class={seen.current.back ? "dock-body tour-body is-back" : "dock-body tour-body"} key={stop}>
-          <h3 class="lead">{step ? step.title : "End of the tour"}</h3>
-          <p>
-            {step ? (
+          <h3 class="lead">{step ? step.title : "Explain it in 30 seconds"}</h3>
+          {step ? (
+            <p>
               <Coded text={described && step.why ? step.why : step.text} />
-            ) : (
-              "Those were the main parts of this project. Rehearse asks you questions about it, so you can check what you remember."
-            )}
-          </p>
+            </p>
+          ) : (
+            <>
+              <p class="tour-explain">{tour.explain}</p>
+              <p class="faint">Say it out loud, or copy it. Rehearse then asks you questions to check what you remember.</p>
+            </>
+          )}
         </div>
       </div>
       <div class="actions tour-actions">
@@ -112,8 +129,11 @@ export function TourPanel({ tour, stop, described, away, onStop, onEnd, onRehear
             <button key="rehearse" ref={onward} type="button" class="btn accent" onKeyDown={once} onClick={onRehearse}>
               Rehearse
             </button>
-            <button type="button" class="btn" onKeyDown={once} onClick={() => onStop(1)}>
-              Start again
+            <button type="button" class="btn" onClick={() => copy(tour.explain)}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <button type="button" class="btn" title={END} onClick={onEnd}>
+              Done
             </button>
           </>
         ) : (

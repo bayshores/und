@@ -118,7 +118,7 @@ impl GraphIndex {
 
     /// "It holds a web app made with React, a server made with FastAPI and
     /// machine-learning code made with PyTorch."
-    fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         let programs: Vec<String> = self
             .parts
             .iter()
