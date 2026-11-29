@@ -22,6 +22,7 @@ pub mod lang;
 pub mod layout;
 pub mod manifest;
 pub mod model;
+pub mod overview;
 pub mod parts;
 pub mod rehearse;
 pub mod resolve;

@@ -263,6 +263,8 @@ impl Server {
                 "edges": index.edge_count(),
                 "languages": index.languages(),
             })),
+            // The first page: what the project is, its parts, its starts.
+            "overview" => to_json(&index.overview()),
             "view" => match index.view(param("id").unwrap_or(ROOT_VIEW)) {
                 Some(view) => to_json(&view),
                 None => Ok(None),

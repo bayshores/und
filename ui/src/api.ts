@@ -150,6 +150,46 @@ export interface Project {
   languages: Record<string, number>;
 }
 
+/** The first page: what the project is, its parts, where it starts. */
+export interface Overview {
+  /** The first paragraph of the project's README, if it has one. */
+  about: string | null;
+  /** The file `about` was read from, like `README.md`. */
+  about_from: string | null;
+  /** One sentence built from the parts: "It holds a web app made with React and a server." */
+  summary: string;
+  files: number;
+  code_files: number;
+  /** The programs first, then the tests, settings and documents. */
+  parts: OverviewPart[];
+  /** Where each program starts. */
+  starts: OverviewStart[];
+}
+
+export interface OverviewPart {
+  /** The id of the part's view on the map, like `layer:web-app`. */
+  id: string;
+  name: string;
+  line: string;
+  /** The folder that holds most of its files, or "" when they are spread out. */
+  folder: string;
+  files: number;
+  /** A program or library, not the tests, settings or documents beside them. */
+  program: boolean;
+  named_by_ai: boolean;
+}
+
+export interface OverviewStart {
+  /** The file's path. */
+  id: string;
+  name: string;
+  /** The name of its part, like "Server". */
+  part: string;
+  /** The view of the map that shows the file. */
+  view: string;
+  about: string | null;
+}
+
 /** One stop of the guided tour. */
 export interface TourStep {
   title: string;
@@ -236,6 +276,7 @@ export interface Question {
  */
 interface Bundle {
   project: Project;
+  overview: Overview;
   views: Record<string, View>;
   nodes: Record<string, NodeDetail>;
   search: SearchHit[];
@@ -293,6 +334,7 @@ async function get<T>(endpoint: string, params: Record<string, string> = {}): Pr
 
 const server = {
   project: () => get<Project>("project"),
+  overview: () => get<Overview>("overview"),
   view: (id: string) => get<View>("view", { id }),
   node: (id: string) => get<NodeDetail>("node", { id }),
   search: (q: string) => get<SearchHit[]>("search", { q }),
@@ -311,6 +353,7 @@ function fromBundle(data: Bundle): typeof server {
   const answer = <T>(value: T | undefined): Promise<T | null> => Promise.resolve(value ?? null);
   return {
     project: () => answer(data.project),
+    overview: () => answer(data.overview),
     view: (id) => answer(data.views[id]),
     node: (id) => answer(data.nodes[id]),
     search: (q) => answer(searchBundle(data.search, q)),

@@ -8,6 +8,7 @@ import { marksFor } from "./changes";
 import { ChangesPanel } from "./ChangesPanel";
 import { MinusIcon, MoonIcon, PlusIcon, SunIcon } from "./Icons";
 import { MapView, type MapTools } from "./MapView";
+import { Overview } from "./Overview";
 import { Panel } from "./Panel";
 import { RehearsePanel } from "./RehearsePanel";
 import { isTyping, Search } from "./Search";
@@ -15,6 +16,8 @@ import { TourPanel } from "./TourPanel";
 import { count, kindName } from "./words";
 
 const ROOT = "root";
+/** Not a view of the map: the project's first page. An empty address shows it. */
+const OVERVIEW = "overview";
 
 /** Files, functions and classes have details on the server. Layers,
     folders and groups of files are boxes of the map only. */
@@ -34,7 +37,9 @@ function readRoute(): Route {
   const params = new URLSearchParams(location.hash.slice(1));
   const stop = Number.parseInt(params.get("t") ?? "", 10);
   return {
-    view: params.get("v") || ROOT,
+    // An address with nothing in it is the first page. Any other address
+    // without a view is the map's top view, like a tour's `#t=2`.
+    view: params.get("v") || (params.toString() ? ROOT : OVERVIEW),
     selected: params.get("s"),
     since: params.get("d"),
     stop: stop >= 1 ? stop : null,
@@ -43,7 +48,7 @@ function readRoute(): Route {
 
 function writeRoute(route: Route, replace: boolean) {
   const params = new URLSearchParams();
-  if (route.view !== ROOT) params.set("v", route.view);
+  if (route.view !== OVERVIEW) params.set("v", route.view);
   if (route.selected) params.set("s", route.selected);
   if (route.since) params.set("d", route.since);
   if (route.stop) params.set("t", String(route.stop));
@@ -93,6 +98,8 @@ export function App() {
     details.current.clear();
   }
   const loadView = useCallback(async (id: string) => {
+    // The first page is not a view of the map.
+    if (id === OVERVIEW) return null;
     const kept = views.current.get(id);
     if (kept) return kept;
     const loaded = await api.view(id);
@@ -167,7 +174,9 @@ export function App() {
     };
   }, []);
 
+  const onOverview = route.view === OVERVIEW;
   useEffect(() => {
+    if (route.view === OVERVIEW) return;
     let alive = true;
     loadView(route.view)
       .then((loaded) => {
@@ -380,20 +389,20 @@ export function App() {
   /** Show the changes since a commit, or stop showing them (`null`). */
   const compare = useCallback(
     (commit: string | null) => {
-      navigate({ view: route.view, selected: null, since: commit, stop: null }, true);
+      navigate({ view: onOverview ? ROOT : route.view, selected: null, since: commit, stop: null }, !onOverview);
       setCompareCount((n) => n + 1);
       if (commit) setRehearsing(false);
     },
-    [navigate, route.view],
+    [navigate, route.view, onOverview],
   );
 
   /** Start or stop Rehearse. It takes the place of the tour and the changes. */
   const rehearse = useCallback(
     (on: boolean) => {
       setRehearsing(on);
-      if (on) navigate({ view: route.view, selected: null, since: null, stop: null }, true);
+      if (on) navigate({ view: onOverview ? ROOT : route.view, selected: null, since: null, stop: null }, !onOverview);
     },
-    [navigate, route.view],
+    [navigate, route.view, onOverview],
   );
 
   /** Go to the view in which a file, function or class is drawn. */
@@ -431,10 +440,11 @@ export function App() {
 
   const projectName = project?.name ?? "Project";
   useEffect(() => {
-    document.title = view && view.id !== ROOT ? `${view.title} | ${projectName}` : `${projectName} | ünd`;
-  }, [view, projectName]);
+    document.title =
+      view && !onOverview && view.id !== ROOT ? `${view.title} | ${projectName}` : `${projectName} | ünd`;
+  }, [view, projectName, onOverview]);
 
-  const crumbs = view?.breadcrumb ?? [];
+  const crumbs = onOverview ? [] : (view?.breadcrumb ?? []);
   const node =
     [...(view?.nodes ?? []), ...(view?.outside ?? [])].find((candidate) => candidate.id === route.selected) ?? null;
   // Details that were fetched ahead are shown in the same moment as the
@@ -458,8 +468,18 @@ export function App() {
       <header class="titlebar">
         <nav class="crumbs" aria-label="Where you are">
           <ol>
+            {/* The project's name leads to its first page; "Map" to the map's top. */}
+            <li>
+              {onOverview ? (
+                <span aria-current="page">{projectName}</span>
+              ) : (
+                <button type="button" onClick={() => navigate({ view: OVERVIEW, selected: null, since: null, stop: null })}>
+                  {projectName}
+                </button>
+              )}
+            </li>
             {crumbs.map((crumb, index) => {
-              const label = crumb.id === ROOT ? projectName : crumb.label;
+              const label = crumb.id === ROOT ? "Map" : crumb.label;
               return (
                 <li key={crumb.id}>
                   {index < crumbs.length - 1 ? (
@@ -499,8 +519,20 @@ export function App() {
         </div>
       </header>
 
-      <main class="stage">
-        {view && (
+      {onOverview && (
+        <main class="overview-page">
+          <Overview
+            name={projectName}
+            scan={scan}
+            onOpenPart={(viewId) => open(viewId)}
+            onShowFile={(viewId, id) => navigate({ view: viewId, selected: id, since: null, stop: null })}
+            onTour={() => goToStop(1)}
+            onMap={() => open(ROOT)}
+          />
+        </main>
+      )}
+      <main class="stage" hidden={onOverview}>
+        {view && !onOverview && (
           <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
         {!view && !offline && !missing && <p class="notice">Loading the map…</p>}
@@ -522,7 +554,7 @@ export function App() {
         )}
       </main>
 
-      <aside class="dock" aria-label="Details" ref={dock}>
+      <aside class="dock" aria-label="Details" ref={dock} hidden={onOverview}>
         {stop !== null && (
           <TourPanel
             tour={tour}
@@ -562,7 +594,7 @@ export function App() {
       </aside>
 
       <footer class="statusbar">
-        {view && (
+        {view && !onOverview && (
           <>
             <span>{count(view.nodes.length, boxWord)}</span>
             {hiddenLinks > 0 ? (
@@ -597,6 +629,8 @@ export function App() {
           </>
         )}
         <span class="status-space" />
+        {!onOverview && (
+          <>
         <button type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out" onClick={() => mapTools.current?.zoom(1 / 1.35)}>
           <MinusIcon />
         </button>
@@ -606,6 +640,8 @@ export function App() {
         <button type="button" class="btn ghost" title="Show every box" onClick={() => mapTools.current?.fit()}>
           Fit
         </button>
+          </>
+        )}
       </footer>
     </div>
   );

@@ -160,12 +160,13 @@ fn read_cargo_toml(text: &str, folder: &str, all: &HashSet<&str>) -> Option<Read
             || table == "dev-dependencies"
             || table == "build-dependencies"
             || table.ends_with(".dependencies");
+        // `tiny_http` and `tiny-http` are the same package.
         if is_deps {
-            deps.push(key.to_lowercase());
+            deps.push(key.to_lowercase().replace('_', "-"));
         }
         // `[dependencies.serde]` names a package in its header.
         if let Some(name) = table.strip_prefix("dependencies.") {
-            deps.push(name.to_lowercase());
+            deps.push(name.to_lowercase().replace('_', "-"));
         }
     }
     let has = |path: &str| all.contains(format!("{folder}{path}").as_str());
@@ -413,6 +414,9 @@ pub fn first_paragraph(text: &str) -> Option<String> {
         let skip = in_code
             || line.starts_with('#')
             || line.starts_with('<')
+            // A quote at the top is a note, like "Unofficial. Not affiliated
+            // with ...", not what the project is.
+            || line.starts_with('>')
             || line.starts_with("![")
             || line.starts_with("[![")
             || line.starts_with('|')
@@ -429,7 +433,7 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             paragraph.clear();
             continue;
         }
-        paragraph.push(line.trim_start_matches('>').trim().to_string());
+        paragraph.push(line.to_string());
     }
     if !is_prose(&paragraph) {
         return None;
@@ -521,6 +525,10 @@ mod tests {
             )
         );
         assert_eq!(first_paragraph("# Title\n\n- a list\n- of things\n"), None);
+        assert_eq!(
+            first_paragraph("# T\n\n> **Unofficial.** Not affiliated with anyone at all.\n\nA terminal coding agent, written in Rust.\n").as_deref(),
+            Some("A terminal coding agent, written in Rust.")
+        );
     }
 
     #[test]
