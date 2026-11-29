@@ -9,7 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { Trace, View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
 import { easeInOut, pathThrough, zoomPath } from "./flight";
-import { count, linkSentence } from "./words";
+import { count, holdsFiles, linkSentence } from "./words";
 
 /** Height of one box in pixels (before zooming). */
 const BOX_H = 34;
@@ -133,9 +133,9 @@ function firstSentence(text: string | null): string {
     the first sentence of what it is, shown when zoomed in. */
 function boxText(node: ViewNode): { name: string; fact: string; about: string } {
   const about = firstSentence(node.description);
-  if (node.kind === "layer" || node.kind === "folder") {
-    return { name: node.label, fact: count(node.weight, "file"), about };
-  }
+  // A group's name says how many files it holds: "transcript.rs + 6".
+  if (node.kind === "group") return { name: node.label, fact: "", about };
+  if (holdsFiles(node.kind)) return { name: node.label, fact: count(node.weight, "file"), about };
   // The same number as the panel's "Used by" list. Where the program
   // starts, nothing uses the file, so that place says so instead.
   const fact = node.starts ? "starts here" : node.users > 0 ? `used by ${node.users}` : "";
@@ -1281,9 +1281,14 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   const traced = useMemo(() => {
     if (!trace) return null;
     const boxes: string[] = [];
-    for (const step of trace.steps) {
-      if (step.box_id && placed.at.has(step.box_id) && boxes[boxes.length - 1] !== step.box_id) boxes.push(step.box_id);
-    }
+    // Each box is numbered like its first step in the panel's line, which
+    // starts at the start of the program even when this view does not.
+    const number = new Map<string, number>();
+    trace.steps.forEach((step, index) => {
+      if (!step.box_id || !placed.at.has(step.box_id) || boxes[boxes.length - 1] === step.box_id) return;
+      boxes.push(step.box_id);
+      if (!number.has(step.box_id)) number.set(step.box_id, index + 1);
+    });
     // All of it inside one box: there is no way across this view to show.
     if (boxes.length < 2) return null;
     const lines = new Set<string>();
@@ -1291,7 +1296,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       lines.add(`${boxes[index - 1]}>${boxes[index]}`);
       lines.add(`${boxes[index]}>${boxes[index - 1]}`);
     }
-    return { step: new Map(boxes.map((id, index) => [id, index + 1])), lines };
+    return { step: number, lines };
   }, [trace, placed]);
 
   // When part of that way is outside the window, the map moves to show all
@@ -1435,7 +1440,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
               if (step !== undefined) classes.push("is-on-way");
               if (near) classes.push(near.has(node.id) || step !== undefined ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
-              const badge = mark ? markWords(mark, node.kind === "layer" || node.kind === "folder") : null;
+              const badge = mark ? markWords(mark, holdsFiles(node.kind)) : null;
               if (mark) classes.push(mark.changed ? "is-changed" : "is-affected");
               else if (marks && marks.size > 0) classes.push("is-plain");
               return (

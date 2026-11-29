@@ -5,7 +5,7 @@
 export interface ViewNode {
   id: string;
   label: string;
-  /** layer, folder, file, document, config, function or class. */
+  /** layer, folder, group, file, document, config, function or class. */
   kind: string;
   subkind: string | null;
   /** How many files or symbols are inside (1 for a leaf). */
@@ -29,6 +29,8 @@ export interface ViewNode {
   /** The middle of the box: `x` in box widths, `y` in rows. */
   x: number;
   y: number;
+  /** For a group of files: the ids of its files. */
+  members?: string[];
 }
 
 /** A line of the map: `src` uses `dst`. It can stand for many links. */

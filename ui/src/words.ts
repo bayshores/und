@@ -4,6 +4,7 @@
 const KIND_NAMES: Record<string, string> = {
   layer: "Layer",
   folder: "Folder",
+  group: "Group of files",
   file: "File",
   document: "Document",
   config: "Settings file",
@@ -18,6 +19,8 @@ const KIND_NAMES: Record<string, string> = {
 const KIND_HELP: Record<string, string> = {
   layer: "A layer is a group of files that do the same kind of job.",
   folder: "A folder of files on your disk.",
+  group:
+    "Files that use each other a lot. They share one box so the map stays readable. Open it to see them. On your disk they stay where they are.",
   file: "One file of source code.",
   document: "A text file for people to read, not code that runs.",
   config: "A file of settings that other tools read.",
@@ -42,6 +45,11 @@ const LANGUAGES: Record<string, string> = {
   toml: "TOML",
   markdown: "Markdown",
 };
+
+/** Boxes that hold files: they show how many, and open to show them. */
+export function holdsFiles(kind: string): boolean {
+  return kind === "layer" || kind === "folder" || kind === "group";
+}
 
 /** The most specific word for a node: "Method" rather than "Function". */
 function specific(kind: string, subkind: string | null): string {

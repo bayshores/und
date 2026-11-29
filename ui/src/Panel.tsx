@@ -6,7 +6,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, type LessonPart, type Neighbor, type NodeDetail, type Project, type Trace, type View, type ViewNode } from "./api";
 import { Coded } from "./Coded";
 import { dirOf, DockHead, Group, nameOf } from "./Dock";
-import { count, kindHelp, kindName, linkWords } from "./words";
+import { count, holdsFiles, kindHelp, kindName, linkWords } from "./words";
 
 interface Props {
   view: View;
@@ -29,7 +29,7 @@ interface Props {
 const CLEAR = "Clear the selection";
 
 function isGroup(node: ViewNode): boolean {
-  return node.kind === "layer" || node.kind === "folder";
+  return holdsFiles(node.kind);
 }
 
 export function Panel(props: Props) {
@@ -139,7 +139,8 @@ function Outline({ view, project, onSelect }: Props) {
 // A layer or a folder
 // ---------------------------------------------------------------------------
 
-function GroupDetails({ node, onSelect, onOpen }: Props & { node: ViewNode }) {
+function GroupDetails({ node, onSelect, onOpen, onGoTo }: Props & { node: ViewNode }) {
+  const members = node.members ?? [];
   return (
     <div class="dock-pane">
       <DockHead
@@ -150,7 +151,8 @@ function GroupDetails({ node, onSelect, onOpen }: Props & { node: ViewNode }) {
         onClose={() => onSelect(null)}
       />
       <div class="dock-body">
-        {node.description && (
+        {/* A group's description only names some of the files listed below. */}
+        {node.description && members.length === 0 && (
           <p>
             <Coded text={node.description} />
           </p>
@@ -163,6 +165,22 @@ function GroupDetails({ node, onSelect, onOpen }: Props & { node: ViewNode }) {
           </div>
         )}
       </div>
+      {members.length > 0 && (
+        <Group title="Files" count={members.length}>
+          <ul class="rows">
+            {members.map((id) => (
+              <li key={id}>
+                <button type="button" class="row" onClick={() => onGoTo(id)}>
+                  <span class="row-main">
+                    <span class="row-name">{nameOf(id)}</span>
+                    <span class="row-dir">{dirOf(id)}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Group>
+      )}
       <Outside node={node} />
     </div>
   );

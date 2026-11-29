@@ -31,7 +31,10 @@ export function marksFor(view: View, impact: Impact): Map<string, Mark> {
 
   for (const node of view.nodes) {
     let mark: Mark;
-    if (node.kind === "layer" || node.kind === "folder") {
+    if (node.kind === "group") {
+      const inside = (file: { path: string }) => node.members?.includes(file.path) ?? false;
+      mark = { changed: changed.filter(inside).length, affected: impact.affected.filter(inside).length };
+    } else if (node.kind === "layer" || node.kind === "folder") {
       const { layer, folder } = groupOf(node.id);
       const inside = (file: { layer: string | null; path: string }) => file.layer === layer && file.path.startsWith(folder);
       mark = { changed: changed.filter(inside).length, affected: impact.affected.filter(inside).length };

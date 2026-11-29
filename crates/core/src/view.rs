@@ -9,7 +9,7 @@
 //! that add up all the connections between them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 
@@ -17,9 +17,12 @@ use crate::layers::{layer_by_id, layer_of, Layer, LAYERS};
 use crate::layout::layered_layout;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
 
+mod groups;
+use groups::{group_files, FileGroup, GROUP_LIMIT};
+
 /// A layer view with this many files or fewer shows the files directly.
 /// Above it, files are grouped by folder.
-const FLAT_LIMIT: usize = 40;
+const FLAT_LIMIT: usize = GROUP_LIMIT;
 
 /// The id of the top view.
 pub const ROOT_VIEW: &str = "root";
@@ -49,6 +52,8 @@ pub struct GraphIndex {
     layer_files: HashMap<&'static str, Vec<usize>>,
     /// The files where the program starts. See `route.rs`.
     pub(crate) entries: OnceLock<Vec<usize>>,
+    /// (layer id, folder) -> what its view shows. Worked out once each.
+    listings: Mutex<HashMap<(&'static str, String), Arc<LayerListing>>>,
 }
 
 /// One thing drawn in a view.
@@ -82,6 +87,9 @@ pub struct ViewNode {
     /// The middle of the box: `x` in box widths, `y` in rows.
     pub x: f64,
     pub y: f64,
+    /// For a group of files: the ids of its files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 /// A line in a view: `src` uses `dst`. It can stand for many edges of the
@@ -177,6 +185,8 @@ struct Child {
     opens: Option<String>,
     path: Option<String>,
     description: Option<String>,
+    /// For a group of files: the ids of its files.
+    members: Vec<String>,
 }
 
 /// The boxes of one view before they are laid out.
@@ -201,6 +211,9 @@ struct LayerListing {
     folders: Vec<(String, usize)>,
     /// File node numbers shown directly, sorted by path.
     files: Vec<usize>,
+    /// Files that use each other, shown as one box per group when the view
+    /// would have too many boxes. Their files are not in `files`.
+    groups: Vec<FileGroup>,
 }
 
 impl LayerListing {
@@ -304,6 +317,7 @@ impl GraphIndex {
             users,
             layer_files,
             entries: OnceLock::new(),
+            listings: Mutex::new(HashMap::new()),
         }
     }
 
@@ -360,6 +374,10 @@ impl GraphIndex {
             let (layer_id, prefix) = rest.split_once('|').unwrap_or((rest, ""));
             return Some(self.layer_frame(layer_by_id(layer_id)?, prefix));
         }
+        if let Some(rest) = id.strip_prefix("group:") {
+            let (layer_id, anchor) = rest.split_once('|')?;
+            return self.group_frame(layer_by_id(layer_id)?, anchor);
+        }
         self.by_id.get(id).map(|&index| self.node_frame(index))
     }
 
@@ -404,6 +422,7 @@ impl GraphIndex {
                 opens: Some(format!("layer:{}", layer.id)),
                 path: None,
                 description: Some(layer.description.to_string()),
+                members: Vec::new(),
             });
         }
         Frame {
@@ -431,7 +450,19 @@ impl GraphIndex {
     /// fifths of the files and at most three other boxes are left. Then
     /// that sub-folder's contents are shown in place, with the few other
     /// boxes beside them.
-    fn layer_listing(&self, layer: &Layer, base: &str) -> LayerListing {
+    fn layer_listing(&self, layer: &'static Layer, base: &str) -> Arc<LayerListing> {
+        let key = (layer.id, base.to_string());
+        let mut known = self
+            .listings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known
+            .entry(key)
+            .or_insert_with(|| Arc::new(self.make_listing(layer, base)))
+            .clone()
+    }
+
+    fn make_listing(&self, layer: &Layer, base: &str) -> LayerListing {
         let mut prefix = base.to_string();
         let mut all: Vec<usize> = self
             .files_in_layer(layer)
@@ -480,11 +511,101 @@ impl GraphIndex {
         folders.sort();
         files.extend(kept_files);
         files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
+        // A file where the program starts keeps a box of its own, so the
+        // map can always point at the start.
+        let (alone, groupable): (Vec<usize>, Vec<usize>) = files
+            .iter()
+            .partition(|file| self.entry_files().contains(file));
+        let door = |file: usize| {
+            let name = self.nodes[file].name.as_str();
+            let stem = name.split('.').next().unwrap_or(name);
+            matches!(
+                stem,
+                "lib" | "mod" | "main" | "index" | "__init__" | "__main__"
+            )
+        };
+        let groups = group_files(
+            &groupable,
+            folders.len() + alone.len(),
+            &self.file_links().1,
+            &self.users,
+            &door,
+        );
+        let grouped: BTreeSet<usize> = groups
+            .iter()
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
+        files.retain(|file| !grouped.contains(file));
         LayerListing {
             base: base.to_string(),
             prefix,
             folders,
             files,
+            groups,
+        }
+    }
+
+    /// The id of the view of a group of files.
+    fn group_id(&self, layer: &Layer, group: &FileGroup) -> String {
+        format!("group:{}|{}", layer.id, self.nodes[group.anchor].id)
+    }
+
+    /// The words on the box of a group: "transcript.rs + 8".
+    fn group_label(&self, listing: &LayerListing, group: &FileGroup) -> String {
+        if group.loose {
+            return format!("{} files on their own", group.members.len());
+        }
+        format!(
+            "{} + {}",
+            listing.label_of(&self.nodes[group.anchor].id),
+            group.members.len() - 1
+        )
+    }
+
+    /// What a group's box says when zoomed in: the files it holds besides
+    /// the one it is named after.
+    fn group_text(&self, listing: &LayerListing, group: &FileGroup) -> String {
+        if group.loose {
+            return "These files do not use, and are not used by, the other files here."
+                .to_string();
+        }
+        let rest = &group.members[1..];
+        let names: Vec<&str> = rest
+            .iter()
+            .take(3)
+            .map(|&file| listing.label_of(&self.nodes[file].id))
+            .collect();
+        let more = rest.len() - names.len();
+        match (names.as_slice(), more) {
+            ([one], 0) => format!("With {one}."),
+            (_, 0) => format!(
+                "With {} and {}.",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+            _ => format!("With {} and {more} more.", names.join(", ")),
+        }
+    }
+
+    /// The box of a group in its folder's view.
+    fn group_child(&self, layer: &Layer, listing: &LayerListing, group: &FileGroup) -> Child {
+        let id = self.group_id(layer, group);
+        let mut members: Vec<String> = group
+            .members
+            .iter()
+            .map(|&file| self.nodes[file].id.clone())
+            .collect();
+        members.sort();
+        Child {
+            id: id.clone(),
+            label: self.group_label(listing, group),
+            kind: "group".to_string(),
+            subkind: None,
+            weight: group.members.len(),
+            opens: Some(id),
+            path: None,
+            description: Some(self.group_text(listing, group)),
+            members,
         }
     }
 
@@ -511,7 +632,14 @@ impl GraphIndex {
                 opens: Some(view_id),
                 path: Some(folder.clone()),
                 description: None,
+                members: Vec::new(),
             });
+        }
+        for group in &listing.groups {
+            for &file in &group.members {
+                child_of_file.insert(file, children.len());
+            }
+            children.push(self.group_child(layer, &listing, group));
         }
         for &index in &listing.files {
             child_of_file.insert(index, children.len());
@@ -571,6 +699,67 @@ impl GraphIndex {
         }
     }
 
+    /// The view of the files of one group. `anchor` is the file the group
+    /// is named after. When a new scan has put that file in another group,
+    /// or in none, the view of where it is now is given instead, with its
+    /// own id.
+    fn group_frame(&self, layer: &'static Layer, anchor: &str) -> Option<Frame<'_>> {
+        let &file = self.by_id.get(anchor)?;
+        if self.layer_of[file].map(|l| l.id) != Some(layer.id) {
+            return None;
+        }
+        let (folders, inside) = self.folder_crumbs(layer, anchor);
+        let listing = self.layer_listing(layer, &inside);
+        let Some(group) = listing
+            .groups
+            .iter()
+            .find(|group| group.members.contains(&file))
+        else {
+            return Some(self.layer_frame(layer, &inside));
+        };
+        let mut files = group.members.clone();
+        files.sort_by(|&a, &b| self.nodes[a].id.cmp(&self.nodes[b].id));
+        let child_of_file: HashMap<usize, usize> =
+            files.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+        let children = files
+            .iter()
+            .map(|&index| {
+                let id = &self.nodes[index].id;
+                let shown_from = &id[..id.len() - listing.label_of(id).len()];
+                self.child_for_node(index, shown_from)
+            })
+            .collect();
+        let mut breadcrumb = vec![
+            Crumb {
+                id: ROOT_VIEW.to_string(),
+                label: "Project".to_string(),
+            },
+            Crumb {
+                id: format!("layer:{}", layer.id),
+                label: layer.name.to_string(),
+            },
+        ];
+        breadcrumb.extend(folders);
+        let label = self.group_label(&listing, group);
+        let description = if group.loose {
+            "Files that do not use, and are not used by, the other files next to them.".to_string()
+        } else {
+            format!(
+                "{} and the {} files that work most closely with it.",
+                listing.label_of(&self.nodes[group.anchor].id),
+                group.members.len() - 1
+            )
+        };
+        Some(Frame {
+            id: self.group_id(layer, group),
+            title: label,
+            description: Some(description),
+            breadcrumb,
+            children,
+            member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
+        })
+    }
+
     /// The view of what is inside one file or one symbol.
     fn node_frame(&self, container: usize) -> Frame<'_> {
         let node = &self.nodes[container];
@@ -603,8 +792,9 @@ impl GraphIndex {
 
     /// The folder views that lead from a layer down to `path` (a folder
     /// or a file), outermost first: every view the user would open on the
-    /// way there. Also gives the folder of the last of them.
-    fn folder_crumbs(&self, layer: &Layer, path: &str) -> (Vec<Crumb>, String) {
+    /// way there, ending with the group a file is in, if any. Also gives
+    /// the folder of the last folder view.
+    fn folder_crumbs(&self, layer: &'static Layer, path: &str) -> (Vec<Crumb>, String) {
         let mut crumbs = Vec::new();
         let mut inside = String::new();
         loop {
@@ -615,6 +805,17 @@ impl GraphIndex {
                 .find(|(folder, _)| path.starts_with(folder.as_str()))
                 .cloned()
             else {
+                let file = self.by_id.get(path);
+                let group = listing
+                    .groups
+                    .iter()
+                    .find(|group| file.is_some_and(|file| group.members.contains(file)));
+                if let Some(group) = group {
+                    crumbs.push(Crumb {
+                        id: self.group_id(layer, group),
+                        label: self.group_label(&listing, group),
+                    });
+                }
                 return (crumbs, inside);
             };
             crumbs.push(Crumb {
@@ -659,7 +860,9 @@ impl GraphIndex {
         // The folders are steps of their own, so a file is called by its
         // name, like on its box.
         let inside = crumbs
-            .last()
+            .iter()
+            .rev()
+            .find(|crumb| crumb.id.starts_with("layer:"))
             .and_then(|crumb| crumb.id.split_once('|'))
             .map(|(_, folder)| folder.to_string())
             .unwrap_or_default();
@@ -703,6 +906,7 @@ impl GraphIndex {
             path: node.path.clone(),
             // Words for people only: a signature tells a beginner nothing.
             description: node.doc.clone().or_else(|| node.summary.clone()),
+            members: Vec::new(),
         }
     }
 
@@ -834,6 +1038,7 @@ impl GraphIndex {
                 starts: starts[i],
                 x: positions[i].0,
                 y: positions[i].1,
+                members: child.members,
             })
             .collect();
 
@@ -856,27 +1061,14 @@ impl GraphIndex {
         let node = &self.nodes[index];
         if self.file_of[index] == Some(index) {
             // A file: walk down the layer's folders until the file shows.
+            // A file: the last view on the way down to it.
             let Some(layer) = self.layer_of[index] else {
                 return ROOT_VIEW.to_string();
             };
-            let mut prefix = String::new();
-            loop {
-                let listing = self.layer_listing(layer, &prefix);
-                let next = listing
-                    .folders
-                    .iter()
-                    .find(|(folder, _)| node.id.starts_with(folder.as_str()))
-                    .map(|(folder, _)| folder.clone());
-                match next {
-                    Some(folder) if !listing.files.contains(&index) => prefix = folder,
-                    _ => break,
-                }
-            }
-            return if prefix.is_empty() {
-                format!("layer:{}", layer.id)
-            } else {
-                format!("layer:{}|{}", layer.id, prefix)
-            };
+            let (crumbs, _) = self.folder_crumbs(layer, &node.id);
+            return crumbs
+                .last()
+                .map_or_else(|| format!("layer:{}", layer.id), |crumb| crumb.id.clone());
         }
         // A symbol is drawn in the view of whatever contains it.
         node.parent.clone().unwrap_or_else(|| ROOT_VIEW.to_string())

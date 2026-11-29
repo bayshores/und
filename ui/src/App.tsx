@@ -16,6 +16,10 @@ import { count, kindName } from "./words";
 
 const ROOT = "root";
 
+/** Files, functions and classes have details on the server. Layers,
+    folders and groups of files are boxes of the map only. */
+const isNode = (id: string) => !id.startsWith("layer:") && !id.startsWith("group:");
+
 /** What the address bar remembers: the view, and the selected thing in it. */
 interface Route {
   view: string;
@@ -169,19 +173,27 @@ export function App() {
       .then((loaded) => {
         if (!alive) return;
         setMissing(!loaded);
-        if (loaded) setView(loaded);
+        if (!loaded) return;
+        // A group can be named after another file after a new scan. The
+        // server then answers with the group the file is in now.
+        if (loaded.id !== route.view) {
+          views.current.set(loaded.id, loaded);
+          navigate({ ...route, view: loaded.id }, true);
+          return;
+        }
+        setView(loaded);
       })
       .catch(() => alive && setOffline(true));
     return () => {
       alive = false;
     };
-  }, [route.view, scan, loadView]);
+  }, [route.view, scan, loadView, navigate]);
 
   // Layers and folders are described by the map itself. Files, functions
   // and classes have more details on the server.
   useEffect(() => {
     const id = route.selected;
-    if (!id || id.startsWith("layer:")) {
+    if (!id || !isNode(id)) {
       setDetail(null);
       return;
     }
@@ -201,7 +213,7 @@ export function App() {
   const viewId = view?.id ?? null;
   useEffect(() => {
     const id = route.selected;
-    if (!id || !viewId || id.startsWith("layer:")) {
+    if (!id || !viewId || !isNode(id)) {
       setTrace(null);
       return;
     }
@@ -350,7 +362,7 @@ export function App() {
     for (const step of [tour.steps[stop], tour.steps[stop - 2]]) {
       if (!step) continue;
       loadWay(step.view);
-      if (step.node && !step.node.startsWith("layer:")) loadDetail(step.node).catch(() => {});
+      if (step.node && isNode(step.node)) loadDetail(step.node).catch(() => {});
     }
   }, [tour, stop, route.view, loadWay, loadDetail]);
 
