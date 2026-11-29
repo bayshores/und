@@ -7,6 +7,12 @@ import { Coded } from "./Coded";
 import { DockHead } from "./Dock";
 import { isTyping } from "./Search";
 
+/** A long name may wrap only after a `/`, `.` or `_`, never inside a word:
+    "src/features/" + "OswellExperience.tsx". */
+function breakable(text: string) {
+  return text.split(/(?<=[/._])/).map((piece, index) => (index === 0 ? piece : [<wbr key={index} />, piece]));
+}
+
 interface Props {
   /** Show the thing a question is about on the map. */
   onShow: (view: string, node: string) => void;
@@ -125,7 +131,7 @@ export function RehearsePanel({ onShow, onEnd }: Props) {
                   onClick={() => pick(index)}
                 >
                   <kbd class="choice-key">{LETTERS[index].toUpperCase()}</kbd>
-                  <span class="choice-label">{choice.label}</span>
+                  <span class="choice-label">{breakable(choice.label)}</span>
                   {isAnswer && <span class="choice-note">correct</span>}
                   {isMiss && <span class="choice-note">your pick</span>}
                 </button>

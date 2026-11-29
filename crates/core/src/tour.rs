@@ -192,22 +192,6 @@ impl GraphIndex {
         (used_by.len(), uses.len())
     }
 
-    /// For every node: how many others use it, counted like `listed_links`
-    /// (and like "used by" on the map's boxes), for all nodes at once.
-    fn used_by_counts(&self) -> Vec<usize> {
-        let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
-            if edge.kind != EdgeKind::TestedBy && src != dst {
-                pairs.insert((dst, src));
-            }
-        }
-        let mut counts = vec![0; self.nodes.len()];
-        for (dst, _) in pairs {
-            counts[dst] += 1;
-        }
-        counts
-    }
-
     /// A stop about one file: what the file is, then why the tour stops there.
     fn file_step(&self, title: String, file: usize, why: String) -> TourStep {
         let (used_by, uses) = self.listed_links(file);
@@ -347,7 +331,8 @@ impl GraphIndex {
 
         // 5. What most of the code relies on: the three files the most
         //    code uses. A file with nothing in it is left out.
-        let listed = self.used_by_counts();
+        // The same "used by" number the map's boxes and panel show.
+        let listed = &self.users;
         let mut relied: Vec<usize> = sources
             .iter()
             .copied()
@@ -604,7 +589,7 @@ impl GraphIndex {
     /// code uses.
     fn run_story(&self) -> Option<(TourStep, String)> {
         let start = *self.entry_files().first()?;
-        let listed = self.used_by_counts();
+        let listed = &self.users;
         let mut targets: Vec<usize> = (0..self.nodes.len())
             .filter(|&file| {
                 file != start

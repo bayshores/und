@@ -1259,11 +1259,11 @@ code {
   text-align: center;
 }
 
-/* An answer wraps between words; a name too long for the line breaks only
-   then, and at its own parts (a / or .) where it can. */
+/* An answer wraps between words, and a name only after its own / . or _
+   (RehearsePanel's `breakable`), never in the middle of a word. */
 .choice-label {
   font: 12.5px/1.45 var(--mono);
-  overflow-wrap: break-word;
+  overflow-wrap: normal;
 }
 
 .choice-note {
