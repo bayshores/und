@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
-import { count } from "./words";
+import { count, linkSentence } from "./words";
 
 /** Height of one box in pixels (before zooming). */
 const BOX_H = 34;
@@ -994,11 +994,21 @@ export function MapView({ view, selected, marks, allLinks, onSelect, onOpen, loa
               {hot && (
                 <text class="edge-label" x={hot.mid.x} y={hot.mid.y - (hot.edge.back_count > 0 ? 8 : 0)}>
                   <tspan x={hot.mid.x}>
-                    {placed.texts.get(hot.edge.src)?.name} uses {placed.texts.get(hot.edge.dst)?.name} {count(hot.edge.count, "time")}
+                    {linkSentence(
+                      placed.texts.get(hot.edge.src)?.name ?? "",
+                      placed.texts.get(hot.edge.dst)?.name ?? "",
+                      hot.edge.kinds,
+                      hot.edge.count,
+                    )}
                   </tspan>
                   {hot.edge.back_count > 0 && (
                     <tspan x={hot.mid.x} dy="16">
-                      {placed.texts.get(hot.edge.dst)?.name} uses {placed.texts.get(hot.edge.src)?.name} {count(hot.edge.back_count, "time")}
+                      {linkSentence(
+                        placed.texts.get(hot.edge.dst)?.name ?? "",
+                        placed.texts.get(hot.edge.src)?.name ?? "",
+                        hot.edge.back_kinds,
+                        hot.edge.back_count,
+                      )}
                     </tspan>
                   )}
                 </text>
