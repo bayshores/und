@@ -1022,6 +1022,8 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       motion.current = null;
     }
     halt();
+    setHover(null);
+    setHotLine(null);
     const before = shown.current && shown.current.view.id !== view.id ? shown.current : null;
     shown.current = { view, placed };
     const byZoom = handoff.current?.id === view.id;
@@ -1395,7 +1397,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   };
 
   // The box the user is pointing at (or has selected), and its neighbors.
-  const active = hover ?? selected;
+  const active = (hover && placed.at.has(hover) ? hover : null) ?? selected;
   const near = useMemo(() => {
     if (!active || !placed.at.has(active)) return null;
     const ids = new Set([active]);
