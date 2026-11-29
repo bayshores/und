@@ -692,6 +692,11 @@ code {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* The door the tour came out of. */
+.node.is-trip-from:not(.is-selected) {
+  border-color: var(--muted);
+}
+
 /* The box of the tour's stop, when the map gets there: one ring that
    widens and fades. */
 .node.is-stop {

@@ -122,6 +122,23 @@ export function App() {
   }, []);
   /** For the map: the same, and `null` when the server does not answer. */
   const peekView = useCallback((id: string) => loadView(id).catch(() => null), [loadView]);
+  /** A view that was fetched already, or nothing. */
+  const knownView = useCallback((id: string) => views.current.get(id), []);
+  /** Fetch a view and every view on the way to it from the whole project.
+      The map's trips pass through them. */
+  const loadWay = useCallback(
+    async (id: string) => {
+      const found = await peekView(id);
+      if (found) await Promise.all(found.breadcrumb.map((crumb) => peekView(crumb.id)));
+      return found;
+    },
+    [peekView],
+  );
+  /** True when a view and every view on the way to it were fetched. */
+  const knowsWay = (id: string) => {
+    const found = views.current.get(id);
+    return !!found && found.breadcrumb.every((crumb) => views.current.has(crumb.id));
+  };
   /** Goes up by one with each stop asked for, so only the newest is shown. */
   const asked = useRef(0);
 
@@ -333,7 +350,7 @@ export function App() {
     [tour],
   );
 
-  /** True while the tour waits for the view of its next stop. */
+  /** True while the tour waits for the views on the way to its next stop. */
   const [waitingStop, setWaitingStop] = useState(false);
   const tourBusy = useLate(waitingStop, 150);
   /** Go to a stop of the tour (counted from 1), or end the tour (`null`). */
@@ -362,14 +379,17 @@ export function App() {
         if (kept) setView(kept);
         navigate({ ...place, since: null, stop: at });
       };
-      // Give the next view a moment to load so it can open with the stop.
-      if (place.view === OVERVIEW || views.current.has(place.view)) go();
+      // The views on the way are usually fetched already. If not, the map
+      // waits a moment for them, so it can travel instead of jump.
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (place.view === OVERVIEW || (reduced ? knownView(place.view) : knowsWay(place.view))) go();
       else {
         setWaitingStop(true);
-        Promise.race([peekView(place.view), new Promise((done) => setTimeout(done, 400))]).then(go);
+        const loadStop = reduced ? peekView(place.view) : loadWay(place.view);
+        Promise.race([loadStop, new Promise((done) => setTimeout(done, 400))]).then(go);
       }
     },
-    [navigate, route.view, route.selected, stops, placeOf, peekView],
+    [navigate, route.view, route.selected, stops, placeOf, knownView, loadWay, peekView],
   );
 
   // A tour opened from a link starts at its stop once the tour has loaded.
@@ -389,17 +409,18 @@ export function App() {
   const stopPlace = stop !== null && stops > 0 ? placeOf(stop) : null;
   const away = !!stopPlace && (stopPlace.view !== route.view || stopPlace.selected !== route.selected);
 
-  // Fetch the stops before and after this one, and the whole project for
-  // the end of the tour, so going there does not wait.
+  // The stops before and after this one are fetched ahead, with the views
+  // on the way to them and to this one, so that going there does not wait.
   useEffect(() => {
     if (stop === null || !tour) return;
-    peekView(ROOT);
+    if (route.view !== OVERVIEW) loadWay(route.view);
+    loadWay(ROOT);
     for (const step of [tour.steps[stop], tour.steps[stop - 2]]) {
       if (!step || step.page) continue;
-      peekView(step.view);
+      loadWay(step.view);
       if (step.node && isNode(step.node)) loadDetail(step.node).catch(() => {});
     }
-  }, [tour, stop, peekView, loadDetail]);
+  }, [tour, stop, route.view, loadWay, loadDetail]);
 
   // Each stop starts with the top of the side panel in view.
   const dock = useRef<HTMLElement>(null);
@@ -580,7 +601,7 @@ export function App() {
       )}
       <main class="stage" hidden={onOverview}>
         {view && !onOverview && (
-          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
+          <MapView view={view} selected={route.selected} trace={trace?.reason === "ok" ? trace : null} marks={marks} allLinks={allLinks} onSelect={select} onOpen={open} onVisit={visit} load={peekView} parent={crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null} known={knownView} guide={stopPlace && !away && view.id === route.view ? stop : null} tools={mapTools} />
         )}
         {firstLoadLate && <p class="notice">Loading the map…</p>}
         {missing && (

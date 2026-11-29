@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Trace, View, ViewEdge, ViewNode } from "./api";
 import { markWords, type Mark } from "./changes";
-import { easeInOut, zoomPath } from "./flight";
+import { easeInOut, pathThrough, zoomPath } from "./flight";
 import { count, holdsFiles, linkSentence } from "./words";
 
 /** Height of one box in pixels (before zooming). */
@@ -69,6 +69,8 @@ const TOUR_FADE_MS = 350;
     the second. A longer way takes longer. */
 const TRIP_MIN_MS = 450;
 const TRIP_MAX_MS = 1300;
+/** How much farther out the top view is shown than its usual fit. */
+const TRIP_OVER = 1.3;
 /** How long the stop's box is marked once the map is there. */
 const LANDED_MS = 900;
 
@@ -102,6 +104,8 @@ interface Props {
   load: (viewId: string) => Promise<View | null>;
   /** The view that holds this one, if any. Zooming far out goes there. */
   parent: string | null;
+  /** A view already fetched, for trips through the map. */
+  known: (viewId: string) => View | undefined;
   /** Set while the tour is at one of its stops: the number of that stop.
       The map then moves to the selected box by itself, or shows the whole
       view when nothing is selected. */
@@ -451,10 +455,15 @@ function closeUp(element: HTMLElement, k: number) {
 }
 
 /** Place a neighbor's picture and set how strongly it shows. */
-function show(element: HTMLElement, at: Camera, opacity: number) {
+function show(element: HTMLElement, at: Camera, opacity: number, cutoff = 0.01) {
   element.style.transform = transformOf(at);
   element.style.opacity = String(opacity);
-  element.style.visibility = opacity < 0.01 ? "hidden" : "visible";
+  element.style.visibility = opacity === 0 || opacity < cutoff ? "hidden" : "visible";
+}
+
+/** Put a trip's picture in place. Even the faintest part of it is drawn. */
+function showTripView(element: HTMLElement | null, at: Camera, strength: number) {
+  if (element) show(element, at, strength, 0);
 }
 
 /** The picture of another view as it zooms or fades away.
@@ -465,6 +474,8 @@ function Ghost({
   at,
   camera,
   selected = null,
+  toward,
+  fromDoor,
 }: {
   shown: Pick<Neighbor, "view" | "placed">;
   allLinks: boolean;
@@ -472,6 +483,8 @@ function Ghost({
   camera?: Camera;
   /** A box that stays marked, with its lines, while the picture fades. */
   selected?: string | null;
+  toward?: string;
+  fromDoor?: string;
 }) {
   const { placed } = shown;
   const mark = selected && placed.at.has(selected) ? selected : null;
@@ -504,19 +517,79 @@ function Ghost({
         return (
           <div
             key={node.id}
-            class={`node${about ? " has-about" : ""}${placed.hubs.has(node.id) ? " is-hub" : ""}${node.id === mark ? " is-selected" : ""}${!mark ? "" : near.has(node.id) ? " is-near" : " is-far"}`}
+            class={`node${about ? " has-about" : ""}${placed.hubs.has(node.id) ? " is-hub" : ""}${node.id === mark || node.id === toward ? " is-selected" : ""}${node.id === fromDoor ? " is-trip-from" : ""}${!mark ? "" : near.has(node.id) ? " is-near" : " is-far"}`}
             style={`left:${point.x - placed.boxW / 2}px;top:${point.y - placed.boxH / 2}px;width:${placed.boxW}px;height:${placed.boxH}px`}
           >
             {node.starts && <StartMark />}
             <span class="node-name">{name}</span>
             {fact && <span class="node-fact">{fact}</span>}
-            <svg class="node-open" viewBox="0 0 12 12" />
+            <svg class="node-open" viewBox="0 0 12 12">
+              {node.id === toward && <path d="M4.5 2.5 8 6l-3.5 3.5" />}
+            </svg>
             {about && <span class="node-about">{about}</span>}
           </div>
         );
       })}
     </div>
   );
+}
+
+/** A view that a trip of the map passes through, below the view that
+    holds both ends of the trip. */
+interface Leg extends Neighbor {
+  /** Its box in the view above it. */
+  point: Point;
+  /** Its picture, while the trip draws it. */
+  at: { current: HTMLDivElement | null };
+}
+
+/** A trip of the map from one view to another. It goes out of the first
+    view into the view that holds both, and from there into the second. */
+interface Trip {
+  /** The view that holds both ends. */
+  top: Neighbor & { at: { current: HTMLDivElement | null } };
+  /** The views below `top` down to the view that was shown, outermost first. */
+  leaving: Leg[];
+  /** The views below `top` down to the view that is shown now. */
+  entering: Leg[];
+  /** The box that was selected in the view that was shown. */
+  was: string | null;
+}
+
+/** The trip from the view `from` to the view `to`, when every view on
+    the way is known. */
+function planTrip(from: View, to: View, known: (viewId: string) => View | undefined, was: string | null): Trip | null {
+  const a = from.breadcrumb.map((crumb) => crumb.id);
+  const b = to.breadcrumb.map((crumb) => crumb.id);
+  if (a[a.length - 1] !== from.id || b[b.length - 1] !== to.id) return null;
+  let shared = 0;
+  while (shared < a.length && shared < b.length && a[shared] === b[shared]) shared++;
+  if (shared === 0) return null;
+  const find = (id: string) => (id === from.id ? from : id === to.id ? to : known(id));
+  const top = find(a[shared - 1]);
+  if (!top || top.nodes.length === 0) return null;
+  const legs = (ids: string[]): Leg[] | null => {
+    const way: Leg[] = [];
+    let above = top;
+    for (const id of ids) {
+      const view = find(id);
+      const door = above.nodes.find((node) => node.opens === id);
+      if (!view || !door || view.nodes.length === 0) return null;
+      way.push({ view, placed: placedFor(view), door: door.id, point: placedFor(above).at.get(door.id)!, at: { current: null } });
+      above = view;
+    }
+    return way;
+  };
+  const leaving = legs(a.slice(shared));
+  const entering = legs(b.slice(shared));
+  if (!leaving || !entering) return null;
+  return { top: { view: top, placed: placedFor(top), door: "", at: { current: null } }, leaving, entering, was };
+}
+
+/** The camera of the outermost view of `legs` that goes with `camera`,
+    the camera of the innermost one. */
+function cameraAbove(camera: Camera, legs: Leg[], element: HTMLElement): Camera {
+  return legs.reduceRight((now, leg) => outerCamera(now, leg.point, leg.placed, element), camera);
 }
 
 /** The small triangle on a box where the program starts, or that holds it. */
@@ -529,7 +602,7 @@ function StartMark() {
   );
 }
 
-export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, onVisit, load, parent, guide, tools }: Props) {
+export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOpen, onVisit, load, parent, known, guide, tools }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const camera = useRef<Camera>({ k: 1, x: 0, y: 0 });
@@ -550,6 +623,16 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   /** The picture that the tour's stop was already brought into view for,
       when that picture arrived, and how long the map takes to get there. */
   const framed = useRef<{ placed: Placed; ms: number } | null>(null);
+  /** The pictures and camera of the trip that is under way. */
+  const [trip, setTrip] = useState<Trip | null>(null);
+  const travel = useRef<{
+    trip: Trip;
+    now: Camera;
+    startZoom: number;
+    endZoom: number;
+    leave: number;
+    enter: number;
+  } | null>(null);
   /** The picture of the last view while it fades away. */
   const [fading, setFading] = useState<{
     from: Pick<Neighbor, "view" | "placed">;
@@ -594,20 +677,58 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   asked.current = { onOpen, load, parent };
 
   // A view that is entered from the view around it, or left for it, changes
-  // into it by the zoom itself. Any other view fades in.
+  // into it by the zoom itself. A tour can travel through several views.
   const shown = useRef<{ view: View; placed: Placed } | null>(null);
   const joined = useRef<string | null>(null);
+  let nextTrip: Trip | null = null;
   if (!shown.current || shown.current.view.id === view.id) held.current = selected;
   if (shown.current && shown.current.view.id !== view.id) {
     const last = shown.current.view;
     const related = last.nodes.some((node) => node.opens === view.id) || view.nodes.some((node) => node.opens === last.id);
-    joined.current = related && last.nodes.length > 0 && view.nodes.length > 0 ? view.id : null;
+    if (!related && guide !== null && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      nextTrip = planTrip(last, view, known, held.current);
+    }
+    joined.current = (nextTrip || (related && last.nodes.length > 0 && view.nodes.length > 0)) ? view.id : null;
   }
+  // Draw the starting picture in the same render that opens the next view.
+  const picturesOnWay = nextTrip ?? (shown.current?.view.id === view.id ? trip : null);
 
   const apply = useCallback(() => {
     const element = viewport.current;
     const main = world.current;
     if (!element || !main) return;
+    const going = travel.current;
+    if (going) {
+      const { trip, now: top } = going;
+      // Give each view what it keeps as the picture inside its door grows.
+      const side = (legs: Leg[], strength: number, endZoom: number, entering: boolean) => {
+        let at = top;
+        let weight = strength;
+        let rest = strength;
+        legs.forEach((leg, index) => {
+          // A stop can start or end at a zoom smaller than the usual doorway.
+          const end = at.k * endZoom / top.k;
+          const inside = ramp(Math.min(OPEN_FROM, end * 0.8), Math.min(OPEN_AT, end), at.k);
+          const outer = weight * (1 - inside);
+          if (index === 0) rest = outer;
+          else showTripView(legs[index - 1].at.current, at, outer);
+          weight *= inside;
+          at = innerCamera(at, leg.point, leg.placed, element);
+        });
+        if (!entering && legs.length) showTripView(legs[legs.length - 1].at.current, at, weight);
+        return { at, weight, rest };
+      };
+      const left = side(trip.leaving, going.leave, going.startZoom, false);
+      const right = side(trip.entering, going.enter, going.endZoom, true);
+      const topStrength = left.rest + right.rest;
+      showTripView(trip.top.at.current, top, topStrength);
+      camera.current = right.at;
+      main.style.transform = transformOf(right.at);
+      main.style.opacity = String(trip.entering.length ? right.weight : topStrength);
+      closeUp(element, right.at.k);
+      for (const ghost of [upWorld.current, downWorld.current]) if (ghost) ghost.style.visibility = "hidden";
+      return;
+    }
     const now = camera.current;
     main.style.transform = transformOf(now);
     closeUp(element, now.k);
@@ -639,6 +760,10 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
     if (!going) return;
     cancelAnimationFrame(going.frame);
     motion.current = null;
+    if (travel.current) {
+      travel.current = null;
+      setTrip(null);
+    }
     if (going.trip) {
       camera.current = going.to;
       apply();
@@ -763,6 +888,44 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
     [apply],
   );
 
+  /** Travel out to the view that holds both ends, then into the next stop. */
+  const makeTrip = useCallback(
+    (trip: Trip, to: Camera, element: HTMLElement): number => {
+      const start = cameraAbove(camera.current, trip.leaving, element);
+      const end = cameraAbove(to, trip.entering, element);
+      const { clientWidth: width, clientHeight: height } = element;
+      const { bounds } = trip.top.placed;
+      const k = Math.min(width / bounds.w, height / bounds.h, 1.1, start.k, end.k) / TRIP_OVER;
+      const middle = middleOf(trip.top.placed);
+      const whole = { k, x: width / 2 - middle.x * k, y: height / 2 - middle.y * k };
+      const path = pathThrough(start, whole, end, width, height);
+      const ms = clamp(300 + path.seconds * 400, TRIP_MIN_MS, TRIP_MAX_MS);
+      const going = { trip, now: start, startZoom: start.k, endZoom: end.k, leave: 1, enter: 0 };
+      travel.current = going;
+      setTrip(trip);
+      quiet.current = true;
+      setHover(null);
+      setHotLine(null);
+      const begin = performance.now();
+      const step = (time: number) => {
+        const part = clamp((time - begin) / ms, 0, 1);
+        if (part === 1) {
+          halt();
+          return;
+        }
+        going.now = path.at(part);
+        going.enter = ramp(path.turn - 0.1, path.turn + 0.1, part);
+        going.leave = 1 - going.enter;
+        motion.current = { frame: requestAnimationFrame(step), to, trip: true };
+        apply();
+      };
+      motion.current = { frame: requestAnimationFrame(step), to, trip: true };
+      apply();
+      return ms;
+    },
+    [apply, halt],
+  );
+
   const wholeView = useCallback((): Camera | null => {
     const element = viewport.current;
     return element ? fitOf(scene.current.placed, element) : null;
@@ -845,8 +1008,8 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   useLayoutEffect(() => setFading(null), [guide, selected, placed]);
 
   useLayoutEffect(() => {
-    // Leave a trip inside the last view at the camera it actually showed.
-    if (motion.current?.trip) {
+    // Start from the camera that was just shown during a move inside one view.
+    if (motion.current?.trip && !travel.current) {
       cancelAnimationFrame(motion.current.frame);
       motion.current = null;
     }
@@ -910,6 +1073,11 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
     setDown(null);
     setCameFrom(null);
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const to = home(selectedOnArrival.current, zoom);
+    if (to && nextTrip) {
+      framed.current = { placed, ms: makeTrip(nextTrip, to, element) };
+      return;
+    }
     if (touring && !reduced && before && before.view.nodes.length > 0) {
       const depth = view.breadcrumb.length - before.view.breadcrumb.length;
       setFading({
@@ -920,7 +1088,6 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
         scale: 1 + Math.sign(depth) * 0.04,
       });
     }
-    const to = home(selectedOnArrival.current, zoom);
     if (!to) return;
     const ms = touring ? TOUR_FADE_MS : GLIDE_MS;
     if (touring) framed.current = { placed, ms };
@@ -948,7 +1115,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
   }, [view, parent, load]);
 
   // A neighbor that was just drawn is put in its place before it is seen.
-  useLayoutEffect(apply, [upNow, downNow, apply]);
+  useLayoutEffect(apply, [upNow, downNow, picturesOnWay, apply]);
 
   useEffect(
     () => () => {
@@ -972,6 +1139,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
     } else {
       const to = home(selected, STOP_ZOOM);
       if (!to) return;
+      if (travel.current) halt();
       const from = camera.current;
       const there = Math.abs(Math.log(to.k / from.k)) < 0.01 && Math.hypot(to.x - from.x, to.y - from.y) < 2;
       wait = motion.current?.trip || !there ? travelTo(from, to) : 0;
@@ -989,7 +1157,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
       clearTimeout(timer);
       setLanded(null);
     };
-  }, [guide, selected, placed, travelTo, home]);
+  }, [guide, selected, placed, travelTo, home, halt]);
 
   // Selecting a box that is outside the window (from the search or a list
   // in the panel) brings it into the window.
@@ -1324,6 +1492,19 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
         onScroll={onScroll}
       >
         {upNow && <Ghost key={upNow.view.id} shown={upNow} allLinks={allLinks} at={upWorld} />}
+        {picturesOnWay && picturesOnWay.entering.length > 0 && (
+          <Ghost
+            key={`trip:${picturesOnWay.top.view.id}`}
+            shown={picturesOnWay.top}
+            allLinks={allLinks}
+            at={picturesOnWay.top.at}
+            toward={picturesOnWay.entering[0].door}
+            fromDoor={picturesOnWay.leaving[0]?.door}
+          />
+        )}
+        {picturesOnWay?.entering.slice(0, -1).map((leg) => (
+          <Ghost key={`trip:${leg.view.id}`} shown={leg} allLinks={allLinks} at={leg.at} />
+        ))}
         <div class="world" ref={world}>
           {/* The key makes a fresh element per view, which replays the short arrival animation. */}
           <div
@@ -1377,6 +1558,8 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
               const point = placed.at.get(node.id)!;
               const { name, fact, about } = placed.texts.get(node.id)!;
               const classes = ["node"];
+              const fromDoor = picturesOnWay?.top.view.id === view.id && node.id === picturesOnWay.leaving[0]?.door;
+              if (fromDoor) classes.push("is-trip-from");
               if (about) classes.push("has-about");
               if (placed.hubs.has(node.id)) classes.push("is-hub");
               if (node.id === selected) classes.push("is-selected");
@@ -1384,7 +1567,7 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
               if (node.id === landed) classes.push("is-stop");
               const step = traced?.step.get(node.id);
               if (step !== undefined) classes.push("is-on-way");
-              if (near) classes.push(near.has(node.id) || step !== undefined ? "is-near" : "is-far");
+              if (near) classes.push(near.has(node.id) || step !== undefined || fromDoor ? "is-near" : "is-far");
               const mark = marks?.get(node.id);
               const badge = mark ? markWords(mark, holdsFiles(node.kind)) : null;
               if (mark) classes.push(mark.changed ? "is-changed" : "is-affected");
@@ -1449,6 +1632,15 @@ export function MapView({ view, selected, trace, marks, allLinks, onSelect, onOp
             })}
           </div>
         </div>
+        {picturesOnWay?.leaving.map((leg, index) => (
+          <Ghost
+            key={`trip:${leg.view.id}`}
+            shown={leg}
+            allLinks={allLinks}
+            at={leg.at}
+            selected={index === picturesOnWay.leaving.length - 1 ? picturesOnWay.was : null}
+          />
+        ))}
         {fading?.to === view && (
           <div
             key={view.id}
