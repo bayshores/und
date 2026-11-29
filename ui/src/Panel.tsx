@@ -195,7 +195,13 @@ function Details({ view, node, detail, onSelect, onOpen, onGoTo }: Props & { det
         </div>
       )}
       <Links title="Uses" list={detail.uses.filter((link) => !isTest(link))} direction="uses" onGoTo={onGoTo} />
-      <Links title="Used by" list={detail.used_by.filter((link) => !isTest(link))} direction="used_by" onGoTo={onGoTo} />
+      {/* Tests that use this are listed under "Tested by", not here too. */}
+      <Links
+        title="Used by"
+        list={detail.used_by.filter((link) => !isTest(link) && (!link.test || detail.test))}
+        direction="used_by"
+        onGoTo={onGoTo}
+      />
       <Links title="Tested by" list={detail.uses.filter(isTest)} direction="uses" onGoTo={onGoTo} tests />
       <Links title="Tests" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
       {node && <Outside node={node} />}

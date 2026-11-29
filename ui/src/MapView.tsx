@@ -99,7 +99,8 @@ function boxText(node: ViewNode): { name: string; fact: string } {
   if (node.kind === "layer" || node.kind === "folder") {
     return { name: node.label, fact: count(node.weight, "file") };
   }
-  const fact = node.used_by > 0 ? `used by ${node.used_by}` : "";
+  // The same number as the panel's "Used by" list.
+  const fact = node.users > 0 ? `used by ${node.users}` : "";
   // The name says what kind of thing it is: `name()` is a function.
   if (node.kind === "function") return { name: `${node.label}()`, fact };
   // A file's label can be a whole path. The box shows the name; the
