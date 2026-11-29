@@ -1259,9 +1259,11 @@ code {
   text-align: center;
 }
 
+/* An answer wraps between words; a name too long for the line breaks only
+   then, and at its own parts (a / or .) where it can. */
 .choice-label {
   font: 12.5px/1.45 var(--mono);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .choice-note {
@@ -1307,9 +1309,14 @@ code {
   padding-left: 0;
 }
 
+/* A long line wraps under its own text, not under the line number. */
 .source .line {
   display: block;
   counter-increment: line;
+  padding-left: calc(4ch + 12px);
+  text-indent: calc(-4ch - 12px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .source .line::before {
