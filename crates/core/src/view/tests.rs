@@ -190,3 +190,100 @@ fn a_box_and_its_panel_count_the_same_users_and_leave_tests_out() {
         .iter()
         .any(|n| n.id == "tests/format.test.ts" && n.test));
 }
+
+/// A project shaped like many real ones: one folder with nearly all the
+/// code, and a few small things beside it.
+fn mostly_src() -> GraphIndex {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for folder in ["alpha", "beta", "gamma"] {
+        for n in 0..20 {
+            sources.push((
+                format!("src/{folder}/f{n:02}.ts"),
+                "export function f() {}\n".to_string(),
+            ));
+        }
+    }
+    sources.push((
+        "npm/install.js".to_string(),
+        "export function i() {}\n".to_string(),
+    ));
+    sources.push(("check.sh".to_string(), "echo ok\n".to_string()));
+    let borrowed: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    index_of(&borrowed)
+}
+
+#[test]
+fn a_level_where_one_folder_holds_nearly_everything_is_skipped() {
+    let index = mostly_src();
+    let view = index.view("layer:core").unwrap();
+    let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
+    // `src/` is shown in place; `npm/` stays beside its folders.
+    assert!(
+        labels.contains(&"alpha/") && labels.contains(&"npm/"),
+        "{labels:?}"
+    );
+    assert!(!labels.contains(&"src/"), "{labels:?}");
+    assert!(view.description.unwrap().contains("inside src/"));
+
+    // The way back up does not name the skipped folder either.
+    let detail = index.node_detail("src/beta/f07.ts").unwrap();
+    assert_eq!(detail.home_view, "layer:core|src/beta/");
+    let crumbs: Vec<String> = index
+        .view(&detail.home_view)
+        .unwrap()
+        .breadcrumb
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+    assert_eq!(crumbs, vec!["Project", "Core", "beta/"]);
+    // An address typed by hand still works.
+    assert!(index.view("layer:core|src/").is_some());
+}
+
+#[test]
+fn an_even_split_is_not_skipped() {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for folder in ["web", "server"] {
+        for n in 0..25 {
+            sources.push((
+                format!("{folder}/f{n:02}.ts"),
+                "export function f() {}\n".to_string(),
+            ));
+        }
+    }
+    let borrowed: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let index = index_of(&borrowed);
+    let view = index.view("layer:core").unwrap();
+    let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert_eq!(labels, vec!["server/", "web/"]);
+}
+
+#[test]
+fn every_node_sits_where_its_home_view_says() {
+    for index in [index_of(PROJECT), mostly_src()] {
+        for (node, info) in index.nodes.iter().enumerate() {
+            // Folders are drawn as views of their own, not as nodes.
+            if info.kind == crate::model::NodeKind::Module {
+                continue;
+            }
+            let home = index.home_view_of(node);
+            let view = index.view(&home).unwrap();
+            assert!(
+                view.nodes.iter().any(|n| n.id == info.id),
+                "{} is drawn in {home}",
+                info.id
+            );
+            assert_eq!(
+                index.box_in_view(&home, node).as_deref(),
+                Some(info.id.as_str())
+            );
+            assert_eq!(view.breadcrumb.last().unwrap().id, view.id, "{home}");
+        }
+    }
+}
