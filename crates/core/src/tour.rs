@@ -10,10 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::lang::is_test_path;
 use crate::manifest::{first_sentence, shorten};
 use crate::model::{EdgeKind, NodeKind};
-use crate::parts::Part;
+use crate::parts::{Part, TEST_PART};
 use crate::route::{Route, RouteStep};
 use crate::view::{GraphIndex, ROOT_VIEW};
 
@@ -67,7 +66,7 @@ pub struct Tour {
 }
 
 /// "1 file", "3 files"
-fn count(n: usize, one: &str) -> String {
+pub(crate) fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -102,7 +101,7 @@ fn lower_first(text: &str) -> String {
 
 /// A part's name inside a sentence: "the web app", "the server". A name
 /// an AI gave, like "Scan server", keeps its capitals.
-fn plain_name(part: &Part) -> String {
+pub(crate) fn plain_name(part: &Part) -> String {
     if part.named_by_ai {
         part.name.clone()
     } else {
@@ -110,16 +109,13 @@ fn plain_name(part: &Part) -> String {
     }
 }
 
+pub(crate) type FileLinks = BTreeMap<usize, BTreeSet<usize>>;
+
 impl GraphIndex {
     /// For every source file: the files that use it and the files it uses.
-    pub(crate) fn file_links(
-        &self,
-    ) -> (
-        BTreeMap<usize, BTreeSet<usize>>,
-        BTreeMap<usize, BTreeSet<usize>>,
-    ) {
-        let mut used_by: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        let mut uses: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    pub(crate) fn file_links(&self) -> (FileLinks, FileLinks) {
+        let mut used_by = FileLinks::new();
+        let mut uses = FileLinks::new();
         for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
             if edge.kind == EdgeKind::TestedBy {
                 continue;
@@ -133,6 +129,30 @@ impl GraphIndex {
             }
         }
         (used_by, uses)
+    }
+
+    /// Which program the tests use the most files from. Count each file once.
+    pub(crate) fn program_checked(&self, tests: &[usize], uses: &FileLinks) -> Option<&Part> {
+        let used: HashSet<usize> = tests
+            .iter()
+            .filter_map(|file| uses.get(file))
+            .flatten()
+            .copied()
+            .collect();
+        let mut counts = HashMap::new();
+        for part in used.into_iter().filter_map(|file| self.layer_of(file)) {
+            if part.kind.is_program() {
+                *counts.entry(part.id.as_str()).or_insert(0) += 1;
+            }
+        }
+        self.parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                Some((counts.get(part.id.as_str())?, std::cmp::Reverse(i), part))
+            })
+            .max_by_key(|&(count, order, _)| (count, order))
+            .map(|(_, _, part)| part)
     }
 
     fn step_for(&self, title: String, text: String, node: Option<usize>) -> TourStep {
@@ -162,17 +182,13 @@ impl GraphIndex {
     /// uses it, what most of the code relies on, and how it is checked.
     pub fn generated_tour(&self) -> Tour {
         let (_, uses) = self.file_links();
-        let degree = |links: &BTreeMap<usize, BTreeSet<usize>>, file: usize| {
-            links.get(&file).map_or(0, BTreeSet::len)
-        };
-        let code_files: Vec<usize> = (0..self.nodes.len())
+        let sources: Vec<usize> = (0..self.nodes.len())
             .filter(|&index| {
-                self.nodes[index].kind == NodeKind::File && self.file_of[index] == Some(index)
+                self.nodes[index].kind == NodeKind::File
+                    && self.file_of[index] == Some(index)
+                    && !self.is_test(index)
             })
             .collect();
-        let (tests, sources): (Vec<usize>, Vec<usize>) = code_files
-            .iter()
-            .partition(|&&file| is_test_path(&self.nodes[file].id));
         let programs = self.program_parts();
         let about = self.readmes.get("");
         let summary = self.summary();
@@ -328,24 +344,8 @@ impl GraphIndex {
         }
 
         // 6. How it is checked.
-        let biggest_test = tests
-            .iter()
-            .copied()
-            .max_by_key(|&file| (degree(&uses, file), std::cmp::Reverse(file)));
-        if let Some(file) = biggest_test {
-            let checks = if tests.len() == 1 {
-                "1 test file checks".to_string()
-            } else {
-                format!("{} test files check", tests.len())
-            };
-            steps.push(self.step_for(
-                "How it is checked".to_string(),
-                format!(
-                    "{checks} the code. A test is code that runs other code and checks the result. `{}` is the one that reaches the most files.",
-                    self.nodes[file].name
-                ),
-                Some(file),
-            ));
+        if let Some((step, checks)) = self.tests_stop(&uses) {
+            steps.push(step);
             explain.push(format!("{checks} it."));
         }
 
@@ -355,6 +355,110 @@ impl GraphIndex {
             steps,
             explain: explain.join(" ").replace('`', ""),
         }
+    }
+
+    fn tests_stop(&self, uses: &FileLinks) -> Option<(TourStep, String)> {
+        let layer = self.part_by_id(TEST_PART)?;
+        let tests = self.files_in_layer(layer);
+        let checks = if tests.len() == 1 {
+            "1 test file checks".to_string()
+        } else {
+            format!("{} check", count(tests.len(), "test file"))
+        };
+        let intro = format!(
+            "{checks} the code. A test is code that runs other code and checks the result."
+        );
+        let title = "How it is checked".to_string();
+        let view_id = format!("layer:{TEST_PART}");
+        let mut files_by_box: HashMap<String, Vec<usize>> = HashMap::new();
+        for (file, box_id) in tests.iter().zip(self.boxes_of(&view_id, tests)) {
+            if let Some(box_id) = box_id {
+                files_by_box.entry(box_id).or_default().push(*file);
+            }
+        }
+        if (2..=5).contains(&files_by_box.len()) {
+            let view = self.view(&view_id)?;
+            let mut boxes: Vec<_> = view
+                .nodes
+                .iter()
+                .filter_map(|node| files_by_box.get(&node.id).map(|files| (node, files)))
+                .collect();
+            boxes.sort_by(|(a, a_files), (b, b_files)| {
+                b_files
+                    .len()
+                    .cmp(&a_files.len())
+                    .then(a.label.cmp(&b.label))
+            });
+            let folders = boxes.iter().all(|(node, _)| node.kind == "folder");
+            let place = if folders { "folder" } else { "place" };
+            let zoom = if folders {
+                " Zoom into a folder to see its tests."
+            } else {
+                ""
+            };
+            let places = count(boxes.len(), place);
+            let mut listed: Vec<String> = boxes
+                .iter()
+                .map(|(node, files)| {
+                    let mut name = format!("`{}`", node.label);
+                    if let Some(part) = self.program_checked(files, uses) {
+                        name.push_str(&format!(" checks the {}", plain_name(part)));
+                    }
+                    format!("{name} ({})", count(files.len(), "file"))
+                })
+                .collect();
+            let mut text = format!(
+                "{intro} They are in {places}: {}.{zoom}",
+                join_words(&listed)
+            );
+            while text.chars().count() >= TEXT_LIMIT && listed.pop().is_some() {
+                let more = count(boxes.len() - listed.len(), &format!("more {place}"));
+                text = if listed.is_empty() {
+                    format!("{intro} They are in {places}.")
+                } else {
+                    format!(
+                        "{intro} They are in {places}: {} and {more}.",
+                        listed.join(", ")
+                    )
+                };
+            }
+            let mut step = self.step_for(title, text, None);
+            step.view = view_id;
+            return Some((step, checks));
+        }
+
+        let biggest_test = tests.iter().copied().max_by_key(|&file| {
+            (
+                uses.get(&file).map_or(0, BTreeSet::len),
+                std::cmp::Reverse(file),
+            )
+        })?;
+        let test = &self.nodes[biggest_test];
+        let location = if layer.folder.is_empty() {
+            match test.id.rfind('/') {
+                Some(end) => format!("This test is in `{}`.", &test.id[..=end]),
+                None => "This test is in the project's top folder.".to_string(),
+            }
+        } else {
+            let subject = if tests.len() == 1 {
+                "It is"
+            } else {
+                "They are all"
+            };
+            format!("{subject} in `{}`.", layer.folder)
+        };
+        let mut text = format!(
+            "{intro} `{}` is the one that reaches the most files. {location}",
+            test.name
+        );
+        if text.chars().count() >= TEXT_LIMIT {
+            text = format!("{intro} The map shows the test that reaches the most files.");
+            if text.chars().count() + 1 + location.chars().count() < TEXT_LIMIT {
+                text.push(' ');
+                text.push_str(&location);
+            }
+        }
+        Some((self.step_for(title, text, Some(biggest_test)), checks))
     }
 
     /// "Web app, in `src/`: the screens people use in a web browser, made
