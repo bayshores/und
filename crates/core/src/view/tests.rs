@@ -264,9 +264,71 @@ fn an_even_split_is_not_skipped() {
     assert_eq!(labels, vec!["server/", "web/"]);
 }
 
+/// 26 files in one folder: a program and three sets of files that use
+/// each other in a ring.
+fn three_sets() -> GraphIndex {
+    let mut sources: Vec<(String, String)> = vec![(
+        "src/main.ts".to_string(),
+        "import { a0 } from \"./a0\";\nimport { b0 } from \"./b0\";\nimport { c0 } from \"./c0\";\nexport function main() { a0(); b0(); c0(); }\n"
+            .to_string(),
+    )];
+    for (set, size) in [("a", 10), ("b", 10), ("c", 5)] {
+        for n in 0..size {
+            let next = (n + 1) % size;
+            sources.push((
+                format!("src/{set}{n}.ts"),
+                format!("import {{ {set}{next} }} from \"./{set}{next}\";\nexport function {set}{n}() {{ {set}{next}(); }}\n"),
+            ));
+        }
+    }
+    let borrowed: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    index_of(&borrowed)
+}
+
+#[test]
+fn a_view_with_too_many_files_shows_groups_of_files_that_use_each_other() {
+    let index = three_sets();
+    let view = index.view("layer:core").unwrap();
+    assert!(view.nodes.len() <= 12, "{} boxes", view.nodes.len());
+    // The program's start keeps a box of its own.
+    let main = view.nodes.iter().find(|n| n.id == "src/main.ts").unwrap();
+    assert!(main.starts);
+    // A group holds files of one ring only, and is named after one of them.
+    let groups: Vec<_> = view.nodes.iter().filter(|n| n.kind == "group").collect();
+    assert!(groups.len() >= 3);
+    for group in &groups {
+        let set = &group.members[0][4..5];
+        assert!(
+            group.members.iter().all(|m| &m[4..5] == set),
+            "{:?}",
+            group.members
+        );
+        assert!(group.label.starts_with(set), "{}", group.label);
+        assert!(group.label.ends_with(&format!(" + {}", group.weight - 1)));
+    }
+    let c = groups[0];
+    // Opening a group shows its files, and the way back names the group.
+    let inner = index.view(c.opens.as_deref().unwrap()).unwrap();
+    assert_eq!(inner.id, c.id);
+    assert_eq!(inner.nodes.len(), c.weight);
+    let crumbs: Vec<&str> = inner.breadcrumb.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(crumbs, vec!["Project", "Core", c.label.as_str()]);
+    assert_eq!(index.node_detail(&c.members[0]).unwrap().home_view, c.id);
+
+    // The same files give the same groups.
+    let again = three_sets().view("layer:core").unwrap();
+    assert_eq!(
+        serde_json::to_string(&view.nodes).unwrap(),
+        serde_json::to_string(&again.nodes).unwrap()
+    );
+}
+
 #[test]
 fn every_node_sits_where_its_home_view_says() {
-    for index in [index_of(PROJECT), mostly_src()] {
+    for index in [index_of(PROJECT), mostly_src(), three_sets()] {
         for (node, info) in index.nodes.iter().enumerate() {
             // Folders are drawn as views of their own, not as nodes.
             if info.kind == crate::model::NodeKind::Module {
