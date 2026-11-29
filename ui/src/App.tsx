@@ -662,34 +662,17 @@ export function App() {
         )}
       </aside>
 
+      {/* Words on the left; buttons on the right, which never move: a note
+          that comes and goes ("Map updated") sits left of them. */}
       <footer class="statusbar">
-        {viewLate && <span>Loading this part…</span>}
-        {updated && (
-          <span class="status-news" title="ünd read the project again, or new descriptions were added. What you see is up to date.">
-            Map updated
-          </span>
-        )}
-        {view && !onOverview && !viewLate && (
+        {view && !onOverview && (
           <>
             <span>{count(view.nodes.length, boxWord)}</span>
-            {hiddenLinks > 0 ? (
-              <>
-                <span>
-                  {allLinks ? count(view.edges.length, "link") : `${view.edges.length - hiddenLinks} of ${count(view.edges.length, "link")} shown`}
-                </span>
-                <button
-                  type="button"
-                  class="btn ghost"
-                  aria-pressed={allLinks}
-                  title="A link is left out when other links already lead the same way: with A to B and B to C drawn, A to C is left out. Point at a box to see all of its links."
-                  onClick={() => setAllLinks(!allLinks)}
-                >
-                  All links
-                </button>
-              </>
-            ) : (
-              <span>{count(view.edges.length, "link")}</span>
-            )}
+            <span>
+              {hiddenLinks > 0 && !allLinks
+                ? `${view.edges.length - hiddenLinks} of ${count(view.edges.length, "link")} shown`
+                : count(view.edges.length, "link")}
+            </span>
             {/* The lines to places outside the view are on screen too. */}
             {(view.outside_edges?.length ?? 0) > 0 && <span>{count(view.outside_edges!.length, "line")} to other places</span>}
             <span class="status-hint">An arrow points at the thing that is used</span>
@@ -706,17 +689,39 @@ export function App() {
           </>
         )}
         <span class="status-space" />
+        {viewLate && <span>Loading this part…</span>}
+        {updated && (
+          <span class="status-news" title="ünd read the project again, or new descriptions were added. What you see is up to date.">
+            Map updated
+          </span>
+        )}
         {!onOverview && (
           <>
-        <button type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out" onClick={() => mapTools.current?.zoom(1 / 1.35)}>
-          <MinusIcon />
-        </button>
-        <button type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in" onClick={() => mapTools.current?.zoom(1.35)}>
-          <PlusIcon />
-        </button>
-        <button type="button" class="btn ghost" title="Show the whole view, as small as names can still be read. Press again to show every box, however small." onClick={() => mapTools.current?.fit()}>
-          Fit
-        </button>
+            {view && hiddenLinks > 0 && (
+              <button
+                type="button"
+                class="btn ghost"
+                aria-pressed={allLinks}
+                title="A link is left out when other links already lead the same way: with A to B and B to C drawn, A to C is left out. Point at a box to see all of its links."
+                onClick={() => setAllLinks(!allLinks)}
+              >
+                All links
+              </button>
+            )}
+            <button type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out" onClick={() => mapTools.current?.zoom(1 / 1.35)}>
+              <MinusIcon />
+            </button>
+            <button type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in" onClick={() => mapTools.current?.zoom(1.35)}>
+              <PlusIcon />
+            </button>
+            <button
+              type="button"
+              class="btn ghost"
+              title="Show the whole view, as small as names can still be read. Press again to show every box, however small."
+              onClick={() => mapTools.current?.fit()}
+            >
+              Fit
+            </button>
           </>
         )}
       </footer>

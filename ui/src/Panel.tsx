@@ -164,6 +164,7 @@ function GroupDetails({ node, onSelect, onOpen, onGoTo }: Props & { node: ViewNo
         noteHelp={kindHelp(node.kind)}
         closeLabel={CLEAR}
         onClose={() => onSelect(null)}
+        action={node.opens ? { label: "Open", title: "Show what is inside", onClick: () => onOpen(node.opens!) } : undefined}
       />
       <div class="dock-body">
         {/* Unless an AI wrote it, a group's description only names some of the files listed below. */}
@@ -177,13 +178,6 @@ function GroupDetails({ node, onSelect, onOpen, onGoTo }: Props & { node: ViewNo
               </span>
             )}
           </p>
-        )}
-        {node.opens && (
-          <div class="actions">
-            <button type="button" class="btn" onClick={() => onOpen(node.opens!)}>
-              Open
-            </button>
-          </div>
         )}
       </div>
       {members.length > 0 && (
@@ -251,16 +245,18 @@ function OutsideDetails({ view, node, onSelect, onVisit }: Props & { node: ViewN
     );
   return (
     <div class="dock-pane">
-      <DockHead title={node.label} note="Outside this view" noteHelp={OUTSIDE_HELP} closeLabel={CLEAR} onClose={() => onSelect(null)} />
-      {node.goes_to && (
-        <div class="dock-body">
-          <div class="actions">
-            <button type="button" class="btn" onClick={() => onVisit(node.goes_to!, node.id.slice("outside:".length))}>
-              Go there
-            </button>
-          </div>
-        </div>
-      )}
+      <DockHead
+        title={node.label}
+        note="Outside this view"
+        noteHelp={OUTSIDE_HELP}
+        closeLabel={CLEAR}
+        onClose={() => onSelect(null)}
+        action={
+          node.goes_to
+            ? { label: "Go there", onClick: () => onVisit(node.goes_to!, node.id.slice("outside:".length)) }
+            : undefined
+        }
+      />
       {!node.goes_to && node.description && <p class="dock-text">{node.description}</p>}
       {list("Uses here", uses, "uses")}
       {list("Used by here", usedBy, "used_by")}
@@ -299,8 +295,9 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
         noteHelp={help}
         closeLabel={CLEAR}
         onClose={() => onSelect(null)}
+        action={canOpen ? { label: "Open", title: "Show what is inside", onClick: () => onOpen(detail.opens!) } : undefined}
       />
-      {(where || text || detail.signature || canOpen) && (
+      {(where || text || detail.signature) && (
         <div class="dock-body">
           {where && <p class="where">{where}</p>}
           {text && (
@@ -315,13 +312,6 @@ function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { de
             </p>
           )}
           {detail.signature && <pre class="signature">{detail.signature}</pre>}
-          {canOpen && (
-            <div class="actions">
-              <button type="button" class="btn" onClick={() => onOpen(detail.opens!)}>
-                Open
-              </button>
-            </div>
-          )}
         </div>
       )}
       <FromStart trace={trace} detail={detail} onGoTo={onGoTo} />

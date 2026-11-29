@@ -124,12 +124,18 @@ button:disabled {
   outline-offset: 1px;
 }
 
+/* Always two lines high, empty or not, so "Recent" below never moves. */
 #status {
-  min-height: 20px;
+  display: -webkit-box;
+  height: 40px;
   margin-top: 10px;
+  overflow: hidden;
   color: var(--muted);
   font-size: 13px;
+  line-height: 20px;
   overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 #status.problem {
