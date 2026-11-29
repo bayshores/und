@@ -24,6 +24,8 @@ interface Props {
   onOpen: (viewId: string) => void;
   /** Go to wherever a file, function or class is drawn, and select it. */
   onGoTo: (id: string) => void;
+  /** Show another view with one of its boxes selected. */
+  onVisit: (viewId: string, selected: string) => void;
 }
 
 const CLEAR = "Clear the selection";
@@ -36,6 +38,7 @@ export function Panel(props: Props) {
   const { selected, node, detail, onSelect } = props;
   if (!selected) return <Outline {...props} />;
   if (detail && detail.id === selected) return <Details {...props} detail={detail} />;
+  if (node && node.kind === "outside") return <OutsideDetails {...props} node={node} />;
   if (node && isGroup(node)) return <GroupDetails {...props} node={node} />;
   return (
     <div class="dock-pane">
@@ -181,31 +184,69 @@ function GroupDetails({ node, onSelect, onOpen, onGoTo }: Props & { node: ViewNo
           </ul>
         </Group>
       )}
-      <Outside node={node} />
     </div>
   );
 }
 
-/** Links that leave the current view, which the map cannot draw. */
-function Outside({ node }: { node: ViewNode }) {
-  if (!node.outside_in && !node.outside_out) return null;
+// ---------------------------------------------------------------------------
+// A place outside the view
+// ---------------------------------------------------------------------------
+
+const OUTSIDE_HELP = "A part of the project that this view does not show, linked with boxes here.";
+
+/** A place outside the view: which boxes here it uses, which use it, and
+    a way to go there. */
+function OutsideDetails({ view, node, onSelect, onVisit }: Props & { node: ViewNode }) {
+  const edges = view.outside_edges ?? [];
+  const label = (id: string) => {
+    const box = view.nodes.find((candidate) => candidate.id === id);
+    return box ? (isGroup(box) ? box.label : nameOf(box.label)) : id;
+  };
+  // A line runs the stronger way; its back count is the other way.
+  const uses: [string, string[]][] = [];
+  const usedBy: [string, string[]][] = [];
+  for (const edge of edges) {
+    if (edge.src === node.id) {
+      uses.push([edge.dst, edge.kinds]);
+      if (edge.back_count > 0) usedBy.push([edge.dst, edge.back_kinds]);
+    } else if (edge.dst === node.id) {
+      usedBy.push([edge.src, edge.kinds]);
+      if (edge.back_count > 0) uses.push([edge.src, edge.back_kinds]);
+    }
+  }
+  const list = (title: string, rows: [string, string[]][], direction: "uses" | "used_by") =>
+    rows.length > 0 && (
+      <Group title={title} count={rows.length} tone={direction === "uses" ? "uses" : "used-by"}>
+        <ul class="rows">
+          {rows.map(([id, kinds]) => (
+            <li key={id}>
+              <button type="button" class="row" onClick={() => onSelect(id)}>
+                <span class="row-main">
+                  <span class="row-name">{label(id)}</span>
+                </span>
+                <span class="row-note">{linkWords(kinds, direction)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </Group>
+    );
   return (
-    <Group title="Outside this view" help="Links to parts of the project that this view of the map does not show.">
-      <ul class="rows">
-        {node.outside_in > 0 && (
-          <li class="row row-still">
-            <span class="row-main">Used from elsewhere</span>
-            <span class="row-note">{node.outside_in}</span>
-          </li>
-        )}
-        {node.outside_out > 0 && (
-          <li class="row row-still">
-            <span class="row-main">Uses code elsewhere</span>
-            <span class="row-note">{node.outside_out}</span>
-          </li>
-        )}
-      </ul>
-    </Group>
+    <div class="dock-pane">
+      <DockHead title={node.label} note="Outside this view" noteHelp={OUTSIDE_HELP} closeLabel={CLEAR} onClose={() => onSelect(null)} />
+      {node.goes_to && (
+        <div class="dock-body">
+          <div class="actions">
+            <button type="button" class="btn" onClick={() => onVisit(node.goes_to!, node.id.slice("outside:".length))}>
+              Go there
+            </button>
+          </div>
+        </div>
+      )}
+      {!node.goes_to && node.description && <p class="dock-text">{node.description}</p>}
+      {list("Uses here", uses, "uses")}
+      {list("Used by here", usedBy, "used_by")}
+    </div>
   );
 }
 
@@ -215,7 +256,7 @@ function Outside({ node }: { node: ViewNode }) {
 
 const AI_HELP = "An AI wrote this from the names in the file. It is thrown away when the file changes.";
 
-function Details({ view, node, detail, trace, onSelect, onOpen, onGoTo }: Props & { detail: NodeDetail }) {
+function Details({ view, detail, trace, onSelect, onOpen, onGoTo }: Props & { detail: NodeDetail }) {
   const hasLines = detail.start_line !== null && detail.end_line !== null;
   const isCode = detail.kind === "function" || detail.kind === "class";
   const help =
@@ -276,7 +317,6 @@ function Details({ view, node, detail, trace, onSelect, onOpen, onGoTo }: Props 
       />
       <Links title="Tested by" list={detail.uses.filter(isTest)} direction="uses" onGoTo={onGoTo} tests />
       <Links title="Tests" list={detail.used_by.filter(isTest)} direction="used_by" onGoTo={onGoTo} tests />
-      {node && <Outside node={node} />}
       {isCode && detail.path && hasLines && <Source path={detail.path} from={detail.start_line!} to={detail.end_line!} />}
       {detail.kind === "file" && detail.path && <Lesson path={detail.path} />}
     </div>

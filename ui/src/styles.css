@@ -610,6 +610,13 @@ code {
 
 /* One box: a name, and on the right one small fact about it. Its width
    is set per view, to fit the longest name. */
+/* A place outside the view, in a row above or below its boxes. */
+.node.node-outside {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
 .node {
   position: absolute;
   display: flex;
