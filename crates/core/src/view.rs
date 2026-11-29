@@ -9,6 +9,7 @@
 //! that add up all the connections between them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -46,6 +47,8 @@ pub struct GraphIndex {
     pub(crate) users: Vec<usize>,
     /// Layer id -> its files, sorted by path.
     layer_files: HashMap<&'static str, Vec<usize>>,
+    /// The files where the program starts. See `route.rs`.
+    pub(crate) entries: OnceLock<Vec<usize>>,
 }
 
 /// One thing drawn in a view.
@@ -73,6 +76,9 @@ pub struct ViewNode {
     /// For a file or symbol: how many things in the whole project use it,
     /// not counting tests. The same number as the panel's "Used by".
     pub users: usize,
+    /// `true` when the program starts in this box: it is, or holds, one
+    /// of the files where the program starts.
+    pub starts: bool,
     /// The middle of the box: `x` in box widths, `y` in rows.
     pub x: f64,
     pub y: f64,
@@ -297,6 +303,7 @@ impl GraphIndex {
             layer_of: layers,
             users,
             layer_files,
+            entries: OnceLock::new(),
         }
     }
 
@@ -360,9 +367,18 @@ impl GraphIndex {
     /// the node itself, or the folder, layer, file or class it is inside.
     /// `None` when the view does not show the node.
     pub fn box_in_view(&self, view_id: &str, node: usize) -> Option<String> {
-        let frame = self.frame(view_id)?;
-        let child = (frame.member)(node)?;
-        Some(frame.children[child].id.clone())
+        self.boxes_of(view_id, &[node]).pop().flatten()
+    }
+
+    /// `box_in_view` for many nodes, with the view worked out once.
+    pub(crate) fn boxes_of(&self, view_id: &str, nodes: &[usize]) -> Vec<Option<String>> {
+        let Some(frame) = self.frame(view_id) else {
+            return vec![None; nodes.len()];
+        };
+        nodes
+            .iter()
+            .map(|&node| (frame.member)(node).map(|child| frame.children[child].id.clone()))
+            .collect()
     }
 
     /// The files of a layer, sorted by path.
@@ -760,6 +776,12 @@ impl GraphIndex {
             uses[a] += 1;
             used_by[b] += 1;
         }
+        let mut starts = vec![false; children.len()];
+        for &entry in self.entry_files() {
+            if let Some(child) = member(entry) {
+                starts[child] = true;
+            }
+        }
         let layout = layered_layout(children.len(), &links);
         let positions = layout.positions;
 
@@ -812,6 +834,7 @@ impl GraphIndex {
                 outside_out: outside_out[i],
                 used_by: used_by[i],
                 uses: uses[i],
+                starts: starts[i],
                 x: positions[i].0,
                 y: positions[i].1,
             })

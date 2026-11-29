@@ -23,6 +23,7 @@ pub mod layout;
 pub mod model;
 pub mod rehearse;
 pub mod resolve;
+pub mod route;
 pub mod scan;
 pub mod store;
 pub mod tour;
