@@ -2,7 +2,7 @@
   "name": "und",
   "owner": { "name": "bayshores" },
   "metadata": {
-    "description": "Understand a codebase: a map of its files and functions, built without AI calls."
+    "description": "Understand a codebase: an exact map of its files and functions, read from the code itself."
   },
   "plugins": [{ "name": "und", "source": "./plugin" }]
 }

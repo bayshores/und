@@ -17,7 +17,7 @@ use und_server::{ServeOptions, Server};
 #[command(
     name = "und",
     version,
-    about = "Understand a codebase: scan it into a graph, with no AI calls."
+    about = "Understand a codebase: scan it into an exact map, read from the code itself."
 )]
 struct Cli {
     #[command(subcommand)]

@@ -2,7 +2,7 @@
 
 # ünd
 
-ünd draws a map of a codebase so you can explain your own project. It reads the files on your computer and uses no AI to do it.
+ünd draws an exact map of a codebase, read from the code itself, so you can explain your own project. A code parser finds every file, function and link, so none of them is made up. AI is optional and only adds words, like file descriptions and group names.
 
 It is for people who build with AI coding agents and later find they cannot say how their project works.
 
