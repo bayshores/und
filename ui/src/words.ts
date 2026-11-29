@@ -43,21 +43,6 @@ const LANGUAGES: Record<string, string> = {
   markdown: "Markdown",
 };
 
-const KIND_PLURALS: Record<string, string> = {
-  layer: "Layers",
-  folder: "Folders",
-  file: "Files",
-  document: "Documents",
-  config: "Settings files",
-  function: "Functions",
-  class: "Classes",
-};
-
-/** The heading for a list of things of one kind. */
-export function kindPlural(kind: string): string {
-  return KIND_PLURALS[kind] ?? "Contents";
-}
-
 /** The most specific word for a node: "Method" rather than "Function". */
 function specific(kind: string, subkind: string | null): string {
   return subkind && KIND_NAMES[subkind] ? subkind : kind;
