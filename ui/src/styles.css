@@ -493,6 +493,11 @@ code {
   animation: none;
 }
 
+/* A stop of the tour arrives a little more slowly. */
+.world-inner.is-guided {
+  animation-duration: 240ms;
+}
+
 /* The picture of the view around this one, or of the view inside a box.
    The map places it and sets how strongly it shows. */
 .world-ghost {
@@ -531,6 +536,10 @@ code {
   --line: var(--used-by);
 }
 
+.edge {
+  transition: opacity 160ms;
+}
+
 .edge-off {
   opacity: 0.2;
 }
@@ -544,6 +553,7 @@ code {
   fill: none;
   stroke: var(--line);
   stroke-linecap: round;
+  transition: stroke 160ms;
 }
 
 .edge-guess .edge-line {
@@ -552,6 +562,7 @@ code {
 
 .edge-tip {
   fill: var(--line);
+  transition: fill 160ms;
 }
 
 .edge-tip-uses {
@@ -601,7 +612,9 @@ code {
   cursor: pointer;
   transition:
     opacity 120ms,
-    border-color 120ms;
+    border-color 120ms,
+    background-color 120ms,
+    box-shadow 120ms;
 }
 
 .node:hover {
@@ -629,6 +642,25 @@ code {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--element));
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* The box of the tour's stop, when the map gets there: one ring that
+   widens and fades. */
+.node.is-stop {
+  animation: landed 900ms ease-out;
+}
+
+@keyframes landed {
+  from {
+    box-shadow:
+      0 0 0 1px var(--accent),
+      0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent);
+  }
+  to {
+    box-shadow:
+      0 0 0 1px var(--accent),
+      0 0 0 10px color-mix(in srgb, var(--accent) 0%, transparent);
+  }
 }
 
 .node.is-far {
@@ -802,6 +834,107 @@ code {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* The tour                                                            */
+/* ------------------------------------------------------------------ */
+
+/* The tour stays in view while the details under it are scrolled. */
+.tour {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--border);
+}
+
+/* One short line per stop. The lines up to this stop are filled. A click
+   on a line goes to its stop. */
+.tour-steps {
+  display: flex;
+  gap: 3px;
+  margin: 0;
+  padding: 0 12px 6px;
+  list-style: none;
+}
+
+.tour-steps li {
+  flex: 1;
+}
+
+.tour-step {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.tour-step::before {
+  content: "";
+  flex: 1;
+  height: 2px;
+  background: var(--border);
+  transition: background-color 160ms;
+}
+
+.tour-step.is-done::before {
+  background: var(--accent);
+}
+
+.tour-step:hover::before {
+  background: var(--text);
+}
+
+/* The words of a stop come in from the side the tour is moving to. */
+.tour-body {
+  padding-bottom: 10px;
+  animation: tour-next 180ms ease-out;
+}
+
+.tour-body.is-back {
+  animation-name: tour-back;
+}
+
+@keyframes tour-next {
+  from {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+}
+
+@keyframes tour-back {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+}
+
+.tour-actions {
+  padding: 0 12px 12px;
+}
+
+/* The details of the stop come in just after its words. */
+.tour ~ .dock-pane {
+  animation: tour-details 220ms 80ms ease-out backwards;
+}
+
+@keyframes tour-details {
+  from {
+    opacity: 0;
+  }
+}
+
+/* In a low or narrow window the tour scrolls with the rest, so it cannot
+   cover the details. */
+@media (max-width: 820px), (max-height: 560px) {
+  .tour {
+    position: static;
+  }
 }
 
 /* A group of rows under a small heading with a count. */
@@ -1080,10 +1213,17 @@ code {
 
 @media (prefers-reduced-motion: reduce) {
   .world-inner,
-  .node.is-from {
+  .node.is-from,
+  .node.is-stop,
+  .tour-body,
+  .tour ~ .dock-pane {
     animation: none;
   }
-  .node {
+  .node,
+  .edge,
+  .edge-line,
+  .edge-tip,
+  .tour-step::before {
     transition: none;
   }
 }
