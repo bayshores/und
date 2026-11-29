@@ -117,6 +117,77 @@ fn a_layer_view_shows_its_files() {
 }
 
 #[test]
+fn the_tests_view_describes_what_its_folders_check() {
+    let mut graph = graph_of(&[
+        ("src/components/Button.tsx", "export function Button() {}"),
+        ("src/utils/format.ts", "export function format() {}"),
+        (
+            "checks/button.test.ts",
+            "import { Button } from '../src/components/Button';\n\
+             import { format } from '../src/utils/format';",
+        ),
+        (
+            "checks/format.test.ts",
+            "import { format } from '../src/utils/format';",
+        ),
+        ("other/alone.test.ts", "export function test() {}"),
+    ]);
+    graph.readmes.insert(
+        "checks/".into(),
+        "This README describes the program.".into(),
+    );
+    let index = GraphIndex::new(graph);
+    let tests = index.view("layer:test").unwrap();
+    // Each program has one file the tests use. The web app comes first
+    // in the top view, even though both tests use the library's file.
+    assert_eq!(tests.nodes[0].label, "checks/");
+    assert_eq!(
+        tests.nodes[0].description.as_deref(),
+        Some("2 test files that check the web app.")
+    );
+    assert_eq!(tests.nodes[1].label, "other/");
+    assert_eq!(tests.nodes[1].description.as_deref(), Some("1 test file."));
+}
+
+#[test]
+fn the_test_stop_keeps_the_biggest_folders_when_their_names_are_long() {
+    let mut paths = vec!["big/test_a.ts".to_string(), "big/test_b.ts".to_string()];
+    for name in ['a', 'b', 'c', 'd'] {
+        paths.push(format!("{}/test.ts", name.to_string().repeat(200)));
+    }
+    let sources: Vec<_> = paths.iter().map(|path| (path.as_str(), "")).collect();
+    let tour = index_of(&sources).generated_tour();
+    let stop = tour.steps.last().unwrap();
+    assert_eq!(stop.view, "layer:test");
+    assert!(stop.text.contains("5 folders: `big/` (2 files),"));
+    assert!(stop.text.ends_with("and 2 more folders."), "{}", stop.text);
+    assert!(stop.text.chars().count() < crate::tour::TEXT_LIMIT);
+}
+
+#[test]
+fn the_test_stop_names_the_selected_tests_folder_when_it_stops_on_a_file() {
+    let sources = [
+        ("tests/test_a.ts", ""),
+        ("one/test.ts", ""),
+        ("two/test.ts", ""),
+        ("three/test.ts", ""),
+        ("four/test.ts", ""),
+        ("five/test.ts", "import '../src/utils/format';"),
+        ("src/utils/format.ts", "export function format() {}"),
+    ];
+    let tour = index_of(&sources[..1]).generated_tour();
+    let stop = tour.steps.last().unwrap();
+    assert_eq!(stop.node.as_deref(), Some("tests/test_a.ts"));
+    assert!(stop.text.ends_with("It is in `tests/`."));
+
+    let tour = index_of(&sources).generated_tour();
+    let stop = tour.steps.last().unwrap();
+    assert_eq!(stop.node.as_deref(), Some("five/test.ts"));
+    assert_eq!(stop.view, "layer:test|five/");
+    assert!(stop.text.ends_with("This test is in `five/`."));
+}
+
+#[test]
 fn a_file_view_shows_its_symbols() {
     let index = index_of(PROJECT);
     let view = index.view("src/utils/format.ts").unwrap();

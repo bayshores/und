@@ -17,6 +17,7 @@ use crate::layout::layered_layout_below;
 use crate::manifest::is_readme;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
+use crate::tour::{count, plain_name, FileLinks};
 
 mod groups;
 use groups::{group_files, FileGroup, GROUP_LIMIT};
@@ -597,8 +598,13 @@ impl GraphIndex {
         let mut kept_folders: Vec<(String, usize)> = Vec::new();
         let mut kept_files: Vec<usize> = Vec::new();
 
+        // Show where the tests are even when there are only a few.
+        let split_tests = layer.id == TEST_PART
+            && base.is_empty()
+            && layer.folder.is_empty()
+            && all.len() <= FLAT_LIMIT;
         let (mut folders, mut files) = loop {
-            if all.len() <= FLAT_LIMIT {
+            if all.len() <= FLAT_LIMIT && !split_tests {
                 break (Vec::new(), all);
             }
             let mut folders: BTreeMap<String, usize> = BTreeMap::new();
@@ -611,6 +617,9 @@ impl GraphIndex {
                     }
                     None => files.push(index),
                 }
+            }
+            if split_tests {
+                break (folders.into_iter().collect(), files);
             }
             // The biggest folder; of two the same size, the first by name.
             let biggest = folders
@@ -834,18 +843,26 @@ impl GraphIndex {
         }
     }
 
-    /// What a folder box says: the first sentence of the folder's own
-    /// README, or else the files it holds, the biggest first.
-    fn folder_text(&self, layer: &Part, folder: &str) -> String {
+    /// What a folder box says. For tests, say what they check.
+    fn folder_text(
+        &self,
+        folder: &str,
+        mut files: Vec<usize>,
+        test_uses: Option<&FileLinks>,
+    ) -> String {
+        if let Some(uses) = test_uses {
+            let tests = count(files.len(), "test file");
+            return match self.program_checked(&files, uses) {
+                Some(part) => {
+                    let verb = if files.len() == 1 { "checks" } else { "check" };
+                    format!("{tests} that {verb} the {}.", plain_name(part))
+                }
+                None => format!("{tests}."),
+            };
+        }
         if let Some(readme) = self.readmes.get(folder) {
             return crate::manifest::first_sentence(readme).to_string();
         }
-        let mut files: Vec<usize> = self
-            .files_in_layer(layer)
-            .iter()
-            .copied()
-            .filter(|&file| self.nodes[file].id.starts_with(folder))
-            .collect();
         files.sort_by_key(|&file| {
             (
                 std::cmp::Reverse(self.children[file].len()),
@@ -880,13 +897,17 @@ impl GraphIndex {
         // File node number -> child number.
         let mut child_of_file: HashMap<usize, usize> = HashMap::new();
 
+        let test_uses =
+            (layer.id == TEST_PART && !listing.folders.is_empty()).then(|| self.file_links().1);
         for (folder, count) in &listing.folders {
             let child = children.len();
-            for &index in self.files_in_layer(layer) {
-                if self.nodes[index].id.starts_with(folder.as_str()) {
-                    child_of_file.insert(index, child);
-                }
-            }
+            let files: Vec<usize> = self
+                .files_in_layer(layer)
+                .iter()
+                .copied()
+                .filter(|&file| self.nodes[file].id.starts_with(folder.as_str()))
+                .collect();
+            child_of_file.extend(files.iter().map(|&file| (file, child)));
             let view_id = format!("layer:{}|{}", layer.id, folder);
             children.push(Child {
                 id: view_id.clone(),
@@ -896,7 +917,7 @@ impl GraphIndex {
                 weight: *count,
                 opens: Some(view_id),
                 path: Some(folder.clone()),
-                description: Some(self.folder_text(layer, folder)),
+                description: Some(self.folder_text(folder, files, test_uses.as_ref())),
                 members: Vec::new(),
                 named_by_ai: false,
             });
