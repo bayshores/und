@@ -86,7 +86,8 @@ impl Store {
                  parent TEXT,
                  exported INTEGER NOT NULL,
                  signature TEXT,
-                 doc TEXT
+                 doc TEXT,
+                 loc INTEGER
              );
              CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
@@ -120,6 +121,20 @@ impl Store {
             conn,
             path: db_path.to_path_buf(),
         };
+
+        // Upgrade older databases that predate `nodes.loc`.
+        let has_loc = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "loc")
+        };
+        if !has_loc {
+            store
+                .conn
+                .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
+        }
 
         // Facts made by an older extractor are no longer trusted.
         let current = EXTRACTOR_VERSION.to_string();
@@ -215,8 +230,8 @@ impl Store {
             tx.execute("DELETE FROM edges", [])?;
             let mut insert_node = tx.prepare(
                 "INSERT INTO nodes (id, kind, subkind, name, path, start_line, end_line,
-                                    parent, exported, signature, doc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                    parent, exported, signature, doc, loc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for node in &graph.nodes {
                 insert_node.execute(params![
@@ -231,6 +246,7 @@ impl Store {
                     node.exported,
                     node.signature,
                     node.doc,
+                    node.loc,
                 ])?;
             }
             let mut insert_edge = tx.prepare(
@@ -289,7 +305,7 @@ impl Store {
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
-                    signature, doc
+                    signature, doc, loc
              FROM nodes {where_clause}"
         );
         let mut statement = self.conn.prepare(&sql)?;
@@ -308,6 +324,7 @@ impl Store {
                 signature: row.get(9)?,
                 doc: row.get(10)?,
                 summary: None,
+                loc: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -527,6 +544,7 @@ fn edge_kind_from(text: &str) -> EdgeKind {
     match text {
         "contains" => EdgeKind::Contains,
         "calls" => EdgeKind::Calls,
+        "renders" => EdgeKind::Renders,
         "inherits" => EdgeKind::Inherits,
         "implements" => EdgeKind::Implements,
         "tested_by" => EdgeKind::TestedBy,
@@ -541,4 +559,83 @@ fn escape_like(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_node_loc_and_renders_edges_and_migrates_legacy_db() {
+        let db = std::env::temp_dir().join(format!("und-store-loc-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+
+        // Simulate a legacy database whose `nodes` table predates `loc`.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE nodes (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, subkind TEXT,
+                    name TEXT NOT NULL, path TEXT, start_line INTEGER, end_line INTEGER,
+                    parent TEXT, exported INTEGER NOT NULL, signature TEXT, doc TEXT
+                );",
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&db).unwrap();
+        let graph = Graph {
+            nodes: vec![
+                Node {
+                    id: "src/App.tsx".to_string(),
+                    kind: NodeKind::File,
+                    subkind: Some("typescript".to_string()),
+                    name: "App.tsx".to_string(),
+                    path: Some("src/App.tsx".to_string()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(42),
+                },
+                Node {
+                    id: "src/Button.tsx".to_string(),
+                    kind: NodeKind::File,
+                    subkind: Some("typescript".to_string()),
+                    name: "Button.tsx".to_string(),
+                    path: Some("src/Button.tsx".to_string()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(15),
+                },
+            ],
+            edges: vec![Edge {
+                src: "src/App.tsx".to_string(),
+                dst: "src/Button.tsx".to_string(),
+                kind: EdgeKind::Renders,
+                confidence: Confidence::Exact,
+                line: Some(10),
+            }],
+            ..Graph::default()
+        };
+        store.save_scan(&[], &[], &graph).unwrap();
+        let loaded = store.load_graph().unwrap();
+        assert_eq!(loaded.nodes[0].loc, Some(42));
+        assert_eq!(loaded.nodes[1].loc, Some(15));
+        assert_eq!(loaded.edges[0].kind, EdgeKind::Renders);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 }

@@ -108,12 +108,22 @@ fn changed_code_and_the_files_that_use_it() {
         "only the method whose lines changed"
     );
     assert!(!store.whole_file);
+    assert_eq!(store.added_lines, 1);
+    assert_eq!(store.deleted_lines, 0);
+    assert_eq!(store.diff_hunks.len(), 1);
     let extra = impact
         .changed
         .iter()
         .find(|file| file.path == "src/extra.rs")
         .unwrap();
     assert!(extra.whole_file && extra.in_map);
+    assert_eq!(extra.added_lines, 1);
+    assert_eq!(extra.diff_hunks.len(), 1);
+
+    let note = und_core::impact::format_claude_note(&impact, Some("src/store.rs"));
+    assert!(note.contains("src/store.rs"));
+    assert!(note.contains("src/lib.rs"));
+    assert!(note.contains("tests/it.rs"));
 
     // `run` in lib.rs and the test `opens` both call `Store::save`.
     let affected: Vec<(&str, Vec<&str>, Vec<&str>)> = impact

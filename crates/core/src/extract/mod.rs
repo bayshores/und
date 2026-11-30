@@ -22,7 +22,16 @@ use crate::model::{Def, DefKind, FileFacts, Ref, RefKind, VarType};
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 6;
+pub const EXTRACTOR_VERSION: u32 = 7;
+
+/// Exact line count for a source file.
+pub(crate) fn count_lines(source: &str) -> u32 {
+    if source.is_empty() {
+        0
+    } else {
+        source.lines().count() as u32
+    }
+}
 
 /// What a capture in the query means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +231,7 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
 
     let mut facts = FileFacts {
         doc: file_doc(tree.root_node(), bytes, spec.hooks),
+        loc: Some(count_lines(source)),
         ..FileFacts::default()
     };
     let mut raw_defs: Vec<RawDef> = Vec::new();

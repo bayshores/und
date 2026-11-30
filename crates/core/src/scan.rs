@@ -73,6 +73,15 @@ pub enum ScanProgress {
     Saving,
 }
 
+/// What happened to one file during the scan.
+enum FileOutcome {
+    Code(Result<Box<Processed>, String>),
+    /// Non-extracted text file (HTML, CSS, Markdown, config) with its exact line count.
+    Other {
+        loc: Option<u32>,
+    },
+}
+
 /// What happened to one source file during the scan.
 struct Processed {
     hash: String,
@@ -121,18 +130,23 @@ pub fn scan_with_progress(
     let done = AtomicUsize::new(0);
     let every = (total / 100).max(1);
     progress(ScanProgress::Reading { done: 0, total });
-    let processed: Vec<Option<Result<Processed, String>>> = found
+    let processed: Vec<FileOutcome> = found
         .par_iter()
-        .map(|file| {
-            let FileClass::Code(_, grammar) = file.class else {
-                return None;
-            };
-            let outcome = process_file(&root, &file.path, grammar, cached.get(&file.path));
-            let now = done.fetch_add(1, Ordering::Relaxed) + 1;
-            if now.is_multiple_of(every) || now == total {
-                progress(ScanProgress::Reading { done: now, total });
+        .map(|file| match file.class {
+            FileClass::Code(_, grammar) => {
+                let outcome = process_file(&root, &file.path, grammar, cached.get(&file.path));
+                let now = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if now.is_multiple_of(every) || now == total {
+                    progress(ScanProgress::Reading { done: now, total });
+                }
+                FileOutcome::Code(outcome.map(Box::new))
             }
-            Some(outcome)
+            _ => {
+                let loc = std::fs::read(root.join(&file.path))
+                    .ok()
+                    .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)));
+                FileOutcome::Other { loc }
+            }
         })
         .collect();
     progress(ScanProgress::Linking);
@@ -144,10 +158,13 @@ pub fn scan_with_progress(
     for (file, outcome) in found.iter().zip(processed) {
         let mut facts = None;
         let mut hash = None;
+        let mut loc = None;
         match outcome {
-            None => {}
-            Some(Err(reason)) => problems.push((file.path.clone(), reason)),
-            Some(Ok(done)) => {
+            FileOutcome::Other { loc: other_loc } => {
+                loc = other_loc;
+            }
+            FileOutcome::Code(Err(reason)) => problems.push((file.path.clone(), reason)),
+            FileOutcome::Code(Ok(done)) => {
                 if let FileClass::Code(lang, _) = file.class {
                     summaries.push(FileSummary {
                         path: file.path.clone(),
@@ -157,6 +174,7 @@ pub fn scan_with_progress(
                         reparsed: done.reparsed,
                     });
                 }
+                loc = done.facts.loc;
                 hash = Some((done.hash, done.reparsed));
                 facts = Some(done.facts);
             }
@@ -166,6 +184,7 @@ pub fn scan_with_progress(
             path: file.path.clone(),
             class: file.class,
             facts,
+            loc,
         });
     }
 

@@ -21,6 +21,7 @@ fn graph_of(sources: &[(&str, &str)]) -> Graph {
                 path: path.to_string(),
                 class,
                 facts,
+                loc: Some(crate::extract::count_lines(source)),
             }
         })
         .collect();
@@ -580,13 +581,19 @@ fn a_view_shows_the_places_outside_it_that_it_is_linked_with() {
             .unwrap_or_else(|| panic!("{id} in {:?}", view.outside))
     };
     // Button.tsx (in the UI layer) and the tests use format.ts, so their
-    // layers are in the row above, as boxes of the top view.
+    // outside boxes point directly to the target file view + node id instead
+    // of jumping back to `root`.
     let button = place("outside:layer:web-app");
     assert_eq!(button.kind, "outside");
     assert!(button.y < top);
-    assert_eq!(button.goes_to.as_deref(), Some(ROOT_VIEW));
+    assert_eq!(button.goes_to.as_deref(), Some("layer:web-app"));
+    assert_eq!(
+        button.target_node.as_deref(),
+        Some("src/components/Button.tsx")
+    );
     let tests = place("outside:layer:test");
-    assert_eq!(tests.goes_to.as_deref(), Some(ROOT_VIEW));
+    assert_ne!(tests.goes_to.as_deref(), Some(ROOT_VIEW));
+    assert_eq!(tests.target_node.as_deref(), Some("tests/format.test.ts"));
     // Every line joins a place outside to a box of the view.
     let inside: Vec<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
     assert!(view
@@ -722,4 +729,108 @@ fn the_first_page_says_what_the_project_is_and_where_each_program_starts() {
     let starts: Vec<&str> = page.starts.iter().map(|start| start.id.as_str()).collect();
     assert_eq!(starts, ["web/main.tsx", "api/main.py"]);
     assert_eq!(page.starts[1].part, "Server");
+    assert_eq!(page.files, page.code_files + page.other_files);
+    assert_eq!(page.code_files, 5);
+    assert_eq!(page.other_files, 1);
+    assert!(page
+        .parts
+        .iter()
+        .all(|p| p.files == p.code_files + p.other_files));
+}
+
+#[test]
+fn file_panel_counts_align_with_symbol_level_arrows_and_adjacency_lists() {
+    // Go files in the same package call each other without any import edge,
+    // and a TS frontend calls a Rust axum endpoint via HTTP Requests.
+    let mut graph = graph_of(&[
+        (
+            "web/api.ts",
+            "export async function listScans() { return await fetch('/scans'); }\n",
+        ),
+        (
+            "server/routes.rs",
+            "fn router() { Router::new().route(\"/scans\", get(list_scans)); }\nasync fn list_scans() {}\n",
+        ),
+        (
+            "goapp/main.go",
+            "package main\nfunc main() { Helper() }\n",
+        ),
+        (
+            "goapp/helper.go",
+            "package main\nfunc Helper() {}\n",
+        ),
+    ]);
+    graph.manifests = vec![
+        Manifest {
+            folder: "web/".to_string(),
+            file: "web/package.json".to_string(),
+            family: Family::Js,
+            name: None,
+            deps: vec!["react".to_string()],
+            program: false,
+        },
+        Manifest {
+            folder: "server/".to_string(),
+            file: "server/Cargo.toml".to_string(),
+            family: Family::Rust,
+            name: None,
+            deps: vec!["axum".to_string()],
+            program: true,
+        },
+        Manifest {
+            folder: "goapp/".to_string(),
+            file: "goapp/go.mod".to_string(),
+            family: Family::Go,
+            name: Some("example.com/goapp".to_string()),
+            deps: Vec::new(),
+            program: true,
+        },
+    ];
+    let index = GraphIndex::new(graph);
+
+    // Adjacency lists cover every kept edge.
+    let total_out: usize = index.out_edges.iter().map(Vec::len).sum();
+    let total_in: usize = index.in_edges.iter().map(Vec::len).sum();
+    assert_eq!(total_out, index.edge_count());
+    assert_eq!(total_in, index.edge_count());
+
+    // Rust server file is used by web/api.ts via symbol-level HTTP Requests.
+    let server_detail = index.node_detail("server/routes.rs").unwrap();
+    assert_eq!(server_detail.used_by.len(), 1);
+    assert_eq!(server_detail.used_by[0].id, "web/api.ts");
+    assert_eq!(server_detail.used_by[0].home_view, "layer:web-app");
+    let server_view = index.view("layer:server").unwrap();
+    let server_box = server_view
+        .nodes
+        .iter()
+        .find(|n| n.id == "server/routes.rs")
+        .unwrap();
+    assert_eq!(server_box.users, 1);
+
+    // Go same-package file `goapp/helper.go` is used by `goapp/main.go` with no import edge.
+    let helper_detail = index.node_detail("goapp/helper.go").unwrap();
+    assert_eq!(helper_detail.used_by.len(), 1);
+    assert_eq!(helper_detail.used_by[0].id, "goapp/main.go");
+    let main_detail = index.node_detail("goapp/main.go").unwrap();
+    assert_eq!(main_detail.uses.len(), 1);
+    assert_eq!(main_detail.uses[0].id, "goapp/helper.go");
+}
+
+#[test]
+fn starts_here_is_unified_between_overview_and_map() {
+    let index = index_of(PROGRAMS);
+    let overview = index.overview();
+    let overview_starts: std::collections::BTreeSet<&str> =
+        overview.starts.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        overview_starts,
+        std::collections::BTreeSet::from(["src/main.ts"])
+    );
+    // Scripts part (`tools/cli.ts`) is not listed as a program start in overview,
+    // so the map must not badge `layer:scripts` or `tools/cli.ts` as "Starts here".
+    let root = index.view(ROOT_VIEW).unwrap();
+    let scripts_box = root.nodes.iter().find(|n| n.id == "layer:scripts").unwrap();
+    assert!(!scripts_box.starts);
+    let scripts_view = index.view("layer:scripts").unwrap();
+    assert!(scripts_view.nodes.iter().all(|n| !n.starts));
 }
