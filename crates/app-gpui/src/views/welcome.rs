@@ -19,16 +19,25 @@ use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 
-use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
+use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::canvas::overview::{OverviewCanvas, StoryState};
 use crate::canvas::territory::{
-    render_territory_canvas, TerritoryCallbacks, TerritoryCanvasProps, RESPONSIVE_STACK_WIDTH,
+    render_territory_canvas, QuizCanvasOverlay, TerritoryCallbacks, TerritoryCanvasProps,
+    RESPONSIVE_STACK_WIDTH,
 };
 use crate::platform;
 use crate::state::{ActiveTab, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore};
 use crate::theme::{RecentProject, ThemeStore, ThemeTokens};
+use crate::views::changes::{
+    changes_titlebar_subtitle, load_recent_commits, render_changes_canvas, ChangesActions,
+    ChangesCanvasProps,
+};
 use crate::views::code_sheet::{
     render_code_sheet, CachedCodeProof, CodeSheetActions, CodeSheetProps, NeighborListTab,
+};
+use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
+use crate::views::quiz_sheet::{
+    quiz_titlebar_subtitle, render_quiz_sheet, QuizSheetActions, QuizSheetProps,
 };
 use crate::views::search_modal::{
     render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
@@ -360,8 +369,14 @@ impl ShellWindow {
                         view.cached_proof = None;
                         view.expanded_neighbors = None;
                         view.show_full_file = false;
+                        let initial_tab = state.active_tab;
                         view.project = Some(state);
                         view.refresh_cached_proof();
+                        if initial_tab == ActiveTab::Quiz {
+                            view.ensure_quiz_ready();
+                        } else if initial_tab == ActiveTab::Changes {
+                            view.refresh_changes(None, cx);
+                        }
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Could not read project: {err}"));
@@ -529,6 +544,149 @@ impl ShellWindow {
             }
         }
         cx.notify();
+    }
+
+    fn ensure_quiz_ready(&mut self) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let was_initialized = proj.quiz.initialized;
+        proj.quiz.ensure_started(&proj.index, &proj.root);
+        if !was_initialized && !proj.quiz.questions.is_empty() {
+            let target_step = std::env::var("UND_QUIZ_STEP")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .map(|n| n - 1);
+            if let Some(step) = target_step {
+                let capped = step.min(proj.quiz.questions.len().saturating_sub(1));
+                for _ in 0..capped {
+                    if let Some(ans) = proj.quiz.current_question().map(|q| q.answer) {
+                        proj.quiz.answer_choice(&proj.index, ans);
+                        proj.quiz.next_question(&proj.index);
+                    }
+                }
+            }
+            if std::env::var("UND_QUIZ_AUTO_ANSWER")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            {
+                if let Some(ans) = proj.quiz.current_question().map(|q| q.answer) {
+                    proj.quiz.answer_choice(&proj.index, ans);
+                }
+            }
+        }
+    }
+
+    fn refresh_changes(&mut self, since_override: Option<String>, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if let Some(since) = since_override {
+            proj.changes.since = since;
+        }
+        proj.changes.commit_picker_open = false;
+        proj.changes.copied_notice = None;
+        proj.changes.loading = true;
+
+        let root = proj.root.clone();
+        let since = proj.changes.since.clone();
+        let index = Arc::clone(&proj.index);
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let commits = load_recent_commits(&root);
+            let changes = und_core::impact::changes_since(&root, &since)?;
+            let impact = index.impact(&since, &changes);
+            Ok::<_, anyhow::Error>((impact, commits))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(proj) = view.project.as_mut() {
+                    match result {
+                        Ok((impact, commits)) => {
+                            proj.changes.apply_impact(impact, commits);
+                        }
+                        Err(err) => {
+                            proj.changes.apply_error(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        let needs_quiz_init = tab == ActiveTab::Quiz
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| !proj.quiz.initialized);
+        let needs_changes_load = tab == ActiveTab::Changes
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| !proj.changes.loaded && !proj.changes.loading);
+
+        if let Some(proj) = self.project.as_mut() {
+            proj.set_tab(tab);
+        }
+        if needs_quiz_init {
+            self.ensure_quiz_ready();
+        }
+        if needs_changes_load {
+            self.refresh_changes(None, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.themes_open {
+            return;
+        }
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if proj.search_open || proj.active_tab != ActiveTab::Quiz {
+            return;
+        }
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+
+        let key = event.keystroke.key.as_str();
+        if proj.quiz.is_current_answered() {
+            if matches!(key, "enter" | "space") {
+                proj.quiz.next_question(&proj.index);
+                cx.notify();
+            }
+            return;
+        }
+
+        let picked = match key {
+            "1" | "a" => Some(0),
+            "2" | "b" => Some(1),
+            "3" | "c" => Some(2),
+            "4" | "d" => Some(3),
+            _ => None,
+        };
+        if let Some(choice_idx) = picked {
+            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+                cx.notify();
+            }
+        }
     }
 
     fn render_welcome(
@@ -1008,10 +1166,7 @@ impl ShellWindow {
                         }),
                         on_practice_quiz: Rc::new(move |_window, cx| {
                             let _ = weak_quiz.update(cx, |this, cx| {
-                                if let Some(proj) = this.project.as_mut() {
-                                    proj.set_tab(ActiveTab::Quiz);
-                                    cx.notify();
-                                }
+                                this.select_tab(ActiveTab::Quiz, cx);
                             });
                         }),
                         on_copy_summary: Rc::new(move |text, _window, cx| {
@@ -1069,131 +1224,221 @@ impl ShellWindow {
             .into_any_element()
     }
 
-    /// Clean landing/handoff view for Story, Quiz, and Changes tabs while
-    /// preserving `ProjectState` across tab switches until Sub-Issues 4 and 5 land.
-    fn render_secondary_tab(
-        &self,
-        proj: &ProjectState,
+    fn render_story_workspace(&self, theme: &ThemeTokens) -> AnyElement {
+        if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
+            return div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .rounded_t(px(14.0))
+                .bg(rgb(theme.canvas_bg))
+                .border_t_1()
+                .border_color(rgba(theme.border_subtle))
+                .flex()
+                .child(canvas.clone())
+                .child(sheet.clone())
+                .into_any_element();
+        }
+        div().flex_1().bg(rgb(theme.canvas_bg)).into_any_element()
+    }
+
+    fn render_quiz_workspace(
+        &mut self,
         theme: &ThemeTokens,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if proj.active_tab == ActiveTab::Story {
-            if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
-                return div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .rounded_t(px(14.0))
-                    .bg(rgb(theme.canvas_bg))
-                    .border_t_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .flex()
-                    .child(canvas.clone())
-                    .child(sheet.clone())
-                    .into_any_element();
-            }
-        }
-
-        let (headline, body_copy, cta_label) = match proj.active_tab {
-            ActiveTab::Story => (
-                format!("Welcome to {}", proj.name),
-                proj.overview.summary.clone(),
-                "Jump to Map",
-            ),
-            ActiveTab::Quiz => (
-                "Active Recall Quiz".to_string(),
-                "Click-on-map quiz questions connect each screen to its proving lines of code."
-                    .to_string(),
-                "Return to Map",
-            ),
-            ActiveTab::Changes => (
-                "Plain-English Git Changes".to_string(),
-                "Review modified files, untouched callers, and related tests before committing."
-                    .to_string(),
-                "Return to Map",
-            ),
-            ActiveTab::Map => return div().into_any_element(),
+        self.ensure_quiz_ready();
+        let Some(proj) = &self.project else {
+            return div().into_any_element();
         };
 
-        let start_rows = proj
-            .overview
-            .starts
-            .iter()
-            .take(4)
-            .enumerate()
-            .map(|(idx, start)| {
-                let target_id = start.id.clone();
-                let icon_path = icon_path_for_file(&start.id);
-                div()
-                    .id(SharedString::from(format!("story-start-file-{idx}")))
-                    .w_full()
-                    .rounded(px(11.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(rgba(theme.border_strong)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.jump_to_file(target_id.clone(), window, cx);
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .children(icon_path.map(|icon| {
-                                svg()
-                                    .path(icon)
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(theme.accent_outgoing))
-                            }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme.text_primary))
-                                            .child(start.part.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_MONO_FAMILY)
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(theme.text_muted))
-                                            .child(start.id.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_secondary))
-                            .child("Show on Map"),
-                    )
-            })
-            .collect::<Vec<_>>();
+        let quiz_view_id = proj.quiz.active_view_id(&proj.index, &proj.active_view_id);
+        let overlay =
+            (!proj.quiz.questions.is_empty() && !proj.quiz.finished).then(|| QuizCanvasOverlay {
+                subject_id: proj.quiz.subject_id.clone(),
+                choice_ids: proj.quiz.choice_ids.clone(),
+                correct_id: proj.quiz.correct_id.clone(),
+                wrong_id: proj.quiz.wrong_id.clone(),
+            });
+
+        let weak_card = cx.weak_entity();
+        let weak_mode = cx.weak_entity();
+        let weak_zi = cx.weak_entity();
+        let weak_zo = cx.weak_entity();
+        let weak_fit = cx.weak_entity();
+        let weak_pan = cx.weak_entity();
+        let weak_wheel_zoom = cx.weak_entity();
+        let weak_drag_start = cx.weak_entity();
+        let weak_drag_move = cx.weak_entity();
+        let weak_drag_end = cx.weak_entity();
+
+        let territory_callbacks = TerritoryCallbacks {
+            on_click_card: Rc::new(move |card, _window, cx| {
+                let _ = weak_card.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        if proj.quiz.answer_by_file_id(&proj.index, &card.id) {
+                            cx.notify();
+                        }
+                    }
+                });
+            }),
+            on_clear_selection: Rc::new(|_window, _cx| {}),
+            on_select_neighbor_part: Rc::new(|_view_id, _window, _cx| {}),
+            on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
+                let _ = weak_mode.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.set_label_mode(mode);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_in: Rc::new(move |_window, cx| {
+                let _ = weak_zi.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_in();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_out: Rc::new(move |_window, cx| {
+                let _ = weak_zo.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_out();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_fit_camera: Rc::new(move |_window, cx| {
+                let _ = weak_fit.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.reset_fit();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_pan_delta: Rc::new(move |dx, dy, _window, cx| {
+                let _ = weak_pan.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.pan_by(dx, dy);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_wheel_zoom: Rc::new(move |step, _window, cx| {
+                let _ = weak_wheel_zoom.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.set_zoom(proj.camera.zoom + step);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_start: Rc::new(move |pos, _window, cx| {
+                let _ = weak_drag_start.update(cx, |this, _| {
+                    this.drag_last_pos = Some(pos);
+                    this.drag_moved = false;
+                });
+            }),
+            on_drag_move: Rc::new(move |pos, _window, cx| {
+                let _ = weak_drag_move.update(cx, |this, cx| {
+                    if let Some(prev) = this.drag_last_pos {
+                        let dx = f32::from(pos.x - prev.x);
+                        let dy = f32::from(pos.y - prev.y);
+                        if dx.abs() + dy.abs() > 2.0 {
+                            this.drag_moved = true;
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.camera.pan_by(dx, dy);
+                            }
+                            this.drag_last_pos = Some(pos);
+                            cx.notify();
+                        }
+                    }
+                });
+            }),
+            on_drag_end: Rc::new(move |_window, cx| {
+                let _ = weak_drag_end.update(cx, |this, _| {
+                    this.drag_last_pos = None;
+                });
+            }),
+        };
+
+        let territory_el = render_territory_canvas(
+            TerritoryCanvasProps {
+                index: &proj.index,
+                overview: &proj.overview,
+                active_view_id: &quiz_view_id,
+                selected_file_id: None,
+                hovered_target_id: None,
+                label_mode: proj.label_mode,
+                camera: proj.camera,
+                theme,
+                window_width,
+                quiz_overlay: overlay.as_ref(),
+            },
+            territory_callbacks,
+        );
+
+        let weak_pick = cx.weak_entity();
+        let weak_next = cx.weak_entity();
+        let weak_skip = cx.weak_entity();
+        let weak_restart = cx.weak_entity();
+        let weak_open = cx.weak_entity();
+        let weak_back = cx.weak_entity();
+
+        let quiz_sheet_el = render_quiz_sheet(
+            QuizSheetProps {
+                project_root: &proj.root,
+                index: &proj.index,
+                quiz: &proj.quiz,
+                theme,
+            },
+            QuizSheetActions {
+                on_pick_choice: Rc::new(move |choice_idx, _window, cx| {
+                    let _ = weak_pick.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_next: Rc::new(move |_window, cx| {
+                    let _ = weak_next.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.quiz.next_question(&proj.index);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_skip: Rc::new(move |_window, cx| {
+                    let _ = weak_skip.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.quiz.skip_question(&proj.index);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_restart: Rc::new(move |_window, cx| {
+                    let _ = weak_restart.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.quiz.restart_fresh(&proj.index, &proj.root);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_open_in_map: Rc::new(move |file_id, window, cx| {
+                    let _ = weak_open.update(cx, |this, cx| {
+                        this.jump_to_file(file_id.clone(), window, cx);
+                    });
+                }),
+                on_back_to_map: Rc::new(move |_window, cx| {
+                    let _ = weak_back.update(cx, |this, cx| {
+                        this.select_tab(ActiveTab::Map, cx);
+                    });
+                }),
+            },
+        );
 
         div()
             .flex_1()
@@ -1204,83 +1449,153 @@ impl ShellWindow {
             .bg(rgb(theme.canvas_bg))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
-            .p(px(32.0))
             .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(560.0))
-                    .rounded(px(18.0))
-                    .bg(rgb(theme.surface_sheet))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .p(px(26.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(headline),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.5))
-                                    .line_height(px(20.0))
-                                    .text_color(rgb(theme.text_secondary))
-                                    .child(body_copy),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(format!(
-                                        "{} code files of {} total scanned in {} ms",
-                                        proj.overview.code_files,
-                                        proj.overview.files,
-                                        proj.elapsed_ms
-                                    )),
-                            ),
-                    )
-                    .child(div().flex().flex_col().gap(px(8.0)).children(start_rows))
-                    .child(
-                        div()
-                            .id("secondary-tab-jump-map-btn")
-                            .w(px(180.0))
-                            .h(px(38.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(theme.primary_cta_bg))
-                            .border_1()
-                            .border_color(rgba(theme.border_strong))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.primary_cta_text))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if let Some(proj) = this.project.as_mut() {
-                                    proj.set_tab(ActiveTab::Map);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(cta_label),
-                    ),
-            )
+            .child(territory_el)
+            .child(quiz_sheet_el)
+            .into_any_element()
+    }
+
+    fn render_changes_workspace(
+        &mut self,
+        theme: &ThemeTokens,
+        window_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|proj| !proj.changes.loaded && !proj.changes.loading)
+        {
+            self.refresh_changes(None, cx);
+        }
+
+        let Some(proj) = &self.project else {
+            return div().into_any_element();
+        };
+
+        let weak_select = cx.weak_entity();
+        let weak_inspect = cx.weak_entity();
+        let weak_copy_test = cx.weak_entity();
+        let weak_refresh = cx.weak_entity();
+        let weak_picker = cx.weak_entity();
+        let weak_commit = cx.weak_entity();
+        let weak_back = cx.weak_entity();
+
+        let changes_main = render_changes_canvas(
+            ChangesCanvasProps {
+                index: &proj.index,
+                state: &proj.changes,
+                theme,
+                window_width,
+            },
+            ChangesActions {
+                on_select_changed_file: Rc::new(move |path, _window, cx| {
+                    let _ = weak_select.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.changes.selected_file = Some(path.clone());
+                            proj.changes.copied_notice = None;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_inspect_link: Rc::new(move |file_id, window, cx| {
+                    let _ = weak_inspect.update(cx, |this, cx| {
+                        this.jump_to_file(file_id.clone(), window, cx);
+                    });
+                }),
+                on_copy_test: Rc::new(move |cmd, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                    let _ = weak_copy_test.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.changes.copied_notice = Some(format!("Copied: {cmd}"));
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_refresh: Rc::new(move |_window, cx| {
+                    let _ = weak_refresh.update(cx, |this, cx| {
+                        this.refresh_changes(None, cx);
+                    });
+                }),
+                on_toggle_commit_picker: Rc::new(move |_window, cx| {
+                    let _ = weak_picker.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.changes.commit_picker_open = !proj.changes.commit_picker_open;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_select_commit: Rc::new(move |rev, _window, cx| {
+                    let _ = weak_commit.update(cx, |this, cx| {
+                        this.refresh_changes(Some(rev.clone()), cx);
+                    });
+                }),
+                on_return_to_map: Rc::new(move |_window, cx| {
+                    let _ = weak_back.update(cx, |this, cx| {
+                        this.select_tab(ActiveTab::Map, cx);
+                    });
+                }),
+            },
+        );
+
+        let diff_sheet_el = proj.changes.impact.as_ref().and_then(|impact| {
+            let selected = proj
+                .changes
+                .selected_file
+                .as_deref()
+                .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))
+                .or_else(|| impact.changed.first())?;
+
+            let weak_copy = cx.weak_entity();
+            let weak_map = cx.weak_entity();
+            let weak_open = cx.weak_entity();
+
+            Some(render_diff_sheet(
+                DiffSheetProps {
+                    project_root: &proj.root,
+                    index: &proj.index,
+                    impact,
+                    selected,
+                    copied_notice: proj.changes.copied_notice.as_deref(),
+                    theme,
+                },
+                DiffSheetActions {
+                    on_copy_claude_note: Rc::new(move |note, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(note.clone()));
+                        let _ = weak_copy.update(cx, |this, cx| {
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.changes.copied_notice =
+                                    Some("Copied note for Claude".to_string());
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_show_on_map: Rc::new(move |file_id, window, cx| {
+                        let _ = weak_map.update(cx, |this, cx| {
+                            this.jump_to_file(file_id.clone(), window, cx);
+                        });
+                    }),
+                    on_open_in_editor: Rc::new(move |rel_path, line, _window, cx| {
+                        let _ = weak_open.update(cx, |this, cx| {
+                            this.open_project_file(&rel_path, line, cx);
+                        });
+                    }),
+                },
+            ))
+        });
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded_t(px(14.0))
+            .bg(rgb(theme.canvas_bg))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .child(changes_main)
+            .children(diff_sheet_el)
             .into_any_element()
     }
 }
@@ -1301,18 +1616,21 @@ impl Render for ShellWindow {
             .as_ref()
             .map(|p| p.active_tab)
             .unwrap_or(ActiveTab::Map);
-        let folder_subtitle = self.project.as_ref().map(|p| {
-            if active_tab == ActiveTab::Story {
-                self.story_state
-                    .as_ref()
-                    .map(|story| {
-                        let s = story.read(cx);
-                        format!("Story: Step {} of {}", s.step_number(), s.total_steps())
-                    })
-                    .unwrap_or_else(|| p.active_folder_display())
-            } else {
-                p.active_folder_display()
+        let folder_subtitle = self.project.as_ref().map(|p| match active_tab {
+            ActiveTab::Story => self
+                .story_state
+                .as_ref()
+                .map(|story| {
+                    let s = story.read(cx);
+                    format!("Story: Step {} of {}", s.step_number(), s.total_steps())
+                })
+                .unwrap_or_else(|| p.active_folder_display()),
+            ActiveTab::Quiz => {
+                let quiz_view = p.quiz.active_view_id(&p.index, &p.active_view_id);
+                quiz_titlebar_subtitle(&p.quiz, &p.folder_display_for_view(&quiz_view))
             }
+            ActiveTab::Changes => changes_titlebar_subtitle(&p.changes.since),
+            ActiveTab::Map => p.active_folder_display(),
         });
         let can_back = self.project.as_ref().is_some_and(ProjectState::can_go_back);
         let can_fwd = self
@@ -1363,10 +1681,7 @@ impl Render for ShellWindow {
                 }),
                 on_select_tab: Box::new(move |tab, _window, cx| {
                     let _ = weak_tab.update(cx, |this, cx| {
-                        if let Some(proj) = this.project.as_mut() {
-                            proj.set_tab(tab);
-                            cx.notify();
-                        }
+                        this.select_tab(tab, cx);
                     });
                 }),
                 on_open_search: Box::new(move |window, cx| {
@@ -1389,12 +1704,13 @@ impl Render for ShellWindow {
 
         let body = if self.project.is_none() {
             self.render_welcome(&theme, &recent_projects, cx)
-        } else if active_tab == ActiveTab::Map {
-            self.render_map_workspace(&theme, window_width, cx)
-        } else if let Some(ref proj) = self.project {
-            self.render_secondary_tab(proj, &theme, cx)
         } else {
-            div().into_any_element()
+            match active_tab {
+                ActiveTab::Map => self.render_map_workspace(&theme, window_width, cx),
+                ActiveTab::Story => self.render_story_workspace(&theme),
+                ActiveTab::Quiz => self.render_quiz_workspace(&theme, window_width, cx),
+                ActiveTab::Changes => self.render_changes_workspace(&theme, window_width, cx),
+            }
         };
 
         let mut root = div()
@@ -1407,6 +1723,9 @@ impl Render for ShellWindow {
             .font_family(FONT_UI_FAMILY)
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_root_key_down(event, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                 this.open_search(window, cx);
             }))
