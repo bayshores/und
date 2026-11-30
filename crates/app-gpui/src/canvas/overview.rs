@@ -36,9 +36,9 @@ pub const STORY_STOP_COUNT: usize = 6;
 pub const MIN_ZOOM: f32 = 0.5;
 pub const MAX_ZOOM: f32 = 1.8;
 
-const WORLD_CARD_W: f32 = 252.0;
-const WORLD_CARD_H: f32 = 252.0;
-const WORLD_CARD_BOTTOM_H: f32 = 236.0;
+const WORLD_CARD_W: f32 = 260.0;
+const WORLD_CARD_H: f32 = 266.0;
+const WORLD_CARD_BOTTOM_H: f32 = 250.0;
 const WORLD_GAP_X: f32 = 42.0;
 const WORLD_GAP_Y: f32 = 62.0;
 
@@ -698,12 +698,13 @@ impl OverviewCanvas {
                 ),
         );
 
-        // Plain-English 1-line part description.
+        // Plain-English 2-line part description so sentences never cut off mid-word.
         if !card.description.is_empty() {
             container = container.child(
                 div()
                     .w_full()
-                    .truncate()
+                    .line_clamp(2)
+                    .line_height(px(16.0))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(desc_size))
                     .text_color(rgb(theme.text_secondary))
@@ -1135,8 +1136,8 @@ fn card_screen_rect(
     viewport_h: f32,
     camera: StoryCamera,
 ) -> ScreenRect {
-    let w = (card.world_w * camera.zoom).clamp(206.0, 340.0);
-    let h = (card.world_h * camera.zoom).clamp(210.0, 340.0);
+    let w = (card.world_w * camera.zoom).clamp(214.0, 360.0);
+    let h = (card.world_h * camera.zoom).clamp(224.0, 360.0);
     let cx = viewport_w * 0.5 + (card.world_cx + camera.pan_x) * camera.zoom;
     let cy = viewport_h * 0.5 + (card.world_cy + camera.pan_y) * camera.zoom;
     ScreenRect {
@@ -1847,20 +1848,22 @@ fn build_six_stops(
         .filter(|p| p.preview_files.iter().any(|f| f.is_entry))
         .map(|p| p.id.clone())
         .collect();
+    let stop3_parts = if start_part_ids.is_empty() {
+        all_part_ids.clone()
+    } else {
+        start_part_ids
+    };
+    let stop3_cam = focus_camera_for_parts(parts, &stop3_parts);
     let stop3 = StoryStop {
         index: 2,
         title: "Where each part starts".to_string(),
         short_subtitle: "First files that run when it starts".to_string(),
         explanation: concise_two_sentences(&step3_text),
-        highlighted_parts: if start_part_ids.is_empty() {
-            all_part_ids.clone()
-        } else {
-            start_part_ids
-        },
+        highlighted_parts: stop3_parts,
         highlighted_files: start_file_ids,
         active_corridor: None,
         key_files: start_files,
-        anchor_camera: StoryCamera::default(),
+        anchor_camera: stop3_cam,
     };
 
     // Stop 4: How the main parts talk to each other (with anchored corridor pill!).
@@ -1949,6 +1952,7 @@ fn build_six_stops(
             )
         };
 
+    let stop4_cam = focus_camera_for_parts(parts, &step4_parts);
     let stop4 = StoryStop {
         index: 3,
         title: step4_title,
@@ -1958,7 +1962,7 @@ fn build_six_stops(
         highlighted_files: step4_files,
         active_corridor: step4_corridor,
         key_files: step4_keys,
-        anchor_camera: StoryCamera::default(),
+        anchor_camera: stop4_cam,
     };
 
     // Stop 5: What most code relies on.
@@ -1991,6 +1995,7 @@ fn build_six_stops(
                 )
             }
         });
+    let stop5_cam = focus_camera_for_parts(parts, &hub_part_ids);
     let stop5 = StoryStop {
         index: 4,
         title: "What most code relies on".to_string(),
@@ -2000,7 +2005,7 @@ fn build_six_stops(
         highlighted_files: hub_file_ids,
         active_corridor: None,
         key_files: hub_files,
-        anchor_camera: StoryCamera::default(),
+        anchor_camera: stop5_cam,
     };
 
     // Stop 6: Explain it in 30 seconds.
@@ -2019,6 +2024,30 @@ fn build_six_stops(
     };
 
     vec![stop1, stop2, stop3, stop4, stop5, stop6]
+}
+
+/// Computes a subtle, guided focus camera framing a subset of parts during a
+/// Story step so stepping `1 -> 2 -> ... -> 6` visibly glides across the canvas
+/// while keeping the overall architecture comfortably in view.
+fn focus_camera_for_parts(parts: &[OverviewPartCard], target_ids: &[String]) -> StoryCamera {
+    if parts.len() <= 1 || target_ids.is_empty() || target_ids.len() >= parts.len() {
+        return StoryCamera::default();
+    }
+    let matched: Vec<&OverviewPartCard> = parts
+        .iter()
+        .filter(|p| target_ids.iter().any(|id| id == &p.id))
+        .collect();
+    if matched.is_empty() {
+        return StoryCamera::default();
+    }
+    let count = matched.len() as f32;
+    let cx = matched.iter().map(|p| p.world_cx).sum::<f32>() / count;
+    let cy = matched.iter().map(|p| p.world_cy).sum::<f32>() / count;
+    StoryCamera {
+        zoom: 1.07,
+        pan_x: (-cx * 0.32).clamp(-140.0, 140.0),
+        pan_y: (-cy * 0.28).clamp(-90.0, 90.0),
+    }
 }
 
 fn build_30s_summary(

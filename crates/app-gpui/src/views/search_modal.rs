@@ -184,6 +184,8 @@ pub struct SearchModalProps<'a> {
     pub matches: &'a [FindMatch],
     pub selected_idx: usize,
     pub open_gen: u64,
+    pub closing: bool,
+    pub close_gen: u64,
     pub focus_handle: &'a FocusHandle,
     pub theme: &'a ThemeTokens,
 }
@@ -349,6 +351,18 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
     };
 
     let open_gen = props.open_gen;
+    let closing = props.closing;
+    let close_gen = props.close_gen;
+    let card_anim_id = if closing {
+        SharedString::from(format!("search-modal-card-close-{close_gen}"))
+    } else {
+        SharedString::from(format!("search-modal-card-open-{open_gen}"))
+    };
+    let backdrop_anim_id = if closing {
+        SharedString::from(format!("search-modal-backdrop-close-{close_gen}"))
+    } else {
+        SharedString::from(format!("search-modal-backdrop-open-{open_gen}"))
+    };
     div()
         .id("search-modal-backdrop")
         .absolute()
@@ -453,15 +467,21 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                         .child(format!("{} shown", props.matches.len())),
                 )
                 .with_animation(
-                    SharedString::from(format!("search-modal-card-anim-{open_gen}")),
-                    ease_out_anim(POPOVER_TRANSITION_MS),
-                    |el, t| el.opacity(t).mt(px((1.0 - t) * -12.0)),
+                    card_anim_id,
+                    ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                    move |el, t| {
+                        let p = if closing { 1.0 - t } else { t };
+                        el.opacity(p).mt(px((1.0 - p) * -12.0))
+                    },
                 ),
         )
         .with_animation(
-            SharedString::from(format!("search-modal-backdrop-anim-{open_gen}")),
-            ease_out_anim(POPOVER_TRANSITION_MS),
-            |el, t| el.opacity(t),
+            backdrop_anim_id,
+            ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+            move |el, t| {
+                let p = if closing { 1.0 - t } else { t };
+                el.opacity(p)
+            },
         )
         .into_any_element()
 }

@@ -12,7 +12,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::layout_territory::{
-    build_territory, BusKind, BusRoute, TerritoryCard, TerritoryScene,
+    build_territory, build_territory_for_quiz, BusKind, BusRoute, TerritoryCard, TerritoryScene,
 };
 use und_core::overview::{Overview, OverviewPart};
 use und_core::plain::plain_role_for_file;
@@ -41,6 +41,7 @@ pub struct QuizCanvasOverlay {
 
 pub type CanvasUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type CardClickAction = Rc<dyn Fn(TerritoryCard, &mut Window, &mut gpui::App)>;
+pub type CardHoverAction = Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)>;
 pub type PartSelectAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
 pub type LabelModeAction = Rc<dyn Fn(LabelMode, &mut Window, &mut gpui::App)>;
 pub type PanDeltaAction = Rc<dyn Fn(f32, f32, &mut Window, &mut gpui::App)>;
@@ -50,6 +51,7 @@ pub type DragPointAction = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)
 /// Callbacks emitted by `TerritoryCanvas` back to its host view (`Map` or `Quiz`).
 pub struct TerritoryCallbacks {
     pub on_click_card: CardClickAction,
+    pub on_hover_card: CardHoverAction,
     pub on_clear_selection: CanvasUnitAction,
     pub on_select_neighbor_part: PartSelectAction,
     pub on_toggle_label_mode: LabelModeAction,
@@ -69,6 +71,7 @@ pub struct TerritoryCanvasProps<'a> {
     pub overview: &'a Overview,
     pub active_view_id: &'a str,
     pub selected_file_id: Option<&'a str>,
+    pub hovered_card_id: Option<&'a str>,
     pub hovered_target_id: Option<&'a str>,
     pub label_mode: LabelMode,
     pub camera: CameraState,
@@ -114,12 +117,18 @@ pub fn render_territory_canvas(
 ) -> AnyElement {
     let theme = props.theme;
     let is_quiz_mode = props.quiz_overlay.is_some();
-    let scene_selected = if is_quiz_mode {
-        None
+    let scene = if let Some(q) = props.quiz_overlay {
+        build_territory_for_quiz(
+            props.index,
+            props.active_view_id,
+            q.subject_id.as_deref(),
+            &q.choice_ids,
+        )
     } else {
-        props.selected_file_id
+        // When no card is clicked yet, hovering any card previews its live fibers.
+        let focus_id = props.selected_file_id.or(props.hovered_card_id);
+        build_territory(props.index, props.active_view_id, focus_id)
     };
-    let scene = build_territory(props.index, props.active_view_id, scene_selected);
     let is_compact = props.window_width < RESPONSIVE_STACK_WIDTH;
 
     let Some(scene) = scene else {
@@ -160,12 +169,22 @@ pub fn render_territory_canvas(
             )
         });
 
+    let parent_view = props.active_view_id.split_once('|').map(|(head, _)| {
+        let parent_name = active_part
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "all files".to_string());
+        (head.to_string(), parent_name)
+    });
+
     let active_district_body = if is_compact {
         render_stacked_territory(
             &scene,
             district_icon,
             folder_subtitle.as_deref(),
             file_count,
+            parent_view
+                .as_ref()
+                .map(|(id, name)| (id.as_str(), name.as_str())),
             props.label_mode,
             props.quiz_overlay,
             theme,
@@ -177,6 +196,9 @@ pub fn render_territory_canvas(
             district_icon,
             folder_subtitle.as_deref(),
             file_count,
+            parent_view
+                .as_ref()
+                .map(|(id, name)| (id.as_str(), name.as_str())),
             props.label_mode,
             props.hovered_target_id,
             props.camera,
@@ -241,12 +263,11 @@ pub fn render_territory_canvas(
         .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
             let delta = event.delta.pixel_delta(px(24.0));
             if event.modifiers.platform || event.modifiers.control {
-                let step = if f32::from(delta.y) > 0.0 {
-                    0.08
-                } else {
-                    -0.08
-                };
-                on_wheel_zoom(step, window, cx);
+                let dy = f32::from(delta.y);
+                if dy.abs() > 0.01 {
+                    let step = (dy * 0.0035).clamp(-0.18, 0.18);
+                    on_wheel_zoom(step, window, cx);
+                }
             } else {
                 on_pan_delta(f32::from(delta.x), f32::from(delta.y), window, cx);
             }
@@ -459,6 +480,7 @@ fn render_spatial_territory(
     district_icon: Option<&'static str>,
     folder_subtitle: Option<&str>,
     file_count: usize,
+    parent_view: Option<(&str, &str)>,
     label_mode: LabelMode,
     hovered_target_id: Option<&str>,
     camera: CameraState,
@@ -522,6 +544,7 @@ fn render_spatial_territory(
                 quiz_overlay,
                 theme,
                 Rc::clone(&callbacks.on_click_card),
+                Rc::clone(&callbacks.on_hover_card),
             ));
         }
     }
@@ -531,10 +554,12 @@ fn render_spatial_territory(
         district_icon,
         folder_subtitle,
         file_count,
+        parent_view,
         label_mode,
         quiz_overlay.is_some(),
         theme,
         Rc::clone(&callbacks.on_toggle_label_mode),
+        Rc::clone(&callbacks.on_select_neighbor_part),
     );
 
     let inner_w = scene_w.max(640.0);
@@ -617,6 +642,7 @@ fn render_spatial_territory(
 }
 
 /// Renders one card at its exact `TerritoryCard` world coordinates.
+#[allow(clippy::too_many_arguments)]
 fn render_spatial_card(
     card: &TerritoryCard,
     has_selection: bool,
@@ -625,6 +651,7 @@ fn render_spatial_card(
     quiz_overlay: Option<&QuizCanvasOverlay>,
     theme: &ThemeTokens,
     on_click: CardClickAction,
+    on_hover: CardHoverAction,
 ) -> AnyElement {
     let icon_path = icon_for_card(&card.icon_kind, &card.file_label);
     let primary_text = match label_mode {
@@ -776,11 +803,23 @@ fn render_spatial_card(
         });
 
     if is_clickable {
+        let hover_id = card.id.clone();
+        let allow_hover_preview = quiz_overlay.is_none();
         container = container
             .cursor_pointer()
             .hover(|s| {
                 s.bg(rgb(theme.surface_elevated))
                     .border_color(rgba(theme.border_strong))
+            })
+            .active(|s| s.opacity(0.82))
+            .when(allow_hover_preview, |el| {
+                el.on_hover(move |hovered, window, cx| {
+                    if *hovered {
+                        on_hover(Some(hover_id.clone()), window, cx);
+                    } else {
+                        on_hover(None, window, cx);
+                    }
+                })
             })
             .on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -881,6 +920,7 @@ fn render_stacked_territory(
     district_icon: Option<&'static str>,
     folder_subtitle: Option<&str>,
     file_count: usize,
+    parent_view: Option<(&str, &str)>,
     label_mode: LabelMode,
     quiz_overlay: Option<&QuizCanvasOverlay>,
     theme: &ThemeTokens,
@@ -896,10 +936,12 @@ fn render_stacked_territory(
         district_icon,
         folder_subtitle,
         file_count,
+        parent_view,
         label_mode,
         quiz_overlay.is_some(),
         theme,
         Rc::clone(&callbacks.on_toggle_label_mode),
+        Rc::clone(&callbacks.on_select_neighbor_part),
     );
 
     let shelf_blocks = scene
@@ -1095,13 +1137,51 @@ fn render_district_header(
     district_icon: Option<&'static str>,
     folder_subtitle: Option<&str>,
     file_count: usize,
+    parent_view: Option<(&str, &str)>,
     label_mode: LabelMode,
     is_quiz_mode: bool,
     theme: &ThemeTokens,
     on_toggle_mode: LabelModeAction,
+    on_select_parent: PartSelectAction,
 ) -> AnyElement {
     let cb_plain = Rc::clone(&on_toggle_mode);
     let cb_files = on_toggle_mode;
+    let back_to_parent =
+        (!is_quiz_mode)
+            .then_some(parent_view)
+            .flatten()
+            .map(|(parent_id, parent_name)| {
+                let pid = parent_id.to_string();
+                let cb = Rc::clone(&on_select_parent);
+                div()
+                    .id("territory-back-parent-btn")
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_secondary))
+                    .hover(|s| {
+                        s.bg(rgba(theme.control_hover_bg))
+                            .text_color(rgb(theme.text_primary))
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        cb(pid.clone(), window, cx);
+                    })
+                    .child(format!("All of {parent_name}"))
+            });
 
     let toggle = div()
         .flex_shrink_0()
@@ -1178,6 +1258,7 @@ fn render_district_header(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .children(back_to_parent)
                 .children(district_icon.map(|path| {
                     svg()
                         .path(path)
