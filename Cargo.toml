@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/server", "crates/cli", "crates/app"]
+members = ["crates/core", "crates/server", "crates/cli", "crates/app", "crates/app-gpui"]
 # The desktop app needs the system's window libraries and takes minutes to
 # compile, so plain `cargo build` and `cargo test` leave it out. Build it
 # with `cargo tauri build` (see crates/app).
