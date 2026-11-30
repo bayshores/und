@@ -6,6 +6,7 @@
 //! shell if a folder path argument is passed.
 
 mod assets;
+mod canvas;
 mod platform;
 mod theme;
 mod theme_import;
@@ -75,11 +76,23 @@ fn main() {
             }
 
             let initial_mode = ThemeMode::from_window_appearance(cx.window_appearance());
-            cx.set_global(ThemeStore::new(
-                settings,
-                initial_mode,
-                glass.uses_translucency(),
-            ));
+            let mut store = ThemeStore::new(settings, initial_mode, glass.uses_translucency());
+            if let Ok(theme_env) = std::env::var("UND_THEME") {
+                match theme_env.to_ascii_lowercase().as_str() {
+                    "static_noir" | "dark" => {
+                        store.settings.mode_override = Some(ThemeMode::Dark);
+                        store.settings.dark_theme = crate::theme::ThemeId::StaticNoir;
+                        store.active = crate::theme::ThemeTokens::static_noir();
+                    }
+                    "coastal_linen" | "light" => {
+                        store.settings.mode_override = Some(ThemeMode::Light);
+                        store.settings.light_theme = crate::theme::ThemeId::CoastalLinen;
+                        store.active = crate::theme::ThemeTokens::coastal_linen();
+                    }
+                    _ => {}
+                }
+            }
+            cx.set_global(store);
 
             register_menus(cx);
             cx.activate(true);
