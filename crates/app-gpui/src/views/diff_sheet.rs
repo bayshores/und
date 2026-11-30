@@ -14,7 +14,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Window,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::impact::{
     format_claude_note, AffectedFile, ChangeStatus, ChangedFile, DiffHunk, DiffLine, DiffLineKind,
@@ -73,7 +73,13 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
     // Load optional line glosses from the current working file for added/context lines.
     let gloss_map = load_file_gloss_map(props.project_root, props.index, &file.path);
 
-    let diff_box = render_diff_hunks_block(&file.path, &file.diff_hunks, &gloss_map, theme);
+    let diff_box = render_diff_hunks_block(
+        &file.path,
+        &file.diff_hunks,
+        &gloss_map,
+        theme,
+        Rc::clone(&actions.on_open_in_editor),
+    );
 
     let recommendation_card = (!linked_callers.is_empty()).then(|| {
         let caller_names: Vec<String> = linked_callers
@@ -362,13 +368,15 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
         .into_any_element()
 }
 
-/// Renders real unified diff hunks with line numbers, `+`/`-` prefixes,
-/// ThemeTokens tinting, tree-sitter syntax colors, and optional inline glosses.
+/// Renders real unified diff hunks with horizontal scrolling, line numbers,
+/// `+`/`-` prefixes, ThemeTokens tinting, tree-sitter syntax colors, and
+/// click-line-to-open in your editor.
 fn render_diff_hunks_block(
     file_path: &str,
     hunks: &[DiffHunk],
     gloss_map: &BTreeMap<u32, String>,
     theme: &ThemeTokens,
+    on_open_in_editor: DiffOpenEditorAction,
 ) -> AnyElement {
     const MAX_VISIBLE_LINES: usize = 60;
 
@@ -443,13 +451,13 @@ fn render_diff_hunks_block(
             rendered_count += 1;
 
             let gloss = diff_line_gloss(diff_line, gloss_map)
-                .map(|(text, is_del)| (truncate_gloss(&text, 16), is_del));
-            let max_chars = if gloss.is_some() { 28 } else { 42 };
+                .map(|(text, is_del)| (truncate_gloss(&text, 22), is_del));
             let styled_code = highlighted.lines.get(line_idx).map(|hl| {
                 let dedented = dedent_highlighted_line(hl, min_indent);
-                dedented.styled_text_truncated(max_chars, theme)
+                dedented.styled_text_truncated(160, theme)
             });
 
+            let target_line = diff_line.new_line.or(diff_line.old_line).unwrap_or(1);
             let line_num = diff_line
                 .new_line
                 .or(diff_line.old_line)
@@ -464,9 +472,8 @@ fn render_diff_hunks_block(
 
             let code_el: AnyElement = match styled_code {
                 Some(st) => div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .font_family(FONT_MONO_FAMILY)
                     .text_size(px(11.5))
                     .line_height(px(18.0))
@@ -474,9 +481,8 @@ fn render_diff_hunks_block(
                     .child(st)
                     .into_any_element(),
                 None => div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .font_family(FONT_MONO_FAMILY)
                     .text_size(px(11.5))
                     .line_height(px(18.0))
@@ -485,14 +491,26 @@ fn render_diff_hunks_block(
                     .into_any_element(),
             };
 
+            let open_cb = Rc::clone(&on_open_in_editor);
+            let open_path = file_path.to_string();
+            let row_hover_bg = rgba(theme.control_hover_bg);
+
             rows.push(
                 div()
-                    .w_full()
+                    .id(SharedString::from(format!(
+                        "diff-hunk-line-{rendered_count}"
+                    )))
+                    .min_w_full()
                     .px(px(10.0))
                     .py(px(3.0))
                     .flex()
                     .items_baseline()
                     .gap(px(7.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover_bg))
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        open_cb(open_path.clone(), target_line, window, cx);
+                    })
                     .when_some(row_tint, |row, tint| row.bg(tint))
                     .child(
                         div()
@@ -516,7 +534,10 @@ fn render_diff_hunks_block(
                     .child(code_el)
                     .children(gloss.map(|(text, is_del)| {
                         div()
+                            .ml_auto()
+                            .pl(px(14.0))
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(10.5))
                             .text_color(if is_del {
@@ -550,16 +571,15 @@ fn render_diff_hunks_block(
     }
 
     div()
+        .id("diff-proof-scroll-x")
         .w_full()
         .rounded(px(12.0))
         .bg(rgb(theme.surface_code))
         .border_1()
         .border_color(rgba(theme.border_subtle))
         .py(px(8.0))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .children(rows)
+        .overflow_x_scroll()
+        .child(div().min_w_full().flex().flex_col().children(rows))
         .into_any_element()
 }
 

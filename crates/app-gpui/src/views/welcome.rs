@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext, BorrowAppContext,
-    ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, hsla, point, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext,
+    BorrowAppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
@@ -33,7 +34,7 @@ use crate::platform;
 use crate::state::{
     ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore,
 };
-use crate::theme::{RecentProject, ThemeStore, ThemeTokens};
+use crate::theme::{RecentProject, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::changes::{
     changes_titlebar_subtitle, load_recent_commits, render_changes_canvas, ChangesActions,
     ChangesCanvasProps,
@@ -51,7 +52,9 @@ use crate::views::search_modal::{
 use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
-use crate::{CloseOverlay, OpenSearch, ZoomFit, ZoomIn, ZoomOut};
+use crate::{
+    CloseOverlay, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory, ZoomFit, ZoomIn, ZoomOut,
+};
 
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
@@ -78,6 +81,15 @@ struct ScannedBundle {
 pub struct ShellWindow {
     themes_popover: Entity<ThemesPopover>,
     themes_open: bool,
+    themes_closing: bool,
+    themes_close_gen: u64,
+    projects_open: bool,
+    projects_closing: bool,
+    projects_open_gen: u64,
+    projects_close_gen: u64,
+    search_closing: bool,
+    search_close_gen: u64,
+    hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
     error_message: Option<String>,
     project: Option<ProjectState>,
@@ -127,6 +139,15 @@ impl ShellWindow {
         let mut this = Self {
             themes_popover,
             themes_open: open_themes_on_start,
+            themes_closing: false,
+            themes_close_gen: 0,
+            projects_open: false,
+            projects_closing: false,
+            projects_open_gen: 0,
+            projects_close_gen: 0,
+            search_closing: false,
+            search_close_gen: 0,
+            hovered_card_id: None,
             scanning: None,
             error_message: None,
             project: None,
@@ -185,14 +206,86 @@ impl ShellWindow {
     }
 
     pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
-        self.themes_open = !self.themes_open;
-        if self.themes_open {
-            self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
-            if let Some(proj) = self.project.as_mut() {
-                proj.search_open = false;
-            }
+        if self.themes_open && !self.themes_closing {
+            self.close_themes(cx);
+            return;
+        }
+        self.themes_open = true;
+        self.themes_closing = false;
+        self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
+        self.projects_open = false;
+        self.projects_closing = false;
+        if let Some(proj) = self.project.as_mut() {
+            proj.search_open = false;
+            self.search_closing = false;
         }
         cx.notify();
+    }
+
+    pub fn close_themes(&mut self, cx: &mut Context<Self>) {
+        if !self.themes_open || self.themes_closing {
+            return;
+        }
+        self.themes_closing = true;
+        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
+        let gen = self.themes_close_gen;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(145))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.themes_closing && view.themes_close_gen == gen {
+                    view.themes_open = false;
+                    view.themes_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_projects(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        if self.projects_open && !self.projects_closing {
+            self.close_projects(cx);
+            return;
+        }
+        self.projects_open = true;
+        self.projects_closing = false;
+        self.projects_open_gen = self.projects_open_gen.wrapping_add(1);
+        self.themes_open = false;
+        self.themes_closing = false;
+        if let Some(proj) = self.project.as_mut() {
+            proj.search_open = false;
+            self.search_closing = false;
+        }
+        cx.notify();
+    }
+
+    pub fn close_projects(&mut self, cx: &mut Context<Self>) {
+        if !self.projects_open || self.projects_closing {
+            return;
+        }
+        self.projects_closing = true;
+        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
+        let gen = self.projects_close_gen;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(145))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.projects_closing && view.projects_close_gen == gen {
+                    view.projects_open = false;
+                    view.projects_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,6 +293,10 @@ impl ShellWindow {
             return;
         };
         self.themes_open = false;
+        self.themes_closing = false;
+        self.projects_open = false;
+        self.projects_closing = false;
+        self.search_closing = false;
         self.search_open_gen = self.search_open_gen.wrapping_add(1);
         proj.search_open = true;
         proj.search_query.clear();
@@ -209,13 +306,30 @@ impl ShellWindow {
     }
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(proj) = self.project.as_mut() {
-            if proj.search_open {
-                proj.search_open = false;
-                window.focus(&self.root_focus);
-                cx.notify();
-            }
+        let is_open = self.project.as_ref().is_some_and(|p| p.search_open);
+        if !is_open || self.search_closing {
+            return;
         }
+        self.search_closing = true;
+        self.search_close_gen = self.search_close_gen.wrapping_add(1);
+        let gen = self.search_close_gen;
+        window.focus(&self.root_focus);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(145))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.search_closing && view.search_close_gen == gen {
+                    if let Some(proj) = view.project.as_mut() {
+                        proj.search_open = false;
+                    }
+                    view.search_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn handle_search_key_down(
@@ -1088,6 +1202,7 @@ impl ShellWindow {
         };
 
         let weak_card = cx.weak_entity();
+        let weak_hover_card = cx.weak_entity();
         let weak_clear = cx.weak_entity();
         let weak_neighbor = cx.weak_entity();
         let weak_mode = cx.weak_entity();
@@ -1103,7 +1218,16 @@ impl ShellWindow {
         let territory_callbacks = TerritoryCallbacks {
             on_click_card: Rc::new(move |card, _window, cx| {
                 let _ = weak_card.update(cx, |this, cx| {
+                    this.hovered_card_id = None;
                     this.activate_territory_card(card.clone(), cx);
+                });
+            }),
+            on_hover_card: Rc::new(move |card_id, _window, cx| {
+                let _ = weak_hover_card.update(cx, |this, cx| {
+                    if this.hovered_card_id != card_id {
+                        this.hovered_card_id = card_id.clone();
+                        cx.notify();
+                    }
                 });
             }),
             on_clear_selection: Rc::new(move |_window, cx| {
@@ -1213,6 +1337,7 @@ impl ShellWindow {
                 overview: &proj.overview,
                 active_view_id: &proj.active_view_id,
                 selected_file_id: proj.selected_file_id.as_deref(),
+                hovered_card_id: self.hovered_card_id.as_deref(),
                 hovered_target_id: proj.hovered_proof_target_id.as_deref(),
                 label_mode: proj.label_mode,
                 camera: visual_camera,
@@ -1405,6 +1530,7 @@ impl ShellWindow {
                     }
                 });
             }),
+            on_hover_card: Rc::new(|_, _, _| {}),
             on_clear_selection: Rc::new(|_window, _cx| {}),
             on_select_neighbor_part: Rc::new(|_view_id, _window, _cx| {}),
             on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
@@ -1490,6 +1616,7 @@ impl ShellWindow {
                 overview: &proj.overview,
                 active_view_id: &quiz_view_id,
                 selected_file_id: None,
+                hovered_card_id: None,
                 hovered_target_id: None,
                 label_mode: proj.label_mode,
                 camera: visual_camera,
@@ -1862,7 +1989,7 @@ impl Render for ShellWindow {
                 }),
                 on_open_projects: Box::new(move |_window, cx| {
                     let _ = weak_projects.update(cx, |this, cx| {
-                        this.return_to_welcome(cx);
+                        this.toggle_projects(cx);
                     });
                 }),
                 on_toggle_themes: Box::new(move |_window, cx| {
@@ -1918,88 +2045,121 @@ impl Render for ShellWindow {
                 .into_any_element()
         };
 
-        let mut root = div()
-            .id("und-shell-root")
-            .track_focus(&self.root_focus)
-            .relative()
-            .size_full()
-            .bg(theme.window_surface(use_glass))
-            .text_color(rgb(theme.text_primary))
-            .font_family(FONT_UI_FAMILY)
-            .flex()
-            .flex_col()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_root_key_down(event, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
-                this.open_search(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if this.themes_open {
-                    this.themes_open = false;
-                    cx.notify();
-                } else {
-                    this.close_search(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                let on_story = this
-                    .project
-                    .as_ref()
-                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                if on_story {
-                    if let Some(story) = &this.story_state {
-                        story.update(cx, |s, cx| {
-                            s.zoom_by(0.15);
-                            cx.notify();
-                        });
+        let mut root =
+            div()
+                .id("und-shell-root")
+                .track_focus(&self.root_focus)
+                .relative()
+                .size_full()
+                .bg(theme.window_surface(use_glass))
+                .text_color(rgb(theme.text_primary))
+                .font_family(FONT_UI_FAMILY)
+                .flex()
+                .flex_col()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.handle_root_key_down(event, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
+                    this.open_search(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                    if this.themes_open && !this.themes_closing {
+                        this.close_themes(cx);
+                    } else if this.projects_open && !this.projects_closing {
+                        this.close_projects(cx);
+                    } else if this.project.as_ref().is_some_and(|p| p.search_open)
+                        && !this.search_closing
+                    {
+                        this.close_search(window, cx);
+                    } else if this.project.as_ref().is_some_and(|p| {
+                        p.active_tab == ActiveTab::Map && p.selected_file_id.is_some()
+                    }) {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.clear_selection();
+                        }
+                        this.cached_proof = None;
+                        this.expanded_neighbors = None;
+                        cx.notify();
                     }
-                } else if let Some(proj) = this.project.as_mut() {
-                    proj.camera.zoom_in();
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                let on_story = this
-                    .project
-                    .as_ref()
-                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                if on_story {
-                    if let Some(story) = &this.story_state {
-                        story.update(cx, |s, cx| {
-                            s.zoom_by(-0.15);
-                            cx.notify();
-                        });
+                }))
+                .on_action(cx.listener(|this, _: &TabMap, _, cx| {
+                    if this.project.is_some() {
+                        this.select_tab(ActiveTab::Map, cx);
                     }
-                } else if let Some(proj) = this.project.as_mut() {
-                    proj.camera.zoom_out();
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
-                let on_story = this
-                    .project
-                    .as_ref()
-                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                if on_story {
-                    if let Some(story) = &this.story_state {
-                        story.update(cx, |s, cx| {
-                            s.fit_canvas();
-                            cx.notify();
-                        });
+                }))
+                .on_action(cx.listener(|this, _: &TabStory, _, cx| {
+                    if this.project.is_some() {
+                        this.select_tab(ActiveTab::Story, cx);
                     }
-                } else if let Some(proj) = this.project.as_mut() {
-                    proj.camera.reset_fit();
-                    cx.notify();
-                }
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if let Some(first) = paths.paths().first() {
-                    this.start_scan(first.clone(), cx);
-                }
-            }))
-            .child(toolbar_el)
-            .child(body);
+                }))
+                .on_action(cx.listener(|this, _: &TabQuiz, _, cx| {
+                    if this.project.is_some() {
+                        this.select_tab(ActiveTab::Quiz, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &TabChanges, _, cx| {
+                    if this.project.is_some() {
+                        this.select_tab(ActiveTab::Changes, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                    let on_story = this
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                    if on_story {
+                        if let Some(story) = &this.story_state {
+                            story.update(cx, |s, cx| {
+                                s.zoom_by(0.15);
+                                cx.notify();
+                            });
+                        }
+                    } else if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_in();
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                    let on_story = this
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                    if on_story {
+                        if let Some(story) = &this.story_state {
+                            story.update(cx, |s, cx| {
+                                s.zoom_by(-0.15);
+                                cx.notify();
+                            });
+                        }
+                    } else if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_out();
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
+                    let on_story = this
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                    if on_story {
+                        if let Some(story) = &this.story_state {
+                            story.update(cx, |s, cx| {
+                                s.fit_canvas();
+                                cx.notify();
+                            });
+                        }
+                    } else if let Some(proj) = this.project.as_mut() {
+                        proj.camera.reset_fit();
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    if let Some(first) = paths.paths().first() {
+                        this.start_scan(first.clone(), cx);
+                    }
+                }))
+                .child(toolbar_el)
+                .child(body);
 
         // Live Find search modal overlay.
         if let Some(ref proj) = self.project {
@@ -2018,6 +2178,8 @@ impl Render for ShellWindow {
                         matches: &matches,
                         selected_idx: clamped_idx,
                         open_gen: self.search_open_gen,
+                        closing: self.search_closing,
+                        close_gen: self.search_close_gen,
                         focus_handle: &self.search_focus,
                         theme: &theme,
                     },
@@ -2042,9 +2204,220 @@ impl Render for ShellWindow {
             }
         }
 
-        // Rex-style Themes popover overlay with smooth drop-in transition.
+        // Sleek frosted Projects switcher popover so clicking Projects never discards
+        // your open workspace by accident.
+        if self.projects_open {
+            let closing = self.projects_closing;
+            let anim_id = if closing {
+                SharedString::from(format!(
+                    "projects-popover-close-{}",
+                    self.projects_close_gen
+                ))
+            } else {
+                SharedString::from(format!("projects-popover-open-{}", self.projects_open_gen))
+            };
+            let current_root = self.project.as_ref().map(|p| p.root.clone());
+            let shadow_color = match theme.mode {
+                ThemeMode::Light => hsla(0.6, 0.12, 0.08, 0.12),
+                ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.45),
+            };
+            let recent_rows: Vec<AnyElement> = recent_projects
+                .iter()
+                .take(6)
+                .enumerate()
+                .map(|(idx, item)| {
+                    let is_current = current_root.as_ref() == Some(&item.path);
+                    let path_for_click = item.path.clone();
+                    let short_path = abbreviate_path(&item.path);
+                    let mut row = div()
+                        .id(SharedString::from(format!("projects-popover-item-{idx}")))
+                        .w_full()
+                        .rounded(px(10.0))
+                        .px(px(11.0))
+                        .py(px(9.0))
+                        .border_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    if is_current {
+                        row = row
+                            .bg(rgb(theme.surface_elevated))
+                            .border_color(rgba(theme.border_strong))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.close_projects(cx);
+                            }));
+                    } else {
+                        row = row
+                            .bg(rgb(theme.surface_primary))
+                            .border_color(rgba(theme.border_subtle))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(rgb(theme.surface_elevated))
+                                    .border_color(rgba(theme.border_strong))
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.projects_open = false;
+                                this.projects_closing = false;
+                                this.start_scan(path_for_click.clone(), cx);
+                            }));
+                    }
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(item.name.clone()),
+                            )
+                            .children(is_current.then(|| {
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.accent_outgoing))
+                                    .child("Open")
+                            })),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(short_path),
+                    )
+                    .into_any_element()
+                })
+                .collect();
+
+            root = root.child(
+                div()
+                    .id("projects-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_projects(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("projects-popover-card")
+                            .absolute()
+                            .top(px(52.0))
+                            .right(px(96.0))
+                            .w(px(330.0))
+                            .rounded(px(16.0))
+                            .bg(rgb(theme.popover_bg))
+                            .border_1()
+                            .border_color(rgba(theme.border_strong))
+                            .shadow(vec![BoxShadow {
+                                color: shadow_color,
+                                offset: point(px(0.0), px(14.0)),
+                                blur_radius: px(32.0),
+                                spread_radius: px(0.0),
+                            }])
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme.text_primary))
+                                            .child("Projects"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("projects-welcome-btn")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .cursor_pointer()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text_secondary))
+                                            .hover(|s| {
+                                                s.bg(rgba(theme.control_hover_bg))
+                                                    .text_color(rgb(theme.text_primary))
+                                            })
+                                            .active(|s| s.opacity(0.78))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.projects_open = false;
+                                                this.projects_closing = false;
+                                                this.return_to_welcome(cx);
+                                            }))
+                                            .child("Welcome"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("projects-open-folder-btn")
+                                    .w_full()
+                                    .h(px(36.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(theme.primary_cta_bg))
+                                    .border_1()
+                                    .border_color(rgba(theme.border_strong))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.primary_cta_text))
+                                    .active(|s| s.opacity(0.84))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.projects_open = false;
+                                        this.projects_closing = false;
+                                        this.prompt_open_folder(cx);
+                                    }))
+                                    .child("Open project folder"),
+                            )
+                            .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
+                            .with_animation(
+                                anim_id,
+                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                move |el, t| {
+                                    let p = if closing { 1.0 - t } else { t };
+                                    el.opacity(p).top(px(44.0 + 8.0 * p))
+                                },
+                            ),
+                    ),
+            );
+        }
+
+        // Rex-style Themes popover overlay with smooth open + close transitions.
         if self.themes_open {
-            let themes_gen = self.themes_open_gen;
+            let closing = self.themes_closing;
+            let anim_id = if closing {
+                SharedString::from(format!("themes-popover-close-{}", self.themes_close_gen))
+            } else {
+                SharedString::from(format!("themes-popover-open-{}", self.themes_open_gen))
+            };
             root = root.child(
                 div()
                     .id("themes-popover-backdrop")
@@ -2053,8 +2426,7 @@ impl Render for ShellWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.themes_open = false;
-                            cx.notify();
+                            this.close_themes(cx);
                         }),
                     )
                     .child(
@@ -2064,9 +2436,12 @@ impl Render for ShellWindow {
                             .right(px(16.0))
                             .child(self.themes_popover.clone())
                             .with_animation(
-                                SharedString::from(format!("themes-popover-anim-{themes_gen}")),
-                                ease_out_anim(POPOVER_TRANSITION_MS),
-                                |el, t| el.opacity(t).top(px(44.0 + 8.0 * t)),
+                                anim_id,
+                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                move |el, t| {
+                                    let p = if closing { 1.0 - t } else { t };
+                                    el.opacity(p).top(px(44.0 + 8.0 * p))
+                                },
                             ),
                     ),
             );

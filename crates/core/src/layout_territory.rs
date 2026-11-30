@@ -166,6 +166,114 @@ pub fn build_territory(
     Some(build_from_view(index, &view, selected_id))
 }
 
+/// Build an unclustered Territory scene for an active Quiz question so the
+/// subject file and all 4 candidate choice files are ALWAYS visible and
+/// directly clickable on their semantic shelves (never hidden inside clusters).
+pub fn build_territory_for_quiz(
+    index: &GraphIndex,
+    view_id: &str,
+    subject_id: Option<&str>,
+    choice_ids: &[String],
+) -> Option<TerritoryScene> {
+    let view = index.view(view_id);
+    let (in_renders, out_renders) = render_degrees(index);
+
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(sub) = subject_id {
+        if index.node_index(sub).is_some() && seen.insert(sub.to_string()) {
+            ordered_ids.push(sub.to_string());
+        }
+    }
+    for cid in choice_ids {
+        if index.node_index(cid).is_some() && seen.insert(cid.clone()) {
+            ordered_ids.push(cid.clone());
+        }
+    }
+
+    // Add a few sibling file nodes from the active view for gentle visual context
+    // without crowding the 4 highlighted candidate choices.
+    if let Some(ref v) = view {
+        for vnode in &v.nodes {
+            if ordered_ids.len() >= 9 {
+                break;
+            }
+            if vnode.kind == "file"
+                && index.node_index(&vnode.id).is_some()
+                && seen.insert(vnode.id.clone())
+            {
+                ordered_ids.push(vnode.id.clone());
+            }
+        }
+    }
+
+    if ordered_ids.is_empty() {
+        return view.map(|v| build_from_view(index, &v, None));
+    }
+
+    let entry_ids: BTreeSet<String> = index.overview().starts.into_iter().map(|s| s.id).collect();
+    let pending_cards: Vec<PendingCard> = ordered_ids
+        .iter()
+        .filter_map(|id| {
+            let idx = index.node_index(id)?;
+            let node = &index.nodes()[idx];
+            let plain_label = plain_role_for_file_with_override(node, None);
+            let file_label = node
+                .path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or(&node.name)
+                .to_string();
+            let icon_kind = icon_for_node(node);
+            let starts = entry_ids.contains(&node.id);
+            let used_by = index.in_edges.get(idx).map_or(0, Vec::len);
+            let uses = index.out_edges.get(idx).map_or(0, Vec::len);
+            let shelf = classify_file_shelf(
+                index,
+                &node.id,
+                node.path.as_deref(),
+                &file_label,
+                node.kind.as_str(),
+                node.subkind.as_deref(),
+                starts,
+                used_by,
+                uses,
+                Some(idx),
+                &in_renders,
+                &out_renders,
+            );
+            Some(PendingCard {
+                id: node.id.clone(),
+                plain_label,
+                file_label,
+                icon_kind,
+                loc: node.loc,
+                weight: 1,
+                opens: None,
+                starts,
+                shelf,
+            })
+        })
+        .collect();
+
+    let title = view
+        .as_ref()
+        .map(|v| humanize_group_label(&v.title))
+        .unwrap_or_else(|| "Quiz Map".to_string());
+    let description = view.as_ref().and_then(|v| v.description.clone());
+
+    Some(layout_pending_cards(
+        view_id.to_string(),
+        title,
+        description,
+        pending_cards,
+        false,
+        Vec::new(),
+        None,
+    ))
+}
+
 fn build_from_view(index: &GraphIndex, view: &View, selected_id: Option<&str>) -> TerritoryScene {
     // Render degree signals per file node for shelf classification.
     let (in_renders, out_renders) = render_degrees(index);
@@ -189,6 +297,26 @@ fn build_from_view(index: &GraphIndex, view: &View, selected_id: Option<&str>) -
             (cards, already_clustered, edges)
         };
 
+    layout_pending_cards(
+        view.id.clone(),
+        humanize_group_label(&view.title),
+        view.description.clone(),
+        pending_cards,
+        clustered,
+        card_edges,
+        selected_id,
+    )
+}
+
+fn layout_pending_cards(
+    view_id: String,
+    title: String,
+    description: Option<String>,
+    pending_cards: Vec<PendingCard>,
+    clustered: bool,
+    card_edges: Vec<(String, String)>,
+    selected_id: Option<&str>,
+) -> TerritoryScene {
     // Group cards into the 4 semantic shelves, sorted stably within each shelf.
     let mut by_shelf: BTreeMap<ShelfKind, Vec<PendingCard>> = BTreeMap::new();
     for card in pending_cards {
@@ -366,9 +494,9 @@ fn build_from_view(index: &GraphIndex, view: &View, selected_id: Option<&str>) -
     };
 
     TerritoryScene {
-        view_id: view.id.clone(),
-        title: view.title.clone(),
-        description: view.description.clone(),
+        view_id,
+        title,
+        description,
         clustered,
         width,
         height,
@@ -424,7 +552,7 @@ fn pending_card_from_view_node(
         let plain = if vnode.named_by_ai {
             vnode.label.clone()
         } else {
-            crate::plain::humanize_words(vnode.label.trim_end_matches('/'))
+            humanize_group_label(vnode.label.trim_end_matches('/'))
         };
         let icon = vnode.subkind.clone().unwrap_or_else(|| vnode.kind.clone());
         (
@@ -478,21 +606,48 @@ fn classify_shelf(
     in_renders: &HashMap<usize, usize>,
     out_renders: &HashMap<usize, usize>,
 ) -> ShelfKind {
-    if vnode.starts {
+    classify_file_shelf(
+        index,
+        &vnode.id,
+        vnode.path.as_deref(),
+        &vnode.label,
+        vnode.kind.as_str(),
+        vnode.subkind.as_deref(),
+        vnode.starts,
+        vnode.used_by,
+        vnode.uses,
+        graph_idx,
+        in_renders,
+        out_renders,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_file_shelf(
+    index: &GraphIndex,
+    node_id: &str,
+    path: Option<&str>,
+    label: &str,
+    kind: &str,
+    subkind: Option<&str>,
+    starts: bool,
+    used_by: usize,
+    uses: usize,
+    graph_idx: Option<usize>,
+    in_renders: &HashMap<usize, usize>,
+    out_renders: &HashMap<usize, usize>,
+) -> ShelfKind {
+    if starts {
         return ShelfKind::StartsAndShell;
     }
 
-    let path_lower = vnode
-        .path
-        .as_deref()
-        .unwrap_or(&vnode.id)
-        .to_ascii_lowercase();
-    let file_lower = vnode.label.to_ascii_lowercase();
+    let path_lower = path.unwrap_or(node_id).to_ascii_lowercase();
+    let file_lower = label.to_ascii_lowercase();
     let stem = file_lower.split('.').next().unwrap_or(&file_lower);
 
     // Non-code shell, styles, configs, docs, and entry-like files.
-    if matches!(vnode.kind.as_str(), "document" | "config")
-        || matches!(vnode.subkind.as_deref(), Some("html" | "css"))
+    if matches!(kind, "document" | "config")
+        || matches!(subkind, Some("html" | "css"))
         || matches!(
             stem,
             "main"
@@ -574,9 +729,9 @@ fn classify_shelf(
             return ShelfKind::StartsAndShell;
         }
     }
-    if vnode.used_by > 0 && vnode.uses > 0 {
+    if used_by > 0 && uses > 0 {
         ShelfKind::SharedPieces
-    } else if vnode.uses > 0 && vnode.used_by == 0 {
+    } else if uses > 0 && used_by == 0 {
         ShelfKind::Screens
     } else {
         ShelfKind::DataAndHelpers
@@ -1068,6 +1223,41 @@ fn make_bus(sel: &TerritoryCard, req: &RouteRequest, mut sel_to_peer: Vec<(f32, 
     }
 }
 
+/// Turns raw clustered group titles like `"Coded.tsx + 1"` or `"store.rs + 2"`
+/// into clean beginner plain English (`"Coded & 1 more"`, `"Store & 2 more"`)
+/// without extension jargon.
+fn humanize_group_label(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some((head, tail)) = trimmed.split_once(" + ") {
+        let stem = head
+            .rsplit('/')
+            .next()
+            .unwrap_or(head)
+            .split_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(head);
+        let clean_head = crate::plain::humanize_words(stem);
+        let label_head = if clean_head.is_empty() {
+            stem.to_string()
+        } else {
+            clean_head
+        };
+        if let Ok(extra) = tail.trim().parse::<usize>() {
+            return format!("{label_head} & {extra} more");
+        }
+        return format!("{label_head} & {}", tail.trim());
+    }
+    if trimmed.contains(' ') {
+        return trimmed.to_string();
+    }
+    let clean = crate::plain::humanize_words(trimmed);
+    if clean.is_empty() {
+        trimmed.to_string()
+    } else {
+        clean
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1338,6 +1528,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn group_labels_strip_extensions_into_plain_english() {
+        assert_eq!(humanize_group_label("Coded.tsx + 1"), "Coded & 1 more");
+        assert_eq!(humanize_group_label("StepBar.tsx + 2"), "Step Bar & 2 more");
+        assert_eq!(humanize_group_label("store.rs + 1"), "Store & 1 more");
+        assert_eq!(humanize_group_label("Web app"), "Web app");
+    }
+
+    #[test]
+    fn quiz_territory_keeps_subject_and_all_four_choices_unclustered() {
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for i in 0..24 {
+            let next = (i + 1) % 24;
+            owned.push((
+                format!("src/file_{i:02}.ts"),
+                format!(
+                    "import {{ fn_{next:02} }} from './file_{next:02}';\nexport function fn_{i:02}() {{ return fn_{next:02}(); }}\n"
+                ),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+        let index = make_index(&borrowed, &["react"]);
+        let choices = vec![
+            "src/file_01.ts".to_string(),
+            "src/file_07.ts".to_string(),
+            "src/file_14.ts".to_string(),
+            "src/file_21.ts".to_string(),
+        ];
+        let scene =
+            build_territory_for_quiz(&index, "layer:web-app", Some("src/file_00.ts"), &choices)
+                .expect("quiz scene");
+        assert!(!scene.clustered);
+        let card_ids: BTreeSet<&str> = scene
+            .shelves
+            .iter()
+            .flat_map(|s| s.cards.iter().map(|c| c.id.as_str()))
+            .collect();
+        assert!(card_ids.contains("src/file_00.ts"));
+        for cid in &choices {
+            assert!(
+                card_ids.contains(cid.as_str()),
+                "missing quiz choice {cid} in {:?}",
+                card_ids
+            );
         }
     }
 }

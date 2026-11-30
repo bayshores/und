@@ -34,6 +34,10 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomFit,
+        TabMap,
+        TabStory,
+        TabQuiz,
+        TabChanges,
     ]
 );
 
@@ -107,6 +111,10 @@ fn register_menus(cx: &mut App) {
         KeyBinding::new("secondary-=", ZoomIn, None),
         KeyBinding::new("secondary--", ZoomOut, None),
         KeyBinding::new("secondary-0", ZoomFit, None),
+        KeyBinding::new("secondary-1", TabMap, None),
+        KeyBinding::new("secondary-2", TabStory, None),
+        KeyBinding::new("secondary-3", TabQuiz, None),
+        KeyBinding::new("secondary-4", TabChanges, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenNewWindow, cx| {
@@ -124,6 +132,10 @@ fn register_menus(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Map", TabMap),
+                MenuItem::action("Story", TabStory),
+                MenuItem::action("Quiz", TabQuiz),
+                MenuItem::action("Changes", TabChanges),
                 MenuItem::action("Find file or screen", OpenSearch),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),

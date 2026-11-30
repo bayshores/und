@@ -340,11 +340,14 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                 }))
                 // 5. Real syntax-highlighted inline Code Proof block with line glosses
                 .child(render_code_proof_block(
+                    rel_path,
                     props.proof,
                     props.show_full_file,
                     theme,
                     Rc::clone(&actions.on_toggle_full_file),
                     Rc::clone(&actions.on_jump_to_file),
+                    Rc::clone(&actions.on_open_in_editor),
+                    Rc::clone(&actions.on_copy_summary),
                     Rc::clone(&actions.on_hover_target),
                 )),
         )
@@ -789,19 +792,33 @@ fn render_from_start_trace(
         .into_any_element()
 }
 
-/// Renders the syntax-colored `Code proof` block with inline plain-English glosses.
+/// Renders the syntax-colored `Code proof` block with horizontal scrolling,
+/// inline plain-English glosses, one-click snippet copy, and click-line-to-open.
+#[allow(clippy::too_many_arguments)]
 fn render_code_proof_block(
+    rel_path: &str,
     proof: &CachedCodeProof,
     show_full_file: bool,
     theme: &ThemeTokens,
     on_toggle_full_file: SheetUnitAction,
     on_jump: SheetStringAction,
+    on_open_in_editor: SheetOpenEditorAction,
+    on_copy_code: SheetStringAction,
     on_hover_target: SheetHoverAction,
 ) -> AnyElement {
     let match_count = proof.map_match_lines.len();
     let total_lines = proof.document.lines.len();
     let (start_idx, end_idx) = select_proof_window(proof, show_full_file);
     let can_expand = total_lines > 14;
+    let visible_snippet: String = if proof.document.lines.is_empty() {
+        String::new()
+    } else {
+        proof.document.lines[start_idx..end_idx]
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
     let match_caption = if match_count == 1 {
         "1 highlighted line matches map".to_string()
@@ -815,6 +832,7 @@ fn render_code_proof_block(
         ThemeMode::Dark => rgba((theme.accent_outgoing << 8) | 0x22),
         ThemeMode::Light => rgba((theme.accent_outgoing << 8) | 0x16),
     };
+    let row_hover_bg = rgba(theme.control_hover_bg);
 
     let code_rows: Vec<AnyElement> = if let Some(ref err) = proof.read_error {
         vec![div()
@@ -841,18 +859,19 @@ fn render_code_proof_block(
                 let is_match = proof.map_match_lines.contains(&line.line_number);
                 let gloss = proof.glosses_by_line.get(&line.line_number);
                 let target_file = proof.map_match_targets.get(&line.line_number).cloned();
-                let max_code_chars = if gloss.is_some() { 29 } else { 44 };
-                let styled = line.styled_text_truncated(max_code_chars, theme);
+                let styled = line.styled_text_truncated(160, theme);
 
                 let row_id = SharedString::from(format!("code-proof-line-{}", line.line_number));
                 let mut row = div()
                     .id(row_id)
-                    .w_full()
+                    .min_w_full()
                     .px(px(10.0))
                     .py(px(3.0))
                     .flex()
                     .items_baseline()
                     .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover_bg))
                     .when(is_match, |el| el.bg(highlight_band_bg));
 
                 if let Some(target_for_hover) = target_file.clone() {
@@ -860,7 +879,6 @@ fn render_code_proof_block(
                     let jump_cb = Rc::clone(&on_jump);
                     let target_for_click = target_for_hover.clone();
                     row = row
-                        .cursor_pointer()
                         .on_hover(move |hovered, window, cx| {
                             if *hovered {
                                 hover_cb(Some(target_for_hover.clone()), window, cx);
@@ -871,6 +889,15 @@ fn render_code_proof_block(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_: &ClickEvent, window, cx| {
                             jump_cb(target_for_click.clone(), window, cx);
+                        });
+                } else {
+                    let open_cb = Rc::clone(&on_open_in_editor);
+                    let open_path = rel_path.to_string();
+                    let line_no = line.line_number;
+                    row = row
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            open_cb(open_path.clone(), line_no, window, cx);
                         });
                 }
 
@@ -885,9 +912,8 @@ fn render_code_proof_block(
                 )
                 .child(
                     div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .font_family(FONT_MONO_FAMILY)
                         .text_size(px(11.5))
                         .line_height(px(18.0))
@@ -896,9 +922,10 @@ fn render_code_proof_block(
                 )
                 .children(gloss.map(|g| {
                     div()
-                        .max_w(px(124.0))
+                        .ml_auto()
+                        .pl(px(14.0))
                         .flex_shrink_0()
-                        .truncate()
+                        .whitespace_nowrap()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.0))
                         .text_color(rgb(theme.text_muted))
@@ -931,7 +958,7 @@ fn render_code_proof_block(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .font_family(FONT_UI_FAMILY)
@@ -939,6 +966,31 @@ fn render_code_proof_block(
                                 .text_color(rgb(theme.text_muted))
                                 .child(match_caption),
                         )
+                        .when(!visible_snippet.is_empty(), |row| {
+                            let snippet = visible_snippet.clone();
+                            let copy_cb = Rc::clone(&on_copy_code);
+                            row.child(
+                                div()
+                                    .id("code-proof-copy-snippet-btn")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(theme.control_bg))
+                                    .border_1()
+                                    .border_color(rgba(theme.border_subtle))
+                                    .cursor_pointer()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_secondary))
+                                    .hover(|s| s.text_color(rgb(theme.text_primary)))
+                                    .active(|s| s.opacity(0.78))
+                                    .on_click(move |_: &ClickEvent, window, cx| {
+                                        copy_cb(snippet.clone(), window, cx);
+                                    })
+                                    .child("Copy"),
+                            )
+                        })
                         .when(can_expand, |row| {
                             row.child(
                                 div()
@@ -955,6 +1007,7 @@ fn render_code_proof_block(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.text_secondary))
                                     .hover(|s| s.text_color(rgb(theme.text_primary)))
+                                    .active(|s| s.opacity(0.78))
                                     .on_click(move |_: &ClickEvent, window, cx| {
                                         on_toggle_full_file(window, cx);
                                     })
@@ -969,16 +1022,15 @@ fn render_code_proof_block(
         )
         .child(
             div()
+                .id("code-proof-scroll-x")
                 .w_full()
                 .rounded(px(12.0))
                 .bg(rgb(theme.surface_code))
                 .border_1()
                 .border_color(rgba(theme.border_subtle))
                 .py(px(8.0))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .children(code_rows),
+                .overflow_x_scroll()
+                .child(div().min_w_full().flex().flex_col().children(code_rows)),
         )
         .into_any_element()
 }
