@@ -1,0 +1,54 @@
+# cargo-packager manifest for the cross-platform GPUI desktop app (`und`).
+# Run from `crates/app-gpui` after building the release binary:
+#   cargo packager --release --formats <dmg|deb,appimage|wix>
+
+name = "und-app-gpui"
+product-name = "und"
+identifier = "dev.und.app"
+version = "0.1.0"
+description = "A map of your code that you can explain."
+long-description = "und reads a project on your computer and draws an exact map of its files and functions and how they connect, read from the code itself."
+category = "DeveloperTool"
+homepage = "https://github.com/bayshores/und"
+license-file = "../../LICENSE"
+
+out-dir = "../../target/gpui-bundle"
+binaries-dir = "../../target/release"
+
+# Cross-platform installer targets. release.yml selects the host OS subset
+# via `--formats` on each runner (`dmg`, `deb,appimage`, or `wix` for `.msi`).
+formats = ["dmg", "deb", "appimage", "wix"]
+
+icons = [
+  "assets/icons/icon_32x32.png",
+  "assets/icons/icon_128x128.png",
+  "assets/icons/icon_256x256.png",
+  "assets/icons/icon_512x512.png",
+  "assets/icons/icon.icns",
+  "assets/icons/icon.ico",
+]
+
+[[binaries]]
+path = "und-gpui"
+main = true
+
+[macos]
+minimum-system-version = "13.0"
+
+[deb]
+section = "devel"
+depends = [
+  "libfontconfig1",
+  "libfreetype6",
+  "libx11-6",
+  "libxcb1",
+  "libxcb-shape0",
+  "libxcb-xfixes0",
+  "libwayland-client0",
+  "libxkbcommon0",
+  "libxkbcommon-x11-0",
+  "libvulkan1",
+]
+
+[wix]
+language = "en-US"
