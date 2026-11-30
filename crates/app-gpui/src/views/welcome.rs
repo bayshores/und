@@ -7,6 +7,7 @@
 //! (`Map`, `Story`, `Quiz`, `Changes`) ready for full tab views.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +23,10 @@ use und_core::view::GraphIndex;
 use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 
 use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
+use crate::canvas::overview::{OverviewCanvas, StoryState};
 use crate::platform;
 use crate::theme::{RecentProject, ThemeStore, ThemeTokens};
+use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 
 /// The four core navigation pillars of the redesigned desktop shell.
@@ -76,6 +79,10 @@ pub struct ShellWindow {
     error_message: Option<String>,
     notice_message: Option<String>,
     project: Option<LoadedProject>,
+    story_state: Option<Entity<StoryState>>,
+    story_canvas: Option<Entity<OverviewCanvas>>,
+    story_sheet: Option<Entity<StorySheet>>,
+    _story_sub: Option<Subscription>,
     active_tab: ShellTab,
     _appearance_sub: Subscription,
 }
@@ -102,7 +109,11 @@ impl ShellWindow {
             error_message: None,
             notice_message: None,
             project: None,
-            active_tab: ShellTab::Map,
+            story_state: None,
+            story_canvas: None,
+            story_sheet: None,
+            _story_sub: None,
+            active_tab: initial_tab_from_env(),
             _appearance_sub: appearance_sub,
         };
 
@@ -235,8 +246,9 @@ impl ShellWindow {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
+                        view.attach_story_views(&loaded, cx);
                         view.project = Some(loaded);
-                        view.active_tab = ShellTab::Map;
+                        view.active_tab = initial_tab_from_env();
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Could not read project: {err}"));
@@ -248,8 +260,82 @@ impl ShellWindow {
         .detach();
     }
 
+    fn attach_story_views(&mut self, loaded: &LoadedProject, cx: &mut Context<Self>) {
+        let mut initial_state = StoryState::from_project(
+            &loaded.name,
+            &loaded.index,
+            &loaded.overview,
+            loaded.elapsed_ms,
+        );
+        if let Ok(step_str) = std::env::var("UND_STORY_STEP") {
+            if let Ok(step_num) = step_str.trim().parse::<usize>() {
+                if step_num >= 1 {
+                    initial_state.go_to_step(step_num.saturating_sub(1));
+                }
+            }
+        }
+        if std::env::var("UND_STORY_ZOOMED_AWAY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        {
+            initial_state.apply_demo_zoom_away();
+        }
+
+        let story = cx.new(|_| initial_state);
+        let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
+
+        let shell_for_part = cx.entity().downgrade();
+        let on_open_part = Rc::new(
+            move |_part_id: String, part_name: String, _window: &mut Window, cx: &mut App| {
+                let _ = shell_for_part.update(cx, |this, cx| {
+                    this.active_tab = ShellTab::Map;
+                    this.notice_message = Some(format!("Focused {part_name} on Map"));
+                    cx.notify();
+                });
+            },
+        );
+
+        let shell_for_canvas_file = cx.entity().downgrade();
+        let on_canvas_file = Rc::new(move |file_id: String, _window: &mut Window, cx: &mut App| {
+            let _ = shell_for_canvas_file.update(cx, |this, cx| {
+                this.open_project_file(&file_id, cx);
+            });
+        });
+
+        let shell_for_sheet_file = cx.entity().downgrade();
+        let on_sheet_file = Rc::new(move |file_id: String, _window: &mut Window, cx: &mut App| {
+            let _ = shell_for_sheet_file.update(cx, |this, cx| {
+                this.open_project_file(&file_id, cx);
+            });
+        });
+
+        let shell_for_jump = cx.entity().downgrade();
+        let on_jump_to_map = Rc::new(move |_window: &mut Window, cx: &mut App| {
+            let _ = shell_for_jump.update(cx, |this, cx| {
+                this.active_tab = ShellTab::Map;
+                cx.notify();
+            });
+        });
+
+        let story_canvas = cx.new(|cx| {
+            OverviewCanvas::new(story.clone(), Some(on_open_part), Some(on_canvas_file), cx)
+        });
+        let story_sheet = cx.new(|cx| {
+            StorySheet::new(story.clone(), Some(on_jump_to_map), Some(on_sheet_file), cx)
+        });
+
+        self.story_state = Some(story);
+        self.story_canvas = Some(story_canvas);
+        self.story_sheet = Some(story_sheet);
+        self._story_sub = Some(story_sub);
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.story_state = None;
+        self.story_canvas = None;
+        self.story_sheet = None;
+        self._story_sub = None;
         self.error_message = None;
         self.notice_message = None;
         cx.notify();
@@ -319,7 +405,21 @@ impl ShellWindow {
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(theme.text_muted))
-                                .child(abbreviate_path(&project.root)),
+                                .child(if self.active_tab == ShellTab::Story {
+                                    self.story_state
+                                        .as_ref()
+                                        .map(|story| {
+                                            let s = story.read(cx);
+                                            format!(
+                                                "Story: Step {} of {}",
+                                                s.step_number(),
+                                                s.total_steps()
+                                            )
+                                        })
+                                        .unwrap_or_else(|| abbreviate_path(&project.root))
+                                } else {
+                                    abbreviate_path(&project.root)
+                                }),
                         ),
                 ),
             None => div()
@@ -830,6 +930,24 @@ impl ShellWindow {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.active_tab == ShellTab::Story {
+            if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
+                return div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded_t(px(14.0))
+                    .bg(rgb(theme.canvas_bg))
+                    .border_t_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .child(canvas.clone())
+                    .child(sheet.clone())
+                    .into_any_element();
+            }
+        }
+
         let part_cards = project
             .overview
             .parts
@@ -1165,6 +1283,21 @@ impl Render for ShellWindow {
         }
 
         root
+    }
+}
+
+fn initial_tab_from_env() -> ShellTab {
+    match std::env::var("UND_INITIAL_TAB")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("story") => ShellTab::Story,
+        Some("quiz") => ShellTab::Quiz,
+        Some("changes") => ShellTab::Changes,
+        _ => ShellTab::Map,
     }
 }
 
