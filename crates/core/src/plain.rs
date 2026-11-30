@@ -1,0 +1,683 @@
+//! Deterministic zero-token plain-English roles, inline code glosses, and
+//! shared beginner vocabulary.
+//!
+//! Works instantaneously on every scanned project without calling an AI model.
+//! Whenever optional AI enrichment (`Node::summary`, `GroupName`) is present,
+//! the richer AI text automatically takes precedence.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::manifest::first_sentence;
+use crate::model::{EdgeKind, Node, NodeKind};
+use crate::view::GraphIndex;
+
+/// Acronyms kept uppercase when humanizing code identifiers and file names.
+const ACRONYMS: &[&str] = &[
+    "api", "ast", "cli", "cpu", "css", "csv", "db", "dom", "env", "gpu", "gpui", "html", "http",
+    "https", "id", "ids", "io", "ipc", "js", "json", "jsx", "jwt", "ml", "os", "pdf", "png", "rpc",
+    "sdk", "sql", "ssh", "ssl", "svg", "tcp", "tls", "ts", "tsx", "ui", "uri", "url", "utf", "ux",
+    "wasm", "ws", "xml", "yaml",
+];
+
+/// Generic folder names that do not add useful context to an `index` or `mod` file.
+const GENERIC_FOLDERS: &[&str] = &["", ".", "src", "lib", "app", "pkg", "crates", "packages"];
+
+/// Shared beginner vocabulary mapping technical jargon to plain English.
+const GLOSSARY: &[(&str, &str)] = &[
+    ("ast", "code structure"),
+    ("blast radius", "what else uses this"),
+    ("caller", "file that uses this"),
+    ("callee", "file this uses"),
+    ("class", "blueprint"),
+    ("component", "screen piece"),
+    ("config", "settings"),
+    ("dependency", "used file"),
+    ("dependent", "file that uses this"),
+    ("diff", "changes"),
+    ("endpoint", "server address"),
+    ("entrypoint", "starting file"),
+    ("entry point", "starting file"),
+    ("enum", "choice list"),
+    ("exact", "proven"),
+    ("handler", "answer function"),
+    ("hunk", "changed section"),
+    ("inferred", "likely"),
+    ("interface", "contract"),
+    ("method", "action"),
+    ("module", "folder"),
+    ("route", "server address"),
+    ("struct", "data shape"),
+    ("symbol", "code piece"),
+    ("trait", "contract"),
+    ("type", "data shape"),
+    ("unlinked", "not connected"),
+];
+
+/// Category of an inline code gloss shown beside a highlighted source line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlossKind {
+    Request,
+    Render,
+    Call,
+    Inherit,
+    Import,
+    Define,
+}
+
+/// A concise 2-to-4-word plain-English gloss attached to one source line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LineGloss {
+    /// 1-based line number in the file.
+    pub line: u32,
+    /// Concise plain-English phrase, e.g. `loads from api.ts` or `uses Dock`.
+    pub text: String,
+    /// Optional graph node id this line links to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub kind: GlossKind,
+}
+
+/// Deterministic 0-token plain-English role for a file node.
+///
+/// Automatically yields to `node.summary` when AI enrichment is present.
+pub fn plain_role_for_file(node: &Node) -> String {
+    plain_role_for_file_with_override(node, None)
+}
+
+/// Like `plain_role_for_file`, yielding first to an explicit AI override name
+/// (such as a group/part label) and then to `node.summary`.
+pub fn plain_role_for_file_with_override(node: &Node, ai_override: Option<&str>) -> String {
+    if let Some(custom) = ai_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return concise_role(custom);
+    }
+    if let Some(summary) = node
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return concise_role(summary);
+    }
+    deterministic_role_for_path(
+        node.path.as_deref().unwrap_or(&node.name),
+        &node.name,
+        node.kind,
+    )
+}
+
+/// One-sentence plain-English description of a file, yielding to AI summary
+/// first, then top-of-file comment (`node.doc`), then a deterministic fallback.
+pub fn plain_summary_for_file(node: &Node) -> String {
+    if let Some(summary) = node
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return first_sentence(summary).to_string();
+    }
+    if let Some(doc) = node.doc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return first_sentence(doc).to_string();
+    }
+    let role = deterministic_role_for_path(
+        node.path.as_deref().unwrap_or(&node.name),
+        &node.name,
+        node.kind,
+    );
+    match node.kind {
+        NodeKind::Document => format!("{role} documentation for this project."),
+        NodeKind::Config => format!("{role} configuration for this project."),
+        NodeKind::Module => format!("Folder holding {role} files."),
+        _ => match node.subkind.as_deref() {
+            Some("css") => format!("{role} styling rules for the app."),
+            Some("html") => format!("{role} markup loaded by the browser."),
+            Some("shell") => format!("{role} helper script for running project tasks."),
+            Some(lang) => format!("{role} written in {}.", plain_language_name(lang)),
+            None => format!("{role} file in this project."),
+        },
+    }
+}
+
+/// Shared beginner-friendly verb for a graph edge kind.
+pub fn plain_edge_label(kind: EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::Contains => "holds",
+        EdgeKind::Imports => "loads",
+        EdgeKind::Calls => "uses",
+        EdgeKind::Renders => "shows",
+        EdgeKind::Inherits => "builds on",
+        EdgeKind::Implements => "follows",
+        EdgeKind::TestedBy => "checked by",
+        EdgeKind::Requests => "asks server",
+    }
+}
+
+/// Shared beginner-friendly label for a node kind and optional subkind.
+pub fn plain_node_kind(kind: NodeKind, subkind: Option<&str>) -> &'static str {
+    match (kind, subkind) {
+        (NodeKind::Module, _) => "Folder",
+        (NodeKind::File, _) => "Code file",
+        (NodeKind::Document, _) => "Guide",
+        (NodeKind::Config, _) => "Settings",
+        (NodeKind::Function, Some("method")) => "Action",
+        (NodeKind::Function, _) => "Function",
+        (NodeKind::Class, Some("interface")) => "Contract",
+        (NodeKind::Class, Some("type")) => "Data shape",
+        (NodeKind::Class, Some("enum")) => "Choice list",
+        (NodeKind::Class, _) => "Blueprint",
+    }
+}
+
+/// Look up a plain-English beginner replacement for a technical term.
+pub fn plain_term(jargon: &str) -> Option<&'static str> {
+    let lower = jargon.trim().to_ascii_lowercase();
+    GLOSSARY
+        .iter()
+        .find(|(key, _)| *key == lower)
+        .map(|(_, plain)| *plain)
+}
+
+/// Return the beginner-friendly replacement for `jargon`, or `jargon` unchanged.
+pub fn plain_term_or(jargon: &str) -> &str {
+    plain_term(jargon).unwrap_or(jargon)
+}
+
+/// Complete shared glossary table of `(jargon, plain_english)` pairs.
+pub fn glossary() -> &'static [(&'static str, &'static str)] {
+    GLOSSARY
+}
+
+/// Derive concise 2-to-4-word inline plain-English glosses for lines of `file_idx`.
+pub fn line_glosses(index: &GraphIndex, file_idx: usize, source: &str) -> Vec<LineGloss> {
+    if file_idx >= index.nodes().len() {
+        return Vec::new();
+    }
+    let max_line = if source.is_empty() {
+        u32::MAX
+    } else {
+        source.lines().count() as u32
+    };
+
+    // line -> (priority, LineGloss). Lower priority number wins.
+    let mut by_line: BTreeMap<u32, (u8, LineGloss)> = BTreeMap::new();
+    let mut offer = |line: u32, priority: u8, gloss: LineGloss| {
+        if line == 0 || line > max_line {
+            return;
+        }
+        match by_line.get(&line) {
+            Some((prev, _)) if *prev <= priority => {}
+            _ => {
+                by_line.insert(line, (priority, gloss));
+            }
+        }
+    };
+
+    let nodes = index.nodes();
+    let edges = index.edges();
+    let edge_ends = index.edge_ends();
+
+    // 1. Outgoing proven/inferred graph edges from this file and its symbols.
+    for node_idx in index.subtree_nodes(file_idx) {
+        for &edge_idx in &index.out_edges[node_idx] {
+            let edge = &edges[edge_idx];
+            if edge.kind == EdgeKind::TestedBy {
+                continue;
+            }
+            let Some(line) = edge.line else {
+                continue;
+            };
+            let dst = edge_ends[edge_idx].1;
+            let dst_node = &nodes[dst];
+            let (priority, kind, text) = match edge.kind {
+                EdgeKind::Requests => (0, GlossKind::Request, format!("asks {}", dst_node.name)),
+                EdgeKind::Renders => (1, GlossKind::Render, format!("shows {}", dst_node.name)),
+                EdgeKind::Calls => (2, GlossKind::Call, format!("uses {}", dst_node.name)),
+                EdgeKind::Inherits => (3, GlossKind::Inherit, format!("extends {}", dst_node.name)),
+                EdgeKind::Implements => {
+                    (3, GlossKind::Inherit, format!("follows {}", dst_node.name))
+                }
+                EdgeKind::Imports => (
+                    4,
+                    GlossKind::Import,
+                    format!("loads from {}", dst_node.name),
+                ),
+                EdgeKind::Contains | EdgeKind::TestedBy => continue,
+            };
+            offer(
+                line,
+                priority,
+                LineGloss {
+                    line,
+                    text,
+                    target_id: Some(dst_node.id.clone()),
+                    kind,
+                },
+            );
+        }
+    }
+
+    // 2. Top-level definitions inside this file.
+    for &child_idx in &index.children[file_idx] {
+        let child = &nodes[child_idx];
+        let Some(line) = child.start_line else {
+            continue;
+        };
+        let text = if child.name == "main" {
+            "starts program".to_string()
+        } else if child.exported
+            && child.kind == NodeKind::Function
+            && child.name.starts_with(|c: char| c.is_uppercase())
+        {
+            format!("starts {}", child.name)
+        } else {
+            format!("defines {}", child.name)
+        };
+        offer(
+            line,
+            5,
+            LineGloss {
+                line,
+                text,
+                target_id: Some(child.id.clone()),
+                kind: GlossKind::Define,
+            },
+        );
+    }
+
+    // 3. Fallback for external library imports visible in `source` with no graph edge.
+    if !source.is_empty() {
+        for (idx, raw_line) in source.lines().enumerate() {
+            let line = idx as u32 + 1;
+            if let Some(pkg) = external_import_name(raw_line) {
+                offer(
+                    line,
+                    6,
+                    LineGloss {
+                        line,
+                        text: format!("loads {pkg}"),
+                        target_id: None,
+                        kind: GlossKind::Import,
+                    },
+                );
+            }
+        }
+    }
+
+    by_line.into_values().map(|(_, gloss)| gloss).collect()
+}
+
+fn concise_role(raw: &str) -> String {
+    let cleaned = raw.trim().trim_end_matches('.');
+    if cleaned.chars().count() <= 48 {
+        return cleaned.to_string();
+    }
+    let first = first_sentence(cleaned).trim_end_matches('.');
+    if first.chars().count() <= 48 {
+        return first.to_string();
+    }
+    let words: Vec<&str> = first.split_whitespace().take(5).collect();
+    words.join(" ")
+}
+
+fn deterministic_role_for_path(path: &str, file_name: &str, kind: NodeKind) -> String {
+    let lower_name = file_name.to_ascii_lowercase();
+
+    // Exact well-known files.
+    match lower_name.as_str() {
+        "index.html" | "app.html" => return "Page Shell".to_string(),
+        "styles.css" | "style.css" | "global.css" | "globals.css" | "app.css" | "main.css"
+        | "index.css" | "theme.css" | "tokens.css" => return "Visual Theme".to_string(),
+        "readme.md" | "readme.txt" | "readme.rst" | "readme" => return "Project Guide".to_string(),
+        "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => {
+            return "Project Manifest".to_string();
+        }
+        "tsconfig.json" | "vite.config.ts" | "vite.config.js" | "webpack.config.js"
+        | "next.config.js" | "next.config.mjs" | "next.config.ts" => {
+            return "Build Setup".to_string();
+        }
+        "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" => {
+            return "Container Setup".to_string();
+        }
+        "main.tsx" | "main.ts" | "main.jsx" | "main.js" | "main.rs" | "main.py" | "main.go"
+        | "__main__.py" => return "App Entry".to_string(),
+        "lib.rs" => return "Library Entry".to_string(),
+        "app.tsx" | "app.jsx" | "app.ts" | "app.js" | "app.py" | "app.vue" | "app.svelte" => {
+            return "App Home".to_string();
+        }
+        "api.ts" | "api.js" | "api.py" | "api.rs" | "api.go" | "client.ts" | "client.js"
+        | "client.py" => return "Data Loader".to_string(),
+        "store.ts" | "store.js" | "store.rs" | "store.go" | "db.ts" | "db.py" | "db.rs"
+        | "database.py" => return "Data Store".to_string(),
+        "router.ts" | "router.tsx" | "routes.ts" | "routes.py" | "routes.rs" | "routes.go" => {
+            return "Route Map".to_string();
+        }
+        "config.ts" | "config.js" | "config.rs" | "config.py" | "settings.ts" | "settings.py"
+        | "settings.rs" => return "App Settings".to_string(),
+        "theme.ts" | "theme.tsx" | "theme.rs" | "tokens.ts" => {
+            return "Visual Theme".to_string();
+        }
+        _ => {}
+    }
+
+    // Handle test/spec/type-definition compound suffixes cleanly.
+    let (stem, suffix_tag) = split_stem_and_tag(file_name);
+    let lower_stem = stem.to_ascii_lowercase();
+
+    // For generic index/mod/__init__ files, borrow the immediate parent folder name.
+    if matches!(lower_stem.as_str(), "mod" | "index" | "__init__") {
+        let parent_folder = path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.rsplit('/').next().unwrap_or(dir))
+            .unwrap_or("");
+        if !GENERIC_FOLDERS.contains(&parent_folder.to_ascii_lowercase().as_str()) {
+            let folder_label = humanize_words(parent_folder);
+            if !folder_label.is_empty() {
+                return format!("{folder_label} Entry");
+            }
+        }
+        return if kind == NodeKind::File {
+            "Package Entry".to_string()
+        } else {
+            "Folder Index".to_string()
+        };
+    }
+
+    let base = humanize_words(stem);
+    if base.is_empty() {
+        return file_name.to_string();
+    }
+    match suffix_tag {
+        Some(tag)
+            if !base
+                .to_ascii_lowercase()
+                .ends_with(&tag.to_ascii_lowercase()) =>
+        {
+            format!("{base} {tag}")
+        }
+        _ => base,
+    }
+}
+
+fn split_stem_and_tag(file_name: &str) -> (&str, Option<&'static str>) {
+    let lower = file_name.to_ascii_lowercase();
+    for marker in [".test.", ".spec."] {
+        if let Some(pos) = lower.find(marker) {
+            return (&file_name[..pos], Some("Tests"));
+        }
+    }
+    if lower.ends_with(".d.ts") {
+        return (&file_name[..file_name.len() - 5], Some("Types"));
+    }
+    if let Some(pos) = file_name.rfind('.') {
+        if pos > 0 {
+            let stem = &file_name[..pos];
+            if lower.starts_with("test_") && stem.len() > 5 {
+                return (&stem[5..], Some("Tests"));
+            }
+            if lower.ends_with("_test.go") || lower.ends_with("_test.rs") {
+                if let Some(clean) = stem.strip_suffix("_test") {
+                    return (clean, Some("Tests"));
+                }
+            }
+            return (stem, None);
+        }
+    }
+    (file_name, None)
+}
+
+/// Split camelCase, PascalCase, snake_case, and kebab-case into title-cased
+/// plain-English words.
+pub fn humanize_words(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if matches!(c, '_' | '-' | '.' | '/' | ' ') {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        let boundary = if c.is_uppercase() && !current.is_empty() {
+            // Split `fooBar` -> `foo`, `Bar` and `HTTPClient` -> `HTTP`, `Client`.
+            prev.is_some_and(char::is_lowercase)
+                || prev.is_some_and(char::is_numeric)
+                || next.is_some_and(char::is_lowercase)
+        } else {
+            false
+        };
+        if boundary {
+            parts.push(std::mem::take(&mut current));
+        }
+        current.push(c);
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+
+    parts
+        .into_iter()
+        .map(|word| format_word(&word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    match lower.as_str() {
+        "util" | "utils" => return "Helpers".to_string(),
+        "cfg" | "conf" => return "Settings".to_string(),
+        "nav" => return "Navigation".to_string(),
+        "btn" => return "Button".to_string(),
+        "dlg" => return "Dialog".to_string(),
+        "err" | "errs" => return "Errors".to_string(),
+        "req" => return "Request".to_string(),
+        "res" | "resp" => return "Response".to_string(),
+        "pkg" => return "Package".to_string(),
+        "cmd" => return "Command".to_string(),
+        "srv" => return "Server".to_string(),
+        "ctx" => return "Context".to_string(),
+        _ => {}
+    }
+    if ACRONYMS.contains(&lower.as_str()) {
+        return lower.to_ascii_uppercase();
+    }
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn plain_language_name(lang: &str) -> &str {
+    match lang {
+        "typescript" => "TypeScript",
+        "javascript" => "JavaScript",
+        "python" => "Python",
+        "rust" => "Rust",
+        "go" => "Go",
+        "html" => "HTML",
+        "css" => "CSS",
+        "shell" => "Shell",
+        other => other,
+    }
+}
+
+/// Extract a short package name from a plain import line when no internal
+/// project edge matched that line.
+fn external_import_name(raw_line: &str) -> Option<String> {
+    let line = raw_line.trim();
+    // JS/TS: `import ... from "react"`
+    if line.starts_with("import ") {
+        if let Some((_, after_from)) = line.split_once(" from ") {
+            let quoted = after_from.trim().trim_end_matches(';').trim();
+            let pkg = quoted.trim_matches(|c| c == '"' || c == '\'');
+            if !pkg.is_empty() && !pkg.starts_with('.') {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    // Rust: `use serde::Serialize;`
+    if let Some(rest) = line.strip_prefix("use ") {
+        let head = rest.split("::").next()?.trim().trim_end_matches(';');
+        if !head.is_empty() && !matches!(head, "crate" | "self" | "super") {
+            return Some(head.to_string());
+        }
+    }
+    // Python: `import os` or `from fastapi import FastAPI`
+    if let Some(rest) = line.strip_prefix("from ") {
+        let pkg = rest.split_whitespace().next()?;
+        if !pkg.is_empty() && !pkg.starts_with('.') {
+            return Some(pkg.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::extract;
+    use crate::lang::{classify, FileClass};
+    use crate::resolve::{build_graph, ProjectFile};
+
+    fn dummy_file_node(path: &str, summary: Option<&str>) -> Node {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        Node {
+            id: path.to_string(),
+            kind: NodeKind::File,
+            subkind: Some("typescript".to_string()),
+            name,
+            path: Some(path.to_string()),
+            start_line: None,
+            end_line: None,
+            parent: None,
+            exported: false,
+            signature: None,
+            doc: None,
+            summary: summary.map(str::to_string),
+            loc: Some(40),
+        }
+    }
+
+    #[test]
+    fn humanizes_common_and_custom_filenames() {
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/RehearsePanel.tsx", None)),
+            "Rehearse Panel"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/TourPanel.tsx", None)),
+            "Tour Panel"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/index.html", None)),
+            "Page Shell"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/styles.css", None)),
+            "Visual Theme"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/main.tsx", None)),
+            "App Entry"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/App.tsx", None)),
+            "App Home"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("ui/src/api.ts", None)),
+            "Data Loader"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("crates/core/src/resolve/mod.rs", None)),
+            "Resolve Entry"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("src/http_client.ts", None)),
+            "HTTP Client"
+        );
+        assert_eq!(
+            plain_role_for_file(&dummy_file_node("src/format.test.ts", None)),
+            "Format Tests"
+        );
+    }
+
+    #[test]
+    fn ai_enrichment_takes_precedence_over_deterministic_role() {
+        let node = dummy_file_node("ui/src/RehearsePanel.tsx", Some("Interactive Quiz Trainer"));
+        assert_eq!(plain_role_for_file(&node), "Interactive Quiz Trainer");
+        assert_eq!(
+            plain_role_for_file_with_override(&node, Some("Quiz Screen")),
+            "Quiz Screen"
+        );
+    }
+
+    #[test]
+    fn generates_inline_line_glosses_from_real_graph_edges() {
+        let sources = [
+            (
+                "src/api.ts",
+                "export function fetchQuiz() { return []; }\n",
+            ),
+            (
+                "src/Dock.tsx",
+                "export function Dock() { return null; }\n",
+            ),
+            (
+                "src/RehearsePanel.tsx",
+                "import { fetchQuiz } from './api';\nimport { Dock } from './Dock';\nexport function RehearsePanel() {\n  fetchQuiz();\n  return <Dock />;\n}\n",
+            ),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(src)),
+                }
+            })
+            .collect();
+        let graph = build_graph(std::path::Path::new("/none"), &files).graph;
+        let index = GraphIndex::new(graph);
+        let file_idx = index.node_index("src/RehearsePanel.tsx").unwrap();
+        let glosses = line_glosses(&index, file_idx, sources[2].1);
+
+        let by_line: BTreeMap<u32, &str> =
+            glosses.iter().map(|g| (g.line, g.text.as_str())).collect();
+        assert_eq!(by_line.get(&1).copied(), Some("loads from api.ts"));
+        assert_eq!(by_line.get(&2).copied(), Some("loads from Dock.tsx"));
+        assert_eq!(by_line.get(&3).copied(), Some("starts RehearsePanel"));
+        assert_eq!(by_line.get(&4).copied(), Some("uses fetchQuiz"));
+        assert_eq!(by_line.get(&5).copied(), Some("shows Dock"));
+    }
+
+    #[test]
+    fn beginner_vocabulary_helper_maps_jargon_consistently() {
+        assert_eq!(plain_edge_label(EdgeKind::Imports), "loads");
+        assert_eq!(plain_edge_label(EdgeKind::Renders), "shows");
+        assert_eq!(plain_edge_label(EdgeKind::Requests), "asks server");
+        assert_eq!(
+            plain_node_kind(NodeKind::Class, Some("interface")),
+            "Contract"
+        );
+        assert_eq!(plain_term("entrypoint"), Some("starting file"));
+        assert_eq!(plain_term("blast radius"), Some("what else uses this"));
+        assert_eq!(plain_term_or("unknown_word"), "unknown_word");
+        assert!(!glossary().is_empty());
+    }
+}

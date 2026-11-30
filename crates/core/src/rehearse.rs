@@ -23,6 +23,17 @@ pub struct Choice {
     pub label: String,
     /// The graph id of the function or file this choice names.
     pub id: String,
+    /// The file path this choice maps to on the Territory Map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+/// Options controlling how Rehearse questions are generated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RehearseOptions {
+    /// When true, all choices map to distinct files on the Territory Map and
+    /// none collides with the subject's own file.
+    pub distinct_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -101,6 +112,39 @@ fn stem_of(path: &str) -> &str {
     file_name.split('.').next().unwrap_or(file_name)
 }
 
+/// True when the file's stem obviously gives away the answer to
+/// "Which file holds `<symbol>`?" (for example `RehearsePanel` in
+/// `RehearsePanel.tsx` or `Store.save` in `src/store.rs`).
+fn filename_gives_away(symbol_label: &str, file_path: &str) -> bool {
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let stem = normalize(stem_of(file_path));
+    if stem.is_empty() {
+        return false;
+    }
+    let full = normalize(symbol_label);
+    if stem == full {
+        return true;
+    }
+    if stem.len() >= 3 && (full.contains(&stem) || stem.contains(&full)) {
+        return true;
+    }
+    // Check owner/method segments separately (e.g. `Store.save` -> `store`, `save`).
+    for segment in symbol_label.split(['.', ':', '#']) {
+        let seg = normalize(segment);
+        if seg.len() >= 3
+            && (seg == stem || (stem.len() >= 3 && (seg.contains(&stem) || stem.contains(&seg))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The graph plus the project's source text, while questions are made.
 struct Maker<'a> {
     index: &'a GraphIndex,
@@ -113,6 +157,8 @@ struct Maker<'a> {
     /// Functions and files outside tests: what questions are about.
     functions: Vec<usize>,
     files: Vec<usize>,
+    /// When true, all choices map to distinct files on the Territory Map.
+    distinct_files: bool,
 }
 
 impl Maker<'_> {
@@ -169,6 +215,7 @@ impl Maker<'_> {
                 label_of(self.id(node)).to_string()
             },
             id: self.id(node).to_string(),
+            file: self.index.file_of[node].map(|f| self.id(f).to_string()),
         };
         let mut choices: Vec<Choice> = wrong.into_iter().map(choice).collect();
         choices.push(choice(right));
@@ -176,6 +223,13 @@ impl Maker<'_> {
         let answer = choices
             .iter()
             .position(|found| found.id == self.id(right))?;
+        let view = if self.distinct_files {
+            self.index.file_of[subject]
+                .map(|file| self.index.home_view_of(file))
+                .unwrap_or_else(|| self.index.home_view_of(subject))
+        } else {
+            self.index.home_view_of(subject)
+        };
         Some(Question {
             kind,
             prompt,
@@ -183,17 +237,20 @@ impl Maker<'_> {
             answer,
             explanation,
             node: self.id(subject).to_string(),
-            view: self.index.home_view_of(subject),
+            view,
         })
     }
 
     /// Up to three wrong choices out of `pool`, with labels that differ
-    /// from each other and from the right answer.
+    /// from each other and from the right answer. When `distinct_files` is
+    /// enabled, every choice also maps to a distinct file different from
+    /// `subject_file`.
     fn pick_wrong(
         &self,
         rng: &mut Rng,
         pool: &[usize],
         right: usize,
+        subject_file: Option<usize>,
         by_file: bool,
         is_wrong: impl Fn(usize) -> bool,
     ) -> Vec<usize> {
@@ -204,6 +261,7 @@ impl Maker<'_> {
                 label_of(self.id(node))
             }
         };
+        let right_file = self.index.file_of[right];
         let mut pool = pool.to_vec();
         rng.shuffle(&mut pool);
         let mut taken: Vec<usize> = Vec::new();
@@ -211,10 +269,21 @@ impl Maker<'_> {
             if taken.len() == CHOICES - 1 {
                 break;
             }
+            let cand_file = self.index.file_of[candidate];
+            let file_ok = if self.distinct_files {
+                cand_file.is_some()
+                    && cand_file != right_file
+                    && cand_file != subject_file
+                    && taken
+                        .iter()
+                        .all(|&other| self.index.file_of[other] != cand_file)
+            } else {
+                true
+            };
             let fresh = candidate != right
                 && self.index.nodes[candidate].name != self.index.nodes[right].name
                 && taken.iter().all(|&other| label(other) != label(candidate));
-            if fresh && is_wrong(candidate) {
+            if fresh && file_ok && is_wrong(candidate) {
                 taken.push(candidate);
             }
         }
@@ -227,8 +296,12 @@ impl Maker<'_> {
         rng: &mut Rng,
         (src, dst, line): (usize, usize, Option<u32>),
     ) -> Option<Question> {
+        let src_file = self.index.file_of[src];
+        if self.distinct_files && src_file == self.index.file_of[dst] {
+            return None;
+        }
         let body = self.body(src)?;
-        let wrong = self.pick_wrong(rng, &self.functions, dst, false, |d| {
+        let wrong = self.pick_wrong(rng, &self.functions, dst, src_file, false, |d| {
             d != src
                 && !self.linked.contains(&(src, d))
                 && !mentions(&body, &self.index.nodes[d].name)
@@ -264,8 +337,12 @@ impl Maker<'_> {
         rng: &mut Rng,
         (src, dst, line): (usize, usize, Option<u32>),
     ) -> Option<Question> {
+        let dst_file = self.index.file_of[dst];
+        if self.distinct_files && self.index.file_of[src] == dst_file {
+            return None;
+        }
         let name = &self.index.nodes[dst].name;
-        let wrong = self.pick_wrong(rng, &self.functions, src, false, |d| {
+        let wrong = self.pick_wrong(rng, &self.functions, src, dst_file, false, |d| {
             d != dst
                 && !self.linked.contains(&(d, dst))
                 && self.body(d).is_some_and(|body| !mentions(&body, name))
@@ -299,6 +376,11 @@ impl Maker<'_> {
     fn defined_in(&self, rng: &mut Rng, node: usize) -> Option<Question> {
         let file = self.index.file_of[node]?;
         let name = &self.index.nodes[node].name;
+        let label = label_of(self.id(node));
+        // Skip tautological prompts where the filename gives away the answer.
+        if filename_gives_away(label, self.id(file)) {
+            return None;
+        }
         // Skip names that several files define: the question would be unfair.
         let same_name = self
             .index
@@ -309,7 +391,7 @@ impl Maker<'_> {
         if same_name != 1 {
             return None;
         }
-        let wrong = self.pick_wrong(rng, &self.files, file, true, |_| true);
+        let wrong = self.pick_wrong(rng, &self.files, file, None, true, |_| true);
         let found = &self.index.nodes[node];
         let lines = match (found.start_line, found.end_line) {
             (Some(start), Some(end)) => format!(", lines {start} to {end}"),
@@ -319,14 +401,10 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "defined_in",
-                prompt: format!("Which file holds `{}`?", label_of(self.id(node))),
+                prompt: format!("Which file holds `{label}`?"),
                 right: file,
                 wrong,
-                explanation: format!(
-                    "`{}` is written in {}{lines}.",
-                    label_of(self.id(node)),
-                    self.id(file)
-                ),
+                explanation: format!("`{label}` is written in {}{lines}.", self.id(file)),
                 subject: node,
             },
         )
@@ -339,7 +417,7 @@ impl Maker<'_> {
         (src, dst, line): (usize, usize, Option<u32>),
     ) -> Option<Question> {
         let text = self.file_text(src)?;
-        let wrong = self.pick_wrong(rng, &self.files, dst, true, |d| {
+        let wrong = self.pick_wrong(rng, &self.files, dst, Some(src), true, |d| {
             d != src
                 && !self.file_linked.contains(&(src, d))
                 && !mentions(&text, stem_of(self.id(d)))
@@ -371,7 +449,7 @@ impl Maker<'_> {
             return None;
         }
         let name = &self.index.nodes[dst].name;
-        let wrong = self.pick_wrong(rng, &self.files, user, true, |d| {
+        let wrong = self.pick_wrong(rng, &self.files, user, Some(home), true, |d| {
             d != home
                 && !self.file_linked.contains(&(d, home))
                 && self.file_text(d).is_some_and(|text| !mentions(&text, name))
@@ -429,6 +507,35 @@ impl GraphIndex {
         seed: u64,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<Question> {
+        self.rehearse_with_options(count, seed, RehearseOptions::default(), read)
+    }
+
+    /// Make up to `count` map-click questions where every choice maps to a
+    /// distinct file on the Territory Map.
+    pub fn rehearse_distinct_files(
+        &self,
+        count: usize,
+        seed: u64,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
+        self.rehearse_with_options(
+            count,
+            seed,
+            RehearseOptions {
+                distinct_files: true,
+            },
+            read,
+        )
+    }
+
+    /// Make up to `count` questions with explicit generation options.
+    pub fn rehearse_with_options(
+        &self,
+        count: usize,
+        seed: u64,
+        options: RehearseOptions,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
         let outside_tests = |node: usize| {
             self.file_of[node].is_some_and(|file| !is_test_path(&self.nodes[file].id))
         };
@@ -482,6 +589,7 @@ impl GraphIndex {
             files: (0..self.nodes.len())
                 .filter(|&node| is_file(node) && outside_tests(node))
                 .collect(),
+            distinct_files: options.distinct_files,
         };
 
         let mut rng = Rng::new(seed);
@@ -585,5 +693,104 @@ mod tests {
         Rng::new(7).shuffle(&mut b);
         assert_eq!(a, b);
         assert_ne!(a, (0..20).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn detects_tautological_filename_giveaways() {
+        assert!(filename_gives_away(
+            "RehearsePanel",
+            "ui/src/RehearsePanel.tsx"
+        ));
+        assert!(filename_gives_away("Store.save", "src/store.rs"));
+        assert!(filename_gives_away(
+            "layout_territory",
+            "src/layout_territory.rs"
+        ));
+        assert!(!filename_gives_away("add", "src/math.ts"));
+        assert!(!filename_gives_away("Circle.area", "src/shapes.ts"));
+    }
+
+    #[test]
+    fn distinct_files_mode_maps_every_choice_to_a_unique_file_and_skips_tautologies() {
+        use crate::extract::extract;
+        use crate::lang::{classify, FileClass};
+        use crate::resolve::{build_graph, ProjectFile};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let sources = [
+            (
+                "src/RehearsePanel.tsx",
+                "import { fetchQuiz } from './api';\nexport function RehearsePanel() { return fetchQuiz(); }\n",
+            ),
+            (
+                "src/api.ts",
+                "import { cleanText } from './format';\nexport function fetchQuiz() { return cleanText('ok'); }\nexport function fetchSummary() { return 's'; }\n",
+            ),
+            (
+                "src/format.ts",
+                "export function cleanText(x: string) { return x; }\nexport function padText(x: string) { return x; }\n",
+            ),
+            (
+                "src/theme.ts",
+                "export function palette() { return '#fff'; }\n",
+            ),
+            (
+                "src/router.ts",
+                "export function navigate() { return '/'; }\n",
+            ),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(src)),
+                }
+            })
+            .collect();
+        let graph = build_graph(Path::new("/none"), &files).graph;
+        let index = GraphIndex::new(graph);
+        let read = |path: &str| {
+            sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+
+        let mut total = 0;
+        for seed in 1..=10 {
+            let qs = index.rehearse_distinct_files(5, seed, &read);
+            total += qs.len();
+            for q in &qs {
+                // Never ask "Which file holds `RehearsePanel`?" when the file is `RehearsePanel.tsx`.
+                if q.kind == "defined_in" {
+                    assert!(
+                        !q.prompt.contains("RehearsePanel"),
+                        "tautological prompt leaked: {}",
+                        q.prompt
+                    );
+                }
+                let files_seen: BTreeSet<&str> = q
+                    .choices
+                    .iter()
+                    .map(|c| c.file.as_deref().expect("choice maps to a file"))
+                    .collect();
+                assert_eq!(
+                    files_seen.len(),
+                    q.choices.len(),
+                    "duplicate file choices in {:?}",
+                    q.choices
+                );
+            }
+        }
+        assert!(total > 0);
     }
 }

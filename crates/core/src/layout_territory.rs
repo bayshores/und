@@ -1,0 +1,1343 @@
+//! Pure deterministic 4-Shelf Territory layout and zero-crossing orthogonal
+//! parallel bus router.
+//!
+//! Organizes the files of a project district into 4 scannable shelves
+//! (`Starts & Shell`, `Screens`, `Shared Pieces`, `Data & Helpers`), falling
+//! back cleanly to expandable folder/group rows when a view exceeds 20 files.
+//! When a file is selected, active incoming (`UsedBy`) and outgoing (`Uses`)
+//! links route strictly through central and outer shelf gutters with lane
+//! sorting so zero lines cross or touch card text.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::Serialize;
+
+use crate::model::{EdgeKind, NodeKind};
+use crate::plain::plain_role_for_file_with_override;
+use crate::view::{GraphIndex, View, ViewNode};
+
+/// Maximum flat file cards before falling back to expandable folder/group rows.
+pub const TERRITORY_GROUP_LIMIT: usize = 20;
+
+const CARD_W: f32 = 240.0;
+const CARD_H: f32 = 44.0;
+const CARD_GAP_Y: f32 = 10.0;
+const SHELF_PAD_X: f32 = 14.0;
+const SHELF_HEADER_H: f32 = 34.0;
+const SHELF_PAD_BOTTOM: f32 = 14.0;
+const SHELF_W: f32 = CARD_W + 2.0 * SHELF_PAD_X;
+const SHELF_GAP_Y: f32 = 24.0;
+const MARGIN_Y: f32 = 28.0;
+const OUTER_GUTTER_BASE: f32 = 36.0;
+const CENTER_GUTTER_BASE: f32 = 84.0;
+const LANE_SPACING: f32 = 10.0;
+const GUTTER_CLEARANCE: f32 = 16.0;
+
+/// The 4 semantic shelves of a Territory district.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShelfKind {
+    StartsAndShell,
+    Screens,
+    SharedPieces,
+    DataAndHelpers,
+}
+
+impl ShelfKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            ShelfKind::StartsAndShell => "Starts & Shell",
+            ShelfKind::Screens => "Screens",
+            ShelfKind::SharedPieces => "Shared Pieces",
+            ShelfKind::DataAndHelpers => "Data & Helpers",
+        }
+    }
+
+    /// Column index in the 2-column architectural layout:
+    /// Left column (0): Starts & Shell, Shared Pieces.
+    /// Right column (1): Screens, Data & Helpers.
+    fn column(self) -> usize {
+        match self {
+            ShelfKind::StartsAndShell | ShelfKind::SharedPieces => 0,
+            ShelfKind::Screens | ShelfKind::DataAndHelpers => 1,
+        }
+    }
+}
+
+/// Direction of an illuminated bus fiber relative to the selected card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusKind {
+    /// Incoming: `from` uses the selected file (`to`).
+    UsedBy,
+    /// Outgoing: the selected file (`from`) uses `to`.
+    Uses,
+}
+
+/// One card placed on a shelf of the Territory canvas.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TerritoryCard {
+    pub id: String,
+    pub plain_label: String,
+    pub file_label: String,
+    pub icon_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loc: Option<u32>,
+    pub weight: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opens: Option<String>,
+    pub starts: bool,
+    pub selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected: Option<BusKind>,
+    pub shelf: ShelfKind,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One semantic shelf holding a vertical stack of cards.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TerritoryShelf {
+    pub kind: ShelfKind,
+    pub title: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub cards: Vec<TerritoryCard>,
+}
+
+/// One orthogonal parallel bus fiber between two cards.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BusRoute {
+    pub from: String,
+    pub to: String,
+    pub kind: BusKind,
+    pub points: Vec<(f32, f32)>,
+}
+
+/// Complete deterministic Territory scene ready to draw in GPUI.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TerritoryScene {
+    pub view_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub clustered: bool,
+    pub width: f32,
+    pub height: f32,
+    pub shelves: Vec<TerritoryShelf>,
+    pub routes: Vec<BusRoute>,
+}
+
+/// Intermediate card before final world coordinates are assigned.
+struct PendingCard {
+    id: String,
+    plain_label: String,
+    file_label: String,
+    icon_kind: String,
+    loc: Option<u32>,
+    weight: usize,
+    opens: Option<String>,
+    starts: bool,
+    shelf: ShelfKind,
+}
+
+/// Active link between the selected card and a peer card in this scene.
+#[derive(Clone)]
+struct ActiveLink {
+    peer_id: String,
+    kind: BusKind,
+}
+
+/// Build the deterministic 4-Shelf Territory scene for `view_id`.
+///
+/// When `selected_id` names a card in this view, active incoming (`UsedBy`)
+/// and outgoing (`Uses`) fibers are routed cleanly through the gutters with
+/// zero crossings.
+pub fn build_territory(
+    index: &GraphIndex,
+    view_id: &str,
+    selected_id: Option<&str>,
+) -> Option<TerritoryScene> {
+    let view = index.view(view_id)?;
+    Some(build_from_view(index, &view, selected_id))
+}
+
+fn build_from_view(index: &GraphIndex, view: &View, selected_id: Option<&str>) -> TerritoryScene {
+    // Render degree signals per file node for shelf classification.
+    let (in_renders, out_renders) = render_degrees(index);
+
+    // Check if the view already clustered > 20 files via view/groups.rs, or if
+    // an isolated flat folder with > 20 files needs deterministic chunk fallback.
+    let already_clustered = view
+        .nodes
+        .iter()
+        .any(|n| n.kind == "folder" || n.kind == "group");
+    let (pending_cards, clustered, card_edges) =
+        if !already_clustered && view.nodes.len() > TERRITORY_GROUP_LIMIT {
+            cluster_flat_overflow(index, view)
+        } else {
+            let cards: Vec<PendingCard> = view
+                .nodes
+                .iter()
+                .map(|vnode| pending_card_from_view_node(index, vnode, &in_renders, &out_renders))
+                .collect();
+            let edges = extract_view_links(view);
+            (cards, already_clustered, edges)
+        };
+
+    // Group cards into the 4 semantic shelves, sorted stably within each shelf.
+    let mut by_shelf: BTreeMap<ShelfKind, Vec<PendingCard>> = BTreeMap::new();
+    for card in pending_cards {
+        by_shelf.entry(card.shelf).or_default().push(card);
+    }
+    for cards in by_shelf.values_mut() {
+        cards.sort_by(|a, b| {
+            b.starts
+                .cmp(&a.starts)
+                .then_with(|| a.plain_label.cmp(&b.plain_label))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    // Collect active links for the selected card (if present in this scene).
+    let selected_key = selected_id.filter(|id| {
+        by_shelf
+            .values()
+            .any(|cards| cards.iter().any(|c| c.id == **id))
+    });
+    let mut active_links: Vec<ActiveLink> = Vec::new();
+    if let Some(sel) = selected_key {
+        let mut seen: BTreeSet<(String, BusKind)> = BTreeSet::new();
+        for (src, dst) in &card_edges {
+            if src == sel && dst != sel && seen.insert((dst.clone(), BusKind::Uses)) {
+                active_links.push(ActiveLink {
+                    peer_id: dst.clone(),
+                    kind: BusKind::Uses,
+                });
+            }
+            if dst == sel && src != sel && seen.insert((src.clone(), BusKind::UsedBy)) {
+                active_links.push(ActiveLink {
+                    peer_id: src.clone(),
+                    kind: BusKind::UsedBy,
+                });
+            }
+        }
+    }
+
+    // Determine column membership of each card so gutter widths can be sized
+    // cleanly before laying out world coordinates.
+    let mut col_of: HashMap<String, usize> = HashMap::new();
+    for (&shelf_kind, cards) in &by_shelf {
+        let col = shelf_kind.column();
+        for card in cards {
+            col_of.insert(card.id.clone(), col);
+        }
+    }
+
+    let mut left_outer_count = 0usize;
+    let mut right_outer_count = 0usize;
+    let mut center_count = 0usize;
+    if let Some(sel) = selected_key {
+        let sel_col = col_of[sel];
+        for link in &active_links {
+            if let Some(&peer_col) = col_of.get(&link.peer_id) {
+                if peer_col == sel_col {
+                    if sel_col == 0 {
+                        left_outer_count += 1;
+                    } else {
+                        right_outer_count += 1;
+                    }
+                } else {
+                    center_count += 1;
+                }
+            }
+        }
+    }
+
+    let left_gutter_w = OUTER_GUTTER_BASE + left_outer_count as f32 * LANE_SPACING;
+    let right_gutter_w = OUTER_GUTTER_BASE + right_outer_count as f32 * LANE_SPACING;
+    let center_gutter_w = CENTER_GUTTER_BASE + center_count as f32 * LANE_SPACING;
+
+    let has_left = by_shelf.contains_key(&ShelfKind::StartsAndShell)
+        || by_shelf.contains_key(&ShelfKind::SharedPieces);
+    let has_right = by_shelf.contains_key(&ShelfKind::Screens)
+        || by_shelf.contains_key(&ShelfKind::DataAndHelpers);
+
+    let left_col_x = left_gutter_w;
+    let right_col_x = if has_left {
+        left_col_x + SHELF_W + center_gutter_w
+    } else {
+        left_gutter_w
+    };
+
+    // Map peer -> connected BusKind for visual state on cards.
+    let mut connected_map: HashMap<String, BusKind> = HashMap::new();
+    for link in &active_links {
+        connected_map
+            .entry(link.peer_id.clone())
+            .or_insert(link.kind);
+    }
+
+    // Build shelf rectangles and place cards inside them.
+    let mut shelves: Vec<TerritoryShelf> = Vec::new();
+    let mut col_y = [MARGIN_Y, MARGIN_Y];
+
+    let shelf_order = [
+        ShelfKind::StartsAndShell,
+        ShelfKind::SharedPieces,
+        ShelfKind::Screens,
+        ShelfKind::DataAndHelpers,
+    ];
+    for kind in shelf_order {
+        let Some(pending) = by_shelf.remove(&kind) else {
+            continue;
+        };
+        if pending.is_empty() {
+            continue;
+        }
+        let col = kind.column();
+        let shelf_x = if col == 0 { left_col_x } else { right_col_x };
+        let shelf_y = col_y[col];
+        let count = pending.len();
+        let cards_h = count as f32 * CARD_H + count.saturating_sub(1) as f32 * CARD_GAP_Y;
+        let shelf_h = SHELF_HEADER_H + cards_h + SHELF_PAD_BOTTOM;
+
+        let mut cards = Vec::with_capacity(count);
+        for (idx, p) in pending.into_iter().enumerate() {
+            let card_x = shelf_x + SHELF_PAD_X;
+            let card_y = shelf_y + SHELF_HEADER_H + idx as f32 * (CARD_H + CARD_GAP_Y);
+            let selected = selected_key == Some(p.id.as_str());
+            let connected = connected_map.get(&p.id).copied();
+            cards.push(TerritoryCard {
+                id: p.id,
+                plain_label: p.plain_label,
+                file_label: p.file_label,
+                icon_kind: p.icon_kind,
+                loc: p.loc,
+                weight: p.weight,
+                opens: p.opens,
+                starts: p.starts,
+                selected,
+                connected,
+                shelf: kind,
+                x: card_x,
+                y: card_y,
+                width: CARD_W,
+                height: CARD_H,
+            });
+        }
+
+        shelves.push(TerritoryShelf {
+            kind,
+            title: kind.title(),
+            x: shelf_x,
+            y: shelf_y,
+            width: SHELF_W,
+            height: shelf_h,
+            cards,
+        });
+        col_y[col] = shelf_y + shelf_h + SHELF_GAP_Y;
+    }
+
+    // Reorder shelves into canonical semantic order for stable JSON output.
+    shelves.sort_by_key(|s| s.kind);
+
+    let width = if has_right {
+        right_col_x + SHELF_W + right_gutter_w
+    } else if has_left {
+        left_col_x + SHELF_W + right_gutter_w
+    } else {
+        left_gutter_w + SHELF_W + right_gutter_w
+    };
+    let max_bottom = col_y[0]
+        .max(col_y[1])
+        .saturating_sub_f32(SHELF_GAP_Y)
+        .max(MARGIN_Y);
+    let height = max_bottom + MARGIN_Y;
+
+    // Route active zero-crossing orthogonal bus fibers for the selected card.
+    let routes = match selected_key {
+        Some(sel) => route_active_buses(sel, &active_links, &shelves, left_col_x, right_col_x),
+        None => Vec::new(),
+    };
+
+    TerritoryScene {
+        view_id: view.id.clone(),
+        title: view.title.clone(),
+        description: view.description.clone(),
+        clustered,
+        width,
+        height,
+        shelves,
+        routes,
+    }
+}
+
+trait SaturatingSubF32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32;
+}
+
+impl SaturatingSubF32 for f32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32 {
+        (self - rhs).max(0.0)
+    }
+}
+
+/// Count file-level incoming and outgoing `EdgeKind::Renders` links.
+fn render_degrees(index: &GraphIndex) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+    let mut in_deg: HashMap<usize, usize> = HashMap::new();
+    let mut out_deg: HashMap<usize, usize> = HashMap::new();
+    let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
+        if edge.kind != EdgeKind::Renders {
+            continue;
+        }
+        let (Some(sf), Some(df)) = (index.file_of(src), index.file_of(dst)) else {
+            continue;
+        };
+        if sf != df && seen.insert((sf, df)) {
+            *out_deg.entry(sf).or_insert(0) += 1;
+            *in_deg.entry(df).or_insert(0) += 1;
+        }
+    }
+    (in_deg, out_deg)
+}
+
+fn pending_card_from_view_node(
+    index: &GraphIndex,
+    vnode: &ViewNode,
+    in_renders: &HashMap<usize, usize>,
+    out_renders: &HashMap<usize, usize>,
+) -> PendingCard {
+    let graph_idx = index.node_index(&vnode.id);
+    let (plain_label, loc, icon_kind) = if let Some(idx) = graph_idx {
+        let node = &index.nodes()[idx];
+        let ai_override = vnode.named_by_ai.then_some(vnode.label.as_str());
+        let plain = plain_role_for_file_with_override(node, ai_override);
+        let icon = icon_for_node(node);
+        (plain, node.loc, icon)
+    } else {
+        let plain = if vnode.named_by_ai {
+            vnode.label.clone()
+        } else {
+            crate::plain::humanize_words(vnode.label.trim_end_matches('/'))
+        };
+        let icon = vnode.subkind.clone().unwrap_or_else(|| vnode.kind.clone());
+        (
+            if plain.is_empty() {
+                vnode.label.clone()
+            } else {
+                plain
+            },
+            None,
+            icon,
+        )
+    };
+
+    let shelf = classify_shelf(index, vnode, graph_idx, in_renders, out_renders);
+
+    PendingCard {
+        id: vnode.id.clone(),
+        plain_label,
+        file_label: vnode.label.clone(),
+        icon_kind,
+        loc,
+        weight: vnode.weight,
+        opens: if matches!(vnode.kind.as_str(), "folder" | "group" | "layer") {
+            vnode.opens.clone()
+        } else {
+            None
+        },
+        starts: vnode.starts,
+        shelf,
+    }
+}
+
+fn icon_for_node(node: &crate::model::Node) -> String {
+    let lower = node.name.to_ascii_lowercase();
+    if lower.ends_with(".tsx") || lower.ends_with(".jsx") {
+        return "react".to_string();
+    }
+    if lower.starts_with("vite.config.") {
+        return "vite".to_string();
+    }
+    if let Some(sub) = &node.subkind {
+        return sub.clone();
+    }
+    node.kind.as_str().to_string()
+}
+
+fn classify_shelf(
+    index: &GraphIndex,
+    vnode: &ViewNode,
+    graph_idx: Option<usize>,
+    in_renders: &HashMap<usize, usize>,
+    out_renders: &HashMap<usize, usize>,
+) -> ShelfKind {
+    if vnode.starts {
+        return ShelfKind::StartsAndShell;
+    }
+
+    let path_lower = vnode
+        .path
+        .as_deref()
+        .unwrap_or(&vnode.id)
+        .to_ascii_lowercase();
+    let file_lower = vnode.label.to_ascii_lowercase();
+    let stem = file_lower.split('.').next().unwrap_or(&file_lower);
+
+    // Non-code shell, styles, configs, docs, and entry-like files.
+    if matches!(vnode.kind.as_str(), "document" | "config")
+        || matches!(vnode.subkind.as_deref(), Some("html" | "css"))
+        || matches!(
+            stem,
+            "main"
+                | "index"
+                | "app"
+                | "lib"
+                | "mod"
+                | "cli"
+                | "server"
+                | "__main__"
+                | "styles"
+                | "style"
+                | "theme"
+                | "tokens"
+        )
+    {
+        return ShelfKind::StartsAndShell;
+    }
+
+    let in_r = graph_idx
+        .and_then(|idx| in_renders.get(&idx).copied())
+        .unwrap_or(0);
+    let out_r = graph_idx
+        .and_then(|idx| out_renders.get(&idx).copied())
+        .unwrap_or(0);
+
+    let looks_like_screen = has_any_word(
+        &path_lower,
+        &[
+            "screen", "view", "page", "panel", "modal", "tab", "sheet", "window", "route",
+            "handler", "command",
+        ],
+    );
+    let looks_like_shared = has_any_word(
+        &path_lower,
+        &[
+            "component",
+            "widget",
+            "button",
+            "card",
+            "dock",
+            "toolbar",
+            "header",
+            "footer",
+            "icon",
+            "nav",
+            "layout",
+            "dialog",
+            "canvas",
+            "popover",
+        ],
+    );
+    let looks_like_data = has_any_word(
+        &path_lower,
+        &[
+            "api", "client", "store", "db", "data", "model", "type", "schema", "util", "helper",
+            "format", "parse", "extract", "resolve", "scan", "http", "plain", "impact", "tour",
+            "rehearse", "overview", "manifest", "walk", "lang", "export", "enrich",
+        ],
+    );
+
+    if looks_like_screen && in_r < 2 {
+        return ShelfKind::Screens;
+    }
+    if out_r > 0 && in_r <= 1 && !looks_like_shared {
+        return ShelfKind::Screens;
+    }
+    if in_r > 0 || looks_like_shared {
+        return ShelfKind::SharedPieces;
+    }
+    if looks_like_data {
+        return ShelfKind::DataAndHelpers;
+    }
+
+    // Fallback for folder/group rows or unclassified files using structural degrees.
+    if let Some(idx) = graph_idx {
+        let node = &index.nodes()[idx];
+        if node.kind == NodeKind::Document || node.kind == NodeKind::Config {
+            return ShelfKind::StartsAndShell;
+        }
+    }
+    if vnode.used_by > 0 && vnode.uses > 0 {
+        ShelfKind::SharedPieces
+    } else if vnode.uses > 0 && vnode.used_by == 0 {
+        ShelfKind::Screens
+    } else {
+        ShelfKind::DataAndHelpers
+    }
+}
+
+fn has_any_word(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Extract directed links `(src_id, dst_id)` from `View::edges` (expanding
+/// bidirectional edges into both directions).
+fn extract_view_links(view: &View) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    for edge in &view.edges {
+        if edge.count > 0 {
+            links.push((edge.src.clone(), edge.dst.clone()));
+        }
+        if edge.back_count > 0 {
+            links.push((edge.dst.clone(), edge.src.clone()));
+        }
+    }
+    links
+}
+
+/// Fallback when a flat view has > 20 files that `view/groups.rs` kept flat
+/// (for example 30 unconnected files in a single folder): fold them cleanly
+/// into expandable folder or alphabetical cluster rows.
+fn cluster_flat_overflow(
+    index: &GraphIndex,
+    view: &View,
+) -> (Vec<PendingCard>, bool, Vec<(String, String)>) {
+    // Group by immediate sub-folder if present, else by chunks of 10 sorted files.
+    let mut by_folder: BTreeMap<String, Vec<&ViewNode>> = BTreeMap::new();
+    for node in &view.nodes {
+        let key = node
+            .label
+            .split_once('/')
+            .map(|(dir, _)| format!("{dir}/"))
+            .unwrap_or_default();
+        by_folder.entry(key).or_default().push(node);
+    }
+
+    let mut cards: Vec<PendingCard> = Vec::new();
+    let mut member_to_card: HashMap<&str, String> = HashMap::new();
+
+    if by_folder.len() > 1 {
+        for (folder, members) in by_folder {
+            let (id, label, plain, opens) = if folder.is_empty() {
+                (
+                    format!("cluster:{}|root", view.id),
+                    format!("{} top-level files", members.len()),
+                    "Top-Level Files".to_string(),
+                    Some(view.id.clone()),
+                )
+            } else {
+                let open_id = if let Some(rest) = view.id.strip_prefix("layer:") {
+                    let (layer_id, base) = rest.split_once('|').unwrap_or((rest, ""));
+                    format!("layer:{layer_id}|{base}{folder}")
+                } else {
+                    view.id.clone()
+                };
+                (
+                    open_id.clone(),
+                    folder.clone(),
+                    crate::plain::humanize_words(folder.trim_end_matches('/')),
+                    Some(open_id),
+                )
+            };
+            let starts = members.iter().any(|m| m.starts);
+            let total_loc: u32 = members
+                .iter()
+                .filter_map(|m| index.node_index(&m.id).and_then(|i| index.nodes()[i].loc))
+                .sum();
+            for m in &members {
+                member_to_card.insert(m.id.as_str(), id.clone());
+            }
+            cards.push(PendingCard {
+                id,
+                plain_label: plain,
+                file_label: label,
+                icon_kind: "folder".to_string(),
+                loc: (total_loc > 0).then_some(total_loc),
+                weight: members.len(),
+                opens,
+                starts,
+                shelf: if starts {
+                    ShelfKind::StartsAndShell
+                } else {
+                    ShelfKind::SharedPieces
+                },
+            });
+        }
+    } else {
+        let mut sorted: Vec<&ViewNode> = view.nodes.iter().collect();
+        sorted.sort_by(|a, b| a.label.cmp(&b.label));
+        let chunk_size = sorted.len().div_ceil(10).max(5);
+        for (idx, chunk) in sorted.chunks(chunk_size).enumerate() {
+            let first = &chunk[0].label;
+            let last = &chunk[chunk.len() - 1].label;
+            let id = format!("cluster:{}|{idx}", view.id);
+            let starts = chunk.iter().any(|m| m.starts);
+            let total_loc: u32 = chunk
+                .iter()
+                .filter_map(|m| index.node_index(&m.id).and_then(|i| index.nodes()[i].loc))
+                .sum();
+            for m in chunk {
+                member_to_card.insert(m.id.as_str(), id.clone());
+            }
+            cards.push(PendingCard {
+                id,
+                plain_label: format!("{first} to {last}"),
+                file_label: format!("{} files ({first} to {last})", chunk.len()),
+                icon_kind: "group".to_string(),
+                loc: (total_loc > 0).then_some(total_loc),
+                weight: chunk.len(),
+                opens: Some(view.id.clone()),
+                starts,
+                shelf: if starts {
+                    ShelfKind::StartsAndShell
+                } else {
+                    ShelfKind::DataAndHelpers
+                },
+            });
+        }
+    }
+
+    let mut edges = Vec::new();
+    for (src, dst) in extract_view_links(view) {
+        if let (Some(a), Some(b)) = (
+            member_to_card.get(src.as_str()),
+            member_to_card.get(dst.as_str()),
+        ) {
+            if a != b {
+                edges.push((a.clone(), b.clone()));
+            }
+        }
+    }
+    (cards, true, edges)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Crossing Orthogonal Parallel Bus Router
+// ---------------------------------------------------------------------------
+
+struct RouteRequest {
+    peer_id: String,
+    kind: BusKind,
+    target_y: f32,
+    target_x_left: f32,
+    target_x_right: f32,
+}
+
+fn route_active_buses(
+    selected_id: &str,
+    active_links: &[ActiveLink],
+    shelves: &[TerritoryShelf],
+    left_col_x: f32,
+    right_col_x: f32,
+) -> Vec<BusRoute> {
+    if active_links.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cards_by_id: HashMap<&str, &TerritoryCard> = HashMap::new();
+    for shelf in shelves {
+        for card in &shelf.cards {
+            cards_by_id.insert(card.id.as_str(), card);
+        }
+    }
+    let Some(sel) = cards_by_id.get(selected_id).copied() else {
+        return Vec::new();
+    };
+    let sel_col = sel.shelf.column();
+    let sel_cy = sel.y + sel.height * 0.5;
+
+    // Detect bidirectional pairs so incoming and outgoing fibers attach at
+    // cleanly separated parallel ports on the peer card.
+    let mut peer_kinds: HashMap<&str, u8> = HashMap::new();
+    for link in active_links {
+        *peer_kinds.entry(link.peer_id.as_str()).or_insert(0) += 1;
+    }
+
+    let mut center_reqs: Vec<RouteRequest> = Vec::new();
+    let mut outer_reqs: Vec<RouteRequest> = Vec::new();
+    for link in active_links {
+        let Some(peer) = cards_by_id.get(link.peer_id.as_str()).copied() else {
+            continue;
+        };
+        let dual = peer_kinds.get(peer.id.as_str()).copied().unwrap_or(0) > 1;
+        let offset = if dual {
+            match link.kind {
+                BusKind::UsedBy => -5.0,
+                BusKind::Uses => 5.0,
+            }
+        } else {
+            0.0
+        };
+        let req = RouteRequest {
+            peer_id: peer.id.clone(),
+            kind: link.kind,
+            target_y: peer.y + peer.height * 0.5 + offset,
+            target_x_left: peer.x,
+            target_x_right: peer.x + peer.width,
+        };
+        if peer.shelf.column() == sel_col {
+            outer_reqs.push(req);
+        } else {
+            center_reqs.push(req);
+        }
+    }
+
+    let mut routes = Vec::with_capacity(center_reqs.len() + outer_reqs.len());
+
+    // 1. Route cross-column links through the central vertical gutter.
+    if !center_reqs.is_empty() {
+        let gutter_left = left_col_x + SHELF_W;
+        let gutter_right = right_col_x;
+        route_center_gutter(
+            sel,
+            sel_col,
+            sel_cy,
+            gutter_left,
+            gutter_right,
+            center_reqs,
+            &mut routes,
+        );
+    }
+
+    // 2. Route same-column links through that column's outer gutter.
+    if !outer_reqs.is_empty() {
+        let outer_shelf_edge = if sel_col == 0 {
+            left_col_x
+        } else {
+            right_col_x + SHELF_W
+        };
+        route_outer_gutter(
+            sel,
+            sel_col,
+            sel_cy,
+            outer_shelf_edge,
+            outer_reqs,
+            &mut routes,
+        );
+    }
+
+    routes.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then_with(|| a.to.cmp(&b.to))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    routes
+}
+
+/// Distribute `count` ports strictly inside `[min_y, max_y]` in ascending order.
+fn distribute_ports(count: usize, min_y: f32, max_y: f32) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![(min_y + max_y) * 0.5];
+    }
+    let step = (max_y - min_y) / (count - 1) as f32;
+    (0..count).map(|i| min_y + i as f32 * step).collect()
+}
+
+fn route_center_gutter(
+    sel: &TerritoryCard,
+    sel_col: usize,
+    sel_cy: f32,
+    gutter_left: f32,
+    gutter_right: f32,
+    reqs: Vec<RouteRequest>,
+    out: &mut Vec<BusRoute>,
+) {
+    let sel_edge_x = if sel_col == 0 {
+        sel.x + sel.width
+    } else {
+        sel.x
+    };
+
+    let mut above: Vec<RouteRequest> = Vec::new();
+    let mut level: Vec<RouteRequest> = Vec::new();
+    let mut below: Vec<RouteRequest> = Vec::new();
+    for req in reqs {
+        if (req.target_y - sel_cy).abs() <= 6.0 {
+            level.push(req);
+        } else if req.target_y < sel_cy {
+            above.push(req);
+        } else {
+            below.push(req);
+        }
+    }
+
+    // Sort `above` highest target first (farthest from `sel` first).
+    above.sort_by(|a, b| {
+        a.target_y
+            .total_cmp(&b.target_y)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    // Sort `below` lowest target first (farthest from `sel` first).
+    below.sort_by(|a, b| {
+        b.target_y
+            .total_cmp(&a.target_y)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    level.sort_by(|a, b| {
+        a.target_y
+            .total_cmp(&b.target_y)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+
+    // Reserve non-overlapping port bands on `sel`'s inner edge so `above`,
+    // `level`, and `below` bands never touch.
+    let above_ports = distribute_ports(above.len(), sel.y + 4.0, sel_cy - 8.0);
+    let below_ports_asc = distribute_ports(below.len(), sel_cy + 8.0, sel.y + sel.height - 4.0);
+
+    // Emit straight horizontal fibers for level peers.
+    for req in level {
+        let peer_edge_x = if sel_col == 0 {
+            req.target_x_left
+        } else {
+            req.target_x_right
+        };
+        let pts = vec![(sel_edge_x, req.target_y), (peer_edge_x, req.target_y)];
+        out.push(make_bus(sel, &req, pts));
+    }
+
+    // Farther targets get lanes closer to `sel`; closer targets step away
+    // toward the peer column. Combined with monotonic ports on `sel`, this
+    // guarantees zero segment crossings.
+    for (idx, (req, port_y)) in above.into_iter().zip(above_ports).enumerate() {
+        let lane_x = if sel_col == 0 {
+            gutter_left + GUTTER_CLEARANCE + idx as f32 * LANE_SPACING
+        } else {
+            gutter_right - GUTTER_CLEARANCE - idx as f32 * LANE_SPACING
+        };
+        let peer_edge_x = if sel_col == 0 {
+            req.target_x_left
+        } else {
+            req.target_x_right
+        };
+        let pts = vec![
+            (sel_edge_x, port_y),
+            (lane_x, port_y),
+            (lane_x, req.target_y),
+            (peer_edge_x, req.target_y),
+        ];
+        out.push(make_bus(sel, &req, pts));
+    }
+
+    // `below` is sorted farthest-first (lowest `target_y` first), so its ports
+    // run from bottom-most upward (`below_ports_asc.into_iter().rev()`).
+    for (idx, (req, port_y)) in below
+        .into_iter()
+        .zip(below_ports_asc.into_iter().rev())
+        .enumerate()
+    {
+        let lane_x = if sel_col == 0 {
+            gutter_left + GUTTER_CLEARANCE + idx as f32 * LANE_SPACING
+        } else {
+            gutter_right - GUTTER_CLEARANCE - idx as f32 * LANE_SPACING
+        };
+        let peer_edge_x = if sel_col == 0 {
+            req.target_x_left
+        } else {
+            req.target_x_right
+        };
+        let pts = vec![
+            (sel_edge_x, port_y),
+            (lane_x, port_y),
+            (lane_x, req.target_y),
+            (peer_edge_x, req.target_y),
+        ];
+        out.push(make_bus(sel, &req, pts));
+    }
+}
+
+fn route_outer_gutter(
+    sel: &TerritoryCard,
+    sel_col: usize,
+    sel_cy: f32,
+    outer_shelf_edge: f32,
+    reqs: Vec<RouteRequest>,
+    out: &mut Vec<BusRoute>,
+) {
+    let sel_edge_x = if sel_col == 0 {
+        sel.x
+    } else {
+        sel.x + sel.width
+    };
+
+    let mut above: Vec<RouteRequest> = Vec::new();
+    let mut below: Vec<RouteRequest> = Vec::new();
+    for req in reqs {
+        if req.target_y < sel_cy {
+            above.push(req);
+        } else {
+            below.push(req);
+        }
+    }
+
+    // For concentric C-shaped nesting in an outer gutter:
+    // - `above`: closest target first (`target_y` descending) gets INNER lane
+    //   and HIGHEST port on `sel` so farther targets wrap cleanly outside it.
+    above.sort_by(|a, b| {
+        b.target_y
+            .total_cmp(&a.target_y)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    // - `below`: closest target first (`target_y` ascending) gets INNER lane
+    //   and LOWEST port on `sel` so farther targets wrap cleanly outside it.
+    below.sort_by(|a, b| {
+        a.target_y
+            .total_cmp(&b.target_y)
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+
+    let above_ports = distribute_ports(above.len(), sel.y + 4.0, sel_cy - 4.0);
+    let below_ports_asc = distribute_ports(below.len(), sel_cy + 4.0, sel.y + sel.height - 4.0);
+
+    for (idx, (req, port_y)) in above.into_iter().zip(above_ports).enumerate() {
+        let lane_x = if sel_col == 0 {
+            outer_shelf_edge - GUTTER_CLEARANCE - idx as f32 * LANE_SPACING
+        } else {
+            outer_shelf_edge + GUTTER_CLEARANCE + idx as f32 * LANE_SPACING
+        };
+        let peer_edge_x = if sel_col == 0 {
+            req.target_x_left
+        } else {
+            req.target_x_right
+        };
+        let pts = vec![
+            (sel_edge_x, port_y),
+            (lane_x, port_y),
+            (lane_x, req.target_y),
+            (peer_edge_x, req.target_y),
+        ];
+        out.push(make_bus(sel, &req, pts));
+    }
+
+    for (idx, (req, port_y)) in below
+        .into_iter()
+        .zip(below_ports_asc.into_iter().rev())
+        .enumerate()
+    {
+        let lane_x = if sel_col == 0 {
+            outer_shelf_edge - GUTTER_CLEARANCE - idx as f32 * LANE_SPACING
+        } else {
+            outer_shelf_edge + GUTTER_CLEARANCE + idx as f32 * LANE_SPACING
+        };
+        let peer_edge_x = if sel_col == 0 {
+            req.target_x_left
+        } else {
+            req.target_x_right
+        };
+        let pts = vec![
+            (sel_edge_x, port_y),
+            (lane_x, port_y),
+            (lane_x, req.target_y),
+            (peer_edge_x, req.target_y),
+        ];
+        out.push(make_bus(sel, &req, pts));
+    }
+}
+
+fn make_bus(sel: &TerritoryCard, req: &RouteRequest, mut sel_to_peer: Vec<(f32, f32)>) -> BusRoute {
+    match req.kind {
+        BusKind::Uses => BusRoute {
+            from: sel.id.clone(),
+            to: req.peer_id.clone(),
+            kind: BusKind::Uses,
+            points: sel_to_peer,
+        },
+        BusKind::UsedBy => {
+            sel_to_peer.reverse();
+            BusRoute {
+                from: req.peer_id.clone(),
+                to: sel.id.clone(),
+                kind: BusKind::UsedBy,
+                points: sel_to_peer,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::extract::extract;
+    use crate::lang::{classify, FileClass};
+    use crate::manifest::{Family, Manifest};
+    use crate::resolve::{build_graph, ProjectFile};
+
+    fn make_index(sources: &[(&str, &str)], deps: &[&str]) -> GraphIndex {
+        let mut files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(src)),
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut graph = build_graph(Path::new("/none"), &files).graph;
+        graph.manifests = vec![Manifest {
+            folder: String::new(),
+            file: "package.json".to_string(),
+            family: Family::Js,
+            name: None,
+            deps: deps.iter().map(|s| s.to_string()).collect(),
+            program: false,
+        }];
+        GraphIndex::new(graph)
+    }
+
+    fn segments_intersect(a1: (f32, f32), a2: (f32, f32), b1: (f32, f32), b2: (f32, f32)) -> bool {
+        let eps = 1e-3;
+        let a_horiz = (a1.1 - a2.1).abs() < eps;
+        let b_horiz = (b1.1 - b2.1).abs() < eps;
+        let (ax_min, ax_max) = (a1.0.min(a2.0), a1.0.max(a2.0));
+        let (ay_min, ay_max) = (a1.1.min(a2.1), a1.1.max(a2.1));
+        let (bx_min, bx_max) = (b1.0.min(b2.0), b1.0.max(b2.0));
+        let (by_min, by_max) = (b1.1.min(b2.1), b1.1.max(b2.1));
+
+        match (a_horiz, b_horiz) {
+            (true, true) => {
+                (a1.1 - b1.1).abs() < eps && ax_max >= bx_min - eps && bx_max >= ax_min - eps
+            }
+            (false, false) => {
+                (a1.0 - b1.0).abs() < eps && ay_max >= by_min - eps && by_max >= ay_min - eps
+            }
+            (true, false) => {
+                b1.0 >= ax_min - eps
+                    && b1.0 <= ax_max + eps
+                    && a1.1 >= by_min - eps
+                    && a1.1 <= by_max + eps
+            }
+            (false, true) => {
+                a1.0 >= bx_min - eps
+                    && a1.0 <= bx_max + eps
+                    && b1.1 >= ay_min - eps
+                    && b1.1 <= ay_max + eps
+            }
+        }
+    }
+
+    fn segment_hits_card_interior(p1: (f32, f32), p2: (f32, f32), card: &TerritoryCard) -> bool {
+        let eps = 0.5;
+        let x_min = p1.0.min(p2.0);
+        let x_max = p1.0.max(p2.0);
+        let y_min = p1.1.min(p2.1);
+        let y_max = p1.1.max(p2.1);
+        let rx0 = card.x + eps;
+        let rx1 = card.x + card.width - eps;
+        let ry0 = card.y + eps;
+        let ry1 = card.y + card.height - eps;
+        x_max > rx0 && x_min < rx1 && y_max > ry0 && y_min < ry1
+    }
+
+    #[test]
+    fn groups_web_app_into_four_shelves_and_routes_zero_crossing_buses() {
+        let index = make_index(
+            &[
+                ("index.html", "<html><body><div id='root'></div></body></html>\n"),
+                ("src/styles.css", "body { margin: 0; }\n"),
+                (
+                    "src/main.tsx",
+                    "import { App } from './App';\nexport function start() { return <App />; }\n",
+                ),
+                (
+                    "src/App.tsx",
+                    "import { MapView } from './MapView';\nimport { RehearsePanel } from './RehearsePanel';\nimport { Dock } from './Dock';\nimport { fetchData } from './api';\nexport function App() { fetchData(); return <Dock><MapView /><RehearsePanel /></Dock>; }\n",
+                ),
+                (
+                    "src/MapView.tsx",
+                    "import { Dock } from './Dock';\nimport { fetchData } from './api';\nexport function MapView() { fetchData(); return <Dock />; }\n",
+                ),
+                (
+                    "src/RehearsePanel.tsx",
+                    "import { Dock } from './Dock';\nimport { fetchData } from './api';\nimport { formatScore } from './format';\nexport function RehearsePanel() { fetchData(); formatScore(1); return <Dock />; }\n",
+                ),
+                (
+                    "src/TourPanel.tsx",
+                    "import { Dock } from './Dock';\nimport { fetchData } from './api';\nexport function TourPanel() { fetchData(); return <Dock />; }\n",
+                ),
+                ("src/Dock.tsx", "export function Dock() { return null; }\n"),
+                ("src/api.ts", "export function fetchData() { return 1; }\n"),
+                ("src/format.ts", "export function formatScore(n: number) { return n; }\n"),
+            ],
+            &["react", "vite"],
+        );
+
+        let scene = build_territory(&index, "layer:web-app", Some("src/App.tsx")).unwrap();
+        assert!(!scene.clustered);
+        let kinds: Vec<ShelfKind> = scene.shelves.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ShelfKind::StartsAndShell,
+                ShelfKind::Screens,
+                ShelfKind::SharedPieces,
+                ShelfKind::DataAndHelpers,
+            ]
+        );
+
+        // Verify deterministic output.
+        let again = build_territory(&index, "layer:web-app", Some("src/App.tsx")).unwrap();
+        assert_eq!(scene, again);
+
+        // Check every card as selected: zero route crossings and zero card hits!
+        let all_ids: Vec<String> = scene
+            .shelves
+            .iter()
+            .flat_map(|s| s.cards.iter().map(|c| c.id.clone()))
+            .collect();
+        for id in &all_ids {
+            let s = build_territory(&index, "layer:web-app", Some(id)).unwrap();
+            let all_cards: Vec<&TerritoryCard> =
+                s.shelves.iter().flat_map(|sh| sh.cards.iter()).collect();
+            for route in &s.routes {
+                assert!(route.points.len() >= 2);
+                for seg in route.points.windows(2) {
+                    let (p1, p2) = (seg[0], seg[1]);
+                    assert!(
+                        (p1.0 - p2.0).abs() < 1e-3 || (p1.1 - p2.1).abs() < 1e-3,
+                        "non-orthogonal segment for {id}: {seg:?}"
+                    );
+                    for card in &all_cards {
+                        assert!(
+                            !segment_hits_card_interior(p1, p2, card),
+                            "segment {seg:?} hit card {} when {id} selected",
+                            card.id
+                        );
+                    }
+                }
+            }
+            for i in 0..s.routes.len() {
+                for j in (i + 1)..s.routes.len() {
+                    for seg_a in s.routes[i].points.windows(2) {
+                        for seg_b in s.routes[j].points.windows(2) {
+                            assert!(
+                                !segments_intersect(seg_a[0], seg_a[1], seg_b[0], seg_b[1]),
+                                "routes crossed for selected={id}: {:?} vs {:?}",
+                                s.routes[i],
+                                s.routes[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn falls_back_to_expandable_clusters_past_twenty_files() {
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for i in 0..25 {
+            owned.push((
+                format!("src/mod_{i:02}.ts"),
+                format!("export function fn_{i}() {{ return {i}; }}\n"),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+        let index = make_index(&borrowed, &[]);
+        let scene = build_territory(&index, "layer:library", None).unwrap();
+        assert!(scene.clustered);
+        let total_cards: usize = scene.shelves.iter().map(|s| s.cards.len()).sum();
+        assert!(total_cards <= TERRITORY_GROUP_LIMIT);
+        assert!(scene
+            .shelves
+            .iter()
+            .flat_map(|s| s.cards.iter())
+            .all(|c| c.opens.is_some()));
+    }
+
+    #[test]
+    fn bidirectional_and_same_column_buses_never_cross() {
+        let index = make_index(
+            &[
+                (
+                    "src/main.tsx",
+                    "import { App } from './App';\nimport { Dock } from './Dock';\nexport function start() { return <Dock><App /></Dock>; }\n",
+                ),
+                (
+                    "src/App.tsx",
+                    "import { MapView } from './MapView';\nimport { Dock } from './Dock';\nimport { Nav } from './Nav';\nimport { apiCall } from './api';\nexport function App() { apiCall(); return <Dock><Nav /><MapView /></Dock>; }\n",
+                ),
+                (
+                    "src/MapView.tsx",
+                    "import { App } from './App';\nimport { TourPanel } from './TourPanel';\nimport { apiCall } from './api';\nexport function MapView() { apiCall(); return <TourPanel />; }\nexport function mapHelper() { return App; }\n",
+                ),
+                (
+                    "src/TourPanel.tsx",
+                    "import { MapView } from './MapView';\nimport { apiCall } from './api';\nexport function TourPanel() { apiCall(); return <MapView />; }\n",
+                ),
+                (
+                    "src/Dock.tsx",
+                    "import { Nav } from './Nav';\nexport function Dock() { return <Nav />; }\n",
+                ),
+                (
+                    "src/Nav.tsx",
+                    "import { Dock } from './Dock';\nexport function Nav() { return <Dock />; }\n",
+                ),
+                (
+                    "src/api.ts",
+                    "import { format } from './format';\nexport function apiCall() { return format(1); }\n",
+                ),
+                (
+                    "src/format.ts",
+                    "import { apiCall } from './api';\nexport function format(x: number) { return x + (apiCall ? 0 : 1); }\n",
+                ),
+            ],
+            &["react"],
+        );
+
+        let all_ids = [
+            "src/main.tsx",
+            "src/App.tsx",
+            "src/MapView.tsx",
+            "src/TourPanel.tsx",
+            "src/Dock.tsx",
+            "src/Nav.tsx",
+            "src/api.ts",
+            "src/format.ts",
+        ];
+        for id in all_ids {
+            let scene = build_territory(&index, "layer:web-app", Some(id)).unwrap();
+            assert!(!scene.routes.is_empty(), "expected active routes for {id}");
+            for i in 0..scene.routes.len() {
+                for j in (i + 1)..scene.routes.len() {
+                    for seg_a in scene.routes[i].points.windows(2) {
+                        for seg_b in scene.routes[j].points.windows(2) {
+                            assert!(
+                                !segments_intersect(seg_a[0], seg_a[1], seg_b[0], seg_b[1]),
+                                "crossing for selected={id}: {:?} vs {:?}",
+                                scene.routes[i],
+                                scene.routes[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

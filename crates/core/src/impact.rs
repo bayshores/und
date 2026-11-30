@@ -24,6 +24,37 @@ pub enum ChangeStatus {
     Renamed,
 }
 
+/// Kind of one line inside a unified diff hunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Deleted,
+}
+
+/// One line inside a unified diff hunk, with 1-based line numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+/// One contiguous changed section parsed from `git diff -U2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffHunk {
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
 /// One file that differs from the commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -33,6 +64,9 @@ pub struct Change {
     /// The changed lines of the file as it is now, as (first, last) pairs.
     /// `None` means the whole file, as for a new file.
     pub lines: Option<Vec<(u32, u32)>>,
+    pub added_lines: u32,
+    pub deleted_lines: u32,
+    pub diff_hunks: Vec<DiffHunk>,
 }
 
 /// A function or class, named for people.
@@ -55,6 +89,9 @@ pub struct ChangedFile {
     /// `true` when lines outside every function and class changed too
     /// (imports, constants), or when the file is new.
     pub whole_file: bool,
+    pub added_lines: u32,
+    pub deleted_lines: u32,
+    pub diff_hunks: Vec<DiffHunk>,
 }
 
 /// A file that did not change but uses something that did.
@@ -171,7 +208,7 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
             "core.quotePath=false",
             "diff",
             "--no-color",
-            "--unified=0",
+            "--unified=2",
             "-M",
             "--relative",
             "--no-ext-diff",
@@ -182,15 +219,25 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     )?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
 
-    let mut lines = parse_patch(&patch);
+    let mut parsed = parse_patch_details(&patch);
     let mut changes = parse_name_status(&names);
     for change in &mut changes {
+        let detail = parsed.remove(&change.path);
         // A changed file without readable line numbers (a file that is not
         // text, a moved file) counts as changed everywhere.
-        change.lines = match change.status {
-            ChangeStatus::Added | ChangeStatus::Deleted => None,
-            ChangeStatus::Modified | ChangeStatus::Renamed => lines.remove(&change.path),
-        };
+        if let Some(detail) = detail {
+            change.added_lines = detail.added_lines;
+            change.deleted_lines = detail.deleted_lines;
+            change.diff_hunks = detail.diff_hunks;
+            change.lines = match change.status {
+                ChangeStatus::Added | ChangeStatus::Deleted => None,
+                ChangeStatus::Modified | ChangeStatus::Renamed => {
+                    (!detail.ranges.is_empty()).then_some(detail.ranges)
+                }
+            };
+        } else {
+            change.lines = None;
+        }
     }
     // Our own data folder is not part of the project.
     let ours = format!("{}/", crate::store::DATA_DIR);
@@ -199,15 +246,58 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
         .split('\0')
         .filter(|path| !path.is_empty() && !path.starts_with(&ours))
     {
+        let (added_lines, diff_hunks) = untracked_diff(root, path);
         changes.push(Change {
             path: path.to_string(),
             status: ChangeStatus::Added,
             lines: None,
+            added_lines,
+            deleted_lines: 0,
+            diff_hunks,
         });
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes.dedup_by(|b, a| a.path == b.path);
     Ok(changes)
+}
+
+/// Build an added-file hunk preview for an untracked text file.
+fn untracked_diff(root: &Path, path: &str) -> (u32, Vec<DiffHunk>) {
+    const PREVIEW_LIMIT: usize = 200;
+    let Ok(bytes) = std::fs::read(root.join(path)) else {
+        return (0, Vec::new());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return (0, Vec::new());
+    };
+    let total = if text.is_empty() {
+        0
+    } else {
+        text.lines().count() as u32
+    };
+    if total == 0 {
+        return (0, Vec::new());
+    }
+    let lines: Vec<DiffLine> = text
+        .lines()
+        .take(PREVIEW_LIMIT)
+        .enumerate()
+        .map(|(i, line)| DiffLine {
+            kind: DiffLineKind::Added,
+            old_line: None,
+            new_line: Some(i as u32 + 1),
+            text: line.to_string(),
+        })
+        .collect();
+    let hunk = DiffHunk {
+        old_start: 0,
+        old_count: 0,
+        new_start: 1,
+        new_count: total,
+        header: "new file".to_string(),
+        lines,
+    };
+    (total, vec![hunk])
 }
 
 /// Reads `git diff --name-status -z`: `M\0path\0`, and for a renamed
@@ -232,34 +322,149 @@ fn parse_name_status(text: &str) -> Vec<Change> {
             path: path.to_string(),
             status,
             lines: None,
+            added_lines: 0,
+            deleted_lines: 0,
+            diff_hunks: Vec::new(),
         });
     }
     changes
 }
 
-/// Reads the changed line ranges out of `git diff --unified=0`.
-/// Returns path -> ranges in the new version of the file.
-fn parse_patch(patch: &str) -> BTreeMap<String, Vec<(u32, u32)>> {
-    let mut ranges: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+#[derive(Default)]
+struct FilePatch {
+    ranges: Vec<(u32, u32)>,
+    added_lines: u32,
+    deleted_lines: u32,
+    diff_hunks: Vec<DiffHunk>,
+}
+
+/// Reads the changed line ranges, line counts, and structured diff hunks out
+/// of a unified diff (`git diff --unified=2` or `--unified=0`).
+fn parse_patch_details(patch: &str) -> BTreeMap<String, FilePatch> {
+    let mut files: BTreeMap<String, FilePatch> = BTreeMap::new();
     let mut path: Option<String> = None;
-    // Lines of the current hunk still to skip. Their text is file content
-    // and can look like anything, also like a header.
-    let mut content_left = 0u32;
-    for line in patch.lines() {
-        if content_left > 0 {
-            if !line.starts_with('\\') {
-                content_left -= 1;
+    let mut cur_old_path: Option<String> = None;
+
+    struct ActiveHunk {
+        old_left: u32,
+        new_left: u32,
+        old_cur: u32,
+        new_cur: u32,
+        hunk: DiffHunk,
+        block_added: Option<(u32, u32)>,
+        block_deleted: bool,
+        ranges: Vec<(u32, u32)>,
+        added_lines: u32,
+        deleted_lines: u32,
+    }
+
+    impl ActiveHunk {
+        fn flush_block(&mut self) {
+            if let Some(range) = self.block_added.take() {
+                self.ranges.push(range);
+            } else if self.block_deleted {
+                let anchor = self.new_cur.max(1);
+                self.ranges.push((anchor, anchor + 1));
             }
-            continue;
+            self.block_deleted = false;
         }
-        if let Some(new_path) = line.strip_prefix("+++ ") {
+    }
+
+    let mut active: Option<ActiveHunk> = None;
+
+    let finish_hunk = |active: &mut Option<ActiveHunk>,
+                       path: &Option<String>,
+                       cur_old_path: &Option<String>,
+                       files: &mut BTreeMap<String, FilePatch>| {
+        if let Some(mut h) = active.take() {
+            h.flush_block();
+            if let Some(target_path) = path.as_ref().or(cur_old_path.as_ref()) {
+                let entry = files.entry(target_path.clone()).or_default();
+                entry.ranges.extend(h.ranges);
+                entry.added_lines += h.added_lines;
+                entry.deleted_lines += h.deleted_lines;
+                entry.diff_hunks.push(h.hunk);
+            }
+        }
+    };
+
+    for line in patch.lines() {
+        if let Some(h) = active.as_mut() {
+            if h.old_left > 0 || h.new_left > 0 {
+                if line.starts_with('\\') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix('+') {
+                    let cur = h.new_cur;
+                    h.hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(cur),
+                        text: rest.to_string(),
+                    });
+                    h.added_lines += 1;
+                    h.block_added = Some(match h.block_added {
+                        Some((first, _)) => (first, cur),
+                        None => (cur, cur),
+                    });
+                    h.new_cur += 1;
+                    h.new_left = h.new_left.saturating_sub(1);
+                    if h.old_left == 0 && h.new_left == 0 {
+                        finish_hunk(&mut active, &path, &cur_old_path, &mut files);
+                    }
+                    continue;
+                } else if let Some(rest) = line.strip_prefix('-') {
+                    let cur = h.old_cur;
+                    h.hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Deleted,
+                        old_line: Some(cur),
+                        new_line: None,
+                        text: rest.to_string(),
+                    });
+                    h.deleted_lines += 1;
+                    h.block_deleted = true;
+                    h.old_cur += 1;
+                    h.old_left = h.old_left.saturating_sub(1);
+                    if h.old_left == 0 && h.new_left == 0 {
+                        finish_hunk(&mut active, &path, &cur_old_path, &mut files);
+                    }
+                    continue;
+                } else if let Some(rest) = line.strip_prefix(' ') {
+                    h.flush_block();
+                    h.hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::Context,
+                        old_line: Some(h.old_cur),
+                        new_line: Some(h.new_cur),
+                        text: rest.to_string(),
+                    });
+                    h.old_cur += 1;
+                    h.new_cur += 1;
+                    h.old_left = h.old_left.saturating_sub(1);
+                    h.new_left = h.new_left.saturating_sub(1);
+                    if h.old_left == 0 && h.new_left == 0 {
+                        finish_hunk(&mut active, &path, &cur_old_path, &mut files);
+                    }
+                    continue;
+                }
+            }
+            finish_hunk(&mut active, &path, &cur_old_path, &mut files);
+        }
+
+        if let Some(old_path) = line.strip_prefix("--- ") {
+            let old_path = old_path.trim_end_matches('\t');
+            cur_old_path = old_path.strip_prefix("a/").map(str::to_string);
+        } else if let Some(new_path) = line.strip_prefix("+++ ") {
             let new_path = new_path.trim_end_matches('\t');
             path = new_path.strip_prefix("b/").map(str::to_string);
         } else if line.starts_with("diff --git ") {
             path = None;
-        } else if let Some(hunk) = line.strip_prefix("@@ ") {
-            // `-12,3 +14,2 @@ ...`
-            let mut numbers = hunk.split(' ');
+            cur_old_path = None;
+        } else if let Some(rest) = line.strip_prefix("@@ ") {
+            // `-12,3 +14,2 @@ optional context`
+            let Some((counts_part, header_part)) = rest.split_once(" @@") else {
+                continue;
+            };
+            let mut numbers = counts_part.split(' ');
             let old = numbers
                 .next()
                 .and_then(|part| part.strip_prefix('-'))
@@ -268,22 +473,46 @@ fn parse_patch(patch: &str) -> BTreeMap<String, Vec<(u32, u32)>> {
                 .next()
                 .and_then(|part| part.strip_prefix('+'))
                 .map(start_and_count);
-            let (Some((_, old_count)), Some((start, count))) = (old, new) else {
+            let (Some((old_start, old_count)), Some((new_start, new_count))) = (old, new) else {
                 continue;
             };
-            content_left = old_count + count;
-            let range = if count == 0 {
-                // Lines were only removed, between `start` and the next line.
-                (start.max(1), start + 1)
-            } else {
-                (start, start + count - 1)
+            let hunk = DiffHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                header: header_part.trim().to_string(),
+                lines: Vec::new(),
             };
-            if let Some(path) = &path {
-                ranges.entry(path.clone()).or_default().push(range);
+            active = Some(ActiveHunk {
+                old_left: old_count,
+                new_left: new_count,
+                old_cur: old_start,
+                new_cur: new_start,
+                hunk,
+                block_added: None,
+                block_deleted: false,
+                ranges: Vec::new(),
+                added_lines: 0,
+                deleted_lines: 0,
+            });
+            if old_count == 0 && new_count == 0 {
+                finish_hunk(&mut active, &path, &cur_old_path, &mut files);
             }
         }
     }
-    ranges
+    finish_hunk(&mut active, &path, &cur_old_path, &mut files);
+    files
+}
+
+/// Reads the changed line ranges out of a unified diff patch.
+/// Returns path -> ranges in the new version of the file.
+#[cfg(test)]
+fn parse_patch(patch: &str) -> BTreeMap<String, Vec<(u32, u32)>> {
+    parse_patch_details(patch)
+        .into_iter()
+        .map(|(path, detail)| (path, detail.ranges))
+        .collect()
 }
 
 /// `14,2` gives (14, 2). `14` gives (14, 1).
@@ -401,6 +630,9 @@ impl GraphIndex {
                 in_map: file.is_some(),
                 symbols,
                 whole_file,
+                added_lines: change.added_lines,
+                deleted_lines: change.deleted_lines,
+                diff_hunks: change.diff_hunks.clone(),
             });
         }
 
@@ -489,6 +721,128 @@ impl GraphIndex {
     }
 }
 
+/// Format a crisp, read-only plain-English warning note ready to paste into
+/// Claude or another coding assistant before committing.
+///
+/// When `focused_file` is `Some(path)`, the note highlights that specific
+/// changed file and any untouched callers that depend on it.
+pub fn format_claude_note(impact: &Impact, focused_file: Option<&str>) -> String {
+    if impact.changed.is_empty() {
+        return format!("No code changes found since {}.", impact.since);
+    }
+
+    let selected: Vec<&ChangedFile> = match focused_file {
+        Some(path) => {
+            let matched: Vec<&ChangedFile> = impact
+                .changed
+                .iter()
+                .filter(|file| file.path == path)
+                .collect();
+            if matched.is_empty() {
+                impact.changed.iter().collect()
+            } else {
+                matched
+            }
+        }
+        None => impact.changed.iter().collect(),
+    };
+
+    let selected_paths: HashSet<&str> = selected.iter().map(|f| f.path.as_str()).collect();
+    let selected_symbols: HashSet<&str> = selected
+        .iter()
+        .flat_map(|f| f.symbols.iter().map(|s| s.id.as_str()))
+        .collect();
+
+    let relevant_affected: Vec<&AffectedFile> = impact
+        .affected
+        .iter()
+        .filter(|aff| {
+            if focused_file.is_none() {
+                return true;
+            }
+            aff.uses
+                .iter()
+                .any(|sym| selected_symbols.contains(sym.id.as_str()))
+                || aff
+                    .imports
+                    .iter()
+                    .any(|imp| selected_paths.contains(imp.as_str()))
+        })
+        .collect();
+
+    let mut lines: Vec<String> = Vec::new();
+    match focused_file {
+        Some(path) if selected_paths.contains(path) => {
+            lines.push(format!(
+                "Check before committing changes to {path} (since {}):",
+                impact.since
+            ));
+        }
+        _ => {
+            lines.push(format!(
+                "Check before committing ({} changed since {}):",
+                selected.len(),
+                impact.since
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("Changed:".to_string());
+    for file in &selected {
+        let stats = format!("+{} -{}", file.added_lines, file.deleted_lines);
+        let detail = if file.symbols.is_empty() {
+            if file.whole_file {
+                "whole file".to_string()
+            } else {
+                "file edit".to_string()
+            }
+        } else {
+            let names: Vec<&str> = file.symbols.iter().map(|s| s.name.as_str()).collect();
+            format!("touches {}", names.join(", "))
+        };
+        lines.push(format!("- {} ({stats}, {detail})", file.path));
+    }
+
+    if !relevant_affected.is_empty() {
+        lines.push(String::new());
+        lines.push("Untouched files that still use these changes:".to_string());
+        for aff in &relevant_affected {
+            if !aff.uses.is_empty() {
+                let names: Vec<&str> = aff.uses.iter().map(|s| s.name.as_str()).collect();
+                lines.push(format!("- {} uses {}", aff.path, names.join(", ")));
+            } else if !aff.imports.is_empty() {
+                lines.push(format!("- {} imports {}", aff.path, aff.imports.join(", ")));
+            } else {
+                lines.push(format!("- {}", aff.path));
+            }
+        }
+    }
+
+    if !impact.tests.is_empty() {
+        lines.push(String::new());
+        lines.push("Related test files:".to_string());
+        for test in &impact.tests {
+            lines.push(format!("- {test}"));
+        }
+    }
+
+    lines.push(String::new());
+    if relevant_affected.is_empty() {
+        lines.push(
+            "No untouched callers were found in the graph. Please review the changes and run the related tests before committing."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "Please verify whether the untouched files above need updates for these changes and run the related tests before committing."
+                .to_string(),
+        );
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +883,86 @@ mod tests {
         assert!(check_commit_name("--output=/tmp/x").is_err());
         assert!(check_commit_name("HEAD; rm -rf x").is_err());
         assert!(check_commit_name("").is_err());
+    }
+
+    #[test]
+    fn parses_unified_two_hunks_and_counts_without_polluting_ranges() {
+        let patch = concat!(
+            "diff --git a/src/store.rs b/src/store.rs\n",
+            "index 111..222 100644\n",
+            "--- a/src/store.rs\n",
+            "+++ b/src/store.rs\n",
+            "@@ -10,5 +10,6 @@ impl Store {\n",
+            "     pub fn save(&self) {\n",
+            "         self.flush();\n",
+            "-        let old = 1;\n",
+            "+        let next = 2;\n",
+            "+        self.verify(next);\n",
+            "         self.close();\n",
+            "     }\n",
+        );
+        let details = parse_patch_details(patch);
+        let file = &details["src/store.rs"];
+        assert_eq!(file.added_lines, 2);
+        assert_eq!(file.deleted_lines, 1);
+        assert_eq!(file.ranges, vec![(12, 13)]);
+        assert_eq!(file.diff_hunks.len(), 1);
+        let hunk = &file.diff_hunks[0];
+        assert_eq!(hunk.header, "impl Store {");
+        assert_eq!(hunk.lines.len(), 7);
+        assert_eq!(hunk.lines[0].kind, DiffLineKind::Context);
+        assert_eq!(hunk.lines[2].kind, DiffLineKind::Deleted);
+        assert_eq!(hunk.lines[2].old_line, Some(12));
+        assert_eq!(hunk.lines[3].kind, DiffLineKind::Added);
+        assert_eq!(hunk.lines[3].new_line, Some(12));
+        assert_eq!(hunk.lines[4].kind, DiffLineKind::Added);
+        assert_eq!(hunk.lines[4].new_line, Some(13));
+    }
+
+    #[test]
+    fn formats_plain_english_claude_note_without_banned_glyphs() {
+        let impact = Impact {
+            since: "HEAD".to_string(),
+            changed: vec![ChangedFile {
+                path: "src/store.rs".to_string(),
+                status: ChangeStatus::Modified,
+                layer: Some("library".to_string()),
+                in_map: true,
+                symbols: vec![Symbol {
+                    id: "src/store.rs#Store.save".to_string(),
+                    name: "Store.save".to_string(),
+                }],
+                whole_file: false,
+                added_lines: 4,
+                deleted_lines: 1,
+                diff_hunks: Vec::new(),
+            }],
+            affected: vec![AffectedFile {
+                path: "src/lib.rs".to_string(),
+                layer: Some("library".to_string()),
+                symbols: vec![Symbol {
+                    id: "src/lib.rs#run".to_string(),
+                    name: "run".to_string(),
+                }],
+                uses: vec![Symbol {
+                    id: "src/store.rs#Store.save".to_string(),
+                    name: "Store.save".to_string(),
+                }],
+                imports: Vec::new(),
+            }],
+            tests: vec!["tests/it.rs".to_string()],
+        };
+
+        let note = format_claude_note(&impact, Some("src/store.rs"));
+        assert!(note.contains("src/store.rs"));
+        assert!(note.contains("+4 -1"));
+        assert!(note.contains("Store.save"));
+        assert!(note.contains("src/lib.rs"));
+        assert!(note.contains("tests/it.rs"));
+        for banned in [
+            '\u{2014}', '\u{00b7}', '\u{25cf}', '\u{2190}', '\u{2192}', '\u{21b5}',
+        ] {
+            assert!(!note.contains(banned), "banned glyph {banned:?} in note");
+        }
     }
 }

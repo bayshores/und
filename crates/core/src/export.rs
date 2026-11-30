@@ -289,7 +289,7 @@ impl GraphIndex {
             let weight = match (edge.kind, edge.confidence) {
                 (_, Confidence::Inferred) => 0.5,
                 (EdgeKind::Inherits | EdgeKind::Implements, _) => 0.9,
-                (EdgeKind::Calls, _) => 0.8,
+                (EdgeKind::Calls | EdgeKind::Renders, _) => 0.8,
                 (EdgeKind::TestedBy, _) => 0.6,
                 _ => 0.7,
             };

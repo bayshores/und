@@ -40,6 +40,9 @@ pub struct FileFacts {
     /// Web addresses the code answers: `@router.post("/scans")`.
     #[serde(default)]
     pub routes: Vec<HttpUse>,
+    /// Exact line count of the file when extracted.
+    #[serde(default)]
+    pub loc: Option<u32>,
 }
 
 /// A web address in the code: a request it sends, or one it answers.
@@ -260,6 +263,9 @@ pub struct Node {
     /// (`und enrich-apply`). Empty again once the file changes.
     #[serde(default)]
     pub summary: Option<String>,
+    /// Exact line count of the file or symbol span when known.
+    #[serde(default)]
+    pub loc: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -268,6 +274,8 @@ pub enum EdgeKind {
     Contains,
     Imports,
     Calls,
+    /// A component rendering another component in JSX (`<Button />`).
+    Renders,
     Inherits,
     Implements,
     TestedBy,
@@ -282,6 +290,7 @@ impl EdgeKind {
             EdgeKind::Contains => "contains",
             EdgeKind::Imports => "imports",
             EdgeKind::Calls => "calls",
+            EdgeKind::Renders => "renders",
             EdgeKind::Inherits => "inherits",
             EdgeKind::Implements => "implements",
             EdgeKind::TestedBy => "tested_by",
