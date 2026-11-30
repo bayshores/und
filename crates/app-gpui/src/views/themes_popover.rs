@@ -136,6 +136,8 @@ impl ThemesPopover {
             .items_center()
             .gap(px(6.0))
             .cursor_pointer()
+            .hover(|s| s.opacity(0.92))
+            .active(|s| s.opacity(0.78))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_theme(swatch_id.clone(), swatch_mode, cx);
             }))

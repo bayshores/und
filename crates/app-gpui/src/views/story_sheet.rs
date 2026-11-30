@@ -12,11 +12,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, px, rgb, rgba, svg, AnyElement, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    div, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, Entity,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
+use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
 use crate::assets::FONT_UI_FAMILY;
 #[allow(unused_imports)]
 pub use crate::canvas::overview::{
@@ -688,6 +689,44 @@ impl Render for StorySheet {
         let chapter_list = (!is_step_six).then(|| self.render_chapter_list(&state, &theme, cx));
         let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
 
+        let step_num = state.step_number();
+        let animated_body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(19.5))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme.text_primary))
+                            .child(stop.title),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.0))
+                            .line_height(px(19.5))
+                            .text_color(rgb(theme.text_secondary))
+                            .child(stop.explanation),
+                    ),
+            )
+            .children(recovery_banner)
+            .children(summary_card)
+            .children(chapter_list)
+            .children(key_files_section)
+            .with_animation(
+                SharedString::from(format!("story-step-body-anim-{step_num}")),
+                ease_out_anim(SHEET_TRANSITION_MS),
+                |el, t| el.opacity(0.25 + 0.75 * t).ml(px((1.0 - t) * 10.0)),
+            );
+
         div()
             .id("story-sheet-panel")
             .w(px(440.0))
@@ -711,36 +750,7 @@ impl Render for StorySheet {
                     .overflow_y_scroll()
                     .pr(px(2.0))
                     .pb(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(19.5))
-                                    .line_height(px(24.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(stop.title),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.0))
-                                    .line_height(px(19.5))
-                                    .text_color(rgb(theme.text_secondary))
-                                    .child(stop.explanation),
-                            ),
-                    )
-                    .children(recovery_banner)
-                    .children(summary_card)
-                    .children(chapter_list)
-                    .children(key_files_section),
+                    .child(animated_body),
             )
             .child(self.render_footer(&state, &theme, cx))
     }

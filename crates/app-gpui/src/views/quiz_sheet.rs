@@ -13,14 +13,15 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, point, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use und_core::plain::{line_glosses, plain_role_for_file, LineGloss};
 use und_core::rehearse::Question;
 use und_core::view::GraphIndex;
 
+use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
 use crate::state::{resolve_node_file_id, QuizQuestionOutcome, QuizSessionSlot};
@@ -288,6 +289,28 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
             )
     };
 
+    let q_idx = props.quiz.question_index;
+    let answered_flag = usize::from(answered);
+    let animated_body = div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            div()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(18.0))
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(25.0))
+                .text_color(rgb(theme.text_primary))
+                .child(prompt_clean),
+        )
+        .child(body_section)
+        .with_animation(
+            SharedString::from(format!("quiz-sheet-body-{q_idx}-{answered_flag}")),
+            ease_out_anim(SHEET_TRANSITION_MS),
+            |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 7.0)),
+        );
+
     div()
         .id("docked-quiz-sheet")
         .w(px(440.0))
@@ -311,16 +334,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 .flex_col()
                 .gap(px(16.0))
                 .child(progress_row)
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .line_height(px(25.0))
-                        .text_color(rgb(theme.text_primary))
-                        .child(prompt_clean),
-                )
-                .child(body_section),
+                .child(animated_body),
         )
         .child(footer)
         .into_any_element()
@@ -411,6 +425,7 @@ fn render_choices_body(
                     s.bg(rgb(theme.surface_elevated))
                         .border_color(rgba(theme.border_strong))
                 })
+                .active(|s| s.opacity(0.8))
                 .on_click(move |_: &ClickEvent, window, cx| cb(idx, window, cx))
                 .flex()
                 .items_center()
