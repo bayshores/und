@@ -42,6 +42,8 @@ pub struct ProjectFile {
     pub class: FileClass,
     /// `Some` for source files in a supported language.
     pub facts: Option<FileFacts>,
+    /// Exact line count of the file when read during scan.
+    pub loc: Option<u32>,
 }
 
 /// Counts that show how much of the code we managed to link.
@@ -1543,6 +1545,7 @@ impl<'a> Linker<'a> {
                 signature: None,
                 doc: None,
                 summary: None,
+                loc: None,
             });
         }
 
@@ -1575,6 +1578,7 @@ impl<'a> Linker<'a> {
                 signature: None,
                 doc: file.facts.as_ref().and_then(|facts| facts.doc.clone()),
                 summary: None,
+                loc: file.facts.as_ref().and_then(|facts| facts.loc).or(file.loc),
             });
 
             let Some(facts) = &file.facts else { continue };
@@ -1621,6 +1625,7 @@ impl<'a> Linker<'a> {
                     signature: Some(def.signature.clone()),
                     doc: def.doc.clone(),
                     summary: None,
+                    loc: Some(def.end_line.saturating_sub(def.start_line) + 1),
                 });
             }
         }
@@ -1798,7 +1803,8 @@ impl<'a> Linker<'a> {
                             continue; // a function calling itself
                         }
                         let kind = match r.kind {
-                            RefKind::Call | RefKind::New | RefKind::Jsx => EdgeKind::Calls,
+                            RefKind::Call | RefKind::New => EdgeKind::Calls,
+                            RefKind::Jsx => EdgeKind::Renders,
                             RefKind::Extends => EdgeKind::Inherits,
                             RefKind::Implements => EdgeKind::Implements,
                         };

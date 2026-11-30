@@ -61,6 +61,16 @@
     object: (_) @receiver
     property: [(property_identifier) (private_property_identifier)] @name)) @ref.call
 
+; tree-sitter-typescript parses `await name<Type>(...)` as a call whose function is an await_expression
+(call_expression
+  function: (await_expression (identifier) @name)) @ref.call
+
+(call_expression
+  function: (await_expression
+    (member_expression
+      object: (_) @receiver
+      property: [(property_identifier) (private_property_identifier)] @name))) @ref.call
+
 (new_expression constructor: (identifier) @name) @ref.new
 
 (extends_clause value: (identifier) @name) @ref.extends

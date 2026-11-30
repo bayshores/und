@@ -289,7 +289,10 @@ impl GraphIndex {
         // 4. What happens when someone uses it.
         if let Some((step, sentence)) = self.story() {
             if let Some(id) = &step.node {
-                visited.extend(self.by_id.get(id).copied());
+                if let Some(&node) = self.by_id.get(id) {
+                    visited.insert(node);
+                    visited.extend(self.file_of[node]);
+                }
             }
             steps.push(step);
             explain.push(sentence);
