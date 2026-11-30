@@ -662,3 +662,23 @@ fn reads_the_comment_at_the_top_of_a_file() {
     );
     assert_eq!(doc(Grammar::Python, "import os\n"), None);
 }
+
+#[test]
+fn finds_awaited_generic_typescript_calls_and_counts_lines() {
+    let source = r#"export async function load() {
+  const a = await fetchItem<string>("/items");
+  const b = await api.postJson<{ ok: boolean }>("/items");
+  return [a, b];
+}
+"#;
+    let facts = extract(Grammar::TypeScript, source).unwrap();
+    assert_eq!(facts.loc, Some(5));
+    let calls: Vec<(&str, Option<&str>)> = facts
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::Call)
+        .map(|r| (r.name.as_str(), r.receiver.as_deref()))
+        .collect();
+    assert!(calls.contains(&("fetchItem", None)), "{calls:?}");
+    assert!(calls.contains(&("postJson", Some("api"))), "{calls:?}");
+}

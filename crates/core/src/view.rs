@@ -49,6 +49,10 @@ pub struct GraphIndex {
     pub(crate) edges: Vec<Edge>,
     /// Edge ends as node numbers, in the same order as `edges`.
     pub(crate) edge_ends: Vec<(usize, usize)>,
+    /// Adjacency list: node index -> indices into `edges` ending at this node (`dst`).
+    pub in_edges: Vec<Vec<usize>>,
+    /// Adjacency list: node index -> indices into `edges` starting at this node (`src`).
+    pub out_edges: Vec<Vec<usize>>,
     /// Node number -> number of the file it is (or is inside).
     pub(crate) file_of: Vec<Option<usize>>,
     /// The parts of the project: the boxes of its top view. See `parts.rs`.
@@ -105,10 +109,12 @@ pub struct ViewNode {
     /// For a group of files: the ids of its files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<String>,
-    /// For a place outside the view: the view in which it is a box. Its
-    /// box there has the id of this one without `outside:`.
+    /// For a place outside the view: the view to open when following this link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goes_to: Option<String>,
+    /// For a place outside the view: the exact target node id to focus inside `goes_to`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     /// `true` for a group of files whose name and description an AI wrote.
     #[serde(skip_serializing_if = "is_false")]
     pub named_by_ai: bool,
@@ -176,6 +182,8 @@ pub struct Neighbor {
     pub edge_kind: &'static str,
     pub confidence: &'static str,
     pub line: Option<u32>,
+    /// The view of the map where this neighbor lives.
+    pub home_view: String,
     /// `true` when the neighbor is a test. Tests have lists of their own.
     pub test: bool,
 }
@@ -370,6 +378,8 @@ impl GraphIndex {
 
         let mut kept_edges = Vec::new();
         let mut edge_ends = Vec::new();
+        let mut in_edges = vec![Vec::new(); nodes.len()];
+        let mut out_edges = vec![Vec::new(); nodes.len()];
         for edge in edges {
             if edge.kind == EdgeKind::Contains {
                 continue;
@@ -377,6 +387,9 @@ impl GraphIndex {
             let (Some(&src), Some(&dst)) = (by_id.get(&edge.src), by_id.get(&edge.dst)) else {
                 continue;
             };
+            let edge_idx = kept_edges.len();
+            out_edges[src].push(edge_idx);
+            in_edges[dst].push(edge_idx);
             edge_ends.push((src, dst));
             kept_edges.push(edge);
         }
@@ -388,9 +401,19 @@ impl GraphIndex {
         };
         let mut user_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         for (edge, &(src, dst)) in kept_edges.iter().zip(&edge_ends) {
-            // A test counts as a user only of other tests.
-            if edge.kind != EdgeKind::TestedBy && (!is_test(src) || is_test(dst)) {
+            if edge.kind == EdgeKind::TestedBy {
+                continue;
+            }
+            // Symbol-level users for non-file nodes.
+            if file_of[dst] != Some(dst) && (!is_test(src) || is_test(dst)) {
                 user_pairs.insert((dst, src));
+            }
+            // File-level users aggregated across both file imports and symbol edges,
+            // so file counts always match visible map arrows and panel lists.
+            if let (Some(src_file), Some(dst_file)) = (file_of[src], file_of[dst]) {
+                if src_file != dst_file && (!is_test(src_file) || is_test(dst_file)) {
+                    user_pairs.insert((dst_file, src_file));
+                }
             }
         }
         let mut users = vec![0usize; nodes.len()];
@@ -417,6 +440,8 @@ impl GraphIndex {
             children,
             edges: kept_edges,
             edge_ends,
+            in_edges,
+            out_edges,
             file_of,
             parts,
             part_number,
@@ -426,6 +451,54 @@ impl GraphIndex {
             listings: Mutex::new(HashMap::new()),
             group_names,
             readmes,
+        }
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    pub fn edge_ends(&self) -> &[(usize, usize)] {
+        &self.edge_ends
+    }
+
+    pub fn file_of(&self, index: usize) -> Option<usize> {
+        self.file_of.get(index).copied().flatten()
+    }
+
+    pub fn node_index(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    pub fn home_view(&self, id: &str) -> Option<String> {
+        self.by_id.get(id).map(|&idx| self.home_view_of(idx))
+    }
+
+    /// The unified "Starts here" entry files shared by Overview and Map:
+    /// program entries first, falling back to all entries only when a project
+    /// has no program parts.
+    pub fn program_entry_files(&self) -> Vec<usize> {
+        let entries = self.entry_files();
+        let programs: Vec<usize> = entries
+            .iter()
+            .copied()
+            .filter(|&file| {
+                self.layer_of(file)
+                    .is_some_and(|part| part.kind.is_program())
+            })
+            .collect();
+        if programs.is_empty() {
+            entries.to_vec()
+        } else {
+            programs
         }
     }
 
@@ -969,14 +1042,14 @@ impl GraphIndex {
         } else {
             format!("{} / {}", layer.name, prefix)
         };
-        let mut description = layer.description.to_string();
+        let mut description = crate::parts::clean_join_sentences(&[&layer.description]);
         if listing.prefix != listing.base {
             // The folder that was skipped is not in the breadcrumb, so say it.
-            description = format!(
-                "{}. Shown here: what is inside {}.",
-                description.trim_end_matches('.'),
+            let shown = format!(
+                "Shown here: what is inside {}.",
                 &listing.prefix[listing.base.len()..]
             );
+            description = crate::parts::clean_join_sentences(&[&description, &shown]);
         }
 
         Frame {
@@ -1281,7 +1354,7 @@ impl GraphIndex {
             used_by[b] += 1;
         }
         let mut starts = vec![false; children.len()];
-        for &entry in self.entry_files() {
+        for entry in self.program_entry_files() {
             if let Some(child) = member(entry) {
                 starts[child] = true;
             }
@@ -1358,6 +1431,7 @@ impl GraphIndex {
                 y: positions[i].1,
                 members: child.members,
                 goes_to: None,
+                target_node: None,
                 named_by_ai: child.named_by_ai,
             })
             .collect();
@@ -1527,6 +1601,27 @@ impl GraphIndex {
                     .and_then(Option::as_ref)
                     .expect("worked out above");
                 let child = &frame.children[*at];
+                // Resolve outside links to the exact target file view + node id
+                // rather than bouncing back to `root`.
+                let (goes_to, target_node) = if place.files.len() == 1 {
+                    let target_file = *place.files.iter().next().expect("checked len == 1");
+                    (
+                        Some(self.home_view_of(target_file)),
+                        Some(self.nodes[target_file].id.clone()),
+                    )
+                } else if let Some(&rep_file) = place.files.iter().next() {
+                    let view_target = child
+                        .opens
+                        .clone()
+                        .unwrap_or_else(|| self.home_view_of(rep_file));
+                    (Some(view_target), Some(self.nodes[rep_file].id.clone()))
+                } else {
+                    let view_target = child.opens.clone().or_else(|| {
+                        let parent_view = above[*level].0;
+                        (parent_view != ROOT_VIEW).then(|| parent_view.to_string())
+                    });
+                    (view_target, Some(child.id.clone()))
+                };
                 // The first sentence shows on the box when zoomed in. It
                 // counts the boxes on each side, as the arrows point.
                 let description = outside_words(&place.links);
@@ -1537,7 +1632,8 @@ impl GraphIndex {
                         Some(child.kind.clone()),
                         place.files.len(),
                         description,
-                        Some(above[*level].0.to_string()),
+                        goes_to,
+                        target_node,
                         y,
                     ),
                     place.links.clone(),
@@ -1594,6 +1690,7 @@ impl GraphIndex {
                         None,
                         files.len(),
                         description,
+                        None,
                         None,
                         y,
                     ),
@@ -1682,6 +1779,7 @@ impl GraphIndex {
         files: usize,
         description: String,
         goes_to: Option<String>,
+        target_node: Option<String>,
         y: f64,
     ) -> ViewNode {
         ViewNode {
@@ -1703,6 +1801,7 @@ impl GraphIndex {
             y,
             members: Vec::new(),
             goes_to,
+            target_node,
             named_by_ai: false,
         }
     }
@@ -1729,6 +1828,18 @@ impl GraphIndex {
         node.parent.clone().unwrap_or_else(|| ROOT_VIEW.to_string())
     }
 
+    /// Collect `root` and every descendant node inside it.
+    pub(crate) fn subtree_nodes(&self, root: usize) -> Vec<usize> {
+        let mut all = vec![root];
+        let mut i = 0;
+        while i < all.len() {
+            let cur = all[i];
+            all.extend_from_slice(&self.children[cur]);
+            i += 1;
+        }
+        all
+    }
+
     pub fn node_detail(&self, id: &str) -> Option<NodeDetail> {
         let &index = self.by_id.get(id)?;
         let neighbor = |other: usize, edge: &Edge| Neighbor {
@@ -1739,15 +1850,79 @@ impl GraphIndex {
             edge_kind: edge.kind.as_str(),
             confidence: edge.confidence.as_str(),
             line: edge.line,
+            home_view: self.home_view_of(other),
             test: self.is_test(other),
         };
         let mut uses = Vec::new();
         let mut used_by = Vec::new();
-        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
-            if src == index {
-                uses.push(neighbor(dst, edge));
-            } else if dst == index {
-                used_by.push(neighbor(src, edge));
+        if self.file_of[index] == Some(index) {
+            // For file nodes, aggregate both direct file edges and descendant
+            // symbol edges (calls, renders, requests, inheritance) so panel
+            // counts always match the visible arrows on the map.
+            let better = |candidate: &Edge, existing: &Edge| -> bool {
+                (candidate.confidence, candidate.line.unwrap_or(u32::MAX))
+                    < (existing.confidence, existing.line.unwrap_or(u32::MAX))
+            };
+            let mut out_files: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+            let mut in_files: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+            for node in self.subtree_nodes(index) {
+                for &edge_idx in &self.out_edges[node] {
+                    let edge = &self.edges[edge_idx];
+                    let dst = self.edge_ends[edge_idx].1;
+                    let is_tested_by = edge.kind == EdgeKind::TestedBy;
+                    let target = if is_tested_by {
+                        dst
+                    } else {
+                        self.file_of[dst].unwrap_or(dst)
+                    };
+                    if target == index {
+                        continue;
+                    }
+                    let key = (target, is_tested_by);
+                    match out_files.get(&key) {
+                        Some(&prev) if !better(edge, &self.edges[prev]) => {}
+                        _ => {
+                            out_files.insert(key, edge_idx);
+                        }
+                    }
+                }
+                for &edge_idx in &self.in_edges[node] {
+                    let edge = &self.edges[edge_idx];
+                    let src = self.edge_ends[edge_idx].0;
+                    let is_tested_by = edge.kind == EdgeKind::TestedBy;
+                    let source = if is_tested_by {
+                        src
+                    } else {
+                        self.file_of[src].unwrap_or(src)
+                    };
+                    if source == index {
+                        continue;
+                    }
+                    let key = (source, is_tested_by);
+                    match in_files.get(&key) {
+                        Some(&prev) if !better(edge, &self.edges[prev]) => {}
+                        _ => {
+                            in_files.insert(key, edge_idx);
+                        }
+                    }
+                }
+            }
+            for ((target, _), edge_idx) in out_files {
+                uses.push(neighbor(target, &self.edges[edge_idx]));
+            }
+            for ((source, _), edge_idx) in in_files {
+                used_by.push(neighbor(source, &self.edges[edge_idx]));
+            }
+            uses.sort_by(|a, b| a.id.cmp(&b.id).then(a.edge_kind.cmp(b.edge_kind)));
+            used_by.sort_by(|a, b| a.id.cmp(&b.id).then(a.edge_kind.cmp(b.edge_kind)));
+        } else {
+            for &edge_idx in &self.out_edges[index] {
+                let dst = self.edge_ends[edge_idx].1;
+                uses.push(neighbor(dst, &self.edges[edge_idx]));
+            }
+            for &edge_idx in &self.in_edges[index] {
+                let src = self.edge_ends[edge_idx].0;
+                used_by.push(neighbor(src, &self.edges[edge_idx]));
             }
         }
         Some(NodeDetail {

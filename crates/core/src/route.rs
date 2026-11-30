@@ -263,7 +263,11 @@ impl GraphIndex {
         for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
             if !matches!(
                 edge.kind,
-                EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Implements | EdgeKind::Requests
+                EdgeKind::Calls
+                    | EdgeKind::Renders
+                    | EdgeKind::Inherits
+                    | EdgeKind::Implements
+                    | EdgeKind::Requests
             ) {
                 continue;
             }
