@@ -1,0 +1,724 @@
+//! Theme tokens for all 6 built-in themes (3 Light, 3 Dark), OS appearance
+//! synchronization, and settings persistence in `dirs::config_dir()/und/settings.json`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use gpui::{rgb, rgba, Global, Rgba, WindowAppearance};
+use serde::{Deserialize, Serialize};
+
+/// Light or Dark polarity of a theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn from_window_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
+        }
+    }
+}
+
+/// Stable identifier for built-in and imported themes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    AlpineMilk,
+    ButtercreamDiner,
+    CoastalLinen,
+    SonoranDusk,
+    StaticNoir,
+    VelvetDusk,
+    Custom(String),
+}
+
+impl ThemeId {
+    pub fn builtin_light() -> [Self; 3] {
+        [Self::AlpineMilk, Self::ButtercreamDiner, Self::CoastalLinen]
+    }
+
+    pub fn builtin_dark() -> [Self; 3] {
+        [Self::SonoranDusk, Self::StaticNoir, Self::VelvetDusk]
+    }
+}
+
+/// User preference for opening files in an external code editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorPreference {
+    #[default]
+    Auto,
+    Cursor,
+    Zed,
+    VsCode,
+    SystemDefault,
+}
+
+impl EditorPreference {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Cursor,
+        Self::Zed,
+        Self::VsCode,
+        Self::SystemDefault,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cursor => "Cursor",
+            Self::Zed => "Zed",
+            Self::VsCode => "VS Code",
+            Self::SystemDefault => "System",
+        }
+    }
+}
+
+/// A recently opened project remembered on the Welcome screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub path: PathBuf,
+    pub name: String,
+    pub summary: String,
+    pub file_count: usize,
+    pub code_file_count: usize,
+}
+
+/// Complete visual token set for a single theme.
+///
+/// Colors are stored as `0xRRGGBB` (`u32`) for opaque colors and `0xRRGGBBAA` (`u32`)
+/// for translucent surfaces and hairline borders so tokens serialize cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeTokens {
+    pub id: ThemeId,
+    pub name: String,
+    pub mode: ThemeMode,
+    pub is_builtin: bool,
+
+    // Window and drafting canvas
+    pub window_bg: u32,
+    pub window_bg_opaque: u32,
+    pub window_border: u32,
+    pub canvas_bg: u32,
+    pub canvas_dot: u32,
+
+    // Elevated surfaces
+    pub surface_primary: u32,
+    pub surface_sheet: u32,
+    pub surface_elevated: u32,
+    pub surface_tray: u32,
+    pub surface_code: u32,
+    pub popover_bg: u32,
+
+    // Interactive controls
+    pub control_bg: u32,
+    pub control_active_bg: u32,
+    pub control_hover_bg: u32,
+    pub border_subtle: u32,
+    pub border_strong: u32,
+
+    // Typography
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+
+    // Semantic and fiber accents
+    pub accent_primary: u32,
+    pub accent_incoming: u32,
+    pub accent_outgoing: u32,
+    pub accent_success: u32,
+    pub accent_danger: u32,
+    pub primary_cta_bg: u32,
+    pub primary_cta_text: u32,
+
+    // Code syntax highlighting
+    pub syntax_keyword: u32,
+    pub syntax_string: u32,
+    pub syntax_function: u32,
+    pub syntax_type: u32,
+    pub syntax_comment: u32,
+    pub syntax_code: u32,
+
+    // Rex-style theme swatch card preview metadata
+    pub swatch_bg: u32,
+    pub swatch_fg: u32,
+    pub swatch_chip_bg: u32,
+    pub swatch_bar_bg: u32,
+    pub palette_dots: [u32; 8],
+}
+
+impl ThemeTokens {
+    pub fn builtin(id: &ThemeId) -> Option<Self> {
+        match id {
+            ThemeId::AlpineMilk => Some(Self::alpine_milk()),
+            ThemeId::ButtercreamDiner => Some(Self::buttercream_diner()),
+            ThemeId::CoastalLinen => Some(Self::coastal_linen()),
+            ThemeId::SonoranDusk => Some(Self::sonoran_dusk()),
+            ThemeId::StaticNoir => Some(Self::static_noir()),
+            ThemeId::VelvetDusk => Some(Self::velvet_dusk()),
+            ThemeId::Custom(_) => None,
+        }
+    }
+
+    pub fn alpine_milk() -> Self {
+        Self {
+            id: ThemeId::AlpineMilk,
+            name: "Alpine Milk".to_string(),
+            mode: ThemeMode::Light,
+            is_builtin: true,
+            window_bg: 0xF7F8FAEE,
+            window_bg_opaque: 0xF7F8FA,
+            window_border: 0x181C261F,
+            canvas_bg: 0xF2F4F8,
+            canvas_dot: 0x181C261A,
+            surface_primary: 0xFFFFFF,
+            surface_sheet: 0xFAFBFD,
+            surface_elevated: 0xEEF2F7,
+            surface_tray: 0xEAEEF5,
+            surface_code: 0xF4F6FA,
+            popover_bg: 0xFAFBFD,
+            control_bg: 0xE7ECF4D8,
+            control_active_bg: 0xFFFF_FFFF,
+            control_hover_bg: 0xE2E8_F2FF,
+            border_subtle: 0x181C2618,
+            border_strong: 0x181C262E,
+            text_primary: 0x181B22,
+            text_secondary: 0x434C5C,
+            text_muted: 0x5E6778,
+            accent_primary: 0x3B82F6,
+            accent_incoming: 0xD69E2E,
+            accent_outgoing: 0x3B82F6,
+            accent_success: 0x2F855A,
+            accent_danger: 0xDC443B,
+            primary_cta_bg: 0x181B22,
+            primary_cta_text: 0xFFFFFF,
+            syntax_keyword: 0x805AD5,
+            syntax_string: 0x2F855A,
+            syntax_function: 0x3B82F6,
+            syntax_type: 0x319795,
+            syntax_comment: 0x5E6778,
+            syntax_code: 0x181B22,
+            swatch_bg: 0xF7F8FA,
+            swatch_fg: 0x181B22,
+            swatch_chip_bg: 0xDCE6F8,
+            swatch_bar_bg: 0x3B82F6,
+            palette_dots: [
+                0x262930, 0xDC443B, 0x2F855A, 0xD69E2E, 0x3B82F6, 0x805AD5, 0x319795, 0xCBD5E1,
+            ],
+        }
+    }
+
+    pub fn buttercream_diner() -> Self {
+        Self {
+            id: ThemeId::ButtercreamDiner,
+            name: "Buttercream Diner".to_string(),
+            mode: ThemeMode::Light,
+            is_builtin: true,
+            window_bg: 0xF8F1DCEE,
+            window_bg_opaque: 0xF8F1DC,
+            window_border: 0x2A211622,
+            canvas_bg: 0xF4EBD2,
+            canvas_dot: 0x2A21161C,
+            surface_primary: 0xFFFBF0,
+            surface_sheet: 0xFAF3DF,
+            surface_elevated: 0xEFE4C6,
+            surface_tray: 0xEBE0C1,
+            surface_code: 0xF4EBD3,
+            popover_bg: 0xFAF4E2,
+            control_bg: 0xE9DCBAD8,
+            control_active_bg: 0xFFFB_F0FF,
+            control_hover_bg: 0xE5D6_B0FF,
+            border_subtle: 0x2A21161A,
+            border_strong: 0x2A211630,
+            text_primary: 0x2A2116,
+            text_secondary: 0x534433,
+            text_muted: 0x73614D,
+            accent_primary: 0xC8623B,
+            accent_incoming: 0xC48B1F,
+            accent_outgoing: 0x4A6FA5,
+            accent_success: 0x4A7C59,
+            accent_danger: 0xC8623B,
+            primary_cta_bg: 0x2A2116,
+            primary_cta_text: 0xFFFBF0,
+            syntax_keyword: 0x8B5E83,
+            syntax_string: 0x4A7C59,
+            syntax_function: 0x4A6FA5,
+            syntax_type: 0x3D8B8B,
+            syntax_comment: 0x73614D,
+            syntax_code: 0x2A2116,
+            swatch_bg: 0xF8F1DC,
+            swatch_fg: 0x2A2116,
+            swatch_chip_bg: 0xEDE0B8,
+            swatch_bar_bg: 0xC8623B,
+            palette_dots: [
+                0x382D22, 0xC8623B, 0x4A7C59, 0xC48B1F, 0x4A6FA5, 0x8B5E83, 0x3D8B8B, 0xE2D5B5,
+            ],
+        }
+    }
+
+    pub fn coastal_linen() -> Self {
+        Self {
+            id: ThemeId::CoastalLinen,
+            name: "Coastal Linen".to_string(),
+            mode: ThemeMode::Light,
+            is_builtin: true,
+            window_bg: 0xF5F2ECEE,
+            window_bg_opaque: 0xF5F2EC,
+            window_border: 0x181C2620,
+            canvas_bg: 0xF4F1EA,
+            canvas_dot: 0x181C261D,
+            surface_primary: 0xFFFFFF,
+            surface_sheet: 0xFCFBF8,
+            surface_elevated: 0xF4F1EA,
+            surface_tray: 0xF0EDE6,
+            surface_code: 0xF5F3EC,
+            popover_bg: 0xFAF8F4,
+            control_bg: 0xE9E5DDD4,
+            control_active_bg: 0xFFFF_FFFF,
+            control_hover_bg: 0xE2DE_D4FF,
+            border_subtle: 0x181C2618,
+            border_strong: 0x14171F30,
+            text_primary: 0x14171F,
+            text_secondary: 0x454E5E,
+            text_muted: 0x5E6778,
+            accent_primary: 0x2563EB,
+            accent_incoming: 0xC27803,
+            accent_outgoing: 0x2563EB,
+            accent_success: 0x15803D,
+            accent_danger: 0xDC2626,
+            primary_cta_bg: 0x14171F,
+            primary_cta_text: 0xFFFFFF,
+            syntax_keyword: 0x7C3AED,
+            syntax_string: 0x15803D,
+            syntax_function: 0x2563EB,
+            syntax_type: 0x0F766E,
+            syntax_comment: 0x4E596C,
+            syntax_code: 0x181C26,
+            swatch_bg: 0xF3F0E9,
+            swatch_fg: 0x151822,
+            swatch_chip_bg: 0xDCE6F2,
+            swatch_bar_bg: 0x2563EB,
+            palette_dots: [
+                0x232833, 0x2563EB, 0x15803D, 0xC27803, 0x7C3AED, 0x0284C7, 0x0F766E, 0xDDD8CC,
+            ],
+        }
+    }
+
+    pub fn sonoran_dusk() -> Self {
+        Self {
+            id: ThemeId::SonoranDusk,
+            name: "Sonoran Dusk".to_string(),
+            mode: ThemeMode::Dark,
+            is_builtin: true,
+            window_bg: 0x181512EE,
+            window_bg_opaque: 0x181512,
+            window_border: 0xF4EFE824,
+            canvas_bg: 0x13100E,
+            canvas_dot: 0xF4EFE816,
+            surface_primary: 0x1D1916,
+            surface_sheet: 0x1F1B17,
+            surface_elevated: 0x29231E,
+            surface_tray: 0x191512,
+            surface_code: 0x14110E,
+            popover_bg: 0x211D19,
+            control_bg: 0x171411CC,
+            control_active_bg: 0xF4EFE822,
+            control_hover_bg: 0xF4EFE814,
+            border_subtle: 0xF4EFE81A,
+            border_strong: 0xF4EFE82E,
+            text_primary: 0xF4EFE8,
+            text_secondary: 0xCFC8BE,
+            text_muted: 0x9C9388,
+            accent_primary: 0xD99B52,
+            accent_incoming: 0xE0C070,
+            accent_outgoing: 0x6B9BD2,
+            accent_success: 0x7AB08C,
+            accent_danger: 0xE06C5A,
+            primary_cta_bg: 0xF4EFE8,
+            primary_cta_text: 0x181512,
+            syntax_keyword: 0xC48DB8,
+            syntax_string: 0x7AB08C,
+            syntax_function: 0x6B9BD2,
+            syntax_type: 0x6EB0B0,
+            syntax_comment: 0x9C9388,
+            syntax_code: 0xEFEAE2,
+            swatch_bg: 0x1A1714,
+            swatch_fg: 0xF4EFE8,
+            swatch_chip_bg: 0x2B251F,
+            swatch_bar_bg: 0xD99B52,
+            palette_dots: [
+                0x2A2520, 0xD99B52, 0x7AB08C, 0xE0C070, 0x6B9BD2, 0xC48DB8, 0x6EB0B0, 0xCFC8BE,
+            ],
+        }
+    }
+
+    pub fn static_noir() -> Self {
+        Self {
+            id: ThemeId::StaticNoir,
+            name: "Static Noir".to_string(),
+            mode: ThemeMode::Dark,
+            is_builtin: true,
+            window_bg: 0x13131AEE,
+            window_bg_opaque: 0x0E1016,
+            window_border: 0xFFFFFF24,
+            canvas_bg: 0x0B0B10,
+            canvas_dot: 0xFFFFFF18,
+            surface_primary: 0x13131A,
+            surface_sheet: 0x14141C,
+            surface_elevated: 0x1A1B24,
+            surface_tray: 0x0E0F15,
+            surface_code: 0x0C0C12,
+            popover_bg: 0x15161F,
+            control_bg: 0x0E0E14CC,
+            control_active_bg: 0xFFFF_FF22,
+            control_hover_bg: 0xFFFF_FF1C,
+            border_subtle: 0xFFFFFF1C,
+            border_strong: 0xFFFFFF36,
+            text_primary: 0xF4F6FA,
+            text_secondary: 0xC0C8D6,
+            text_muted: 0x929BAD,
+            accent_primary: 0x6BA8EB,
+            accent_incoming: 0xE5B567,
+            accent_outgoing: 0x6BA8EB,
+            accent_success: 0x8FD19E,
+            accent_danger: 0xE0443E,
+            primary_cta_bg: 0xF2F4F8,
+            primary_cta_text: 0x0C0D12,
+            syntax_keyword: 0xCC9BF0,
+            syntax_string: 0x98DAA6,
+            syntax_function: 0x86BCFA,
+            syntax_type: 0x67C8D8,
+            syntax_comment: 0x9AA6BA,
+            syntax_code: 0xEAEFF7,
+            swatch_bg: 0x0D0D12,
+            swatch_fg: 0xF5F7FA,
+            swatch_chip_bg: 0x1C1D26,
+            swatch_bar_bg: 0xE0443E,
+            palette_dots: [
+                0x1B1C24, 0xE0443E, 0x8FD19E, 0xE5B567, 0x6BA8EB, 0xC792EA, 0x67C8D8, 0xDCE1EB,
+            ],
+        }
+    }
+
+    pub fn velvet_dusk() -> Self {
+        Self {
+            id: ThemeId::VelvetDusk,
+            name: "Velvet Dusk".to_string(),
+            mode: ThemeMode::Dark,
+            is_builtin: true,
+            window_bg: 0x161322EE,
+            window_bg_opaque: 0x161322,
+            window_border: 0xD8D2EC24,
+            canvas_bg: 0x110E1B,
+            canvas_dot: 0xD8D2EC18,
+            surface_primary: 0x1A1629,
+            surface_sheet: 0x1D182D,
+            surface_elevated: 0x262038,
+            surface_tray: 0x141120,
+            surface_code: 0x120F1D,
+            popover_bg: 0x1F1A30,
+            control_bg: 0x141020CC,
+            control_active_bg: 0xD8D2EC24,
+            control_hover_bg: 0xD8D2EC16,
+            border_subtle: 0xD8D2EC1C,
+            border_strong: 0xD8D2EC34,
+            text_primary: 0xF2EEFA,
+            text_secondary: 0xCFC7E5,
+            text_muted: 0x9A91B5,
+            accent_primary: 0xA78BFA,
+            accent_incoming: 0xF0C674,
+            accent_outgoing: 0x7AA2F7,
+            accent_success: 0x7DD3A8,
+            accent_danger: 0xF472B6,
+            primary_cta_bg: 0xF2EEFA,
+            primary_cta_text: 0x161322,
+            syntax_keyword: 0xA78BFA,
+            syntax_string: 0x7DD3A8,
+            syntax_function: 0x7AA2F7,
+            syntax_type: 0x7DCFFF,
+            syntax_comment: 0x9A91B5,
+            syntax_code: 0xEDE8F7,
+            swatch_bg: 0x161322,
+            swatch_fg: 0xF2EEFA,
+            swatch_chip_bg: 0x262038,
+            swatch_bar_bg: 0xA78BFA,
+            palette_dots: [
+                0x221D33, 0xF472B6, 0x7DD3A8, 0xF0C674, 0x7AA2F7, 0xA78BFA, 0x7DCFFF, 0xD8D2EC,
+            ],
+        }
+    }
+
+    pub fn active_ring_color(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Light => rgb(0x2563EB),
+            ThemeMode::Dark => rgb(0x6BA8EB),
+        }
+    }
+
+    pub fn window_surface(&self, use_glass: bool) -> Rgba {
+        if use_glass {
+            rgba(self.window_bg)
+        } else {
+            rgb(self.window_bg_opaque)
+        }
+    }
+}
+
+/// Persisted user settings stored at `dirs::config_dir()/und/settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub light_theme: ThemeId,
+    pub dark_theme: ThemeId,
+    /// When `None`, the app follows the OS Light or Dark appearance live.
+    /// When `Some(mode)`, the user explicitly picked a theme of that polarity.
+    #[serde(default)]
+    pub mode_override: Option<ThemeMode>,
+    #[serde(default)]
+    pub editor: EditorPreference,
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
+    #[serde(default)]
+    pub imported_themes: Vec<ThemeTokens>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            light_theme: ThemeId::CoastalLinen,
+            dark_theme: ThemeId::StaticNoir,
+            mode_override: None,
+            editor: EditorPreference::Auto,
+            recent_projects: Vec::new(),
+            imported_themes: Vec::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("und").join("settings.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::default_path() else {
+            return Self::default();
+        };
+        Self::load_from(&path).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let settings = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", path.display()))?;
+        Ok(settings)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Resolves the active `ThemeTokens` for the given OS appearance.
+    pub fn resolve_theme(&self, system_mode: ThemeMode) -> ThemeTokens {
+        let active_mode = self.mode_override.unwrap_or(system_mode);
+        let id = match active_mode {
+            ThemeMode::Light => &self.light_theme,
+            ThemeMode::Dark => &self.dark_theme,
+        };
+        self.find_theme(id).unwrap_or_else(|| match active_mode {
+            ThemeMode::Light => ThemeTokens::coastal_linen(),
+            ThemeMode::Dark => ThemeTokens::static_noir(),
+        })
+    }
+
+    pub fn find_theme(&self, id: &ThemeId) -> Option<ThemeTokens> {
+        if let Some(builtin) = ThemeTokens::builtin(id) {
+            return Some(builtin);
+        }
+        self.imported_themes.iter().find(|t| &t.id == id).cloned()
+    }
+
+    /// Selects a theme by ID, updating the preferred theme for its mode and
+    /// switching the active mode immediately.
+    pub fn select_theme(&mut self, id: ThemeId, mode: ThemeMode) {
+        match mode {
+            ThemeMode::Light => self.light_theme = id,
+            ThemeMode::Dark => self.dark_theme = id,
+        }
+        self.mode_override = Some(mode);
+    }
+
+    /// Inserts or replaces an imported theme and activates it immediately.
+    pub fn add_and_select_imported(&mut self, theme: ThemeTokens) {
+        let id = theme.id.clone();
+        let mode = theme.mode;
+        if let Some(existing) = self.imported_themes.iter_mut().find(|t| t.id == id) {
+            *existing = theme;
+        } else {
+            self.imported_themes.push(theme);
+        }
+        self.select_theme(id, mode);
+    }
+
+    /// Records a project at the top of `recent_projects` (keeping at most 5 entries).
+    pub fn record_recent_project(&mut self, entry: RecentProject) {
+        self.recent_projects.retain(|item| item.path != entry.path);
+        self.recent_projects.insert(0, entry);
+        self.recent_projects.truncate(5);
+    }
+}
+
+/// Global live theme and settings state shared across all GPUI windows.
+pub struct ThemeStore {
+    pub settings: AppSettings,
+    pub system_mode: ThemeMode,
+    pub active: ThemeTokens,
+    pub use_glass: bool,
+}
+
+impl Global for ThemeStore {}
+
+impl ThemeStore {
+    pub fn new(settings: AppSettings, system_mode: ThemeMode, use_glass: bool) -> Self {
+        let active = settings.resolve_theme(system_mode);
+        Self {
+            settings,
+            system_mode,
+            active,
+            use_glass,
+        }
+    }
+
+    pub fn sync_system_appearance(&mut self, appearance: WindowAppearance) {
+        self.system_mode = ThemeMode::from_window_appearance(appearance);
+        if self.settings.mode_override.is_none() {
+            self.active = self.settings.resolve_theme(self.system_mode);
+        }
+    }
+
+    pub fn follow_system_appearance(&mut self) {
+        self.settings.mode_override = None;
+        self.active = self.settings.resolve_theme(self.system_mode);
+        let _ = self.settings.save();
+    }
+
+    pub fn select_theme(&mut self, id: ThemeId, mode: ThemeMode) {
+        self.settings.select_theme(id, mode);
+        self.active = self.settings.resolve_theme(self.system_mode);
+        let _ = self.settings.save();
+    }
+
+    pub fn import_theme(&mut self, theme: ThemeTokens) {
+        self.settings.add_and_select_imported(theme);
+        self.active = self.settings.resolve_theme(self.system_mode);
+        let _ = self.settings.save();
+    }
+
+    pub fn set_editor(&mut self, editor: EditorPreference) {
+        self.settings.editor = editor;
+        let _ = self.settings.save();
+    }
+
+    pub fn record_recent_project(&mut self, entry: RecentProject) {
+        self.settings.record_recent_project(entry);
+        let _ = self.settings.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_six_builtin_themes_exist_with_expected_modes() {
+        for id in ThemeId::builtin_light() {
+            let theme = ThemeTokens::builtin(&id).expect("builtin light theme");
+            assert_eq!(theme.mode, ThemeMode::Light);
+            assert!(theme.is_builtin);
+        }
+        for id in ThemeId::builtin_dark() {
+            let theme = ThemeTokens::builtin(&id).expect("builtin dark theme");
+            assert_eq!(theme.mode, ThemeMode::Dark);
+            assert!(theme.is_builtin);
+        }
+    }
+
+    #[test]
+    fn pen_board_hex_fidelity_static_noir_and_coastal_linen() {
+        let noir = ThemeTokens::static_noir();
+        assert_eq!(noir.canvas_bg, 0x0B0B10);
+        assert_eq!(noir.surface_primary, 0x13131A);
+        assert_eq!(noir.surface_sheet, 0x14141C);
+        assert_eq!(noir.surface_code, 0x0C0C12);
+        assert_eq!(noir.text_primary, 0xF4F6FA);
+        assert_eq!(noir.accent_incoming, 0xE5B567);
+        assert_eq!(noir.accent_outgoing, 0x6BA8EB);
+        assert_eq!(noir.swatch_bg, 0x0D0D12);
+
+        let linen = ThemeTokens::coastal_linen();
+        assert_eq!(linen.popover_bg, 0xFAF8F4);
+        assert_eq!(linen.surface_tray, 0xF0EDE6);
+        assert_eq!(linen.surface_sheet, 0xFCFBF8);
+        assert_eq!(linen.surface_code, 0xF5F3EC);
+        assert_eq!(linen.text_primary, 0x14171F);
+        assert_eq!(linen.accent_incoming, 0xC27803);
+        assert_eq!(linen.accent_outgoing, 0x2563EB);
+        assert_eq!(linen.swatch_bg, 0xF3F0E9);
+    }
+
+    #[test]
+    fn settings_round_trip_and_system_sync() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("und-gpui-settings-test-{}", std::process::id()));
+        let path = temp_dir.join("settings.json");
+
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            settings.resolve_theme(ThemeMode::Light).id,
+            ThemeId::CoastalLinen
+        );
+        assert_eq!(
+            settings.resolve_theme(ThemeMode::Dark).id,
+            ThemeId::StaticNoir
+        );
+
+        settings.select_theme(ThemeId::VelvetDusk, ThemeMode::Dark);
+        settings.editor = EditorPreference::Zed;
+        settings.record_recent_project(RecentProject {
+            path: PathBuf::from("/tmp/sample-repo"),
+            name: "sample-repo".to_string(),
+            summary: "It holds a web app made with React.".to_string(),
+            file_count: 18,
+            code_file_count: 14,
+        });
+        settings.save_to(&path).expect("save settings");
+
+        let loaded = AppSettings::load_from(&path).expect("load settings");
+        assert_eq!(loaded, settings);
+        assert_eq!(
+            loaded.resolve_theme(ThemeMode::Light).id,
+            ThemeId::VelvetDusk
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}
