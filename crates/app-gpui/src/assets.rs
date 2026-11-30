@@ -1,0 +1,190 @@
+//! Embedded application assets: official app mark, Simple Icons SVGs, and
+//! bundled IBM Plex Sans and IBM Plex Mono TrueType fonts.
+
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{App, AssetSource, SharedString};
+
+pub const APP_ICON: &str = "app-icon.svg";
+pub const UND_MARK: &str = "und-mark.svg";
+
+pub const ICON_REACT: &str = "icons/react.svg";
+pub const ICON_TYPESCRIPT: &str = "icons/typescript.svg";
+pub const ICON_HTML5: &str = "icons/html5.svg";
+pub const ICON_CSS: &str = "icons/css.svg";
+pub const ICON_RUST: &str = "icons/rust.svg";
+pub const ICON_PYTHON: &str = "icons/python.svg";
+pub const ICON_GNUBASH: &str = "icons/gnubash.svg";
+pub const ICON_VITE: &str = "icons/vite.svg";
+
+pub const FONT_UI_FAMILY: &str = "IBM Plex Sans";
+pub const FONT_MONO_FAMILY: &str = "IBM Plex Mono";
+
+const EMBEDDED_FILES: &[(&str, &[u8])] = &[
+    (APP_ICON, include_bytes!("../assets/app-icon.svg")),
+    (UND_MARK, include_bytes!("../assets/und-mark.svg")),
+    (ICON_REACT, include_bytes!("../assets/icons/react.svg")),
+    (
+        ICON_TYPESCRIPT,
+        include_bytes!("../assets/icons/typescript.svg"),
+    ),
+    (ICON_HTML5, include_bytes!("../assets/icons/html5.svg")),
+    (ICON_CSS, include_bytes!("../assets/icons/css.svg")),
+    (ICON_RUST, include_bytes!("../assets/icons/rust.svg")),
+    (ICON_PYTHON, include_bytes!("../assets/icons/python.svg")),
+    (ICON_GNUBASH, include_bytes!("../assets/icons/gnubash.svg")),
+    (ICON_VITE, include_bytes!("../assets/icons/vite.svg")),
+];
+
+const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
+    (
+        "fonts/IBMPlexSans-Regular.ttf",
+        include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    ),
+    (
+        "fonts/IBMPlexSans-Medium.ttf",
+        include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+    ),
+    (
+        "fonts/IBMPlexSans-SemiBold.ttf",
+        include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    ),
+    (
+        "fonts/IBMPlexSans-Bold.ttf",
+        include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf"),
+    ),
+    (
+        "fonts/IBMPlexMono-Regular.ttf",
+        include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+    ),
+    (
+        "fonts/IBMPlexMono-Medium.ttf",
+        include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
+    ),
+];
+
+/// Static embedded asset provider passed to `gpui::Application::new().with_assets(UndAssets)`.
+pub struct UndAssets;
+
+impl AssetSource for UndAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = EMBEDDED_FILES.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        if let Some((_, bytes)) = EMBEDDED_FONTS.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        Ok(None)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let prefix = if path.is_empty() || path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        let mut results = Vec::new();
+        for (entry, _) in EMBEDDED_FILES.iter().chain(EMBEDDED_FONTS.iter()) {
+            if entry.starts_with(&prefix) {
+                results.push(SharedString::from(*entry));
+            }
+        }
+        Ok(results)
+    }
+}
+
+/// Registers all bundled IBM Plex Sans and IBM Plex Mono font weights with GPUI's text system.
+pub fn load_bundled_fonts(cx: &App) -> Result<()> {
+    let font_buffers: Vec<Cow<'static, [u8]>> = EMBEDDED_FONTS
+        .iter()
+        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+        .collect();
+    cx.text_system().add_fonts(font_buffers)
+}
+
+/// Maps a relative file path to its official Simple Icons SVG asset path, if one is bundled.
+pub fn icon_path_for_file(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    let filename = lower.rsplit('/').next().unwrap_or(&lower);
+    if filename.starts_with("vite.config.") {
+        return Some(ICON_VITE);
+    }
+    match filename.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("tsx" | "jsx") => Some(ICON_REACT),
+        Some("ts" | "mts" | "cts") => Some(ICON_TYPESCRIPT),
+        Some("html" | "htm") => Some(ICON_HTML5),
+        Some("css" | "scss") => Some(ICON_CSS),
+        Some("rs") => Some(ICON_RUST),
+        Some("py" | "pyi") => Some(ICON_PYTHON),
+        Some("sh" | "bash" | "zsh") => Some(ICON_GNUBASH),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_all_embedded_svgs() {
+        let assets = UndAssets;
+        for (path, _) in EMBEDDED_FILES {
+            let data = assets
+                .load(path)
+                .expect("asset load should succeed")
+                .unwrap_or_else(|| panic!("missing embedded asset: {path}"));
+            let text = std::str::from_utf8(&data).expect("svg should be valid utf-8");
+            assert!(
+                text.trim_start().starts_with("<svg"),
+                "{path} did not start with <svg"
+            );
+        }
+    }
+
+    #[test]
+    fn loads_all_embedded_ttf_fonts() {
+        let assets = UndAssets;
+        for (path, _) in EMBEDDED_FONTS {
+            let data = assets
+                .load(path)
+                .expect("font load should succeed")
+                .unwrap_or_else(|| panic!("missing embedded font: {path}"));
+            assert!(data.len() > 10_000, "{path} looks too small to be a TTF");
+            // TrueType sfnt version header: 0x00010000
+            assert_eq!(
+                &data[0..4],
+                &[0x00, 0x01, 0x00, 0x00],
+                "{path} does not have a valid TrueType header"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_icons_and_fonts_by_prefix() {
+        let assets = UndAssets;
+        let icons = assets.list("icons").expect("list icons");
+        assert_eq!(icons.len(), 8);
+        let fonts = assets.list("fonts").expect("list fonts");
+        assert_eq!(fonts.len(), 6);
+    }
+
+    #[test]
+    fn maps_file_extensions_to_simple_icons() {
+        assert_eq!(
+            icon_path_for_file("ui/src/RehearsePanel.tsx"),
+            Some(ICON_REACT)
+        );
+        assert_eq!(icon_path_for_file("ui/src/api.ts"), Some(ICON_TYPESCRIPT));
+        assert_eq!(icon_path_for_file("ui/index.html"), Some(ICON_HTML5));
+        assert_eq!(icon_path_for_file("ui/src/styles.css"), Some(ICON_CSS));
+        assert_eq!(
+            icon_path_for_file("crates/core/src/lib.rs"),
+            Some(ICON_RUST)
+        );
+        assert_eq!(icon_path_for_file("scripts/run.py"), Some(ICON_PYTHON));
+        assert_eq!(icon_path_for_file("scripts/build.sh"), Some(ICON_GNUBASH));
+        assert_eq!(icon_path_for_file("ui/vite.config.js"), Some(ICON_VITE));
+        assert_eq!(icon_path_for_file("README.md"), None);
+    }
+}
