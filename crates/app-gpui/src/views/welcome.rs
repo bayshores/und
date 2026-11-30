@@ -284,22 +284,28 @@ impl ShellWindow {
 
         let brand_block = match &self.project {
             Some(project) => div()
+                .h_full()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .window_control_area(WindowControlArea::Drag)
                 .child(
                     svg()
                         .path(UND_MARK)
                         .w(px(16.0))
                         .h(px(19.0))
+                        .flex_shrink_0()
                         .text_color(rgb(theme.text_primary)),
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(
                             div()
+                                .max_w(px(260.0))
+                                .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::BOLD)
@@ -309,8 +315,7 @@ impl ShellWindow {
                         .child(
                             div()
                                 .max_w(px(260.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
+                                .truncate()
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(theme.text_muted))
@@ -318,23 +323,16 @@ impl ShellWindow {
                         ),
                 ),
             None => div()
+                .h_full()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .window_control_area(WindowControlArea::Drag)
                 .child(
                     svg()
                         .path(UND_MARK)
-                        .w(px(15.0))
-                        .h(px(18.0))
+                        .w(px(16.0))
+                        .h(px(19.0))
                         .text_color(rgb(theme.text_primary)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child("und"),
                 ),
         };
 
@@ -436,10 +434,11 @@ impl ShellWindow {
                             .h(px(28.0))
                             .rounded(px(8.0))
                             .cursor_pointer()
+                            .window_control_area(WindowControlArea::Min)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
                             .text_color(rgb(theme.text_secondary))
                             .hover(|s| s.bg(rgba(theme.control_hover_bg)))
                             .on_click(|_, window, _| window.minimize_window())
@@ -452,10 +451,11 @@ impl ShellWindow {
                             .h(px(28.0))
                             .rounded(px(8.0))
                             .cursor_pointer()
+                            .window_control_area(WindowControlArea::Max)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.0))
+                            .text_size(px(13.0))
                             .text_color(rgb(theme.text_secondary))
                             .hover(|s| s.bg(rgba(theme.control_hover_bg)))
                             .on_click(|_, window, _| window.zoom_window())
@@ -468,10 +468,11 @@ impl ShellWindow {
                             .h(px(28.0))
                             .rounded(px(8.0))
                             .cursor_pointer()
+                            .window_control_area(WindowControlArea::Close)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
                             .text_color(rgb(theme.text_secondary))
                             .hover(|s| s.bg(rgb(theme.accent_danger)).text_color(rgb(0xFFFFFF)))
                             .on_click(|_, window, _| window.remove_window())
@@ -485,20 +486,25 @@ impl ShellWindow {
         let bar = div()
             .h(px(54.0))
             .w_full()
+            .bg(rgb(theme.window_bg_opaque))
             .pl(leading_inset)
             .pr(px(16.0))
             .flex()
             .items_center()
             .justify_between()
-            .window_control_area(WindowControlArea::Drag)
             .child(brand_block)
             .child(
                 div()
                     .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(tabs_capsule),
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .children(tabs_capsule)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             )
             .child(
                 div()
@@ -839,7 +845,7 @@ impl ShellWindow {
                 let icon_path = sample_file.as_deref().and_then(icon_path_for_file);
 
                 div()
-                    .w(px(270.0))
+                    .w(px(316.0))
                     .rounded(px(14.0))
                     .bg(rgb(theme.surface_primary))
                     .border_1()
@@ -871,9 +877,9 @@ impl ShellWindow {
                                     }))
                                     .child(
                                         div()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .max_w(px(212.0))
+                                            .line_clamp(1)
+                                            .text_ellipsis()
                                             .font_family(FONT_UI_FAMILY)
                                             .text_size(px(14.0))
                                             .font_weight(FontWeight::BOLD)
@@ -970,6 +976,7 @@ impl ShellWindow {
                     .child(
                         div()
                             .id(btn_id)
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(9.0))
@@ -978,7 +985,7 @@ impl ShellWindow {
                             .border_color(rgba(theme.border_strong))
                             .cursor_pointer()
                             .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.text_primary))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

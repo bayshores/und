@@ -43,8 +43,8 @@ fn parse_launch_args() -> LaunchArgs {
 
 fn register_menus(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-n", OpenNewWindow, None),
+        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new("secondary-n", OpenNewWindow, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenNewWindow, cx| {

@@ -346,7 +346,7 @@ impl Render for ThemesPopover {
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .font_family(FONT_UI_FAMILY)
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -446,7 +446,7 @@ impl Render for ThemesPopover {
                                 .border_color(rgba(theme.border_subtle))
                                 .cursor_pointer()
                                 .font_family(FONT_UI_FAMILY)
-                                .text_size(px(11.5))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme.text_secondary))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
