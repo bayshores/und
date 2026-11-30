@@ -9,13 +9,14 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
-    bounds, canvas, div, fill, point, px, rgb, rgba, size, svg, AnyElement, Bounds, ClickEvent,
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, Rgba,
-    ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window,
+    bounds, canvas, div, fill, point, px, rgb, rgba, size, svg, AnimationExt, AnyElement, Bounds,
+    ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
+    Render, Rgba, ScrollDelta, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window,
 };
 use und_core::model::{EdgeKind, NodeKind};
 use und_core::overview::{Overview, OverviewPart};
@@ -23,6 +24,7 @@ use und_core::parts::PartKind;
 use und_core::plain::{humanize_words, plain_role_for_file};
 use und_core::view::{GraphIndex, ROOT_VIEW};
 
+use crate::anim::{ease_out_anim, CameraTween, CAMERA_GLIDE_MS, POPOVER_TRANSITION_MS};
 use crate::assets::{
     icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, ICON_CSS, ICON_GNUBASH, ICON_HTML5,
     ICON_PYTHON, ICON_REACT, ICON_RUST, ICON_TYPESCRIPT, ICON_VITE,
@@ -432,6 +434,9 @@ pub struct OverviewCanvas {
     on_open_file: Option<FileOpenCallback>,
     viewport_size: Rc<Cell<(f32, f32)>>,
     dragging_from: Option<Point<Pixels>>,
+    visual_camera: StoryCamera,
+    last_target_camera: StoryCamera,
+    camera_tween: Option<CameraTween>,
     _story_sub: Subscription,
 }
 
@@ -442,6 +447,7 @@ impl OverviewCanvas {
         on_open_file: Option<FileOpenCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_camera = story.read(cx).camera;
         let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
         Self {
             story,
@@ -449,8 +455,52 @@ impl OverviewCanvas {
             on_open_file,
             viewport_size: Rc::new(Cell::new((920.0, 786.0))),
             dragging_from: None,
+            visual_camera: initial_camera,
+            last_target_camera: initial_camera,
+            camera_tween: None,
             _story_sub: story_sub,
         }
+    }
+
+    fn step_camera(
+        &mut self,
+        target: StoryCamera,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> StoryCamera {
+        if self.dragging_from.is_some() {
+            self.visual_camera = target;
+            self.last_target_camera = target;
+            self.camera_tween = None;
+            return target;
+        }
+        let now = Instant::now();
+        if target != self.last_target_camera {
+            self.last_target_camera = target;
+            self.camera_tween = Some(CameraTween::start(
+                (
+                    self.visual_camera.zoom,
+                    self.visual_camera.pan_x,
+                    self.visual_camera.pan_y,
+                ),
+                (target.zoom, target.pan_x, target.pan_y),
+                CAMERA_GLIDE_MS,
+                now,
+            ));
+        }
+        if let Some(tween) = self.camera_tween {
+            let ((zoom, pan_x, pan_y), active) = tween.sample(now);
+            self.visual_camera = StoryCamera { zoom, pan_x, pan_y };
+            if active {
+                let handle = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = handle.update(cx, |_, cx| cx.notify());
+                });
+            } else {
+                self.camera_tween = None;
+            }
+        }
+        self.visual_camera
     }
 
     fn handle_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
@@ -679,13 +729,13 @@ impl OverviewCanvas {
 }
 
 impl Render for OverviewCanvas {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeStore>().active.clone();
         let state = self.story.read(cx).clone();
         let stop = state.current_stop();
 
         let (vw, vh) = self.viewport_size.get();
-        let camera = state.camera;
+        let camera = self.step_camera(state.camera, window, cx);
 
         let highlighted_parts: BTreeSet<&str> =
             stop.highlighted_parts.iter().map(String::as_str).collect();
@@ -799,6 +849,7 @@ impl Render for OverviewCanvas {
             .collect();
 
         // Anchored plain-English corridor pill perched directly on the active link's stem.
+        let step_num_for_pill = state.step_number();
         let anchored_pill = corridor_geom.map(|geom| {
             let pill_w = estimate_pill_width(&geom.label);
             let pill_h = 30.0_f32;
@@ -826,20 +877,26 @@ impl Render for OverviewCanvas {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(geom.label)
+                .with_animation(
+                    SharedString::from(format!("story-corridor-pill-step-{step_num_for_pill}")),
+                    ease_out_anim(POPOVER_TRANSITION_MS),
+                    |el, t| el.opacity(t).mt(px((1.0 - t) * 4.0)),
+                )
         });
 
-        // Issue #2 recovery capsule on bottom-left when the user zoomed or panned away.
+        // Issue #2 recovery capsule on bottom-left locked to the exact 16px/34px
+        // bottom coordinate system shared with Territory Map and Quiz.
         let back_to_step_capsule = state.zoomed_away.then(|| {
             let step_num = state.step_number();
             div()
                 .id("overview-back-to-step-btn")
                 .absolute()
-                .left(px(22.0))
-                .bottom(px(22.0))
-                .h(px(36.0))
-                .px(px(16.0))
+                .left(px(16.0))
+                .bottom(px(16.0))
+                .h(px(34.0))
+                .px(px(14.0))
                 .rounded_full()
-                .bg(rgba(theme.control_bg))
+                .bg(rgb(theme.surface_primary))
                 .border_1()
                 .border_color(rgba(theme.border_strong))
                 .cursor_pointer()
@@ -851,6 +908,7 @@ impl Render for OverviewCanvas {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                .active(|s| s.opacity(0.78))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.story.update(cx, |s, cx| {
@@ -859,19 +917,25 @@ impl Render for OverviewCanvas {
                     });
                 }))
                 .child(format!("Back to Step {step_num}"))
+                .with_animation(
+                    SharedString::from(format!("overview-back-to-step-anim-{step_num}")),
+                    ease_out_anim(POPOVER_TRANSITION_MS),
+                    |el, t| el.opacity(t).mb(px((1.0 - t) * -6.0)),
+                )
         });
 
-        // Bottom-right Liquid Glass zoom capsule: `- | 100% | + | Fit`.
+        // Bottom-right zoom capsule locked to exact 16px/34px geometry matching
+        // Territory Map and Quiz so switching tabs never shifts the zoom bar.
         let zoom_pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
         let zoom_capsule = div()
             .id("overview-zoom-capsule")
             .absolute()
-            .right(px(22.0))
-            .bottom(px(22.0))
-            .h(px(36.0))
+            .right(px(16.0))
+            .bottom(px(16.0))
+            .h(px(34.0))
             .px(px(6.0))
             .rounded_full()
-            .bg(rgba(theme.control_bg))
+            .bg(rgb(theme.surface_primary))
             .border_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
@@ -881,7 +945,7 @@ impl Render for OverviewCanvas {
             .child(
                 div()
                     .id("overview-zoom-out")
-                    .w(px(28.0))
+                    .w(px(26.0))
                     .h(px(26.0))
                     .rounded_full()
                     .cursor_pointer()
@@ -896,6 +960,7 @@ impl Render for OverviewCanvas {
                         s.bg(rgba(theme.control_hover_bg))
                             .text_color(rgb(theme.text_primary))
                     })
+                    .active(|s| s.opacity(0.78))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
                             s.zoom_by(-0.15);
@@ -906,8 +971,7 @@ impl Render for OverviewCanvas {
             )
             .child(
                 div()
-                    .min_w(px(46.0))
-                    .px(px(4.0))
+                    .w(px(46.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -920,7 +984,7 @@ impl Render for OverviewCanvas {
             .child(
                 div()
                     .id("overview-zoom-in")
-                    .w(px(28.0))
+                    .w(px(26.0))
                     .h(px(26.0))
                     .rounded_full()
                     .cursor_pointer()
@@ -935,6 +999,7 @@ impl Render for OverviewCanvas {
                         s.bg(rgba(theme.control_hover_bg))
                             .text_color(rgb(theme.text_primary))
                     })
+                    .active(|s| s.opacity(0.78))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
                             s.zoom_by(0.15);
@@ -961,6 +1026,7 @@ impl Render for OverviewCanvas {
                         s.bg(rgba(theme.control_hover_bg))
                             .text_color(rgb(theme.text_primary))
                     })
+                    .active(|s| s.opacity(0.78))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
                             s.fit_canvas();

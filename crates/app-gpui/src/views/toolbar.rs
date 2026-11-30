@@ -6,11 +6,15 @@
 //! `WindowControlArea::Drag` strictly to non-interactive brand/spacer elements.
 
 use gpui::{
-    canvas, div, point, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathBuilder, SharedString, StatefulInteractiveElement, Styled,
-    Window, WindowControlArea,
+    canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 
+use crate::anim::{
+    ease_out_anim, lerp, tab_pill_left, TAB_PILL_MS, TOOLBAR_CAPSULE_PAD_X, TOOLBAR_TAB_GAP,
+    TOOLBAR_TAB_WIDTH,
+};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::platform;
 use crate::state::ActiveTab;
@@ -35,6 +39,8 @@ pub struct ToolbarProps<'a> {
     pub project_name: Option<&'a str>,
     pub folder_subtitle: Option<&'a str>,
     pub active_tab: ActiveTab,
+    pub prev_tab: ActiveTab,
+    pub tab_change_gen: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub themes_open: bool,
@@ -82,6 +88,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             back_btn = back_btn
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                .active(|s| s.opacity(0.76))
                 .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx));
         }
 
@@ -98,6 +105,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             fwd_btn = fwd_btn
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                .active(|s| s.opacity(0.76))
                 .on_click(move |_: &ClickEvent, window, cx| on_forward(window, cx));
         }
 
@@ -179,9 +187,31 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             ),
     };
 
-    // Optically centered 4-tab capsule: Map | Story | Quiz | Changes.
+    // Mathematically centered 4-tab capsule: Map | Story | Quiz | Changes.
+    // Every tab has a fixed width and a smoothly gliding background pill so
+    // switching tabs never shifts a single pixel of the nav bar.
     let on_select_tab = std::rc::Rc::new(on_select_tab);
     let tabs_capsule = has_project.then(|| {
+        let from_x = tab_pill_left(props.prev_tab);
+        let to_x = tab_pill_left(props.active_tab);
+        let pill_anim_id = SharedString::from(format!("toolbar-tab-pill-{}", props.tab_change_gen));
+        let pill_bg = rgba(theme.control_active_bg);
+        let pill_border = rgba(theme.border_strong);
+
+        let gliding_pill = div()
+            .absolute()
+            .top(px(3.0))
+            .left(px(to_x))
+            .w(px(TOOLBAR_TAB_WIDTH))
+            .h(px(26.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
+                el.left(px(lerp(from_x, to_x, t)))
+            });
+
         let tab_items = ActiveTab::ALL
             .into_iter()
             .map(|tab| {
@@ -190,8 +220,8 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                 let callback = std::rc::Rc::clone(&on_select_tab);
                 let mut btn = div()
                     .id(id)
+                    .w(px(TOOLBAR_TAB_WIDTH))
                     .h(px(26.0))
-                    .px(px(14.0))
                     .rounded_full()
                     .cursor_pointer()
                     .flex()
@@ -209,31 +239,38 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     } else {
                         rgb(theme.text_secondary)
                     })
+                    .active(|s| s.opacity(0.78))
                     .on_click(move |_: &ClickEvent, window, cx| callback(tab, window, cx))
                     .child(tab.label());
-                if selected {
-                    btn = btn
-                        .bg(rgba(theme.control_active_bg))
-                        .border_1()
-                        .border_color(rgba(theme.border_strong));
-                } else {
-                    btn = btn.hover(|s| s.bg(rgba(theme.control_hover_bg)));
+                if !selected {
+                    btn = btn.hover(|s| {
+                        s.bg(rgba(theme.control_hover_bg))
+                            .text_color(rgb(theme.text_primary))
+                    });
                 }
                 btn
             })
             .collect::<Vec<_>>();
 
         div()
+            .relative()
             .h(px(34.0))
-            .px(px(4.0))
+            .px(px(TOOLBAR_CAPSULE_PAD_X))
             .rounded_full()
             .bg(rgba(theme.control_bg))
             .border_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .children(tab_items)
+            .child(gliding_pill)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(TOOLBAR_TAB_GAP))
+                    .children(tab_items),
+            )
     });
 
     // Right-side Find pill trigger matching `wCzIU.png` and `EFPzU.png`.
@@ -267,6 +304,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                 s.bg(rgba(theme.control_hover_bg))
                     .text_color(rgb(theme.text_primary))
             })
+            .active(|s| s.opacity(0.78))
             .on_click(move |_: &ClickEvent, window, cx| on_open_search(window, cx))
             .child(label);
         if props.search_open {
@@ -303,6 +341,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                 s.bg(rgba(theme.control_hover_bg))
                     .text_color(rgb(theme.text_primary))
             })
+            .active(|s| s.opacity(0.78))
             .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
             .child("Projects")
     });
@@ -322,6 +361,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         .text_color(rgb(theme.text_primary))
         .border_1()
         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+        .active(|s| s.opacity(0.78))
         .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx))
         .child("Themes");
 
@@ -399,43 +439,65 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         .w_full()
         .flex_shrink_0()
         .bg(rgb(theme.window_bg_opaque))
-        .pl(leading_inset)
-        .pr(px(16.0))
         .flex()
         .items_center()
-        .justify_between()
         .child(
+            // Left wing: exact 50% share outside the centered nav pill (including
+            // the macOS traffic-light inset) so the nav pill sits at the true
+            // window center and NEVER shifts across tabs or subtitles.
             div()
+                .flex_1()
+                .min_w_0()
+                .pl(leading_inset)
                 .h_full()
                 .flex()
                 .items_center()
                 .children(history_capsule)
-                .child(brand_block),
+                .child(brand_block)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(8.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
         )
         .child(
             div()
-                .flex_1()
-                .min_w(px(12.0))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .children(tabs_capsule)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(12.0))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .children(find_btn)
-                .children(projects_btn)
-                .child(themes_btn)
-                .children(custom_controls),
+                .children(tabs_capsule),
+        )
+        .child(
+            // Right wing: symmetric 50% share keeping right controls anchored
+            // and the center capsule locked to the mathematical window center.
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(16.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(8.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .children(find_btn)
+                        .children(projects_btn)
+                        .child(themes_btn)
+                        .children(custom_controls),
+                ),
         )
         .into_any_element()
 }

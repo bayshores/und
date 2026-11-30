@@ -9,14 +9,15 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, svg, AnyElement, BoxShadow, ClickEvent, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, hsla, point, px, rgb, rgba, svg, AnimationExt, AnyElement, BoxShadow, ClickEvent,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::model::NodeKind;
 use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
 
+use crate::anim::{ease_out_anim, POPOVER_TRANSITION_MS};
 use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::icon_tint;
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -182,6 +183,7 @@ pub struct SearchModalProps<'a> {
     pub query: &'a str,
     pub matches: &'a [FindMatch],
     pub selected_idx: usize,
+    pub open_gen: u64,
     pub focus_handle: &'a FocusHandle,
     pub theme: &'a ThemeTokens,
 }
@@ -346,6 +348,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             )
     };
 
+    let open_gen = props.open_gen;
     div()
         .id("search-modal-backdrop")
         .absolute()
@@ -412,6 +415,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme.text_secondary))
                                 .hover(|s| s.text_color(rgb(theme.text_primary)))
+                                .active(|s| s.opacity(0.78))
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_close_btn(window, cx);
                                 })
@@ -447,7 +451,17 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                         .text_color(rgb(theme.text_muted))
                         .child("Up and Down to move, Enter to open on Map")
                         .child(format!("{} shown", props.matches.len())),
+                )
+                .with_animation(
+                    SharedString::from(format!("search-modal-card-anim-{open_gen}")),
+                    ease_out_anim(POPOVER_TRANSITION_MS),
+                    |el, t| el.opacity(t).mt(px((1.0 - t) * -12.0)),
                 ),
+        )
+        .with_animation(
+            SharedString::from(format!("search-modal-backdrop-anim-{open_gen}")),
+            ease_out_anim(POPOVER_TRANSITION_MS),
+            |el, t| el.opacity(t),
         )
         .into_any_element()
 }

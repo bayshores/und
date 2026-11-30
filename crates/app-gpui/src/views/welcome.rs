@@ -5,13 +5,13 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    div, px, relative, rgb, rgba, svg, AnyElement, App, AppContext, BorrowAppContext, ClickEvent,
-    ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext, BorrowAppContext,
+    ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
@@ -19,6 +19,10 @@ use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 
+use crate::anim::{
+    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_TRANSITION_MS,
+    SHEET_TRANSITION_MS,
+};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::canvas::overview::{OverviewCanvas, StoryState};
 use crate::canvas::territory::{
@@ -26,7 +30,9 @@ use crate::canvas::territory::{
     RESPONSIVE_STACK_WIDTH,
 };
 use crate::platform;
-use crate::state::{ActiveTab, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore};
+use crate::state::{
+    ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore,
+};
 use crate::theme::{RecentProject, ThemeStore, ThemeTokens};
 use crate::views::changes::{
     changes_titlebar_subtitle, load_recent_commits, render_changes_canvas, ChangesActions,
@@ -84,6 +90,14 @@ pub struct ShellWindow {
     show_full_file: bool,
     drag_last_pos: Option<Point<Pixels>>,
     drag_moved: bool,
+    prev_tab: ActiveTab,
+    tab_change_gen: u64,
+    themes_open_gen: u64,
+    search_open_gen: u64,
+    sheet_anim_gen: u64,
+    visual_camera: CameraState,
+    last_target_camera: CameraState,
+    camera_tween: Option<CameraTween>,
     root_focus: FocusHandle,
     search_focus: FocusHandle,
     launch_overrides: LaunchOverrides,
@@ -125,6 +139,14 @@ impl ShellWindow {
             show_full_file: false,
             drag_last_pos: None,
             drag_moved: false,
+            prev_tab: ActiveTab::Map,
+            tab_change_gen: 0,
+            themes_open_gen: 0,
+            search_open_gen: 0,
+            sheet_anim_gen: 0,
+            visual_camera: CameraState::default(),
+            last_target_camera: CameraState::default(),
+            camera_tween: None,
             root_focus,
             search_focus,
             launch_overrides,
@@ -165,6 +187,7 @@ impl ShellWindow {
     pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
         self.themes_open = !self.themes_open;
         if self.themes_open {
+            self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
             if let Some(proj) = self.project.as_mut() {
                 proj.search_open = false;
             }
@@ -177,6 +200,7 @@ impl ShellWindow {
             return;
         };
         self.themes_open = false;
+        self.search_open_gen = self.search_open_gen.wrapping_add(1);
         proj.search_open = true;
         proj.search_query.clear();
         proj.search_selected_idx = 0;
@@ -370,6 +394,11 @@ impl ShellWindow {
                         view.expanded_neighbors = None;
                         view.show_full_file = false;
                         let initial_tab = state.active_tab;
+                        view.prev_tab = initial_tab;
+                        view.tab_change_gen = view.tab_change_gen.wrapping_add(1);
+                        view.visual_camera = state.camera;
+                        view.last_target_camera = state.camera;
+                        view.camera_tween = None;
                         view.project = Some(state);
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
@@ -416,6 +445,11 @@ impl ShellWindow {
         let on_open_part = Rc::new(
             move |part_id: String, part_name: String, window: &mut Window, cx: &mut App| {
                 let _ = shell_for_part.update(cx, |this, cx| {
+                    let old_tab = this
+                        .project
+                        .as_ref()
+                        .map(|p| p.active_tab)
+                        .unwrap_or(ActiveTab::Story);
                     if let Some(proj) = this.project.as_mut() {
                         if proj.index.view(&part_id).is_some() {
                             proj.navigate_to_view(part_id.clone(), None);
@@ -423,6 +457,10 @@ impl ShellWindow {
                             proj.set_tab(ActiveTab::Map);
                         }
                         proj.notice_message = Some(format!("Focused {part_name} on Map"));
+                    }
+                    if old_tab != ActiveTab::Map {
+                        this.prev_tab = old_tab;
+                        this.tab_change_gen = this.tab_change_gen.wrapping_add(1);
                     }
                     this.refresh_cached_proof();
                     window.focus(&this.root_focus);
@@ -448,11 +486,8 @@ impl ShellWindow {
         let shell_for_jump = cx.entity().downgrade();
         let on_jump_to_map = Rc::new(move |window: &mut Window, cx: &mut App| {
             let _ = shell_for_jump.update(cx, |this, cx| {
-                if let Some(proj) = this.project.as_mut() {
-                    proj.set_tab(ActiveTab::Map);
-                }
+                this.select_tab(ActiveTab::Map, cx);
                 window.focus(&this.root_focus);
-                cx.notify();
             });
         });
 
@@ -507,17 +542,37 @@ impl ShellWindow {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
+        let prev_sel = proj.selected_file_id.clone();
         proj.activate_card(&card);
         proj.notice_message = None;
+        if proj.selected_file_id != prev_sel {
+            self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+        }
         self.refresh_cached_proof();
         cx.notify();
     }
 
     fn jump_to_file(&mut self, file_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let old_tab = self
+            .project
+            .as_ref()
+            .map(|p| p.active_tab)
+            .unwrap_or(ActiveTab::Map);
+        let prev_sel = self
+            .project
+            .as_ref()
+            .and_then(|p| p.selected_file_id.clone());
         if let Some(proj) = self.project.as_mut() {
             proj.search_open = false;
             proj.jump_to_file(&file_id);
             proj.notice_message = None;
+        }
+        if old_tab != ActiveTab::Map {
+            self.prev_tab = old_tab;
+            self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
+        }
+        if prev_sel.as_deref() != Some(file_id.as_str()) {
+            self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
         }
         self.refresh_cached_proof();
         window.focus(&self.root_focus);
@@ -621,6 +676,11 @@ impl ShellWindow {
     }
 
     fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        let old_tab = self
+            .project
+            .as_ref()
+            .map(|p| p.active_tab)
+            .unwrap_or(self.prev_tab);
         let needs_quiz_init = tab == ActiveTab::Quiz
             && self
                 .project
@@ -632,6 +692,10 @@ impl ShellWindow {
                 .as_ref()
                 .is_some_and(|proj| !proj.changes.loaded && !proj.changes.loading);
 
+        if old_tab != tab {
+            self.prev_tab = old_tab;
+            self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
+        }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
         }
@@ -642,6 +706,47 @@ impl ShellWindow {
             self.refresh_changes(None, cx);
         }
         cx.notify();
+    }
+
+    fn step_territory_camera(
+        &mut self,
+        target: CameraState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CameraState {
+        if self.drag_last_pos.is_some() {
+            self.visual_camera = target;
+            self.last_target_camera = target;
+            self.camera_tween = None;
+            return target;
+        }
+        let now = Instant::now();
+        if target != self.last_target_camera {
+            self.last_target_camera = target;
+            self.camera_tween = Some(CameraTween::start(
+                (
+                    self.visual_camera.zoom,
+                    self.visual_camera.pan_x,
+                    self.visual_camera.pan_y,
+                ),
+                (target.zoom, target.pan_x, target.pan_y),
+                CAMERA_GLIDE_MS,
+                now,
+            ));
+        }
+        if let Some(tween) = self.camera_tween {
+            let ((zoom, pan_x, pan_y), active) = tween.sample(now);
+            self.visual_camera = CameraState { zoom, pan_x, pan_y };
+            if active {
+                let handle = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = handle.update(cx, |_, cx| cx.notify());
+                });
+            } else {
+                self.camera_tween = None;
+            }
+        }
+        self.visual_camera
     }
 
     fn handle_root_key_down(
@@ -974,6 +1079,7 @@ impl ShellWindow {
         &mut self,
         theme: &ThemeTokens,
         window_width: f32,
+        visual_camera: CameraState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.refresh_cached_proof();
@@ -1109,7 +1215,7 @@ impl ShellWindow {
                 selected_file_id: proj.selected_file_id.as_deref(),
                 hovered_target_id: proj.hovered_proof_target_id.as_deref(),
                 label_mode: proj.label_mode,
-                camera: proj.camera,
+                camera: visual_camera,
                 theme,
                 window_width,
                 quiz_overlay: None,
@@ -1209,6 +1315,20 @@ impl ShellWindow {
                 ))
             });
 
+        let sheet_gen = self.sheet_anim_gen;
+        let code_sheet_animated = code_sheet_el.map(|sheet| {
+            div()
+                .w(px(440.0))
+                .flex_shrink_0()
+                .h_full()
+                .overflow_hidden()
+                .child(div().size_full().child(sheet).with_animation(
+                    SharedString::from(format!("code-sheet-anim-{sheet_gen}")),
+                    ease_out_anim(SHEET_TRANSITION_MS),
+                    |el, t| el.opacity(0.2 + 0.8 * t).ml(px((1.0 - t) * 12.0)),
+                ))
+        });
+
         div()
             .flex_1()
             .w_full()
@@ -1220,7 +1340,7 @@ impl ShellWindow {
             .border_color(rgba(theme.border_subtle))
             .flex()
             .child(territory_el)
-            .children(code_sheet_el)
+            .children(code_sheet_animated)
             .into_any_element()
     }
 
@@ -1247,6 +1367,7 @@ impl ShellWindow {
         &mut self,
         theme: &ThemeTokens,
         window_width: f32,
+        visual_camera: CameraState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_quiz_ready();
@@ -1371,7 +1492,7 @@ impl ShellWindow {
                 selected_file_id: None,
                 hovered_target_id: None,
                 label_mode: proj.label_mode,
-                camera: proj.camera,
+                camera: visual_camera,
                 theme,
                 window_width,
                 quiz_overlay: overlay.as_ref(),
@@ -1491,11 +1612,17 @@ impl ShellWindow {
             ChangesActions {
                 on_select_changed_file: Rc::new(move |path, _window, cx| {
                     let _ = weak_select.update(cx, |this, cx| {
+                        let changed = this.project.as_ref().is_some_and(|p| {
+                            p.changes.selected_file.as_deref() != Some(path.as_str())
+                        });
                         if let Some(proj) = this.project.as_mut() {
                             proj.changes.selected_file = Some(path.clone());
                             proj.changes.copied_notice = None;
-                            cx.notify();
                         }
+                        if changed {
+                            this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
+                        }
+                        cx.notify();
                     });
                 }),
                 on_inspect_link: Rc::new(move |file_id, window, cx| {
@@ -1584,6 +1711,20 @@ impl ShellWindow {
             ))
         });
 
+        let sheet_gen = self.sheet_anim_gen;
+        let diff_sheet_animated = diff_sheet_el.map(|sheet| {
+            div()
+                .w(px(440.0))
+                .flex_shrink_0()
+                .h_full()
+                .overflow_hidden()
+                .child(div().size_full().child(sheet).with_animation(
+                    SharedString::from(format!("diff-sheet-anim-{sheet_gen}")),
+                    ease_out_anim(SHEET_TRANSITION_MS),
+                    |el, t| el.opacity(0.2 + 0.8 * t).ml(px((1.0 - t) * 12.0)),
+                ))
+        });
+
         div()
             .flex_1()
             .w_full()
@@ -1595,7 +1736,7 @@ impl ShellWindow {
             .border_color(rgba(theme.border_subtle))
             .flex()
             .child(changes_main)
-            .children(diff_sheet_el)
+            .children(diff_sheet_animated)
             .into_any_element()
     }
 }
@@ -1652,6 +1793,8 @@ impl Render for ShellWindow {
                 project_name: project_name.as_deref(),
                 folder_subtitle: folder_subtitle.as_deref(),
                 active_tab,
+                prev_tab: self.prev_tab,
+                tab_change_gen: self.tab_change_gen,
                 can_go_back: can_back,
                 can_go_forward: can_fwd,
                 themes_open: self.themes_open,
@@ -1661,21 +1804,49 @@ impl Render for ShellWindow {
             ToolbarActions {
                 on_back: Box::new(move |_window, cx| {
                     let _ = weak_back.update(cx, |this, cx| {
-                        if let Some(proj) = this.project.as_mut() {
-                            if proj.go_back() {
-                                this.refresh_cached_proof();
-                                cx.notify();
+                        let old_tab = this
+                            .project
+                            .as_ref()
+                            .map(|p| p.active_tab)
+                            .unwrap_or(ActiveTab::Map);
+                        let moved = this.project.as_mut().is_some_and(ProjectState::go_back);
+                        if moved {
+                            let new_tab = this
+                                .project
+                                .as_ref()
+                                .map(|p| p.active_tab)
+                                .unwrap_or(old_tab);
+                            if new_tab != old_tab {
+                                this.prev_tab = old_tab;
+                                this.tab_change_gen = this.tab_change_gen.wrapping_add(1);
                             }
+                            this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
+                            this.refresh_cached_proof();
+                            cx.notify();
                         }
                     });
                 }),
                 on_forward: Box::new(move |_window, cx| {
                     let _ = weak_fwd.update(cx, |this, cx| {
-                        if let Some(proj) = this.project.as_mut() {
-                            if proj.go_forward() {
-                                this.refresh_cached_proof();
-                                cx.notify();
+                        let old_tab = this
+                            .project
+                            .as_ref()
+                            .map(|p| p.active_tab)
+                            .unwrap_or(ActiveTab::Map);
+                        let moved = this.project.as_mut().is_some_and(ProjectState::go_forward);
+                        if moved {
+                            let new_tab = this
+                                .project
+                                .as_ref()
+                                .map(|p| p.active_tab)
+                                .unwrap_or(old_tab);
+                            if new_tab != old_tab {
+                                this.prev_tab = old_tab;
+                                this.tab_change_gen = this.tab_change_gen.wrapping_add(1);
                             }
+                            this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
+                            this.refresh_cached_proof();
+                            cx.notify();
                         }
                     });
                 }),
@@ -1702,15 +1873,49 @@ impl Render for ShellWindow {
             },
         );
 
+        let visual_camera = self
+            .project
+            .as_ref()
+            .map(|p| p.camera)
+            .map(|target| self.step_territory_camera(target, window, cx))
+            .unwrap_or_default();
+
+        let tab_gen = self.tab_change_gen;
         let body = if self.project.is_none() {
             self.render_welcome(&theme, &recent_projects, cx)
         } else {
-            match active_tab {
-                ActiveTab::Map => self.render_map_workspace(&theme, window_width, cx),
+            let workspace = match active_tab {
+                ActiveTab::Map => {
+                    self.render_map_workspace(&theme, window_width, visual_camera, cx)
+                }
                 ActiveTab::Story => self.render_story_workspace(&theme),
-                ActiveTab::Quiz => self.render_quiz_workspace(&theme, window_width, cx),
+                ActiveTab::Quiz => {
+                    self.render_quiz_workspace(&theme, window_width, visual_camera, cx)
+                }
                 ActiveTab::Changes => self.render_changes_workspace(&theme, window_width, cx),
-            }
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(workspace)
+                        .with_animation(
+                            SharedString::from(format!("tab-workspace-anim-{tab_gen}")),
+                            ease_out_anim(PAGE_TRANSITION_MS),
+                            |el, t| el.opacity(0.35 + 0.65 * t).pt(px((1.0 - t) * 4.0)),
+                        ),
+                )
+                .into_any_element()
         };
 
         let mut root = div()
@@ -1812,6 +2017,7 @@ impl Render for ShellWindow {
                         query: &proj.search_query,
                         matches: &matches,
                         selected_idx: clamped_idx,
+                        open_gen: self.search_open_gen,
                         focus_handle: &self.search_focus,
                         theme: &theme,
                     },
@@ -1836,8 +2042,9 @@ impl Render for ShellWindow {
             }
         }
 
-        // Rex-style Themes popover overlay.
+        // Rex-style Themes popover overlay with smooth drop-in transition.
         if self.themes_open {
+            let themes_gen = self.themes_open_gen;
             root = root.child(
                 div()
                     .id("themes-popover-backdrop")
@@ -1855,7 +2062,12 @@ impl Render for ShellWindow {
                             .absolute()
                             .top(px(52.0))
                             .right(px(16.0))
-                            .child(self.themes_popover.clone()),
+                            .child(self.themes_popover.clone())
+                            .with_animation(
+                                SharedString::from(format!("themes-popover-anim-{themes_gen}")),
+                                ease_out_anim(POPOVER_TRANSITION_MS),
+                                |el, t| el.opacity(t).top(px(44.0 + 8.0 * t)),
+                            ),
                     ),
             );
         }

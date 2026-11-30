@@ -5,6 +5,7 @@
 //! the OS appearance, binds cross-platform `secondary-*` shortcuts, and opens
 //! either the Welcome window or a scanned project window.
 
+mod anim;
 mod assets;
 mod canvas;
 mod platform;

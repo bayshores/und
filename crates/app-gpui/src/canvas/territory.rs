@@ -1587,7 +1587,7 @@ fn render_zoom_capsule(
         .border_color(rgba(theme.border_subtle))
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(2.0))
         .child(
             div()
                 .id("map-zoom-out-btn")
@@ -1606,6 +1606,7 @@ fn render_zoom_capsule(
                     s.bg(rgba(theme.control_hover_bg))
                         .text_color(rgb(theme.text_primary))
                 })
+                .active(|s| s.opacity(0.78))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     on_zoom_out(window, cx);
@@ -1614,7 +1615,10 @@ fn render_zoom_capsule(
         )
         .child(
             div()
-                .px(px(6.0))
+                .w(px(46.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .font_family(FONT_MONO_FAMILY)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -1639,6 +1643,7 @@ fn render_zoom_capsule(
                     s.bg(rgba(theme.control_hover_bg))
                         .text_color(rgb(theme.text_primary))
                 })
+                .active(|s| s.opacity(0.78))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     on_zoom_in(window, cx);
@@ -1663,6 +1668,7 @@ fn render_zoom_capsule(
                     s.bg(rgba(theme.control_hover_bg))
                         .text_color(rgb(theme.text_primary))
                 })
+                .active(|s| s.opacity(0.78))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     on_fit(window, cx);
