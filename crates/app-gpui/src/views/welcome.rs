@@ -20,6 +20,7 @@ use und_core::view::GraphIndex;
 use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 
 use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
+use crate::canvas::overview::{OverviewCanvas, StoryState};
 use crate::canvas::territory::{
     render_territory_canvas, TerritoryCallbacks, TerritoryCanvasProps, RESPONSIVE_STACK_WIDTH,
 };
@@ -32,6 +33,7 @@ use crate::views::code_sheet::{
 use crate::views::search_modal::{
     render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
 };
+use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::{CloseOverlay, OpenSearch, ZoomFit, ZoomIn, ZoomOut};
@@ -64,6 +66,10 @@ pub struct ShellWindow {
     scanning: Option<ScanState>,
     error_message: Option<String>,
     project: Option<ProjectState>,
+    story_state: Option<Entity<StoryState>>,
+    story_canvas: Option<Entity<OverviewCanvas>>,
+    story_sheet: Option<Entity<StorySheet>>,
+    _story_sub: Option<Subscription>,
     cached_proof: Option<CachedCodeProof>,
     expanded_neighbors: Option<NeighborListTab>,
     show_full_file: bool,
@@ -101,6 +107,10 @@ impl ShellWindow {
             scanning: None,
             error_message: None,
             project: None,
+            story_state: None,
+            story_canvas: None,
+            story_sheet: None,
+            _story_sub: None,
             cached_proof: None,
             expanded_neighbors: None,
             show_full_file: false,
@@ -346,6 +356,7 @@ impl ShellWindow {
                             &mut prefs,
                             &overrides,
                         );
+                        view.attach_story_views(&state, cx);
                         view.cached_proof = None;
                         view.expanded_neighbors = None;
                         view.show_full_file = false;
@@ -362,8 +373,93 @@ impl ShellWindow {
         .detach();
     }
 
+    fn attach_story_views(&mut self, project: &ProjectState, cx: &mut Context<Self>) {
+        let mut initial_state = StoryState::from_project(
+            &project.name,
+            &project.index,
+            &project.overview,
+            project.elapsed_ms,
+        );
+        if let Ok(step_str) = std::env::var("UND_STORY_STEP") {
+            if let Ok(step_num) = step_str.trim().parse::<usize>() {
+                if step_num >= 1 {
+                    initial_state.go_to_step(step_num.saturating_sub(1));
+                }
+            }
+        }
+        if std::env::var("UND_STORY_ZOOMED_AWAY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        {
+            initial_state.apply_demo_zoom_away();
+        }
+
+        let story = cx.new(|_| initial_state);
+        let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
+
+        let shell_for_part = cx.entity().downgrade();
+        let on_open_part = Rc::new(
+            move |part_id: String, part_name: String, window: &mut Window, cx: &mut App| {
+                let _ = shell_for_part.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        if proj.index.view(&part_id).is_some() {
+                            proj.navigate_to_view(part_id.clone(), None);
+                        } else {
+                            proj.set_tab(ActiveTab::Map);
+                        }
+                        proj.notice_message = Some(format!("Focused {part_name} on Map"));
+                    }
+                    this.refresh_cached_proof();
+                    window.focus(&this.root_focus);
+                    cx.notify();
+                });
+            },
+        );
+
+        let shell_for_canvas_file = cx.entity().downgrade();
+        let on_canvas_file = Rc::new(move |file_id: String, window: &mut Window, cx: &mut App| {
+            let _ = shell_for_canvas_file.update(cx, |this, cx| {
+                this.jump_to_file(file_id.clone(), window, cx);
+            });
+        });
+
+        let shell_for_sheet_file = cx.entity().downgrade();
+        let on_sheet_file = Rc::new(move |file_id: String, window: &mut Window, cx: &mut App| {
+            let _ = shell_for_sheet_file.update(cx, |this, cx| {
+                this.jump_to_file(file_id.clone(), window, cx);
+            });
+        });
+
+        let shell_for_jump = cx.entity().downgrade();
+        let on_jump_to_map = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = shell_for_jump.update(cx, |this, cx| {
+                if let Some(proj) = this.project.as_mut() {
+                    proj.set_tab(ActiveTab::Map);
+                }
+                window.focus(&this.root_focus);
+                cx.notify();
+            });
+        });
+
+        let story_canvas = cx.new(|cx| {
+            OverviewCanvas::new(story.clone(), Some(on_open_part), Some(on_canvas_file), cx)
+        });
+        let story_sheet = cx.new(|cx| {
+            StorySheet::new(story.clone(), Some(on_jump_to_map), Some(on_sheet_file), cx)
+        });
+
+        self.story_state = Some(story);
+        self.story_canvas = Some(story_canvas);
+        self.story_sheet = Some(story_sheet);
+        self._story_sub = Some(story_sub);
+    }
+
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.story_state = None;
+        self.story_canvas = None;
+        self.story_sheet = None;
+        self._story_sub = None;
         self.cached_proof = None;
         self.expanded_neighbors = None;
         self.show_full_file = false;
@@ -981,6 +1077,24 @@ impl ShellWindow {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if proj.active_tab == ActiveTab::Story {
+            if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
+                return div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded_t(px(14.0))
+                    .bg(rgb(theme.canvas_bg))
+                    .border_t_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .child(canvas.clone())
+                    .child(sheet.clone())
+                    .into_any_element();
+            }
+        }
+
         let (headline, body_copy, cta_label) = match proj.active_tab {
             ActiveTab::Story => (
                 format!("Welcome to {}", proj.name),
@@ -1182,12 +1296,24 @@ impl Render for ShellWindow {
 
         // Build top 52px titlebar.
         let project_name = self.project.as_ref().map(|p| p.name.clone());
-        let folder_subtitle = self.project.as_ref().map(|p| p.active_folder_display());
         let active_tab = self
             .project
             .as_ref()
             .map(|p| p.active_tab)
             .unwrap_or(ActiveTab::Map);
+        let folder_subtitle = self.project.as_ref().map(|p| {
+            if active_tab == ActiveTab::Story {
+                self.story_state
+                    .as_ref()
+                    .map(|story| {
+                        let s = story.read(cx);
+                        format!("Story: Step {} of {}", s.step_number(), s.total_steps())
+                    })
+                    .unwrap_or_else(|| p.active_folder_display())
+            } else {
+                p.active_folder_display()
+            }
+        });
         let can_back = self.project.as_ref().is_some_and(ProjectState::can_go_back);
         let can_fwd = self
             .project
@@ -1293,19 +1419,52 @@ impl Render for ShellWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                if let Some(proj) = this.project.as_mut() {
+                let on_story = this
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                if on_story {
+                    if let Some(story) = &this.story_state {
+                        story.update(cx, |s, cx| {
+                            s.zoom_by(0.15);
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(proj) = this.project.as_mut() {
                     proj.camera.zoom_in();
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                if let Some(proj) = this.project.as_mut() {
+                let on_story = this
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                if on_story {
+                    if let Some(story) = &this.story_state {
+                        story.update(cx, |s, cx| {
+                            s.zoom_by(-0.15);
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(proj) = this.project.as_mut() {
                     proj.camera.zoom_out();
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
-                if let Some(proj) = this.project.as_mut() {
+                let on_story = this
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.active_tab == ActiveTab::Story);
+                if on_story {
+                    if let Some(story) = &this.story_state {
+                        story.update(cx, |s, cx| {
+                            s.fit_canvas();
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(proj) = this.project.as_mut() {
                     proj.camera.reset_fit();
                     cx.notify();
                 }
