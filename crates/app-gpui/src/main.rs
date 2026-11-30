@@ -48,9 +48,9 @@ fn parse_theme_arg(value: &str) -> Option<ThemeId> {
     match value.trim().to_ascii_lowercase().as_str() {
         "alpine-milk" | "alpine_milk" => Some(ThemeId::AlpineMilk),
         "buttercream-diner" | "buttercream_diner" => Some(ThemeId::ButtercreamDiner),
-        "coastal-linen" | "coastal_linen" => Some(ThemeId::CoastalLinen),
+        "coastal-linen" | "coastal_linen" | "light" => Some(ThemeId::CoastalLinen),
         "sonoran-dusk" | "sonoran_dusk" => Some(ThemeId::SonoranDusk),
-        "static-noir" | "static_noir" => Some(ThemeId::StaticNoir),
+        "static-noir" | "static_noir" | "dark" => Some(ThemeId::StaticNoir),
         "velvet-dusk" | "velvet_dusk" => Some(ThemeId::VelvetDusk),
         _ => None,
     }
@@ -82,6 +82,16 @@ fn parse_launch_args() -> LaunchArgs {
                 parsed.project_path = Some(PathBuf::from(other));
             }
             _ => {}
+        }
+    }
+    if parsed.theme_override.is_none() {
+        if let Ok(theme_env) = std::env::var("UND_THEME") {
+            parsed.theme_override = parse_theme_arg(&theme_env);
+        }
+    }
+    if parsed.overrides.initial_tab.is_none() {
+        if let Ok(tab_env) = std::env::var("UND_INITIAL_TAB") {
+            parsed.overrides.initial_tab = ActiveTab::from_cli_arg(&tab_env);
         }
     }
     parsed
@@ -139,6 +149,10 @@ fn main() {
             if let Some(ref override_id) = args.theme_override {
                 if let Some(tokens) = ThemeTokens::builtin(override_id) {
                     store.settings.mode_override = Some(tokens.mode);
+                    match tokens.mode {
+                        ThemeMode::Dark => store.settings.dark_theme = override_id.clone(),
+                        ThemeMode::Light => store.settings.light_theme = override_id.clone(),
+                    }
                     store.active = tokens;
                 }
             }
