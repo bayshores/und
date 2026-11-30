@@ -2,11 +2,14 @@
 //!
 //! Boots GPUI with embedded `UndAssets`, registers bundled IBM Plex Sans and
 //! IBM Plex Mono fonts, initializes persisted theme settings synchronized with
-//! the OS appearance, and opens either the Welcome window or a scanned project
-//! shell if a folder path argument is passed.
+//! the OS appearance, binds cross-platform `secondary-*` shortcuts, and opens
+//! either the Welcome window or a scanned project window.
 
 mod assets;
+mod canvas;
 mod platform;
+mod state;
+mod syntax;
 mod theme;
 mod theme_import;
 mod views;
@@ -16,26 +19,69 @@ use std::path::PathBuf;
 use gpui::{actions, App, Application, KeyBinding, Menu, MenuItem};
 
 use crate::assets::UndAssets;
-use crate::theme::{AppSettings, ThemeMode, ThemeStore};
+use crate::state::{ActiveTab, LaunchOverrides};
+use crate::theme::{AppSettings, ThemeId, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::welcome::open_shell_window;
 
-actions!(und_app, [Quit, OpenNewWindow]);
+actions!(
+    und_app,
+    [
+        Quit,
+        OpenNewWindow,
+        OpenSearch,
+        CloseOverlay,
+        ZoomIn,
+        ZoomOut,
+        ZoomFit,
+    ]
+);
 
 #[derive(Debug, Default)]
 struct LaunchArgs {
     project_path: Option<PathBuf>,
     open_themes: bool,
+    theme_override: Option<ThemeId>,
+    overrides: LaunchOverrides,
+}
+
+fn parse_theme_arg(value: &str) -> Option<ThemeId> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "alpine-milk" | "alpine_milk" => Some(ThemeId::AlpineMilk),
+        "buttercream-diner" | "buttercream_diner" => Some(ThemeId::ButtercreamDiner),
+        "coastal-linen" | "coastal_linen" => Some(ThemeId::CoastalLinen),
+        "sonoran-dusk" | "sonoran_dusk" => Some(ThemeId::SonoranDusk),
+        "static-noir" | "static_noir" => Some(ThemeId::StaticNoir),
+        "velvet-dusk" | "velvet_dusk" => Some(ThemeId::VelvetDusk),
+        _ => None,
+    }
 }
 
 fn parse_launch_args() -> LaunchArgs {
     let mut parsed = LaunchArgs::default();
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--themes" {
-            parsed.open_themes = true;
-            continue;
-        }
-        if parsed.project_path.is_none() {
-            parsed.project_path = Some(PathBuf::from(arg));
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--themes" => parsed.open_themes = true,
+            "--theme" => {
+                if let Some(val) = args.next() {
+                    parsed.theme_override = parse_theme_arg(&val);
+                }
+            }
+            "--tab" => {
+                if let Some(val) = args.next() {
+                    parsed.overrides.initial_tab = ActiveTab::from_cli_arg(&val);
+                }
+            }
+            "--view" => {
+                parsed.overrides.initial_view = args.next();
+            }
+            "--select" => {
+                parsed.overrides.initial_select = args.next();
+            }
+            other if !other.starts_with("--") && parsed.project_path.is_none() => {
+                parsed.project_path = Some(PathBuf::from(other));
+            }
+            _ => {}
         }
     }
     parsed
@@ -45,10 +91,15 @@ fn register_menus(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-q", Quit, None),
         KeyBinding::new("secondary-n", OpenNewWindow, None),
+        KeyBinding::new("secondary-k", OpenSearch, None),
+        KeyBinding::new("escape", CloseOverlay, None),
+        KeyBinding::new("secondary-=", ZoomIn, None),
+        KeyBinding::new("secondary--", ZoomOut, None),
+        KeyBinding::new("secondary-0", ZoomFit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenNewWindow, cx| {
-        let _ = open_shell_window(None, false, cx);
+        let _ = open_shell_window(None, false, LaunchOverrides::default(), cx);
     });
     cx.set_menus(vec![
         Menu {
@@ -58,6 +109,15 @@ fn register_menus(cx: &mut App) {
         Menu {
             name: "File".into(),
             items: vec![MenuItem::action("New Window", OpenNewWindow)],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Find file or screen", OpenSearch),
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Fit Map", ZoomFit),
+            ],
         },
     ]);
 }
@@ -75,16 +135,21 @@ fn main() {
             }
 
             let initial_mode = ThemeMode::from_window_appearance(cx.window_appearance());
-            cx.set_global(ThemeStore::new(
-                settings,
-                initial_mode,
-                glass.uses_translucency(),
-            ));
+            let mut store = ThemeStore::new(settings, initial_mode, glass.uses_translucency());
+            if let Some(ref override_id) = args.theme_override {
+                if let Some(tokens) = ThemeTokens::builtin(override_id) {
+                    store.settings.mode_override = Some(tokens.mode);
+                    store.active = tokens;
+                }
+            }
+            cx.set_global(store);
 
             register_menus(cx);
             cx.activate(true);
 
-            if let Err(err) = open_shell_window(args.project_path, args.open_themes, cx) {
+            if let Err(err) =
+                open_shell_window(args.project_path, args.open_themes, args.overrides, cx)
+            {
                 eprintln!("und: failed to open window: {err}");
                 cx.quit();
             }

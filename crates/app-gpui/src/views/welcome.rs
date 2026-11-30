@@ -1,52 +1,40 @@
-//! Welcome screen and cross-platform application shell.
-//!
-//! Cold launches present a calm folder picker (`Open a project folder`), drag-and-drop
-//! target, recent projects list with plain-English summaries, and a live background
-//! progress bar backed by `und_core::scan_with_progress`. Once scanned (or when a
-//! folder path is passed via CLI), the window transitions into the 4-tab shell
-//! (`Map`, `Story`, `Quiz`, `Changes`) ready for full tab views.
+//! Welcome screen and cross-platform application shell hosting the 52px
+//! titlebar, 4-Shelf Territory Map, docked 440px inline Code Proof sheet,
+//! live Find search modal, and Rex-style Themes popover.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     div, px, relative, rgb, rgba, svg, AnyElement, App, AppContext, BorrowAppContext, ClickEvent,
-    Context, Entity, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowControlArea,
+    ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Point,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
+use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan_with_progress, ScanOptions, ScanProgress};
 
 use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
+use crate::canvas::territory::{
+    render_territory_canvas, TerritoryCallbacks, TerritoryCanvasProps, RESPONSIVE_STACK_WIDTH,
+};
 use crate::platform;
+use crate::state::{ActiveTab, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore};
 use crate::theme::{RecentProject, ThemeStore, ThemeTokens};
+use crate::views::code_sheet::{
+    render_code_sheet, CachedCodeProof, CodeSheetActions, CodeSheetProps, NeighborListTab,
+};
+use crate::views::search_modal::{
+    render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
+};
 use crate::views::themes_popover::ThemesPopover;
-
-/// The four core navigation pillars of the redesigned desktop shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellTab {
-    Map,
-    Story,
-    Quiz,
-    Changes,
-}
-
-impl ShellTab {
-    pub const ALL: [Self; 4] = [Self::Map, Self::Story, Self::Quiz, Self::Changes];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Map => "Map",
-            Self::Story => "Story",
-            Self::Quiz => "Quiz",
-            Self::Changes => "Changes",
-        }
-    }
-}
+use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
+use crate::{CloseOverlay, OpenSearch, ZoomFit, ZoomIn, ZoomOut};
 
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
@@ -56,27 +44,34 @@ struct ScanState {
     fraction: f32,
 }
 
-/// Scanned project loaded in memory for the active window.
-pub struct LoadedProject {
-    pub root: PathBuf,
-    pub name: String,
-    pub index: Arc<GraphIndex>,
-    pub overview: Overview,
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub elapsed_ms: u128,
+/// Output produced by the background scan task before initializing `ProjectState`.
+struct ScannedBundle {
+    root: PathBuf,
+    name: String,
+    index: Arc<GraphIndex>,
+    overview: Overview,
+    node_count: usize,
+    edge_count: usize,
+    elapsed_ms: u128,
 }
 
-/// Root GPUI view hosting the cross-platform titlebar, Welcome flow, loaded
-/// project shell, and live Rex-style Themes popover.
+/// Root GPUI view hosting the cross-platform titlebar, Welcome flow, Map tab
+/// with Territory shelves and docked inline Code Proof, live Find modal, and
+/// Themes popover.
 pub struct ShellWindow {
     themes_popover: Entity<ThemesPopover>,
     themes_open: bool,
     scanning: Option<ScanState>,
     error_message: Option<String>,
-    notice_message: Option<String>,
-    project: Option<LoadedProject>,
-    active_tab: ShellTab,
+    project: Option<ProjectState>,
+    cached_proof: Option<CachedCodeProof>,
+    expanded_neighbors: Option<NeighborListTab>,
+    show_full_file: bool,
+    drag_last_pos: Option<Point<Pixels>>,
+    drag_moved: bool,
+    root_focus: FocusHandle,
+    search_focus: FocusHandle,
+    launch_overrides: LaunchOverrides,
     _appearance_sub: Subscription,
 }
 
@@ -84,6 +79,7 @@ impl ShellWindow {
     pub fn new(
         initial_path: Option<PathBuf>,
         open_themes_on_start: bool,
+        launch_overrides: LaunchOverrides,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -95,14 +91,24 @@ impl ShellWindow {
         });
 
         let themes_popover = cx.new(|_| ThemesPopover::new());
+        let root_focus = cx.focus_handle();
+        let search_focus = cx.focus_handle();
+        window.focus(&root_focus);
+
         let mut this = Self {
             themes_popover,
             themes_open: open_themes_on_start,
             scanning: None,
             error_message: None,
-            notice_message: None,
             project: None,
-            active_tab: ShellTab::Map,
+            cached_proof: None,
+            expanded_neighbors: None,
+            show_full_file: false,
+            drag_last_pos: None,
+            drag_moved: false,
+            root_focus,
+            search_focus,
+            launch_overrides,
             _appearance_sub: appearance_sub,
         };
 
@@ -139,7 +145,100 @@ impl ShellWindow {
 
     pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
         self.themes_open = !self.themes_open;
+        if self.themes_open {
+            if let Some(proj) = self.project.as_mut() {
+                proj.search_open = false;
+            }
+        }
         cx.notify();
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        self.themes_open = false;
+        proj.search_open = true;
+        proj.search_query.clear();
+        proj.search_selected_idx = 0;
+        window.focus(&self.search_focus);
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(proj) = self.project.as_mut() {
+            if proj.search_open {
+                proj.search_open = false;
+                window.focus(&self.root_focus);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                self.close_search(window, cx);
+                return;
+            }
+            "up" => {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.search_selected_idx = proj.search_selected_idx.saturating_sub(1);
+                    cx.notify();
+                }
+                return;
+            }
+            "down" => {
+                if let Some(proj) = self.project.as_mut() {
+                    let count = search_project_files(&proj.index, &proj.search_query, 12).len();
+                    if count > 0 {
+                        proj.search_selected_idx = (proj.search_selected_idx + 1).min(count - 1);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            "enter" => {
+                let target = self.project.as_ref().and_then(|proj| {
+                    let hits = search_project_files(&proj.index, &proj.search_query, 12);
+                    hits.get(proj.search_selected_idx)
+                        .or_else(|| hits.first())
+                        .map(|h| h.file_id.clone())
+                });
+                if let Some(file_id) = target {
+                    self.jump_to_file(file_id, window, cx);
+                }
+                return;
+            }
+            "backspace" => {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.search_query.pop();
+                    proj.search_selected_idx = 0;
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+            return;
+        }
+        if let Some(ref ch) = event.keystroke.key_char {
+            if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.search_query.push_str(ch);
+                    proj.search_selected_idx = 0;
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub fn start_scan(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
@@ -154,7 +253,6 @@ impl ShellWindow {
 
         let folder_name = folder_display_name(&folder);
         self.error_message = None;
-        self.notice_message = None;
         self.scanning = Some(ScanState {
             folder_name: folder_name.clone(),
             stage_label: "Finding files in folder".to_string(),
@@ -182,7 +280,7 @@ impl ShellWindow {
             let index = Arc::new(GraphIndex::new(graph));
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
-            Ok::<LoadedProject, anyhow::Error>(LoadedProject {
+            Ok::<ScannedBundle, anyhow::Error>(ScannedBundle {
                 name: folder_display_name(&canonical_root),
                 root: canonical_root,
                 index,
@@ -224,19 +322,35 @@ impl ShellWindow {
             let _ = this.update(cx, |view, cx| {
                 view.scanning = None;
                 match result {
-                    Ok(loaded) => {
+                    Ok(bundle) => {
                         let recent = RecentProject {
-                            path: loaded.root.clone(),
-                            name: loaded.name.clone(),
-                            summary: loaded.overview.summary.clone(),
-                            file_count: loaded.overview.files,
-                            code_file_count: loaded.overview.code_files,
+                            path: bundle.root.clone(),
+                            name: bundle.name.clone(),
+                            summary: bundle.overview.summary.clone(),
+                            file_count: bundle.overview.files,
+                            code_file_count: bundle.overview.code_files,
                         };
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
-                        view.project = Some(loaded);
-                        view.active_tab = ShellTab::Map;
+                        let mut prefs = RepoPreferencesStore::load();
+                        let overrides = std::mem::take(&mut view.launch_overrides);
+                        let state = ProjectState::new(
+                            bundle.root,
+                            bundle.name,
+                            bundle.index,
+                            bundle.overview,
+                            bundle.node_count,
+                            bundle.edge_count,
+                            bundle.elapsed_ms,
+                            &mut prefs,
+                            &overrides,
+                        );
+                        view.cached_proof = None;
+                        view.expanded_neighbors = None;
+                        view.show_full_file = false;
+                        view.project = Some(state);
+                        view.refresh_cached_proof();
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Could not read project: {err}"));
@@ -250,293 +364,75 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.cached_proof = None;
+        self.expanded_neighbors = None;
+        self.show_full_file = false;
         self.error_message = None;
-        self.notice_message = None;
         cx.notify();
     }
 
-    fn open_project_file(&mut self, relative_path: &str, cx: &mut Context<Self>) {
-        let Some(project) = &self.project else {
+    fn refresh_cached_proof(&mut self) {
+        let Some(proj) = &self.project else {
+            self.cached_proof = None;
             return;
         };
-        let full_path = project.root.join(relative_path);
-        let pref = cx.global::<ThemeStore>().settings.editor;
-        match platform::open_in_editor(&full_path, Some(1), pref) {
-            Ok(cmd) => {
-                self.notice_message =
-                    Some(format!("Opened {} in {}", relative_path, cmd.editor_label));
-            }
-            Err(err) => {
-                self.notice_message = Some(format!("Could not open editor: {err}"));
-            }
+        let Some(selected) = proj.selected_file_id.as_deref() else {
+            self.cached_proof = None;
+            return;
+        };
+        if self
+            .cached_proof
+            .as_ref()
+            .is_some_and(|c| c.file_id == selected)
+        {
+            return;
         }
+        self.cached_proof = Some(CachedCodeProof::load(&proj.root, &proj.index, selected));
+        self.expanded_neighbors = None;
+        self.show_full_file = false;
+    }
+
+    fn activate_territory_card(&mut self, card: TerritoryCard, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        proj.activate_card(&card);
+        proj.notice_message = None;
+        self.refresh_cached_proof();
         cx.notify();
     }
 
-    fn render_titlebar(
-        &self,
-        theme: &ThemeTokens,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let _ = window;
-        let leading_inset = platform::leading_titlebar_inset();
-
-        let brand_block = match &self.project {
-            Some(project) => div()
-                .h_full()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .window_control_area(WindowControlArea::Drag)
-                .child(
-                    svg()
-                        .path(UND_MARK)
-                        .w(px(16.0))
-                        .h(px(19.0))
-                        .flex_shrink_0()
-                        .text_color(rgb(theme.text_primary)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .max_w(px(260.0))
-                                .truncate()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(project.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(260.0))
-                                .truncate()
-                                .font_family(FONT_MONO_FAMILY)
-                                .text_size(px(11.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(abbreviate_path(&project.root)),
-                        ),
-                ),
-            None => div()
-                .h_full()
-                .flex()
-                .items_center()
-                .window_control_area(WindowControlArea::Drag)
-                .child(
-                    svg()
-                        .path(UND_MARK)
-                        .w(px(16.0))
-                        .h(px(19.0))
-                        .text_color(rgb(theme.text_primary)),
-                ),
-        };
-
-        let tabs_capsule = self.project.as_ref().map(|_| {
-            let tab_items = ShellTab::ALL
-                .into_iter()
-                .map(|tab| {
-                    let selected = tab == self.active_tab;
-                    let id = SharedString::from(format!("tab-{}", tab.label()));
-                    let mut btn = div()
-                        .id(id)
-                        .h(px(26.0))
-                        .px(px(14.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if selected {
-                            rgb(theme.text_primary)
-                        } else {
-                            rgb(theme.text_secondary)
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.active_tab = tab;
-                            cx.notify();
-                        }))
-                        .child(tab.label());
-                    if selected {
-                        btn = btn
-                            .bg(rgba(theme.control_active_bg))
-                            .border_1()
-                            .border_color(rgba(theme.border_strong));
-                    }
-                    btn
-                })
-                .collect::<Vec<_>>();
-
-            div()
-                .h(px(34.0))
-                .px(px(4.0))
-                .rounded_full()
-                .bg(rgba(theme.control_bg))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .children(tab_items)
-        });
-
-        let mut themes_btn = div()
-            .id("titlebar-themes-btn")
-            .h(px(32.0))
-            .px(px(14.0))
-            .rounded_full()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme.text_primary))
-            .border_1()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.toggle_themes(cx);
-            }))
-            .child("Themes");
-
-        if self.themes_open {
-            themes_btn = themes_btn
-                .bg(rgba(theme.control_hover_bg))
-                .border_color(rgba(theme.border_strong));
-        } else {
-            themes_btn = themes_btn
-                .bg(rgba(theme.control_bg))
-                .border_color(rgba(theme.border_subtle));
+    fn jump_to_file(&mut self, file_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(proj) = self.project.as_mut() {
+            proj.search_open = false;
+            proj.jump_to_file(&file_id);
+            proj.notice_message = None;
         }
+        self.refresh_cached_proof();
+        window.focus(&self.root_focus);
+        cx.notify();
+    }
 
-        let custom_controls = if platform::uses_custom_window_controls() {
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .ml(px(8.0))
-                    .child(
-                        div()
-                            .id("win-ctrl-min")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Min)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                            .on_click(|_, window, _| window.minimize_window())
-                            .child("-"),
-                    )
-                    .child(
-                        div()
-                            .id("win-ctrl-max")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Max)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                            .on_click(|_, window, _| window.zoom_window())
-                            .child("+"),
-                    )
-                    .child(
-                        div()
-                            .id("win-ctrl-close")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .window_control_area(WindowControlArea::Close)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .hover(|s| s.bg(rgb(theme.accent_danger)).text_color(rgb(0xFFFFFF)))
-                            .on_click(|_, window, _| window.remove_window())
-                            .child("x"),
-                    ),
-            )
-        } else {
-            None
+    fn open_project_file(&mut self, relative_path: &str, line: u32, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
         };
-
-        let bar = div()
-            .h(px(54.0))
-            .w_full()
-            .bg(rgb(theme.window_bg_opaque))
-            .pl(leading_inset)
-            .pr(px(16.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(brand_block)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .children(tabs_capsule)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .children(self.project.as_ref().map(|_| {
-                        div()
-                            .id("titlebar-open-another-btn")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .bg(rgba(theme.control_bg))
-                            .border_1()
-                            .border_color(rgba(theme.border_subtle))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_secondary))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.return_to_welcome(cx);
-                            }))
-                            .child("Projects")
-                    }))
-                    .child(themes_btn)
-                    .children(custom_controls),
-            );
-        bar.into_any_element()
+        let full_path = proj.root.join(relative_path);
+        let pref = cx.global::<ThemeStore>().settings.editor;
+        match platform::open_in_editor(&full_path, Some(line.max(1)), pref) {
+            Ok(cmd) => {
+                proj.notice_message = Some(format!(
+                    "Opened {}:{} in {}",
+                    relative_path,
+                    line.max(1),
+                    cmd.editor_label
+                ));
+            }
+            Err(err) => {
+                proj.notice_message = Some(format!("Could not open editor: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn render_welcome(
@@ -612,9 +508,7 @@ impl ShellWindow {
                 .child(msg.clone())
         });
 
-        let recent_section = if recent_projects.is_empty() {
-            None
-        } else {
+        let recent_section = (!recent_projects.is_empty()).then(|| {
             let rows = recent_projects
                 .iter()
                 .enumerate()
@@ -674,36 +568,34 @@ impl ShellWindow {
                 })
                 .collect::<Vec<_>>();
 
-            Some(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text_muted))
-                            .child("Recent projects"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(14.0))
-                            .bg(rgb(theme.surface_primary))
-                            .border_1()
-                            .border_color(rgba(theme.border_subtle))
-                            .p(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .children(rows),
-                    ),
-            )
-        };
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text_muted))
+                        .child("Recent projects"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(14.0))
+                        .bg(rgb(theme.surface_primary))
+                        .border_1()
+                        .border_color(rgba(theme.border_subtle))
+                        .p(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(rows),
+                )
+        });
 
         div()
             .flex_1()
@@ -824,123 +716,323 @@ impl ShellWindow {
             .into_any_element()
     }
 
-    fn render_project_shell(
+    fn render_map_workspace(
+        &mut self,
+        theme: &ThemeTokens,
+        window_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.refresh_cached_proof();
+        let Some(proj) = &self.project else {
+            return div().into_any_element();
+        };
+
+        let weak_card = cx.weak_entity();
+        let weak_clear = cx.weak_entity();
+        let weak_neighbor = cx.weak_entity();
+        let weak_mode = cx.weak_entity();
+        let weak_zi = cx.weak_entity();
+        let weak_zo = cx.weak_entity();
+        let weak_fit = cx.weak_entity();
+        let weak_pan = cx.weak_entity();
+        let weak_wheel_zoom = cx.weak_entity();
+        let weak_drag_start = cx.weak_entity();
+        let weak_drag_move = cx.weak_entity();
+        let weak_drag_end = cx.weak_entity();
+
+        let territory_callbacks = TerritoryCallbacks {
+            on_click_card: Rc::new(move |card, _window, cx| {
+                let _ = weak_card.update(cx, |this, cx| {
+                    this.activate_territory_card(card.clone(), cx);
+                });
+            }),
+            on_clear_selection: Rc::new(move |_window, cx| {
+                let _ = weak_clear.update(cx, |this, cx| {
+                    if this.drag_moved {
+                        this.drag_moved = false;
+                        return;
+                    }
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.clear_selection();
+                    }
+                    this.cached_proof = None;
+                    this.expanded_neighbors = None;
+                    cx.notify();
+                });
+            }),
+            on_select_neighbor_part: Rc::new(move |view_id, _window, cx| {
+                let _ = weak_neighbor.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.navigate_to_view(view_id.clone(), None);
+                    }
+                    this.cached_proof = None;
+                    this.expanded_neighbors = None;
+                    cx.notify();
+                });
+            }),
+            on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
+                let _ = weak_mode.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.set_label_mode(mode);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_in: Rc::new(move |_window, cx| {
+                let _ = weak_zi.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_in();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_zoom_out: Rc::new(move |_window, cx| {
+                let _ = weak_zo.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.zoom_out();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_fit_camera: Rc::new(move |_window, cx| {
+                let _ = weak_fit.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.reset_fit();
+                        cx.notify();
+                    }
+                });
+            }),
+            on_pan_delta: Rc::new(move |dx, dy, _window, cx| {
+                let _ = weak_pan.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.pan_by(dx, dy);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_wheel_zoom: Rc::new(move |step, _window, cx| {
+                let _ = weak_wheel_zoom.update(cx, |this, cx| {
+                    if let Some(proj) = this.project.as_mut() {
+                        proj.camera.set_zoom(proj.camera.zoom + step);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_start: Rc::new(move |pos, _window, cx| {
+                let _ = weak_drag_start.update(cx, |this, _| {
+                    this.drag_last_pos = Some(pos);
+                    this.drag_moved = false;
+                });
+            }),
+            on_drag_move: Rc::new(move |pos, _window, cx| {
+                let _ = weak_drag_move.update(cx, |this, cx| {
+                    if let Some(prev) = this.drag_last_pos {
+                        let dx = f32::from(pos.x - prev.x);
+                        let dy = f32::from(pos.y - prev.y);
+                        if dx.abs() + dy.abs() > 2.0 {
+                            this.drag_moved = true;
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.camera.pan_by(dx, dy);
+                            }
+                            this.drag_last_pos = Some(pos);
+                            cx.notify();
+                        }
+                    }
+                });
+            }),
+            on_drag_end: Rc::new(move |_window, cx| {
+                let _ = weak_drag_end.update(cx, |this, _| {
+                    this.drag_last_pos = None;
+                });
+            }),
+        };
+
+        let territory_el = render_territory_canvas(
+            TerritoryCanvasProps {
+                index: &proj.index,
+                overview: &proj.overview,
+                active_view_id: &proj.active_view_id,
+                selected_file_id: proj.selected_file_id.as_deref(),
+                hovered_target_id: proj.hovered_proof_target_id.as_deref(),
+                label_mode: proj.label_mode,
+                camera: proj.camera,
+                theme,
+                window_width,
+                quiz_overlay: None,
+            },
+            territory_callbacks,
+        );
+
+        let code_sheet_el = proj
+            .selected_file_id
+            .as_deref()
+            .and_then(|id| proj.index.node_detail(id))
+            .and_then(|detail| {
+                let proof = self.cached_proof.as_ref()?;
+                let weak_close = cx.weak_entity();
+                let weak_jump = cx.weak_entity();
+                let weak_open = cx.weak_entity();
+                let weak_quiz = cx.weak_entity();
+                let weak_copy = cx.weak_entity();
+                let weak_neighbors = cx.weak_entity();
+                let weak_full = cx.weak_entity();
+                let weak_hover = cx.weak_entity();
+
+                Some(render_code_sheet(
+                    CodeSheetProps {
+                        index: &proj.index,
+                        active_view_id: &proj.active_view_id,
+                        detail: &detail,
+                        proof,
+                        expanded_neighbors: self.expanded_neighbors,
+                        show_full_file: self.show_full_file,
+                        copied_notice: proj.notice_message.as_deref(),
+                        theme,
+                    },
+                    CodeSheetActions {
+                        on_close: Rc::new(move |_window, cx| {
+                            let _ = weak_close.update(cx, |this, cx| {
+                                if let Some(proj) = this.project.as_mut() {
+                                    proj.clear_selection();
+                                }
+                                this.cached_proof = None;
+                                this.expanded_neighbors = None;
+                                cx.notify();
+                            });
+                        }),
+                        on_jump_to_file: Rc::new(move |file_id, window, cx| {
+                            let _ = weak_jump.update(cx, |this, cx| {
+                                this.jump_to_file(file_id.clone(), window, cx);
+                            });
+                        }),
+                        on_open_in_editor: Rc::new(move |rel_path, line, _window, cx| {
+                            let _ = weak_open.update(cx, |this, cx| {
+                                this.open_project_file(&rel_path, line, cx);
+                            });
+                        }),
+                        on_practice_quiz: Rc::new(move |_window, cx| {
+                            let _ = weak_quiz.update(cx, |this, cx| {
+                                if let Some(proj) = this.project.as_mut() {
+                                    proj.set_tab(ActiveTab::Quiz);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_copy_summary: Rc::new(move |text, _window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                if let Some(proj) = this.project.as_mut() {
+                                    proj.notice_message =
+                                        Some("Copied plain-English summary".to_string());
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_toggle_neighbor_list: Rc::new(move |tab, _window, cx| {
+                            let _ = weak_neighbors.update(cx, |this, cx| {
+                                this.expanded_neighbors = if this.expanded_neighbors == Some(tab) {
+                                    None
+                                } else {
+                                    Some(tab)
+                                };
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_full_file: Rc::new(move |_window, cx| {
+                            let _ = weak_full.update(cx, |this, cx| {
+                                this.show_full_file = !this.show_full_file;
+                                cx.notify();
+                            });
+                        }),
+                        on_hover_target: Rc::new(move |target, _window, cx| {
+                            let _ = weak_hover.update(cx, |this, cx| {
+                                if let Some(proj) = this.project.as_mut() {
+                                    if proj.hovered_proof_target_id != target {
+                                        proj.hovered_proof_target_id = target.clone();
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }),
+                    },
+                ))
+            });
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded_t(px(14.0))
+            .bg(rgb(theme.canvas_bg))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .child(territory_el)
+            .children(code_sheet_el)
+            .into_any_element()
+    }
+
+    /// Clean landing/handoff view for Story, Quiz, and Changes tabs while
+    /// preserving `ProjectState` across tab switches until Sub-Issues 4 and 5 land.
+    fn render_secondary_tab(
         &self,
-        project: &LoadedProject,
+        proj: &ProjectState,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let part_cards = project
-            .overview
-            .parts
-            .iter()
-            .take(6)
-            .map(|part| {
-                let sample_file = project
-                    .overview
-                    .starts
-                    .iter()
-                    .find(|s| s.part == part.name)
-                    .map(|s| s.id.clone());
-                let icon_path = sample_file.as_deref().and_then(icon_path_for_file);
+        let (headline, body_copy, cta_label) = match proj.active_tab {
+            ActiveTab::Story => (
+                format!("Welcome to {}", proj.name),
+                proj.overview.summary.clone(),
+                "Jump to Map",
+            ),
+            ActiveTab::Quiz => (
+                "Active Recall Quiz".to_string(),
+                "Click-on-map quiz questions connect each screen to its proving lines of code."
+                    .to_string(),
+                "Return to Map",
+            ),
+            ActiveTab::Changes => (
+                "Plain-English Git Changes".to_string(),
+                "Review modified files, untouched callers, and related tests before committing."
+                    .to_string(),
+                "Return to Map",
+            ),
+            ActiveTab::Map => return div().into_any_element(),
+        };
 
-                div()
-                    .w(px(316.0))
-                    .rounded(px(14.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .children(icon_path.map(|icon| {
-                                        svg()
-                                            .path(icon)
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .flex_shrink_0()
-                                            .text_color(rgb(theme.accent_outgoing))
-                                    }))
-                                    .child(
-                                        div()
-                                            .max_w(px(212.0))
-                                            .line_clamp(1)
-                                            .text_ellipsis()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme.text_primary))
-                                            .child(part.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(format_file_count(part.files)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO_FAMILY)
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme.text_muted))
-                            .child(if part.folder.is_empty() {
-                                "project root".to_string()
-                            } else {
-                                part.folder.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .text_color(rgb(theme.text_secondary))
-                            .child(part.line.clone()),
-                    )
-            })
-            .collect::<Vec<_>>();
-
-        let start_rows = project
+        let start_rows = proj
             .overview
             .starts
             .iter()
-            .take(5)
+            .take(4)
             .enumerate()
             .map(|(idx, start)| {
-                let rel_path = start.id.clone();
+                let target_id = start.id.clone();
                 let icon_path = icon_path_for_file(&start.id);
-                let btn_id = SharedString::from(format!("open-start-file-{idx}"));
                 div()
+                    .id(SharedString::from(format!("story-start-file-{idx}")))
                     .w_full()
                     .rounded(px(11.0))
-                    .bg(rgb(theme.surface_elevated))
+                    .bg(rgb(theme.surface_primary))
                     .border_1()
                     .border_color(rgba(theme.border_subtle))
                     .px(px(14.0))
                     .py(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgba(theme.border_strong)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.jump_to_file(target_id.clone(), window, cx);
+                    }))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap(px(10.0))
@@ -949,15 +1041,18 @@ impl ShellWindow {
                                     .path(icon)
                                     .w(px(15.0))
                                     .h(px(15.0))
+                                    .flex_shrink_0()
                                     .text_color(rgb(theme.accent_outgoing))
                             }))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .truncate()
                                             .font_family(FONT_UI_FAMILY)
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -966,6 +1061,7 @@ impl ShellWindow {
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .font_family(FONT_MONO_FAMILY)
                                             .text_size(px(11.5))
                                             .text_color(rgb(theme.text_muted))
@@ -975,23 +1071,12 @@ impl ShellWindow {
                     )
                     .child(
                         div()
-                            .id(btn_id)
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(9.0))
-                            .bg(rgb(theme.surface_primary))
-                            .border_1()
-                            .border_color(rgba(theme.border_strong))
-                            .cursor_pointer()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text_primary))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.open_project_file(&rel_path, cx);
-                            }))
-                            .child("Open in editor"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
+                            .child("Show on Map"),
                     )
             })
             .collect::<Vec<_>>();
@@ -1005,17 +1090,22 @@ impl ShellWindow {
             .bg(rgb(theme.canvas_bg))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
+            .p(px(32.0))
             .flex()
+            .items_center()
+            .justify_center()
             .child(
-                // Main canvas workspace area.
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(28.0))
+                    .w_full()
+                    .max_w(px(560.0))
+                    .rounded(px(18.0))
+                    .bg(rgb(theme.surface_sheet))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .p(px(26.0))
                     .flex()
                     .flex_col()
-                    .gap(px(20.0))
+                    .gap(px(16.0))
                     .child(
                         div()
                             .flex()
@@ -1027,18 +1117,15 @@ impl ShellWindow {
                                     .text_size(px(20.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme.text_primary))
-                                    .child(format!(
-                                        "{} ({})",
-                                        project.name,
-                                        self.active_tab.label()
-                                    )),
+                                    .child(headline),
                             )
                             .child(
                                 div()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(13.5))
+                                    .line_height(px(20.0))
                                     .text_color(rgb(theme.text_secondary))
-                                    .child(project.overview.summary.clone()),
+                                    .child(body_copy),
                             )
                             .child(
                                 div()
@@ -1047,66 +1134,38 @@ impl ShellWindow {
                                     .text_color(rgb(theme.text_muted))
                                     .child(format!(
                                         "{} code files of {} total scanned in {} ms",
-                                        project.overview.code_files,
-                                        project.overview.files,
-                                        project.elapsed_ms
+                                        proj.overview.code_files,
+                                        proj.overview.files,
+                                        proj.elapsed_ms
                                     )),
                             ),
                     )
-                    .child(div().flex().flex_wrap().gap(px(14.0)).children(part_cards)),
-            )
-            .child(
-                // Right docked inspection sheet matching wCzIU.png / EFPzU.png width (420px).
-                div()
-                    .w(px(420.0))
-                    .flex_shrink_0()
-                    .h_full()
-                    .bg(rgb(theme.surface_sheet))
-                    .border_l_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .p(px(24.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
+                    .child(div().flex().flex_col().gap(px(8.0)).children(start_rows))
                     .child(
                         div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme.text_primary))
-                            .child("Where this project starts"),
-                    )
-                    .child({
-                        let mut langs: Vec<(String, usize)> =
-                            project.index.languages().into_iter().collect();
-                        langs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                        let lang_summary = if langs.is_empty() {
-                            "no parsed code languages".to_string()
-                        } else {
-                            langs
-                                .into_iter()
-                                .take(4)
-                                .map(|(lang, _)| lang)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        div()
+                            .id("secondary-tab-jump-map-btn")
+                            .w(px(180.0))
+                            .h(px(38.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(theme.primary_cta_bg))
+                            .border_1()
+                            .border_color(rgba(theme.border_strong))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(13.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .child(format!(
-                                "Graph ready in memory ({} nodes, {} edges, languages: {}).",
-                                project.node_count, project.edge_count, lang_summary
-                            ))
-                    })
-                    .child(div().flex().flex_col().gap(px(8.0)).children(start_rows))
-                    .children(self.notice_message.as_ref().map(|msg| {
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(msg.clone())
-                    })),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.primary_cta_text))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(proj) = this.project.as_mut() {
+                                    proj.set_tab(ActiveTab::Map);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(cta_label),
+                    ),
             )
             .into_any_element()
     }
@@ -1118,14 +1177,103 @@ impl Render for ShellWindow {
         let theme = store.active.clone();
         let use_glass = store.use_glass;
         let recent_projects = store.settings.recent_projects.clone();
+        let window_width = f32::from(window.viewport_size().width);
+        let compact_width = window_width < RESPONSIVE_STACK_WIDTH;
 
-        let body = match &self.project {
-            Some(project) => self.render_project_shell(project, &theme, cx),
-            None => self.render_welcome(&theme, &recent_projects, cx),
+        // Build top 52px titlebar.
+        let project_name = self.project.as_ref().map(|p| p.name.clone());
+        let folder_subtitle = self.project.as_ref().map(|p| p.active_folder_display());
+        let active_tab = self
+            .project
+            .as_ref()
+            .map(|p| p.active_tab)
+            .unwrap_or(ActiveTab::Map);
+        let can_back = self.project.as_ref().is_some_and(ProjectState::can_go_back);
+        let can_fwd = self
+            .project
+            .as_ref()
+            .is_some_and(ProjectState::can_go_forward);
+        let search_open = self.project.as_ref().is_some_and(|p| p.search_open);
+
+        let weak_back = cx.weak_entity();
+        let weak_fwd = cx.weak_entity();
+        let weak_tab = cx.weak_entity();
+        let weak_find = cx.weak_entity();
+        let weak_projects = cx.weak_entity();
+        let weak_themes = cx.weak_entity();
+
+        let toolbar_el = render_toolbar(
+            ToolbarProps {
+                theme: &theme,
+                project_name: project_name.as_deref(),
+                folder_subtitle: folder_subtitle.as_deref(),
+                active_tab,
+                can_go_back: can_back,
+                can_go_forward: can_fwd,
+                themes_open: self.themes_open,
+                search_open,
+                compact_width,
+            },
+            ToolbarActions {
+                on_back: Box::new(move |_window, cx| {
+                    let _ = weak_back.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.go_back() {
+                                this.refresh_cached_proof();
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_forward: Box::new(move |_window, cx| {
+                    let _ = weak_fwd.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.go_forward() {
+                                this.refresh_cached_proof();
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_select_tab: Box::new(move |tab, _window, cx| {
+                    let _ = weak_tab.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.set_tab(tab);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_open_search: Box::new(move |window, cx| {
+                    let _ = weak_find.update(cx, |this, cx| {
+                        this.open_search(window, cx);
+                    });
+                }),
+                on_open_projects: Box::new(move |_window, cx| {
+                    let _ = weak_projects.update(cx, |this, cx| {
+                        this.return_to_welcome(cx);
+                    });
+                }),
+                on_toggle_themes: Box::new(move |_window, cx| {
+                    let _ = weak_themes.update(cx, |this, cx| {
+                        this.toggle_themes(cx);
+                    });
+                }),
+            },
+        );
+
+        let body = if self.project.is_none() {
+            self.render_welcome(&theme, &recent_projects, cx)
+        } else if active_tab == ActiveTab::Map {
+            self.render_map_workspace(&theme, window_width, cx)
+        } else if let Some(ref proj) = self.project {
+            self.render_secondary_tab(proj, &theme, cx)
+        } else {
+            div().into_any_element()
         };
 
         let mut root = div()
             .id("und-shell-root")
+            .track_focus(&self.root_focus)
             .relative()
             .size_full()
             .bg(theme.window_surface(use_glass))
@@ -1133,14 +1281,84 @@ impl Render for ShellWindow {
             .font_family(FONT_UI_FAMILY)
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
+                this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.themes_open {
+                    this.themes_open = false;
+                    cx.notify();
+                } else {
+                    this.close_search(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                if let Some(proj) = this.project.as_mut() {
+                    proj.camera.zoom_in();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                if let Some(proj) = this.project.as_mut() {
+                    proj.camera.zoom_out();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
+                if let Some(proj) = this.project.as_mut() {
+                    proj.camera.reset_fit();
+                    cx.notify();
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(first) = paths.paths().first() {
                     this.start_scan(first.clone(), cx);
                 }
             }))
-            .child(self.render_titlebar(&theme, window, cx))
+            .child(toolbar_el)
             .child(body);
 
+        // Live Find search modal overlay.
+        if let Some(ref proj) = self.project {
+            if proj.search_open {
+                let matches = search_project_files(&proj.index, &proj.search_query, 12);
+                let clamped_idx = proj
+                    .search_selected_idx
+                    .min(matches.len().saturating_sub(1));
+                let weak_close = cx.weak_entity();
+                let weak_select = cx.weak_entity();
+                let weak_key = cx.weak_entity();
+
+                root = root.child(render_search_modal(
+                    SearchModalProps {
+                        query: &proj.search_query,
+                        matches: &matches,
+                        selected_idx: clamped_idx,
+                        focus_handle: &self.search_focus,
+                        theme: &theme,
+                    },
+                    SearchModalActions {
+                        on_close: Rc::new(move |window, cx| {
+                            let _ = weak_close.update(cx, |this, cx| {
+                                this.close_search(window, cx);
+                            });
+                        }),
+                        on_select_file: Rc::new(move |file_id, window, cx| {
+                            let _ = weak_select.update(cx, |this, cx| {
+                                this.jump_to_file(file_id.clone(), window, cx);
+                            });
+                        }),
+                        on_key_down: Rc::new(move |event, window, cx| {
+                            let _ = weak_key.update(cx, |this, cx| {
+                                this.handle_search_key_down(event, window, cx);
+                            });
+                        }),
+                    },
+                ));
+            }
+        }
+
+        // Rex-style Themes popover overlay.
         if self.themes_open {
             root = root.child(
                 div()
@@ -1212,11 +1430,12 @@ fn abbreviate_path(path: &Path) -> String {
 pub fn open_shell_window(
     initial_path: Option<PathBuf>,
     open_themes_on_start: bool,
+    launch_overrides: LaunchOverrides,
     cx: &mut App,
 ) -> anyhow::Result<()> {
     let glass = platform::detect_glass_support();
     let window_size = if initial_path.is_some() {
-        gpui::size(px(1360.0), px(840.0))
+        gpui::size(px(1420.0), px(860.0))
     } else {
         gpui::size(px(1060.0), px(720.0))
     };
@@ -1232,7 +1451,15 @@ pub fn open_shell_window(
         cx.update_global::<ThemeStore, _>(|store, _| {
             store.sync_system_appearance(window.appearance());
         });
-        cx.new(|cx| ShellWindow::new(initial_path, open_themes_on_start, window, cx))
+        cx.new(|cx| {
+            ShellWindow::new(
+                initial_path,
+                open_themes_on_start,
+                launch_overrides,
+                window,
+                cx,
+            )
+        })
     })?;
     Ok(())
 }
