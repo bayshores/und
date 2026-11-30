@@ -84,3 +84,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Lints
         run: cargo clippy -p und-app -- -D warnings
+
+  # Checks the cross-platform GPUI desktop app on Linux.
+  # macOS and Windows GPUI compilation and packaging run in release.yml
+  # (on main pushes changing Cargo.lock or release.yml, on tags, and on
+  # workflow_dispatch) so every push stays within the 3-minute CI budget
+  # (see AGENTS.md Rule 6).
+  gpui-check:
+    name: GPUI desktop app (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI system libraries (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libvulkan-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Explicit key keeps this cache separate from the release workflow's
+      # gpui-release-* caches and from the other CI jobs.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpui-ci
+      - name: Lints
+        run: cargo clippy -p und-app-gpui --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test -p und-app-gpui
