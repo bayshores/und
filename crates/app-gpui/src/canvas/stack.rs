@@ -2729,7 +2729,6 @@ mod tests {
 
     #[test]
     fn the_count_of_files_and_folders_is_not_in_the_hints() {
-        use crate::views::outline_sheet::outline_title;
         let index = index_of_files(&NESTED);
         for most in [3, MAX_BLOCKS] {
             let mut scene = build_stack(&index, None, most);
@@ -2738,7 +2737,7 @@ mod tests {
             scene.no_start = scene.files;
             let hints = stack_hints(&scene, "Click a block to see its code");
             let count = format!("{} files", scene.files);
-            assert!(outline_title(&scene).contains(&count));
+            assert!(scene.files_title().contains(&count));
             for hint in &hints {
                 assert!(!hint.contains(&count), "{hint:?} repeats the panel title");
                 assert!(!hint.contains("folders"), "{hint:?}");
