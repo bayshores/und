@@ -15,6 +15,9 @@ mod agents_note;
 mod answers;
 mod mcp;
 mod pins;
+mod prompt;
+#[cfg(test)]
+mod testing;
 mod trail;
 
 use answers::{impact_of, impact_text, query_text, QueryKind};
@@ -211,6 +214,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the `und pack` list for the prompt a person just sent. An
+    /// agent's hook starts this and gives the prompt as JSON on standard
+    /// input; you do not run it yourself. It prints nothing unless the
+    /// plugin's setting "Add und's file list to each prompt" is on, and
+    /// it never fails, so it can never stop the agent.
+    PromptPack {
+        /// The project folder. Defaults to the folder in the environment
+        /// variable CLAUDE_PROJECT_DIR, and else to the folder the event
+        /// names.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Print the list also when the setting is off: for the hook of
+        /// another agent, or to try it.
+        #[arg(long)]
+        always: bool,
+    },
     /// Mark files and folders as starting points: `und pack` lists a
     /// pinned file first for your agent. A pin is a hint, not a lock.
     /// Pins are kept in <path>/.und/pins.json.
@@ -346,6 +365,18 @@ fn main() -> ExitCode {
             json,
         } => run_pack(&task, &path, db, tokens, json),
         Command::Pin { command } => run_pin(command),
+        Command::PromptPack { path, always } => {
+            if always || prompt::is_on(std::env::var(prompt::SWITCH).ok().as_deref()) {
+                // A hook must never stop the agent: say why on standard
+                // error, and still end well.
+                match prompt::from_stdin(path) {
+                    Ok(Some(text)) => print!("{text}"),
+                    Ok(None) => {}
+                    Err(err) => eprintln!("und prompt-pack: {err:#}"),
+                }
+            }
+            Ok(())
+        }
         Command::Trail { command } => run_trail(command),
         Command::Mcp { path, db } => {
             let path = path

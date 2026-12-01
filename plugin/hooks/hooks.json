@@ -1,5 +1,5 @@
 {
-  "description": "Records which files the agent reads, searches and edits, so und can show you afterwards. Stored only in the project's .und folder, and only if und was used on the project.",
+  "description": "Records which files the agent reads, searches and edits, so und can show you afterwards. Stored only in the project's .und folder, and only if und was used on the project. If you turn the setting on, it also adds und's list of matching files to each prompt.",
   "hooks": {
     "PostToolUse": [
       {
@@ -34,6 +34,11 @@
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/und\" trail record --agent claude-code 2>/dev/null || true",
             "async": true,
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/und\" prompt-pack 2>/dev/null || true",
+            "timeout": 5
           }
         ]
       }

@@ -4,5 +4,13 @@
   "description": "Understand a codebase you did not read: a map of its files and functions, a guided tour, change impact and answers. The map is read from the code itself; AI only adds words when you ask.",
   "author": { "name": "bayshores" },
   "license": "AGPL-3.0-only",
-  "keywords": ["codebase", "map", "architecture", "onboarding", "tour"]
+  "keywords": ["codebase", "map", "architecture", "onboarding", "tour"],
+  "userConfig": {
+    "pack_with_prompt": {
+      "type": "boolean",
+      "title": "Add und's file list to each prompt",
+      "description": "When on, each prompt you send gets a short list of the files and functions on the project's map that match its words (the same list as `und pack`, at most 10,000 characters). The agent sees it together with your prompt. Off by default, because it adds text to every prompt.",
+      "default": false
+    }
+  }
 }
