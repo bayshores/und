@@ -3,6 +3,7 @@
 //! live Find search modal, and Rex-style Themes popover.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ use gpui::{
     ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
+use und_core::catchup::{CatchUp, Knows, Understood};
 use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
 use und_core::pins::{in_pinned_folder, Pins};
@@ -36,12 +38,14 @@ use crate::canvas::stack::{
 use crate::canvas::territory::{
     render_territory_canvas, TerritoryCallbacks, TerritoryCanvasProps, RESPONSIVE_STACK_WIDTH,
 };
+use crate::catchup::{self, CatchUpRun};
 use crate::platform;
 use crate::state::{
     ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, QuizSessionSlot,
     RepoPreferencesStore,
 };
 use crate::theme::{RecentProject, ThemeMode, ThemeStore, ThemeTokens};
+use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
     load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
 };
@@ -50,7 +54,9 @@ use crate::views::code_sheet::{
 };
 use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
 use crate::views::frame::workspace;
-use crate::views::outline_sheet::{outline_child_index, render_outline_sheet, OutlineSheetProps};
+use crate::views::outline_sheet::{
+    outline_child_index, render_outline_sheet, OutlineOffer, OutlineSheetProps,
+};
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{
     render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
@@ -147,6 +153,21 @@ pub struct ShellWindow {
     /// The files and folders the person pinned as starting points for
     /// their agent (`.und/pins.json`).
     pins: Pins,
+    /// What the person caught up with and which files they answered
+    /// a question about (`.und/understood.json`).
+    understood: Understood,
+    /// The content hash of each file, as the last scan saw it.
+    file_hashes: HashMap<String, String>,
+    /// What an agent changed since the person last caught up.
+    catch_up_offer: Option<CatchUp>,
+    /// The person said "Not now" to the offer.
+    catch_up_put_off: bool,
+    /// The commit the project was at when the offer was read.
+    catch_up_commit: Option<String>,
+    /// The offer was read at least once for the open project.
+    catch_up_read: bool,
+    /// The catch-up the person is in. It takes the place of the Map.
+    catch_up: Option<CatchUpRun>,
     /// What a coding agent does in the project right now.
     agent: AgentTrail,
     /// Counts the projects opened, so that the watch of an earlier
@@ -228,6 +249,13 @@ impl ShellWindow {
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
+            understood: Understood::default(),
+            file_hashes: HashMap::new(),
+            catch_up_offer: None,
+            catch_up_put_off: false,
+            catch_up_commit: None,
+            catch_up_read: false,
+            catch_up: None,
             agent: AgentTrail::default(),
             agent_watch_gen: 0,
             map_stamp: None,
@@ -561,6 +589,12 @@ impl ShellWindow {
                             store.record_recent_project(recent);
                         });
                         view.pins = Pins::load(&bundle.root).unwrap_or_default();
+                        view.understood = Understood::load(&bundle.root).unwrap_or_default();
+                        view.file_hashes = HashMap::new();
+                        view.catch_up_offer = None;
+                        view.catch_up_put_off = false;
+                        view.catch_up_read = false;
+                        view.catch_up = None;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -595,6 +629,7 @@ impl ShellWindow {
                             view.refresh_changes(None, cx);
                         }
                         view.watch_agent(cx);
+                        view.refresh_catch_up(cx);
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Could not read project: {err}"));
@@ -791,10 +826,147 @@ impl ShellWindow {
                 if on_changes {
                     view.refresh_changes(None, cx);
                 }
+                // A file differs: a mark may now say "Changed since you
+                // understood it", and there may be more to catch up with.
+                view.refresh_catch_up(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Reads what there is to catch up with, and the content hash of
+    /// each file for the marks, off the main thread.
+    fn refresh_catch_up(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let (root, index) = (proj.root.clone(), Arc::clone(&proj.index));
+        let understood = self.understood.clone();
+        let task = cx.background_executor().spawn({
+            let root = root.clone();
+            async move { catchup::read_news(&root, &index, &understood) }
+        });
+        cx.spawn(async move |this, cx| {
+            let news = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.project.as_ref().is_none_or(|proj| proj.root != root) {
+                    return;
+                }
+                view.file_hashes = news.hashes;
+                view.catch_up_commit = news.commit;
+                view.catch_up_read = true;
+                // More to catch up with than was put off: it is offered again.
+                let grew = news.offer.as_ref().map(|offer| offer.up_to_event)
+                    > view.catch_up_offer.as_ref().map(|offer| offer.up_to_event);
+                if grew && view.catch_up_offer.is_some() {
+                    view.catch_up_put_off = false;
+                }
+                view.catch_up_offer = news.offer;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Starts the catch-up that is offered. It takes the place of the Map.
+    fn start_catch_up(&mut self, cx: &mut Context<Self>) {
+        let (Some(proj), Some(tour)) = (self.project.as_mut(), self.catch_up_offer.clone()) else {
+            return;
+        };
+        proj.clear_selection();
+        self.cached_proof = None;
+        self.expanded_neighbors = None;
+        self.list_keys = false;
+        self.stack.cursor = None;
+        self.catch_up = Some(CatchUpRun::start(tour, &proj.index));
+        self.catch_up_page_changed(cx);
+    }
+
+    /// Leaves the catch-up. Left before its end, it is offered again.
+    fn leave_catch_up(&mut self, cx: &mut Context<Self>) {
+        if self.catch_up.take().is_some() {
+            self.stack.look_at(None);
+            cx.notify();
+        }
+    }
+
+    /// After a step of the catch-up. At its end, und remembers that the
+    /// person caught up to here, so that the same changes are not
+    /// offered again.
+    fn catch_up_page_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.catch_up.as_ref() else {
+            return;
+        };
+        let caught_up =
+            run.page() == catchup::Page::End && self.understood.seen_event < run.tour.up_to_event;
+        if caught_up {
+            self.understood
+                .caught_up(run.tour.up_to_event, self.catch_up_commit.clone());
+            self.catch_up_offer = None;
+            self.catch_up_put_off = false;
+            self.save_understood();
+        }
+        cx.notify();
+    }
+
+    /// An answer in the catch-up. A right one marks the file the
+    /// question is about "You know this", with the file as it is now.
+    fn answer_catch_up(&mut self, choice: usize, cx: &mut Context<Self>) {
+        let (Some(proj), Some(run)) = (self.project.as_ref(), self.catch_up.as_mut()) else {
+            return;
+        };
+        let Some(answer) = run.answer(&proj.index, choice) else {
+            return;
+        };
+        if let Some(file) = answer {
+            if let Some(hash) = self.file_hashes.get(&file) {
+                self.understood.know(&file, hash);
+                self.save_understood();
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_understood(&mut self) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if let Err(err) = self.understood.save(&proj.root) {
+            proj.notice_message = Some(format!("Could not save what you know: {err}"));
+        }
+    }
+
+    /// The catch-up's keys: the left and right arrows step, A to D (or
+    /// 1 to 4) answer, Enter goes on.
+    fn handle_catch_up_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (Some(proj), Some(run)) = (self.project.as_ref(), self.catch_up.as_mut()) else {
+            return;
+        };
+        let asks = matches!(run.page(), catchup::Page::Question(_));
+        let picked = match key {
+            "1" | "a" => Some(0),
+            "2" | "b" => Some(1),
+            "3" | "c" => Some(2),
+            "4" | "d" => Some(3),
+            _ => None,
+        };
+        match (key, picked) {
+            ("right" | "space" | "enter", _) => {
+                if run.page() == catchup::Page::End {
+                    self.leave_catch_up(cx);
+                } else if run.next(&proj.index) {
+                    self.catch_up_page_changed(cx);
+                }
+            }
+            ("left", _) => {
+                if run.back() {
+                    cx.notify();
+                }
+            }
+            (_, Some(choice)) if asks => self.answer_catch_up(choice, cx),
+            _ => {}
+        }
     }
 
     fn attach_story_views(&mut self, project: &ProjectState, cx: &mut Context<Self>) {
@@ -1158,6 +1330,10 @@ impl ShellWindow {
             return;
         };
         match proj.active_tab {
+            ActiveTab::Map if self.catch_up.is_some() => {
+                self.leave_catch_up(cx);
+                return;
+            }
             ActiveTab::Map if self.list_keys || self.stack.cursor.is_some() => {
                 self.list_keys = false;
                 self.stack.cursor = None;
@@ -1181,6 +1357,15 @@ impl ShellWindow {
     /// the arrow keys to the outline list, F lays the building flat, P
     /// pins the block as a starting point, and Tab follows a beam.
     fn handle_map_key(&mut self, key: &str, back: bool, cx: &mut Context<Self>) {
+        if self.catch_up.is_some() {
+            self.handle_catch_up_key(key, cx);
+            return;
+        }
+        // C starts the catch-up while one is offered.
+        if key == "c" && self.catch_up_offer.is_some() {
+            self.start_catch_up(cx);
+            return;
+        }
         let Some(proj) = self.project.as_mut() else {
             return;
         };
@@ -1836,10 +2021,15 @@ impl ShellWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.catch_up.is_some() {
+            return self.render_catch_up_workspace(theme, window, cx);
+        }
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
         };
+        let scene = self.stack.scene_for(&proj.root, &proj.index);
+        let known = catchup::known_blocks(&self.understood, &self.file_hashes, &scene);
 
         let weak_card = cx.weak_entity();
         let weak_hover_card = cx.weak_entity();
@@ -2010,6 +2200,7 @@ impl ShellWindow {
                         .agent
                         .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
                     pins: Some(&self.pins),
+                    known: &known,
                 },
                 cx.weak_entity(),
                 window,
@@ -2051,6 +2242,7 @@ impl ShellWindow {
                         show_full_file: self.show_full_file,
                         copied_notice: proj.notice_message.as_deref(),
                         pinned: self.pins.contains(&detail.node.id),
+                        knows: self.understood.mark(&detail.node.id, &self.file_hashes),
                         theme,
                     },
                     CodeSheetActions {
@@ -2136,8 +2328,22 @@ impl ShellWindow {
         });
 
         let panel = code_sheet_animated.or_else(|| {
-            let scene = self.stack.scene_for(&proj.root, &proj.index);
             let weak_pick = cx.weak_entity();
+            let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
+            let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
+                changed_files: offer.changed_files,
+                questions: offer.questions.len(),
+                put_off: self.catch_up_put_off,
+                on_start: Rc::new(move |_window, cx| {
+                    let _ = weak_start.update(cx, |this, cx| this.start_catch_up(cx));
+                }),
+                on_put_off: Rc::new(move |_window, cx| {
+                    let _ = weak_put_off.update(cx, |this, cx| {
+                        this.catch_up_put_off = true;
+                        cx.notify();
+                    });
+                }),
+            });
             Some(render_outline_sheet(
                 OutlineSheetProps {
                     scene: &scene,
@@ -2145,6 +2351,8 @@ impl ShellWindow {
                     scroll: &self.outline_scroll,
                     agent: &self.agent.rows(agent::now_ms()),
                     pinned: &pin_blocks(&self.pins, &scene),
+                    known: &known,
+                    offer,
                     theme,
                 },
                 Rc::new(move |id, _window, cx| {
@@ -2153,6 +2361,92 @@ impl ShellWindow {
             ))
         });
         workspace(theme, territory_el, panel)
+    }
+
+    /// The Map tab while the person is in a catch-up: the building goes
+    /// to the file of the stop, or shows the choices of the question.
+    fn render_catch_up_workspace(
+        &mut self,
+        theme: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (Some(proj), Some(run)) = (&self.project, &self.catch_up) else {
+            return div().into_any_element();
+        };
+        let marks = self.understood.marks(&self.file_hashes);
+        let scene = self.stack.scene_for(&proj.root, &proj.index);
+        let known = catchup::known_blocks(&self.understood, &self.file_hashes, &scene);
+        let (shows, beside) = match run.page() {
+            catchup::Page::Stop(_, stop) => (
+                StackShows::Story {
+                    files: vec![stop.file.clone()],
+                    near: true,
+                },
+                Beside::default(),
+            ),
+            catchup::Page::Question(_) => (StackShows::Quiz(&run.quiz), Beside::default()),
+            // The end shows the whole building with its marks.
+            catchup::Page::End => (
+                StackShows::Map,
+                Beside {
+                    known: &known,
+                    ..Beside::default()
+                },
+            ),
+        };
+        let picture = stack_element(
+            &mut self.stack,
+            proj,
+            theme,
+            shows,
+            beside,
+            cx.weak_entity(),
+            window,
+        );
+        let (weak_next, weak_back, weak_skip, weak_leave, weak_pick) = (
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+        );
+        let sheet = render_catch_up_sheet(
+            CatchUpSheetProps {
+                project_root: &proj.root,
+                index: &proj.index,
+                run,
+                marks: &marks,
+                theme,
+            },
+            CatchUpSheetActions {
+                on_next: Rc::new(move |_window, cx| {
+                    let _ = weak_next.update(cx, |this, cx| this.handle_catch_up_key("right", cx));
+                }),
+                on_back: Rc::new(move |_window, cx| {
+                    let _ = weak_back.update(cx, |this, cx| this.handle_catch_up_key("left", cx));
+                }),
+                on_skip: Rc::new(move |_window, cx| {
+                    let _ = weak_skip.update(cx, |this, cx| {
+                        let (Some(proj), Some(run)) =
+                            (this.project.as_ref(), this.catch_up.as_mut())
+                        else {
+                            return;
+                        };
+                        if run.skip(&proj.index) {
+                            this.catch_up_page_changed(cx);
+                        }
+                    });
+                }),
+                on_leave: Rc::new(move |_window, cx| {
+                    let _ = weak_leave.update(cx, |this, cx| this.leave_catch_up(cx));
+                }),
+                on_pick_choice: Rc::new(move |choice, _window, cx| {
+                    let _ = weak_pick.update(cx, |this, cx| this.answer_catch_up(choice, cx));
+                }),
+            },
+        );
+        workspace(theme, picture, Some(sheet))
     }
 
     /// A release of the mouse button over the Stack: the end of a drag,
@@ -2190,9 +2484,24 @@ impl ShellWindow {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
+        let in_catch_up = proj.active_tab == ActiveTab::Map && self.catch_up.is_some();
         match (proj.active_tab, click) {
             (_, StackClick::Drag) => {}
             (_, StackClick::Folder) => cx.notify(),
+            // In the catch-up a click answers the question that is asked,
+            // and does nothing at a stop.
+            (_, StackClick::Block(id)) if in_catch_up => {
+                let scene = self.stack.scene_for(&proj.root, &proj.index);
+                let choice = self.catch_up.as_ref().and_then(|run| {
+                    quiz_choice_blocks(&run.quiz, &proj.index, &scene)
+                        .into_iter()
+                        .find(|(_, block)| *block == id)
+                });
+                if let Some((number, _)) = choice {
+                    self.answer_catch_up(number, cx);
+                }
+            }
+            (_, StackClick::Empty) if in_catch_up => {}
             (ActiveTab::Map, StackClick::Block(id)) => self.select_on_map(&id, cx),
             (ActiveTab::Map, StackClick::Empty) => {
                 proj.clear_selection();
@@ -2281,7 +2590,7 @@ impl ShellWindow {
             &mut self.stack,
             proj,
             theme,
-            StackShows::Quiz,
+            StackShows::Quiz(&proj.quiz),
             Beside::default(),
             cx.weak_entity(),
             window,
@@ -2386,7 +2695,7 @@ impl ShellWindow {
                 agent_did: &self
                     .agent
                     .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
-                pins: None,
+                ..Beside::default()
             },
             cx.weak_entity(),
             window,
@@ -2529,10 +2838,12 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The test keys wait for the list of changes on the Changes tab.
-        let ready_for_keys = self.project.as_ref().is_some_and(|proj| {
-            proj.active_tab != ActiveTab::Changes || proj.changes.impact.is_some()
-        });
+        // The test keys wait for the list of changes on the Changes tab,
+        // and for the offer of a catch-up.
+        let ready_for_keys = self.catch_up_read
+            && self.project.as_ref().is_some_and(|proj| {
+                proj.active_tab != ActiveTab::Changes || proj.changes.impact.is_some()
+            });
         if ready_for_keys {
             if let Some(keys) = self.test_keys.take() {
                 for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
@@ -2540,6 +2851,8 @@ impl Render for ShellWindow {
                         Some(key) => self.press_key(key, true, window, cx),
                         None if key == "escape" => self.go_back_one_level(cx),
                         None if key == "themes" => self.toggle_themes(cx),
+                        // A click on "Not now" of the catch-up's offer.
+                        None if key == "not-now" => self.catch_up_put_off = true,
                         None => self.press_key(key, false, window, cx),
                     }
                 }
@@ -3070,14 +3383,15 @@ impl Render for ShellWindow {
 /// The Stack of the Map tab, with the selected file and its connections
 /// marked, and the mouse wired to turn, move, zoom and select.
 /// What the Stack marks on a tab.
-enum StackShows {
+enum StackShows<'a> {
     /// The selected file and the files it is connected with.
     Map,
     /// The files of the stop the Story is at. `near`: they are the stop's
     /// own files, so the camera goes to them and the way to them is lit.
     Story { files: Vec<String>, near: bool },
-    /// The file asked about and the choices, with their letters.
-    Quiz,
+    /// The file asked about and the choices, with their letters: of
+    /// the Quiz tab's questions, or of a catch-up's.
+    Quiz(&'a QuizSessionSlot),
     /// The files that were edited, are new, or might be affected.
     Changes,
 }
@@ -3352,18 +3666,24 @@ struct Beside<'a> {
     agent_did: &'a [AgentMark],
     /// The starting points the person pinned, where the tab shows them.
     pins: Option<&'a Pins>,
+    /// The blocks with a mark of the understood map.
+    known: &'a [(String, Knows)],
 }
 
 fn stack_element(
     stack: &mut StackState,
     proj: &ProjectState,
     theme: &ThemeTokens,
-    shows: StackShows,
+    shows: StackShows<'_>,
     beside: Beside<'_>,
     weak: gpui::WeakEntity<ShellWindow>,
     window: &mut Window,
 ) -> AnyElement {
-    let Beside { agent_did, pins } = beside;
+    let Beside {
+        agent_did,
+        pins,
+        known,
+    } = beside;
     let reduce_motion = platform::reduce_motion_enabled();
     let scene = stack.scene_for(&proj.root, &proj.index);
     let (mut marks, click_hint) = match &shows {
@@ -3375,10 +3695,10 @@ fn stack_element(
             story_marks(proj, files, *near, &scene),
             "Left and right arrows to step",
         ),
-        StackShows::Quiz => (
-            quiz_marks(&proj.quiz, &proj.index, &scene),
+        StackShows::Quiz(quiz) => (
+            quiz_marks(quiz, &proj.index, &scene),
             // Once answered, a click on a block does nothing more.
-            if proj.quiz.answered_id.is_some() || proj.quiz.finished {
+            if quiz.answered_id.is_some() || quiz.finished {
                 ""
             } else {
                 "Press A, B, C or D, or click a block"
@@ -3398,7 +3718,22 @@ fn stack_element(
     let (agent_signs, fading) = agent_flags(agent_did, &scene);
     marks.flags.splice(0..0, agent_signs);
     marks.fading = fading;
-    // A pin is the quietest sign: any other sign of the block wins.
+    // The marks of the understood map are quiet. A file that changed
+    // since the person understood it is news, so it comes before a pin;
+    // "You know this" comes last of all.
+    let known_as = |wanted: Knows, sign: FlagSign| {
+        known
+            .iter()
+            .filter(move |(_, knows)| *knows == wanted)
+            .map(move |(block, _)| StackFlag {
+                block: block.clone(),
+                sign,
+            })
+    };
+    marks
+        .flags
+        .extend(known_as(Knows::Changed, FlagSign::KnownChanged));
+    // A pin is a quiet sign too: any sign of a tab or of the agent wins.
     if let Some(pins) = pins {
         let pinned = pin_blocks(pins, &scene);
         marks
@@ -3408,13 +3743,14 @@ fn stack_element(
                 sign: FlagSign::Pinned,
             }));
     }
+    marks.flags.extend(known_as(Knows::Now, FlagSign::Known));
     marks.hovered = stack.cursor.clone().or_else(|| stack.hovered.clone());
 
     // The Story goes to the files of its stop and the Quiz to the files
     // of its question. The other tabs show the whole building.
     let goes_near = match &shows {
         StackShows::Story { near, .. } => *near,
-        StackShows::Quiz => true,
+        StackShows::Quiz(_) => true,
         StackShows::Map | StackShows::Changes => false,
     };
     let near: Vec<String> = marks.flags.iter().map(|flag| flag.block.clone()).collect();
@@ -3693,6 +4029,45 @@ mod tests {
             deleted_lines: 0,
             diff_hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_known_file_marks_its_block_and_says_when_the_file_changed() {
+        let (_, scene) = sample();
+        let mut understood = Understood::default();
+        understood.know("ui/src/api.ts", "h1");
+        understood.know("ui/src/cache.ts", "h2");
+        // A file that is no longer on the map has no block to mark.
+        understood.know("ui/src/gone.ts", "h3");
+        let mut hashes: HashMap<String, String> = [
+            ("ui/src/api.ts", "h1"),
+            ("ui/src/cache.ts", "h2"),
+            ("ui/src/gone.ts", "h3"),
+        ]
+        .into_iter()
+        .map(|(path, hash)| (path.to_string(), hash.to_string()))
+        .collect();
+        let marks = |hashes: &HashMap<String, String>| {
+            let mut blocks = catchup::known_blocks(&understood, hashes, &scene);
+            blocks.sort_by(|a, b| a.0.cmp(&b.0));
+            blocks
+        };
+        assert_eq!(
+            marks(&hashes),
+            [
+                ("ui/src/api.ts".to_string(), Knows::Now),
+                ("ui/src/cache.ts".to_string(), Knows::Now),
+            ]
+        );
+        // The file is edited: its hash differs, and the mark says so.
+        hashes.insert("ui/src/api.ts".to_string(), "other".to_string());
+        assert_eq!(
+            marks(&hashes),
+            [
+                ("ui/src/api.ts".to_string(), Knows::Changed),
+                ("ui/src/cache.ts".to_string(), Knows::Now),
+            ]
+        );
     }
 
     #[test]
