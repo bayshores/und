@@ -607,7 +607,7 @@ export function App() {
         {firstLoadLate && <p class="notice">Loading the map…</p>}
         {missing && (
           <div class="notice" role="alert">
-            <p>This part of the project is not in the map. It may have been renamed or deleted since the last scan.</p>
+            <p>This part of the project is not in the map. It may have been renamed or deleted since the project was last read.</p>
             <button type="button" class="btn" onClick={() => open(ROOT)}>
               Go to the whole project
             </button>

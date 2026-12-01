@@ -56,7 +56,7 @@ pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
 pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     let nodes = store.find_nodes(name)?;
     if nodes.is_empty() {
-        bail!("nothing in the graph is called `{name}`");
+        bail!("nothing in the map is called `{name}`");
     }
     if matches!(what, QueryKind::About) {
         return about_text(store, &nodes);

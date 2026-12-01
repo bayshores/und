@@ -36,12 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read the project's code and build the graph.
+    /// Read the project's code and build the map.
     Scan {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Keep the database in this file instead of <path>/.und/graph.db.
+        /// Keep the map in this file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Ignore the cache and read every file again.
@@ -55,12 +55,12 @@ enum Command {
         #[arg(long)]
         unlinked: bool,
     },
-    /// Scan the project, then show its map in your web browser.
+    /// Read the project, then show its map in your web browser.
     Serve {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// The port to listen on. Defaults to 4310, or a free one.
@@ -80,7 +80,7 @@ enum Command {
         /// commit before the last one.
         #[arg(long, default_value = "HEAD")]
         since: String,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Print the result as JSON, for other programs to read.
@@ -93,7 +93,7 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Spend at most this many tokens. The most used files come first.
@@ -116,7 +116,7 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Read the answer from this file.
@@ -129,20 +129,20 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Print the tour as JSON, for other programs to read.
         #[arg(long)]
         json: bool,
     },
-    /// Quiz yourself about your own project. Every answer is a fact the
-    /// scan proved, never a guess. Uses no AI.
+    /// Quiz yourself about your own project. Every answer is a fact read
+    /// from the code, never a guess. Uses no AI.
     Rehearse {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// How many questions to ask.
@@ -167,7 +167,7 @@ enum Command {
         /// folder under the format's own name.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -180,7 +180,7 @@ enum Command {
         /// the current folder.
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -203,7 +203,7 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// About how long the answer may be, in tokens (the pieces of
@@ -244,7 +244,7 @@ enum Command {
         #[command(subcommand)]
         command: TrailCommand,
     },
-    /// Ask the graph a question.
+    /// Ask the map a question.
     Query {
         /// What to ask.
         what: QueryKind,
@@ -253,7 +253,7 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -269,7 +269,7 @@ enum PinCommand {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -286,7 +286,7 @@ enum PinCommand {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
-        /// Use this database file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -445,11 +445,11 @@ fn run_scan(
     if list_files {
         for file in &report.files {
             println!(
-                "{:<60} {:>4} symbols {:>4} imports{}",
+                "{:<60} {:>4} named pieces {:>4} import lines{}",
                 file.path,
                 file.symbols,
                 file.imports,
-                if file.reparsed { "" } else { "  (cached)" }
+                if file.reparsed { "" } else { "  (unchanged)" }
             );
         }
         println!();
@@ -478,12 +478,11 @@ fn run_serve(path: PathBuf, db: Option<PathBuf>, port: Option<u16>, no_open: boo
         force: false,
     })?;
     println!(
-        "Scanned {} files in {:.2} s ({} re-parsed). Graph: {} nodes, {} edges.",
-        report.files_total,
+        "Read {} files in {:.2} s ({} read again). {}.",
+        with_commas(report.files_total),
         report.elapsed.as_secs_f64(),
-        report.reparsed,
-        report.nodes,
-        report.edges
+        with_commas(report.reparsed),
+        map_line(&report)
     );
 
     let server = Server::bind(ServeOptions {
@@ -522,34 +521,33 @@ fn open_in_browser(url: &str) {
 
 fn print_report(report: &ScanReport) {
     println!(
-        "Scanned {} files in {:.2} s: {} source files re-parsed, {} unchanged, {} removed",
-        report.files_total,
+        "Read {} files in {:.2} s: {} read again, {} unchanged, {} removed",
+        with_commas(report.files_total),
         report.elapsed.as_secs_f64(),
-        report.reparsed,
-        report.unchanged,
-        report.removed
+        with_commas(report.reparsed),
+        with_commas(report.unchanged),
+        with_commas(report.removed)
     );
 
     for (language, stats) in &report.stats {
         println!(
-            "\n{language}: {} files, {} symbols",
-            stats.files, stats.symbols
+            "\n{language}: {} files, {} named pieces of code",
+            with_commas(stats.files),
+            with_commas(stats.symbols)
         );
         println!(
-            "  imports     {} found, {} not found{}, {} from outside libraries",
-            stats.imports_resolved,
-            stats.imports_missing,
-            percent(stats.import_rate()),
-            stats.imports_external
+            "  import lines    {} lead to a file of the project, {} lead nowhere, {} lead to outside libraries",
+            with_commas(stats.imports_resolved),
+            with_commas(stats.imports_missing),
+            with_commas(stats.imports_external)
         );
         println!(
-            "  references  {} linked ({} exact, {} inferred), {} not linked{}, {} to names the project does not define",
-            stats.refs_exact + stats.refs_inferred,
-            stats.refs_exact,
-            stats.refs_inferred,
-            stats.refs_unlinked,
-            percent(stats.ref_rate()),
-            stats.refs_outside
+            "  uses of a name  {} linked ({} exact, {} likely), {} not linked, {} of names the project does not define",
+            with_commas(stats.refs_exact + stats.refs_inferred),
+            with_commas(stats.refs_exact),
+            with_commas(stats.refs_inferred),
+            with_commas(stats.refs_unlinked),
+            with_commas(stats.refs_outside)
         );
     }
 
@@ -561,26 +559,41 @@ fn print_report(report: &ScanReport) {
     }
 
     println!(
-        "\nGraph: {} nodes, {} edges, saved to {}",
-        report.nodes,
-        report.edges,
+        "\n{}, saved to {}",
+        map_line(report),
         report.db_path.display()
     );
 }
 
-/// ` (97.5% resolved)`, or nothing when there was nothing to resolve.
-fn percent(rate: Option<f64>) -> String {
-    match rate {
-        Some(rate) => format!(" ({rate:.1}% resolved)"),
-        None => String::new(),
+/// "Map: 144 files, 2,093 named pieces of code, 4,936 links".
+fn map_line(report: &ScanReport) -> String {
+    let pieces: usize = report.stats.values().map(|stats| stats.symbols).sum();
+    format!(
+        "Map: {} files, {} named pieces of code, {} links",
+        with_commas(report.files_total),
+        with_commas(pieces),
+        with_commas(report.edges)
+    )
+}
+
+/// 1234567 as "1,234,567".
+fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (place, digit) in digits.chars().enumerate() {
+        if place > 0 && (digits.len() - place).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
     }
+    text
 }
 
 fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) -> Result<()> {
     let db_path = db.unwrap_or_else(|| Store::default_path(&path));
     if !db_path.exists() {
         bail!(
-            "no graph found at {}. Run `und scan` first.",
+            "no map found at {}. Run `und scan` first.",
             db_path.display()
         );
     }
@@ -836,7 +849,7 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
     let db_path = db.clone().unwrap_or_else(|| Store::default_path(&path));
     if !db_path.exists() {
         bail!(
-            "no graph found at {}. Run `und scan` first.",
+            "no map found at {}. Run `und scan` first.",
             db_path.display()
         );
     }

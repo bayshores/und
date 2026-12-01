@@ -123,7 +123,7 @@ impl Server {
             .with_context(|| format!("the folder {} does not exist", options.root.display()))?;
         if !options.db_path.exists() {
             return Err(anyhow!(
-                "no graph found at {}. Run `und scan` first.",
+                "no map found at {}. Run `und scan` first.",
                 options.db_path.display()
             ));
         }

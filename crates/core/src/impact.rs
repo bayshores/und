@@ -866,7 +866,7 @@ pub fn format_claude_note(impact: &Impact, focused_file: Option<&str>) -> String
     lines.push(String::new());
     if relevant_affected.is_empty() {
         lines.push(
-            "No untouched callers were found in the graph. Please review the changes and run the related tests before committing."
+            "No other file that uses the changed code was found in the map. Please review the changes and run the related tests before committing."
                 .to_string(),
         );
     } else {

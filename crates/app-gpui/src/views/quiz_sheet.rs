@@ -387,9 +387,9 @@ pub(crate) fn render_answered_body(
     theme: &ThemeTokens,
 ) -> AnyElement {
     let feedback_headline = if is_correct {
-        format!("Correct. {right_role} is the proven match.")
+        format!("Correct. {right_role} is right.")
     } else {
-        format!("Not quite. The proven answer is {right_role}.")
+        format!("Not quite. The right answer is {right_role}.")
     };
     let mark_color = if is_correct {
         theme.accent_success
@@ -1014,8 +1014,13 @@ mod tests {
 
     #[test]
     fn cleans_backticks_without_banned_glyphs() {
-        let cleaned = clean_prompt_text("Which of these files does `ui/src/App.tsx` import?");
-        assert_eq!(cleaned, "Which of these files does ui/src/App.tsx import?");
+        let cleaned = clean_prompt_text(
+            "Which of these files does `ui/src/App.tsx` load with an `import` line?",
+        );
+        assert_eq!(
+            cleaned,
+            "Which of these files does ui/src/App.tsx load with an import line?"
+        );
         assert!(!cleaned.contains('`'));
     }
 }
