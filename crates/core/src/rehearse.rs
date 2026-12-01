@@ -536,6 +536,55 @@ impl GraphIndex {
         options: RehearseOptions,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<Question> {
+        self.rehearse_inner(count, seed, options, None, read)
+    }
+
+    /// Make up to `count` map-click questions about the files in `files`
+    /// (paths as the map writes them): each asks about something in one
+    /// of them, or has one of them as its right answer. With every
+    /// question comes the file it is about.
+    pub fn rehearse_about(
+        &self,
+        files: &[String],
+        count: usize,
+        seed: u64,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<(Question, String)> {
+        let about: HashSet<usize> = files
+            .iter()
+            .filter_map(|path| self.by_id.get(path).copied())
+            .collect();
+        let options = RehearseOptions {
+            distinct_files: true,
+        };
+        let file_in = |id: &str| {
+            let file = self.file_of[*self.by_id.get(id)?]?;
+            about.contains(&file).then(|| self.nodes[file].id.clone())
+        };
+        self.rehearse_inner(count, seed, options, Some(&about), read)
+            .into_iter()
+            .filter_map(|question| {
+                let right = &question.choices[question.answer];
+                let file = file_in(&question.node)
+                    .or_else(|| right.file.as_deref().and_then(file_in))
+                    .or_else(|| file_in(&right.id))?;
+                Some((question, file))
+            })
+            .collect()
+    }
+
+    /// `about`: only facts that touch one of these files are asked about.
+    fn rehearse_inner(
+        &self,
+        count: usize,
+        seed: u64,
+        options: RehearseOptions,
+        about: Option<&HashSet<usize>>,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
+        let wanted = |node: usize| {
+            about.is_none_or(|files| self.file_of[node].is_some_and(|file| files.contains(&file)))
+        };
         let outside_tests = |node: usize| {
             self.file_of[node].is_some_and(|file| !is_test_path(&self.nodes[file].id))
         };
@@ -560,6 +609,9 @@ impl GraphIndex {
                 || !outside_tests(dst)
                 || src == dst
             {
+                continue;
+            }
+            if !wanted(src) && !wanted(dst) {
                 continue;
             }
             match edge.kind {
@@ -596,6 +648,7 @@ impl GraphIndex {
         rng.shuffle(&mut call_facts);
         rng.shuffle(&mut import_facts);
         let mut defined: Vec<usize> = maker.functions.clone();
+        defined.retain(|&node| wanted(node));
         rng.shuffle(&mut defined);
         // Each kind of question draws from its own end of the facts, so
         // two kinds rarely ask about the same call.
