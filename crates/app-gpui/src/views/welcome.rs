@@ -40,16 +40,14 @@ use crate::state::{
 };
 use crate::theme::{RecentProject, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::changes::{
-    changes_titlebar_subtitle, load_recent_commits, render_changes_canvas, ChangesActions,
-    ChangesCanvasProps,
+    load_recent_commits, render_changes_canvas, ChangesActions, ChangesCanvasProps,
 };
 use crate::views::code_sheet::{
     render_code_sheet, CachedCodeProof, CodeSheetActions, CodeSheetProps, NeighborListTab,
 };
 use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
-use crate::views::quiz_sheet::{
-    quiz_titlebar_subtitle, render_quiz_sheet, QuizSheetActions, QuizSheetProps,
-};
+use crate::views::frame::workspace;
+use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{
     render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
 };
@@ -1477,30 +1475,17 @@ impl ShellWindow {
         let sheet_gen = self.sheet_anim_gen;
         let code_sheet_animated = code_sheet_el.map(|sheet| {
             div()
-                .w(px(440.0))
-                .flex_shrink_0()
-                .h_full()
+                .size_full()
                 .overflow_hidden()
                 .child(div().size_full().child(sheet).with_animation(
                     SharedString::from(format!("code-sheet-anim-{sheet_gen}")),
                     ease_out_anim(SHEET_TRANSITION_MS),
                     |el, t| el.opacity(0.2 + 0.8 * t).ml(px((1.0 - t) * 12.0)),
                 ))
+                .into_any_element()
         });
 
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_hidden()
-            .rounded_t(px(14.0))
-            .bg(rgb(theme.canvas_bg))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .child(territory_el)
-            .children(code_sheet_animated)
-            .into_any_element()
+        workspace(theme, territory_el, code_sheet_animated)
     }
 
     /// A release of the mouse button over the Stack: the end of a drag,
@@ -1535,19 +1520,11 @@ impl ShellWindow {
 
     fn render_story_workspace(&self, theme: &ThemeTokens) -> AnyElement {
         if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
-            return div()
-                .flex_1()
-                .w_full()
-                .min_h_0()
-                .overflow_hidden()
-                .rounded_t(px(14.0))
-                .bg(rgb(theme.canvas_bg))
-                .border_t_1()
-                .border_color(rgba(theme.border_subtle))
-                .flex()
-                .child(canvas.clone())
-                .child(sheet.clone())
-                .into_any_element();
+            return workspace(
+                theme,
+                canvas.clone(),
+                Some(sheet.clone().into_any_element()),
+            );
         }
         div().flex_1().bg(rgb(theme.canvas_bg)).into_any_element()
     }
@@ -1752,19 +1729,7 @@ impl ShellWindow {
             },
         );
 
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_hidden()
-            .rounded_t(px(14.0))
-            .bg(rgb(theme.canvas_bg))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .child(territory_el)
-            .child(quiz_sheet_el)
-            .into_any_element()
+        workspace(theme, territory_el, Some(quiz_sheet_el))
     }
 
     fn render_changes_workspace(
@@ -1905,30 +1870,17 @@ impl ShellWindow {
         let sheet_gen = self.sheet_anim_gen;
         let diff_sheet_animated = diff_sheet_el.map(|sheet| {
             div()
-                .w(px(440.0))
-                .flex_shrink_0()
-                .h_full()
+                .size_full()
                 .overflow_hidden()
                 .child(div().size_full().child(sheet).with_animation(
                     SharedString::from(format!("diff-sheet-anim-{sheet_gen}")),
                     ease_out_anim(SHEET_TRANSITION_MS),
                     |el, t| el.opacity(0.2 + 0.8 * t).ml(px((1.0 - t) * 12.0)),
                 ))
+                .into_any_element()
         });
 
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_hidden()
-            .rounded_t(px(14.0))
-            .bg(rgb(theme.canvas_bg))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .child(changes_main)
-            .children(diff_sheet_animated)
-            .into_any_element()
+        workspace(theme, changes_main, diff_sheet_animated)
     }
 }
 
@@ -1948,22 +1900,12 @@ impl Render for ShellWindow {
             .as_ref()
             .map(|p| p.active_tab)
             .unwrap_or(ActiveTab::Map);
-        let folder_subtitle = self.project.as_ref().map(|p| match active_tab {
-            ActiveTab::Story => self
-                .story_state
-                .as_ref()
-                .map(|story| {
-                    let s = story.read(cx);
-                    format!("Story: Step {} of {}", s.step_number(), s.total_steps())
-                })
-                .unwrap_or_else(|| p.active_folder_display()),
-            ActiveTab::Quiz => {
-                let quiz_view = p.quiz.active_view_id(&p.index, &p.active_view_id);
-                quiz_titlebar_subtitle(&p.quiz, &p.folder_display_for_view(&quiz_view))
-            }
-            ActiveTab::Changes => changes_titlebar_subtitle(&p.changes.since),
-            ActiveTab::Map => p.active_folder_display(),
-        });
+        // What a tab is at (the step, the question, the commit) is said
+        // once, in its panel. The title bar only says where the project is.
+        let folder_subtitle = self
+            .project
+            .as_ref()
+            .map(ProjectState::active_folder_display);
         let can_back = self.project.as_ref().is_some_and(ProjectState::can_go_back);
         let can_fwd = self
             .project
