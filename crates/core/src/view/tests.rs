@@ -268,6 +268,19 @@ fn details_and_search() {
     let hits = index.search("but", 10);
     assert_eq!(hits[0].name, "Button");
     assert!(index.search("zzz", 10).is_empty());
+    // A typing mistake still finds the name: letters in order, a wrong
+    // letter, two swapped letters.
+    assert_eq!(index.search("bttn", 10)[0].name, "Button");
+    assert_eq!(index.search("buttin", 10)[0].name, "Button");
+    assert_eq!(index.search("buttno", 10)[0].name, "Button");
+    // A name that starts with the typed word stays before a name that is
+    // only close to it.
+    let names: Vec<String> = index
+        .search("form", 10)
+        .into_iter()
+        .map(|hit| hit.name)
+        .collect();
+    assert_eq!(names.first().map(String::as_str), Some("format"));
     assert!(index.has_file("README.md"));
     assert!(!index.has_file("../etc/passwd"));
 }
