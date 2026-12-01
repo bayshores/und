@@ -6,6 +6,7 @@
 //! and jumps straight to the matched file on the Territory Map with Code Proof.
 
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
@@ -188,6 +189,52 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
         .take(limit)
         .map(|(_, _, item)| item)
         .collect()
+}
+
+/// How many files the Find list shows.
+pub const FIND_LIMIT: usize = 12;
+
+/// The files found for the typed word, kept until the word changes.
+///
+/// The window is drawn many times while "Find a file" is open, and the
+/// arrow keys and Enter need the list too. One search of a big project
+/// takes several milliseconds, so it runs once per typed word (and again
+/// when the map is read again), not at each of these.
+#[derive(Debug, Default)]
+pub struct FindResults {
+    /// The typed word and the map the kept list was found for. The map is
+    /// held weakly: it is told apart by where it is, and a weak hold
+    /// keeps that place from being given to a new map.
+    found_for: Option<(String, Weak<GraphIndex>)>,
+    matches: Vec<FindMatch>,
+    /// How many times a search ran. Read by the tests.
+    #[cfg(test)]
+    searches: u64,
+}
+
+impl FindResults {
+    /// The files found for `query` in `index`. Searches only when the word
+    /// or the map differs from the last call.
+    pub fn get(&mut self, index: &Arc<GraphIndex>, query: &str) -> &[FindMatch] {
+        let same = self.found_for.as_ref().is_some_and(|(word, map)| {
+            word == query && std::ptr::eq(map.as_ptr(), Arc::as_ptr(index))
+        });
+        if !same {
+            self.matches = search_project_files(index, query, FIND_LIMIT);
+            self.found_for = Some((query.to_string(), Arc::downgrade(index)));
+            #[cfg(test)]
+            {
+                self.searches += 1;
+            }
+        }
+        &self.matches
+    }
+
+    /// How many times a search ran since this list was made.
+    #[cfg(test)]
+    pub fn searches(&self) -> u64 {
+        self.searches
+    }
 }
 
 pub type ModalAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -644,6 +691,37 @@ mod tests {
                 ("app/src/links.ts", Some("Defines rooter")),
             ]
         );
+    }
+
+    #[test]
+    fn the_search_runs_once_per_typed_word() {
+        let index = Arc::new(index_of(SHOP));
+        let mut results = FindResults::default();
+
+        // Many drawings of the window, arrow keys and Enter: one search.
+        let first = results.get(&index, "cart").to_vec();
+        for _ in 0..20 {
+            assert_eq!(results.get(&index, "cart"), first.as_slice());
+        }
+        assert_eq!(results.searches(), 1);
+        assert_eq!(first, search_project_files(&index, "cart", FIND_LIMIT));
+
+        // A new letter is a new word: one more search, then kept again.
+        results.get(&index, "carts");
+        results.get(&index, "carts");
+        assert_eq!(results.searches(), 2);
+
+        // Back to an earlier word: it is searched again, it is not stale.
+        assert_eq!(results.get(&index, "cart"), first.as_slice());
+        assert_eq!(results.searches(), 3);
+
+        // The map was read again: the same word is searched in the new map.
+        let read_again = Arc::new(index_of(&SHOP[..2]));
+        let in_new_map = results.get(&read_again, "cart").to_vec();
+        assert_eq!(results.searches(), 4);
+        assert!(in_new_map
+            .iter()
+            .all(|m| m.file_id != "shop/src/smart_cart.ts"));
     }
 
     /// The Find list is filled again on every key press, so one search of a

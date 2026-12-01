@@ -15,6 +15,8 @@ use und_core::overview::Overview;
 use und_core::rehearse::Question;
 use und_core::view::{GraphIndex, ROOT_VIEW};
 
+use crate::views::search_modal::FindResults;
+
 /// The four core navigation pillars of the desktop application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -717,6 +719,8 @@ pub struct ProjectState {
     pub search_open: bool,
     pub search_query: String,
     pub search_selected_idx: usize,
+    /// The files found for `search_query`, kept until it changes.
+    pub search_results: FindResults,
     pub quiz: QuizSessionSlot,
     pub changes: ChangesStateSlot,
     #[allow(dead_code)]
@@ -820,6 +824,7 @@ impl ProjectState {
             search_open: false,
             search_query: String::new(),
             search_selected_idx: 0,
+            search_results: FindResults::default(),
             quiz: QuizSessionSlot::default(),
             changes: ChangesStateSlot::default(),
             story: StoryStateSlot::default(),
