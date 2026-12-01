@@ -73,6 +73,9 @@ pub struct ChangesActions {
 pub struct ChangesCanvasProps<'a> {
     pub index: &'a GraphIndex,
     pub state: &'a ChangesStateSlot,
+    /// The files that were saved a moment ago. The list names them
+    /// first, under "Being edited now".
+    pub editing: &'a [String],
     pub theme: &'a ThemeTokens,
 }
 
@@ -137,7 +140,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             };
             render_status_card(
                 "No changes yet",
-                "Edit any file and press Refresh to see what changed and what else relies on it.",
+                "Edit any file, and this list shows what changed and what else relies on it.",
                 theme,
                 Some(("Refresh", actions.on_refresh)),
                 secondary,
@@ -147,7 +150,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             let Some(impact) = props.state.impact.as_ref() else {
                 return div().flex_1().into_any_element();
             };
-            render_changes_list(props.index, props.state, impact, theme, actions)
+            render_changes_list(props.index, props.state, props.editing, impact, theme, actions)
         }
     }
 }
@@ -157,6 +160,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
 fn render_changes_list(
     index: &GraphIndex,
     state: &ChangesStateSlot,
+    editing: &[String],
     impact: &Impact,
     theme: &ThemeTokens,
     actions: ChangesActions,
@@ -211,17 +215,21 @@ fn render_changes_list(
     });
 
     let mut sections: Vec<AnyElement> = Vec::new();
+    // A file that was saved a moment ago stands first, with the sign
+    // its block has on the Stack. Ten seconds after its last save it
+    // goes to "Edited" or "New". No file is in the list twice.
     let kinds = [
-        (ChangeKind::Edited, "Edited"),
-        (ChangeKind::New, "New"),
-        (ChangeKind::Deleted, "Deleted"),
+        (None, EDITED_NOW),
+        (Some(ChangeKind::Edited), "Edited"),
+        (Some(ChangeKind::New), "New"),
+        (Some(ChangeKind::Deleted), "Deleted"),
     ];
     for (kind, name) in kinds {
         let rows: Vec<AnyElement> = impact
             .changed
             .iter()
             .enumerate()
-            .filter(|(_, file)| ChangeKind::of(file.status) == kind)
+            .filter(|(_, file)| section_of(&file.path, file.status, editing) == kind)
             .map(|(number, file)| {
                 let on_select = Rc::clone(&actions.on_select_changed_file);
                 let target = file.path.clone();
@@ -234,7 +242,11 @@ fn render_changes_list(
             })
             .collect();
         if !rows.is_empty() {
-            sections.push(list_section(name, Some(kind.color(theme)), rows, theme));
+            let sign = match kind {
+                Some(kind) => SectionSign::Square(kind.color(theme)),
+                None => SectionSign::RingWithDot(ChangeKind::Edited.color(theme)),
+            };
+            sections.push(list_section(name, sign, rows, theme));
         }
     }
 
@@ -256,7 +268,12 @@ fn render_changes_list(
         })
         .collect();
     if !affected.is_empty() {
-        sections.push(list_section("Might be affected", None, affected, theme));
+        sections.push(list_section(
+            "Might be affected",
+            SectionSign::Ring,
+            affected,
+            theme,
+        ));
     }
 
     let tests: Vec<AnyElement> = impact
@@ -282,7 +299,12 @@ fn render_changes_list(
         })
         .collect();
     if !tests.is_empty() {
-        sections.push(list_section("Tests to run", None, tests, theme));
+        sections.push(list_section(
+            "Tests to run",
+            SectionSign::Ring,
+            tests,
+            theme,
+        ));
     }
 
     let notice = state.copied_notice.clone().map(|text| {
@@ -348,24 +370,56 @@ impl ChangeKind {
 
 /// A heading with its rows. `color` is the color these files have on the
 /// Stack; without one the heading gets the ring of "might be affected".
+/// The name of the first section: the words the block of such a file
+/// has on the Stack.
+pub const EDITED_NOW: &str = "Being edited now";
+
+/// The section a changed file is listed in: `None` for "Being edited
+/// now", else its kind. A deleted file is not being edited.
+fn section_of(path: &str, status: ChangeStatus, editing: &[String]) -> Option<ChangeKind> {
+    let kind = ChangeKind::of(status);
+    let edited_now = kind != ChangeKind::Deleted && editing.iter().any(|file| file == path);
+    (!edited_now).then_some(kind)
+}
+
+/// The small sign before the name of a section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionSign {
+    /// A square in the color of a kind of change, as on the Stack.
+    Square(u32),
+    /// A quiet ring: files that were not changed themselves.
+    Ring,
+    /// A ring with a dot in it: work is going on in these files now.
+    RingWithDot(u32),
+}
+
 fn list_section(
     name: &'static str,
-    color: Option<u32>,
+    sign: SectionSign,
     rows: Vec<AnyElement>,
     theme: &ThemeTokens,
 ) -> AnyElement {
-    let sign = match color {
-        Some(color) => div()
+    let sign = match sign {
+        SectionSign::Square(color) => div()
             .size(px(10.0))
             .rounded(px(2.5))
             .bg(rgba((color << 8) | 0x55))
             .border_1()
             .border_color(rgb(color)),
-        None => div()
+        SectionSign::Ring => div()
             .size(px(10.0))
             .rounded_full()
             .border_1()
             .border_color(rgb(theme.text_muted)),
+        SectionSign::RingWithDot(color) => div()
+            .size(px(12.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(color))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(4.0)).rounded_full().bg(rgb(color))),
     };
     div()
         .flex()
@@ -788,6 +842,31 @@ pub fn file_role_label(index: &GraphIndex, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_saved_a_moment_ago_is_listed_first_and_only_once() {
+        let editing = ["src/a.ts".to_string(), "src/gone.ts".to_string()];
+        // `None` is the section "Being edited now".
+        assert_eq!(
+            section_of("src/a.ts", ChangeStatus::Modified, &editing),
+            None
+        );
+        assert_eq!(section_of("src/a.ts", ChangeStatus::Added, &editing), None);
+        assert_eq!(
+            section_of("src/b.ts", ChangeStatus::Modified, &editing),
+            Some(ChangeKind::Edited)
+        );
+        // After its ten seconds the file is under its kind again.
+        assert_eq!(
+            section_of("src/a.ts", ChangeStatus::Added, &[]),
+            Some(ChangeKind::New)
+        );
+        // A deleted file is not being edited.
+        assert_eq!(
+            section_of("src/gone.ts", ChangeStatus::Deleted, &editing),
+            Some(ChangeKind::Deleted)
+        );
+    }
 
     #[test]
     fn the_path_line_does_not_repeat_the_file_name() {

@@ -791,6 +791,9 @@ pub enum FlagSign {
     AgentSearched,
     /// A coding agent changed this file a moment ago.
     AgentEdited,
+    /// The file was saved a moment ago, and nothing says by whom: by
+    /// the person, or by an agent without hooks.
+    EditedNow,
     /// The person pinned this file as a starting point for their agent.
     Pinned,
     /// The person answered a question about this file, and the file is
@@ -809,6 +812,7 @@ impl FlagSign {
             Self::AgentRead => Some("Agent read this"),
             Self::AgentSearched => Some("Agent searched here"),
             Self::AgentEdited => Some("Agent edited this"),
+            Self::EditedNow => Some("Being edited now"),
             Self::Pinned => Some("Start here"),
             Self::Known => Some("You know this"),
             Self::KnownChanged => Some("Changed since you understood it"),
@@ -1573,7 +1577,7 @@ fn paint_roof_sign(
             lines.line(on(0.58, 0.58), on(0.82, 0.82));
         }
         // A ring with a dot in it: work is going on here.
-        FlagSign::AgentEdited => {
+        FlagSign::AgentEdited | FlagSign::EditedNow => {
             lines.ring(&[on(0.2, 0.2), on(0.8, 0.2), on(0.8, 0.8), on(0.2, 0.8)]);
             lines.ring(&[
                 on(0.44, 0.44),
@@ -1616,7 +1620,7 @@ fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
         FlagSign::Affected => (colors.text_quiet, 0.12, 1.6),
         FlagSign::AgentRead => (colors.uses, 0.4, 2.2),
         FlagSign::AgentSearched => (colors.text, 0.25, 2.2),
-        FlagSign::AgentEdited => (colors.used_by, 0.55, 2.4),
+        FlagSign::AgentEdited | FlagSign::EditedNow => (colors.used_by, 0.55, 2.4),
         FlagSign::Pinned => (colors.text, 0.12, 1.8),
         FlagSign::Known => (colors.right, 0.1, 1.6),
         FlagSign::KnownChanged => (colors.used_by, 0.3, 1.8),

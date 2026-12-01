@@ -6,12 +6,18 @@
 //! `und_core::trail`), which the agent's hooks and `und mcp` write. The
 //! window asks the trail for new events twice a second. It never writes
 //! to it, and it does not make the file.
+//!
+//! A file that was just saved is marked too, whoever saved it: a person
+//! in an editor, or an agent that has no hooks. That fact comes from
+//! the operating system (`crate::watch`), not from the trail.
 
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use und_core::trail::{Trail, TrailEvent, TrailKind};
+
+use crate::watch::Save;
 
 /// How often the window asks the trail for new events.
 pub const ASK_EVERY_MS: u64 = 500;
@@ -34,12 +40,39 @@ const KEPT: usize = 60;
 /// edits, then reads the project again so the map shows it as it is.
 pub const RESCAN_AFTER_MS: i64 = 1_500;
 
+/// After a saved file the wait is shorter: the map and the list of
+/// changes are to follow within a second. Several files saved in a row
+/// are read together, once no further one came for this long.
+pub const SAVE_QUIET_MS: i64 = 300;
+
+/// Files that are saved again and again without a pause are read after
+/// this long all the same.
+pub const SAVE_RESCAN_BY_MS: i64 = 2_000;
+
+/// A save and an edit the agent's hooks tell of are the same act when
+/// they are this near in time. The block then says "Agent edited this".
+const SAME_ACT_MS: i64 = 2_000;
+
+/// The shortest wait before the next look, so that a look which is due
+/// in a moment does not turn into a look without a pause.
+pub const SHORTEST_WAIT_MS: i64 = 20;
+
 /// What the agent did to a file, for the mark on its block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentDid {
     Read,
     Searched,
     Edited,
+    /// The file was saved a moment ago, and the trail does not say by
+    /// whom: by a person, or by an agent without hooks.
+    Saved,
+}
+
+impl AgentDid {
+    /// `true` when the file is being changed now, by whoever.
+    pub fn edits(self) -> bool {
+        matches!(self, AgentDid::Edited | AgentDid::Saved)
+    }
 }
 
 impl AgentDid {
@@ -84,8 +117,15 @@ pub struct AgentTrail {
     pub last_id: i64,
     /// Oldest first.
     events: VecDeque<TrailEvent>,
+    /// The files that were just saved, each with the time of its last
+    /// save. Oldest first.
+    saves: Vec<(String, i64)>,
     /// When to read the project again, after an edit by the agent.
     rescan_at: Option<i64>,
+    /// When to read it again after a save, and the latest moment for
+    /// that when saves keep coming.
+    save_rescan_at: Option<i64>,
+    save_rescan_by: Option<i64>,
     /// A change of it asks for a new picture.
     shown: Shown,
     /// `true` after the first answer of the trail.
@@ -113,35 +153,96 @@ impl AgentTrail {
         }
     }
 
-    /// Asks again to read the project, when it could not be done now.
-    pub fn rescan_soon(&mut self, now_ms: i64) {
-        self.rescan_at = Some(now_ms + RESCAN_AFTER_MS);
+    /// Adds what the watcher heard of: files that were saved, deleted
+    /// or moved. Each asks to read the project again soon; a saved file
+    /// is marked as well.
+    pub fn take_saves(&mut self, saves: Vec<Save>, now_ms: i64) {
+        if saves.is_empty() {
+            return;
+        }
+        for save in saves {
+            self.saves.retain(|(path, _)| path != &save.path);
+            if !save.gone {
+                self.saves.push((save.path, save.at_ms));
+            }
+        }
+        self.saves.retain(|(_, at)| now_ms - at <= MARK_MS);
+        let by = *self
+            .save_rescan_by
+            .get_or_insert(now_ms + SAVE_RESCAN_BY_MS);
+        self.save_rescan_at = Some((now_ms + SAVE_QUIET_MS).min(by));
     }
 
-    /// `true` once, when the agent's edits have been quiet long enough
-    /// to read the project again.
+    /// Asks again to read the project, when it could not be done now.
+    pub fn rescan_soon(&mut self, now_ms: i64) {
+        self.rescan_at = Some(now_ms + SAVE_QUIET_MS);
+    }
+
+    /// `true` once, when the edits and saves have been quiet long
+    /// enough to read the project again. One reading covers both.
     pub fn rescan_due(&mut self, now_ms: i64) -> bool {
-        if self.rescan_at.is_some_and(|at| now_ms >= at) {
+        let due = |at: Option<i64>| at.is_some_and(|at| now_ms >= at);
+        if due(self.rescan_at) || due(self.save_rescan_at) {
             self.rescan_at = None;
+            self.save_rescan_at = None;
+            self.save_rescan_by = None;
             return true;
         }
         false
+    }
+
+    /// The files that are being changed now: saved a moment ago, or
+    /// edited by the agent a moment ago. The list of changes names them
+    /// first.
+    pub fn editing(&self, now_ms: i64) -> Vec<String> {
+        self.marks(now_ms, false)
+            .into_iter()
+            .filter(|mark| mark.did.edits())
+            .map(|mark| mark.path)
+            .collect()
+    }
+
+    /// What there is to mark now: the time, the file or folder and what
+    /// was done, in no order. A file can be there more than once.
+    fn marked(&self, now_ms: i64) -> Vec<(i64, &str, AgentDid)> {
+        let mut marked: Vec<(i64, &str, AgentDid)> = Vec::new();
+        for event in self.events.iter().rev() {
+            if now_ms - event.at_ms > MARK_MS {
+                break;
+            }
+            if let (Some(path), Some(did)) = (event.path.as_deref(), AgentDid::of(event.kind)) {
+                marked.push((event.at_ms, path, did));
+            }
+        }
+        for (path, at) in &self.saves {
+            if now_ms - at > MARK_MS {
+                continue;
+            }
+            // The agent's hooks told of this very save: its edit is
+            // the fact to show, at the later of the two times.
+            let same_act = marked.iter().position(|(edit_at, edited, did)| {
+                *did == AgentDid::Edited && edited == path && (*edit_at - at).abs() <= SAME_ACT_MS
+            });
+            match same_act {
+                Some(edit) => marked[edit].0 = marked[edit].0.max(*at),
+                None => marked.push((*at, path.as_str(), AgentDid::Saved)),
+            }
+        }
+        marked
     }
 
     /// The files and folders to mark now, each with the newest thing
     /// the agent did to it. The newest step first. With `fades`, a mark
     /// gets weaker during its last two seconds.
     pub fn marks(&self, now_ms: i64, fades: bool) -> Vec<AgentMark> {
+        let mut marked = self.marked(now_ms);
+        // The newest first. The sort keeps the order of equal times,
+        // and the trail's events come newest first already.
+        marked.sort_by_key(|at| std::cmp::Reverse(at.0));
         let mut marks: Vec<AgentMark> = Vec::new();
-        for event in self.events.iter().rev() {
-            let age = now_ms - event.at_ms;
-            if age > MARK_MS {
-                break;
-            }
-            let (Some(path), Some(did)) = (event.path.as_ref(), AgentDid::of(event.kind)) else {
-                continue;
-            };
-            if marks.iter().any(|mark| &mark.path == path) {
+        for (at_ms, path, did) in marked {
+            let age = now_ms - at_ms;
+            if marks.iter().any(|mark| mark.path == path) {
                 continue;
             }
             let fade_from = MARK_MS - FADE_MS;
@@ -151,7 +252,7 @@ impl AgentTrail {
                 1.0
             };
             marks.push(AgentMark {
-                path: path.clone(),
+                path: path.to_string(),
                 did,
                 left,
                 fading: fades && age > fade_from - ASK_EVERY_MS as i64,
@@ -185,22 +286,17 @@ impl AgentTrail {
     /// for the window to do.
     pub fn next_change(&self, now_ms: i64, fades: bool) -> Option<i64> {
         let mut times: Vec<i64> = Vec::new();
-        for event in self.events.iter().rev() {
-            if now_ms - event.at_ms > MARK_MS {
-                break;
-            }
-            if event.path.is_none() || AgentDid::of(event.kind).is_none() {
-                continue;
-            }
+        for (at_ms, _, _) in self.marked(now_ms) {
             if fades {
-                times.push(event.at_ms + MARK_MS - FADE_MS - ASK_EVERY_MS as i64 + 1);
+                times.push(at_ms + MARK_MS - FADE_MS - ASK_EVERY_MS as i64 + 1);
             }
-            times.push(event.at_ms + MARK_MS + 1);
+            times.push(at_ms + MARK_MS + 1);
         }
         if let Some(newest) = self.events.back() {
             times.push(newest.at_ms + LIST_MS + 1);
         }
         times.extend(self.rescan_at);
+        times.extend(self.save_rescan_at);
         times.into_iter().filter(|&at| at > now_ms).min()
     }
 
@@ -373,6 +469,118 @@ mod tests {
         // With "reduce motion" the mark is whole until it is gone.
         let still = at(MARK_MS - 1, false);
         assert_eq!((still.left, still.fading), (1.0, false));
+    }
+
+    fn saved(path: &str, at_ms: i64) -> Save {
+        Save {
+            path: path.to_string(),
+            at_ms,
+            gone: false,
+        }
+    }
+
+    #[test]
+    fn a_saved_file_is_marked_for_ten_seconds_whoever_saved_it() {
+        let mut trail = AgentTrail::default();
+        trail.take(
+            vec![event(1, 1_000, TrailKind::Read, Some("src/a.ts"))],
+            1_000,
+        );
+        trail.take_saves(
+            vec![saved("src/a.ts", 2_000), saved("src/b.ts", 2_100)],
+            2_100,
+        );
+        let marked = |trail: &AgentTrail, now_ms: i64| -> Vec<(String, AgentDid)> {
+            trail
+                .marks(now_ms, true)
+                .into_iter()
+                .map(|mark| (mark.path, mark.did))
+                .collect()
+        };
+        // The save of a is newer than its read by the agent.
+        assert_eq!(
+            marked(&trail, 2_200),
+            [
+                ("src/b.ts".to_string(), AgentDid::Saved),
+                ("src/a.ts".to_string(), AgentDid::Saved),
+            ]
+        );
+        assert_eq!(trail.editing(2_200), ["src/b.ts", "src/a.ts"]);
+        // Saved again: the ten seconds start again.
+        trail.take_saves(vec![saved("src/a.ts", 9_000)], 9_000);
+        assert_eq!(
+            marked(&trail, 2_100 + MARK_MS + 1),
+            [("src/a.ts".to_string(), AgentDid::Saved)]
+        );
+        assert!(marked(&trail, 9_000 + MARK_MS + 1).is_empty());
+        assert!(trail.editing(9_000 + MARK_MS + 1).is_empty());
+        // The mark going away wakes the window.
+        assert_eq!(
+            trail.next_change(9_000 + MARK_MS, false),
+            Some(9_000 + MARK_MS + 1)
+        );
+
+        // A deleted file is not marked, and loses its mark.
+        trail.take_saves(vec![saved("src/c.ts", 30_000)], 30_000);
+        let mut gone = saved("src/c.ts", 30_100);
+        gone.gone = true;
+        trail.take_saves(vec![gone], 30_100);
+        assert!(marked(&trail, 30_200).is_empty());
+    }
+
+    #[test]
+    fn a_save_the_agents_hooks_tell_of_is_the_agents_edit() {
+        let mut trail = AgentTrail::default();
+        trail.take(vec![], 0);
+        // The system tells of the save first, the hook a moment later.
+        trail.take_saves(vec![saved("src/a.ts", 5_000)], 5_000);
+        trail.take(
+            vec![event(1, 5_400, TrailKind::Edit, Some("src/a.ts"))],
+            5_400,
+        );
+        let marks = trail.marks(5_500, false);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].did, AgentDid::Edited);
+        // Much later the person saves the same file by hand: that is
+        // the newer fact.
+        trail.take_saves(vec![saved("src/a.ts", 9_000)], 9_000);
+        assert_eq!(trail.marks(9_100, false)[0].did, AgentDid::Saved);
+        assert_eq!(trail.editing(9_100), ["src/a.ts"]);
+    }
+
+    #[test]
+    fn saves_ask_to_read_the_project_once_they_are_quiet() {
+        let mut trail = AgentTrail::default();
+        trail.take_saves(vec![saved("a.ts", 1_000)], 1_000);
+        assert_eq!(trail.next_change(1_000, false), Some(1_000 + SAVE_QUIET_MS));
+        assert!(!trail.rescan_due(1_000 + SAVE_QUIET_MS - 1));
+        // The next save moves the moment.
+        trail.take_saves(vec![saved("b.ts", 1_200)], 1_200);
+        assert!(!trail.rescan_due(1_000 + SAVE_QUIET_MS));
+        assert!(trail.rescan_due(1_200 + SAVE_QUIET_MS));
+        assert!(!trail.rescan_due(1_200 + SAVE_QUIET_MS + 1));
+
+        // Saves without a pause: read after two seconds all the same.
+        let mut now = 10_000;
+        while now < 10_000 + SAVE_RESCAN_BY_MS {
+            trail.take_saves(vec![saved("a.ts", now)], now);
+            assert!(!trail.rescan_due(now));
+            now += 100;
+        }
+        assert!(trail.rescan_due(10_000 + SAVE_RESCAN_BY_MS));
+
+        // A deleted file asks too. And one reading covers an edit the
+        // agent told of at the same time.
+        let mut gone = saved("a.ts", 20_000);
+        gone.gone = true;
+        trail.take(vec![], 20_000);
+        trail.take(
+            vec![event(1, 20_000, TrailKind::Edit, Some("a.ts"))],
+            20_000,
+        );
+        trail.take_saves(vec![gone], 20_000);
+        assert!(trail.rescan_due(20_000 + SAVE_QUIET_MS));
+        assert!(!trail.rescan_due(20_000 + RESCAN_AFTER_MS));
     }
 
     #[test]

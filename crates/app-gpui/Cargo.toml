@@ -12,7 +12,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 dirs = "7"
+futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+notify = "9"
 plist = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
