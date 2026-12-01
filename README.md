@@ -63,6 +63,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
+| `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
 und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
 
