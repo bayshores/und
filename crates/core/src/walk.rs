@@ -1,8 +1,9 @@
 //! Finds the files of a project.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 
 use crate::lang::{classify, FileClass};
@@ -83,6 +84,66 @@ pub fn walk(root: &Path) -> Result<Vec<FoundFile>> {
     Ok(found)
 }
 
+/// Says whether one path belongs to the project's map, without a walk
+/// over the project. For a program that hears of single files, like the
+/// desktop app when a file is saved.
+///
+/// It follows the rules of `walk`: no hidden files and folders, none of
+/// the folders that are never the project's own code, only kinds of
+/// files the map shows, and nothing the project's `.gitignore` leaves
+/// out. It reads the `.gitignore` at the top of the project and
+/// `.git/info/exclude`. A `.gitignore` deeper in the project is not
+/// read here, so a file it leaves out counts as the project's; the scan
+/// is what decides in the end.
+pub struct Belongs {
+    root: PathBuf,
+    ignores: Gitignore,
+}
+
+impl Belongs {
+    pub fn of(root: &Path) -> Self {
+        let mut builder = GitignoreBuilder::new(root);
+        // A file that is not there, or a line that cannot be read, is
+        // left out: the other lines still hold.
+        let _ = builder.add(root.join(".gitignore"));
+        let _ = builder.add(root.join(".git").join("info").join("exclude"));
+        Self {
+            root: root.to_path_buf(),
+            ignores: builder.build().unwrap_or_else(|_| Gitignore::empty()),
+        }
+    }
+
+    /// The path as the map writes it: from the top of the project, with
+    /// `/` between folders. `None` for a path outside the project.
+    pub fn path_of(&self, absolute: &Path) -> Option<String> {
+        let relative = absolute.strip_prefix(&self.root).ok()?;
+        let path = to_posix(relative);
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// `true` for a file the map would show, if it is there.
+    pub fn file(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        !SKIP_FILES.contains(&name) && classify(path).is_some() && self.inside(path, false)
+    }
+
+    /// `true` for a folder whose files the map would show.
+    pub fn folder(&self, path: &str) -> bool {
+        self.inside(path, true)
+    }
+
+    fn inside(&self, path: &str, is_folder: bool) -> bool {
+        let skipped = path
+            .split('/')
+            .any(|part| part.starts_with('.') || SKIP_DIRS.contains(&part));
+        !skipped
+            && !self
+                .ignores
+                .matched_path_or_any_parents(path, is_folder)
+                .is_ignore()
+    }
+}
+
 /// Windows uses `\` between folders. We store `/` everywhere so that a graph
 /// made on one system reads the same on another.
 fn to_posix(path: &Path) -> String {
@@ -90,4 +151,65 @@ fn to_posix(path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_path_is_judged_like_the_walk_judges_it() {
+        let root = std::env::temp_dir().join(format!("und-belongs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/lib")).unwrap();
+        std::fs::write(root.join(".gitignore"), "gen/\n*.min.js\n").unwrap();
+        for file in [
+            "src/cart.ts",
+            "src/cart.min.js",
+            "src/notes.xyz",
+            "gen/api.ts",
+            "node_modules/lib/index.js",
+            "und-map.html",
+        ] {
+            std::fs::write(root.join(file), "export const a = 1;\n").unwrap();
+        }
+
+        let belongs = Belongs::of(&root);
+        let walked: Vec<String> = walk(&root).unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(walked, ["src/cart.ts"]);
+        for file in [
+            "src/cart.ts",
+            "src/cart.min.js",
+            "src/notes.xyz",
+            "gen/api.ts",
+            "node_modules/lib/index.js",
+            "und-map.html",
+            ".und/graph.db",
+            ".git/index",
+        ] {
+            assert_eq!(
+                belongs.file(file),
+                walked.iter().any(|w| w == file),
+                "{file}"
+            );
+        }
+        // A file that is not there yet is judged by its path alone.
+        assert!(belongs.file("src/new/coupon.ts"));
+        assert!(belongs.folder("src/new"));
+        assert!(!belongs.folder("gen"));
+        assert!(!belongs.folder("node_modules/lib"));
+        assert!(!belongs.folder(".git/refs"));
+
+        assert_eq!(
+            belongs
+                .path_of(&root.join("src").join("cart.ts"))
+                .as_deref(),
+            Some("src/cart.ts")
+        );
+        assert_eq!(belongs.path_of(&root), None);
+        assert_eq!(belongs.path_of(Path::new("/somewhere/else.ts")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
