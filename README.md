@@ -240,7 +240,6 @@ The trail is the file `.und/trail.db` inside your project. It never leaves your 
 | `crates/cli` | The `und` program |
 | `crates/server` | The small web server that shows the map in a browser |
 | `crates/app-gpui` | The desktop app |
-| `crates/app` | The old desktop app, to be removed ([#40](https://github.com/bayshores/und/issues/40)) |
 | `ui` | The browser map page (Preact and TypeScript) |
 | `plugin` | The Claude Code plugin |
 | `fixtures` | Tiny sample projects used by the tests |
