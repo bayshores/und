@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use und_core::lang::is_test_path;
+use und_core::layout_stack::build_stack;
 use und_core::model::EdgeKind;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -158,4 +159,62 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
         tour.explain
     );
     assert!(tour.explain.ends_with("2 test files check it."));
+}
+
+/// The Story and the Map's panel count the files of a project in two
+/// ways. Both ways must add up to the number of files that were read.
+#[test]
+fn the_counts_of_files_add_up_to_the_files_that_were_read() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-counts-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+    let index = GraphIndex::new(graph);
+
+    // The Story: code files and other files.
+    let page = index.overview();
+    assert_eq!(report.files_total, 12);
+    assert_eq!(page.code_files + page.other_files, report.files_total);
+    assert_eq!(page.files, report.files_total);
+    assert_eq!(
+        page.files_line(),
+        "12 files: 9 code files, 3 other files (documents and settings)"
+    );
+    // Each part is counted the same way, and no file is in two parts.
+    for part in &page.parts {
+        assert_eq!(part.code_files + part.other_files, part.files, "{part:?}");
+    }
+    let in_parts: usize = page.parts.iter().map(|part| part.files).sum();
+    assert_eq!(in_parts, report.files_total);
+
+    // The Map: the files of the building, and the tests, documents and
+    // settings it leaves out.
+    let scene = build_stack(&index, None, 800);
+    assert_eq!(scene.files + scene.left_out, report.files_total);
+    assert_eq!(scene.files_title(), "7 files");
+    // "12 files" is what the Story's line starts with too.
+    assert_eq!(
+        scene.left_out_note().as_deref(),
+        Some("The other 5 of the 12 files read are tests, documents and settings")
+    );
+    // With folders as blocks, the numbers stay the same.
+    let folders = build_stack(&index, None, 3);
+    assert!(folders.grouped);
+    assert_eq!(folders.files + folders.left_out, report.files_total);
+    // The building of one part says only how many files it shows.
+    let part = index
+        .parts()
+        .iter()
+        .find(|part| part.name == "Server")
+        .unwrap();
+    let server = build_stack(&index, Some(&part.id), 800);
+    assert_eq!(server.left_out, 0);
+    assert_eq!(server.files_title(), "4 files");
+    assert_eq!(server.left_out_note(), None);
 }
