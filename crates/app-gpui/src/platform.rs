@@ -53,6 +53,24 @@ mod macos {
         }
     }
 
+    /// Reads macOS Accessibility -> Motion -> Reduce Motion at runtime.
+    pub fn reduce_motion_enabled() -> bool {
+        let Some(workspace_cls) = AnyClass::get(c"NSWorkspace") else {
+            return false;
+        };
+        // SAFETY: `NSWorkspace.sharedWorkspace` and
+        // `accessibilityDisplayShouldReduceMotion` are standard AppKit selectors
+        // returning an object pointer and a `BOOL`.
+        unsafe {
+            let shared: *mut AnyObject = msg_send![workspace_cls, sharedWorkspace];
+            if shared.is_null() {
+                return false;
+            }
+            let reduced: bool = msg_send![shared, accessibilityDisplayShouldReduceMotion];
+            reduced
+        }
+    }
+
     /// Checks whether macOS Liquid Glass (`NSGlassEffectView`) is present in AppKit.
     pub fn has_liquid_glass_class() -> bool {
         AnyClass::get(c"NSGlassEffectView").is_some()
@@ -61,6 +79,19 @@ mod macos {
     /// Checks whether standard AppKit vibrancy (`NSVisualEffectView`) is present.
     pub fn has_visual_effect_class() -> bool {
         AnyClass::get(c"NSVisualEffectView").is_some()
+    }
+}
+
+/// `true` when the person asked their computer for less motion on screen.
+/// Read from the macOS setting; other systems answer `false` for now.
+pub fn reduce_motion_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::reduce_motion_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 
