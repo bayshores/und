@@ -603,7 +603,72 @@ impl StackProjection {
     }
 }
 
+/// One step of the keyboard through the building.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackStep {
+    /// To the block before this one on the same floor.
+    Before,
+    /// To the block after this one on the same floor.
+    After,
+    /// To the floor above.
+    Up,
+    /// To the floor below.
+    Down,
+}
+
 impl StackScene {
+    /// Every block with the number of its floor, in the order of the
+    /// outline list: the floors from the top, and the blocks of a floor
+    /// along the bands from the start.
+    pub fn outline(&self) -> impl Iterator<Item = (usize, &StackBlock)> {
+        self.floors
+            .iter()
+            .enumerate()
+            .flat_map(|(number, floor)| floor.blocks.iter().map(move |block| (number, block)))
+    }
+
+    /// The block the keyboard goes to from the block `from`.
+    ///
+    /// `Before` and `After` stay on the floor and follow the order of its
+    /// blocks. `Up` and `Down` go to the next floor that has blocks, to
+    /// the block that stands nearest above or below. At an end the
+    /// answer is `from` itself. Without `from`, or when it is not in the
+    /// building, the answer is the first block of the building.
+    pub fn step_from(&self, from: Option<&str>, step: StackStep) -> Option<String> {
+        let Some((floor, block)) = from.and_then(|id| self.find(id)) else {
+            return self.outline().next().map(|(_, block)| block.id.clone());
+        };
+        let blocks = &self.floors[floor].blocks;
+        let here = &blocks[block];
+        let to = match step {
+            StackStep::Before => &blocks[block.saturating_sub(1)],
+            StackStep::After => &blocks[(block + 1).min(blocks.len() - 1)],
+            StackStep::Up | StackStep::Down => {
+                let other = if step == StackStep::Up {
+                    self.floors[..floor]
+                        .iter()
+                        .rev()
+                        .find(|floor| !floor.blocks.is_empty())
+                } else {
+                    self.floors[floor + 1..]
+                        .iter()
+                        .find(|floor| !floor.blocks.is_empty())
+                };
+                let middle =
+                    |block: &StackBlock| (block.x + block.width / 2.0, block.z + block.depth / 2.0);
+                let (x, z) = middle(here);
+                let far = |block: &StackBlock| {
+                    let (other_x, other_z) = middle(block);
+                    (other_x - x).powi(2) + (other_z - z).powi(2)
+                };
+                other
+                    .and_then(|floor| floor.blocks.iter().min_by(|a, b| far(a).total_cmp(&far(b))))
+                    .unwrap_or(here)
+            }
+        };
+        Some(to.id.clone())
+    }
+
     /// The floor number and the block number of the block with this id.
     pub fn find(&self, id: &str) -> Option<(usize, usize)> {
         self.floors
@@ -1121,5 +1186,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_keyboard_steps_from_block_to_block() {
+        let scene = stress_scene(240);
+        let with_blocks: Vec<usize> = (0..scene.floors.len())
+            .filter(|&floor| !scene.floors[floor].blocks.is_empty())
+            .collect();
+        assert!(with_blocks.len() >= 2, "the test needs two floors");
+        let (top, next) = (with_blocks[0], with_blocks[1]);
+        let id = |floor: usize, block: usize| scene.floors[floor].blocks[block].id.clone();
+
+        // No block yet: the first block of the building.
+        assert_eq!(scene.step_from(None, StackStep::After), Some(id(top, 0)));
+        assert_eq!(
+            scene.step_from(Some("no such block"), StackStep::Up),
+            Some(id(top, 0))
+        );
+
+        // Along a floor and back, and no further than its ends.
+        assert_eq!(
+            scene.step_from(Some(&id(top, 0)), StackStep::After),
+            Some(id(top, 1))
+        );
+        assert_eq!(
+            scene.step_from(Some(&id(top, 1)), StackStep::Before),
+            Some(id(top, 0))
+        );
+        assert_eq!(
+            scene.step_from(Some(&id(top, 0)), StackStep::Before),
+            Some(id(top, 0))
+        );
+        let last = scene.floors[top].blocks.len() - 1;
+        assert_eq!(
+            scene.step_from(Some(&id(top, last)), StackStep::After),
+            Some(id(top, last))
+        );
+
+        // Down goes to the next floor with blocks, up comes back to the
+        // first floor. From the top floor, up stays.
+        let down = scene.step_from(Some(&id(top, 0)), StackStep::Down).unwrap();
+        assert_eq!(scene.find(&down).unwrap().0, next);
+        let up = scene.step_from(Some(&down), StackStep::Up).unwrap();
+        assert_eq!(scene.find(&up).unwrap().0, top);
+        assert_eq!(
+            scene.step_from(Some(&id(top, 0)), StackStep::Up),
+            Some(id(top, 0))
+        );
+
+        // The outline lists every block once, the top floor first.
+        assert_eq!(scene.outline().count(), scene.block_count());
+        assert_eq!(scene.outline().next().unwrap().1.id, id(top, 0));
     }
 }

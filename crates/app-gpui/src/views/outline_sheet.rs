@@ -1,0 +1,285 @@
+//! The outline list: every floor of the building and every file on it,
+//! as a list. It is the Map's panel while no file is selected. It is the
+//! second way to every file: for the keyboard, and for people who do not
+//! want to aim at a block.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use gpui::{
+    div, px, rgb, rgba, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window,
+};
+use und_core::layout_stack::StackScene;
+
+use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::theme::ThemeTokens;
+
+/// A click on a row, or Enter on it: the id of its block.
+pub type OutlinePickAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
+
+pub struct OutlineSheetProps<'a> {
+    pub scene: &'a StackScene,
+    /// The block the keyboard is at, while the list is used with keys.
+    pub cursor: Option<&'a str>,
+    pub scroll: &'a ScrollHandle,
+    pub theme: &'a ThemeTokens,
+}
+
+/// Which child of the scrolling list shows this block. The name of a
+/// floor is a child too.
+pub fn outline_child_index(scene: &StackScene, id: &str) -> Option<usize> {
+    let mut child = 0;
+    for floor in scene.floors.iter().filter(|floor| !floor.blocks.is_empty()) {
+        child += 1;
+        if let Some(place) = floor.blocks.iter().position(|block| block.id == id) {
+            return Some(child + place);
+        }
+        child += floor.blocks.len();
+    }
+    None
+}
+
+/// The file name to show for each block, by block id. Two files with
+/// the same name (`main.rs` in two folders) get as many folder names in
+/// front as it takes to tell them apart: `cli/src/main.rs`.
+pub fn outline_file_labels(scene: &StackScene) -> BTreeMap<&str, String> {
+    let mut same_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (_, block) in scene.outline() {
+        same_name
+            .entry(block.file_label.as_str())
+            .or_default()
+            .push(block.id.as_str());
+    }
+    let mut labels = BTreeMap::new();
+    for (name, ids) in same_name {
+        if ids.len() == 1 || ids.iter().any(|id| !id.ends_with(name)) {
+            for id in ids {
+                labels.insert(id, name.to_string());
+            }
+            continue;
+        }
+        let end_of = |id: &str, parts: usize| -> String {
+            let names: Vec<&str> = id.split('/').collect();
+            names[names.len().saturating_sub(parts)..].join("/")
+        };
+        let longest = ids
+            .iter()
+            .map(|id| id.split('/').count())
+            .max()
+            .unwrap_or(1);
+        let parts = (2..=longest)
+            .find(|&parts| {
+                let mut ends: Vec<String> = ids.iter().map(|id| end_of(id, parts)).collect();
+                ends.sort();
+                ends.dedup();
+                ends.len() == ids.len()
+            })
+            .unwrap_or(longest);
+        for id in ids {
+            labels.insert(id, end_of(id, parts));
+        }
+    }
+    labels
+}
+
+/// "21 files", or "950 files in 38 folders" when a block is a folder.
+pub fn outline_title(scene: &StackScene) -> String {
+    let files = match scene.files {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    };
+    if scene.grouped {
+        format!("{files} in {} folders", scene.block_count())
+    } else {
+        files
+    }
+}
+
+pub fn render_outline_sheet(
+    props: OutlineSheetProps<'_>,
+    on_pick: OutlinePickAction,
+) -> AnyElement {
+    let OutlineSheetProps {
+        scene,
+        cursor,
+        scroll,
+        theme,
+    } = props;
+
+    let file_labels = outline_file_labels(scene);
+    let mut children: Vec<AnyElement> = Vec::new();
+    let mut row_number = 0usize;
+    for floor in scene.floors.iter().filter(|floor| !floor.blocks.is_empty()) {
+        children.push(
+            div()
+                .flex_shrink_0()
+                .h(px(34.0))
+                .px(px(22.0))
+                .pb(px(7.0))
+                .flex()
+                .items_end()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_muted))
+                .child(floor.title)
+                .into_any_element(),
+        );
+        for block in &floor.blocks {
+            let at_cursor = cursor == Some(block.id.as_str());
+            let on_pick = Rc::clone(&on_pick);
+            let id = block.id.clone();
+            children.push(
+                div()
+                    .id(("outline-row", row_number))
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .px(px(22.0))
+                    .border_t_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .cursor_pointer()
+                    .bg(if at_cursor {
+                        rgba(theme.control_active_bg)
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                    .on_click(move |_: &ClickEvent, window, cx| on_pick(id.clone(), window, cx))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_primary))
+                            .child(block.plain_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(230.0))
+                            .truncate()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_muted))
+                            .child(
+                                file_labels
+                                    .get(block.id.as_str())
+                                    .cloned()
+                                    .unwrap_or_else(|| block.file_label.clone()),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            row_number += 1;
+        }
+    }
+
+    div()
+        .id("outline-sheet")
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(22.0))
+                .py(px(16.0))
+                .border_b_1()
+                .border_color(rgba(theme.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text_primary))
+                        .child(outline_title(scene)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text_muted))
+                        // What the keys do here, said where they work.
+                        .child(if cursor.is_some() {
+                            "Arrows move, Enter opens, Esc leaves"
+                        } else {
+                            "Press O to use the arrow keys here"
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .id("outline-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .pb(px(14.0))
+                .flex()
+                .flex_col()
+                .children(children),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use und_core::layout_stack::stress_scene;
+
+    #[test]
+    fn a_row_is_found_below_the_names_of_the_floors_before_it() {
+        let scene = stress_scene(240);
+        let floors: Vec<_> = scene
+            .floors
+            .iter()
+            .filter(|floor| !floor.blocks.is_empty())
+            .collect();
+        // The first child is the name of the first floor.
+        assert_eq!(
+            outline_child_index(&scene, &floors[0].blocks[0].id),
+            Some(1)
+        );
+        // The second floor begins after the first one's rows and its own name.
+        assert_eq!(
+            outline_child_index(&scene, &floors[1].blocks[2].id),
+            Some(1 + floors[0].blocks.len() + 1 + 2)
+        );
+        assert_eq!(outline_child_index(&scene, "no such block"), None);
+    }
+
+    #[test]
+    fn files_with_the_same_name_show_the_folders_that_tell_them_apart() {
+        let mut scene = stress_scene(240);
+        let floor = scene
+            .floors
+            .iter_mut()
+            .find(|floor| floor.blocks.len() >= 3)
+            .expect("a floor with three blocks");
+        for (block, id) in floor.blocks.iter_mut().zip([
+            "crates/cli/src/main.rs",
+            "crates/app/src/main.rs",
+            "ui/src/api.ts",
+        ]) {
+            block.id = id.to_string();
+            block.file_label = id.rsplit('/').next().unwrap().to_string();
+        }
+        let labels = outline_file_labels(&scene);
+        assert_eq!(labels["crates/cli/src/main.rs"], "cli/src/main.rs");
+        assert_eq!(labels["crates/app/src/main.rs"], "app/src/main.rs");
+        assert_eq!(labels["ui/src/api.ts"], "api.ts");
+    }
+}
