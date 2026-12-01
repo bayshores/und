@@ -243,7 +243,10 @@ jobs:
       matrix:
         include:
           # Universal macOS .dmg built on Apple Silicon (arm64) runner.
-          - { os: macos-14, formats: dmg, binaries_dir: "../../target/universal-apple-darwin/release", target_args: "--target universal-apple-darwin" }
+          # `macos-latest`, like the other Mac jobs here: a runner with a
+          # fixed macOS version is retired by GitHub after a while, and
+          # then the job is cancelled without a build (issue #107).
+          - { os: macos-latest, formats: dmg, binaries_dir: "../../target/universal-apple-darwin/release", target_args: "--target universal-apple-darwin" }
           - { os: ubuntu-latest, formats: "deb,appimage", binaries_dir: "../../target/release", target_args: "" }
           - { os: windows-latest, formats: wix, binaries_dir: "../../target/release", target_args: "" }
     steps:
