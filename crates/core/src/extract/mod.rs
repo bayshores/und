@@ -22,7 +22,7 @@ use crate::model::{Def, DefKind, FileFacts, Ref, RefKind, VarType};
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 7;
+pub const EXTRACTOR_VERSION: u32 = 8;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
