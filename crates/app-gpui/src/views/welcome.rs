@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,10 +65,12 @@ use crate::views::search_modal::{
 use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
+use crate::watch::SaveWatch;
 use crate::{
     CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory, ZoomFit, ZoomIn,
     ZoomOut,
 };
+use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use und_core::layout_stack::{build_stack, stress_scene, StackScene, StackStep};
 
@@ -173,6 +176,15 @@ pub struct ShellWindow {
     /// Counts the projects opened, so that the watch of an earlier
     /// project stops.
     agent_watch_gen: u64,
+    /// Wakes the watch of the open project at once. Used when the
+    /// project closes, so that the watch and its file watcher stop.
+    agent_wake: Option<(futures::channel::mpsc::Sender<()>, Arc<AtomicBool>)>,
+    /// Counts the readings of the list of changes: only the newest one
+    /// is shown.
+    changes_gen: u64,
+    /// When the last save was heard of. `UND_WATCH_LOG=1` prints how
+    /// long the map and the list took to follow it.
+    last_save_ms: Option<i64>,
     /// The map's file as it was when the map was last read, and what
     /// stands for the files in it. See `reload_map`.
     map_stamp: Option<u128>,
@@ -258,6 +270,9 @@ impl ShellWindow {
             catch_up: None,
             agent: AgentTrail::default(),
             agent_watch_gen: 0,
+            agent_wake: None,
+            changes_gen: 0,
+            last_save_ms: None,
             map_stamp: None,
             map_print: String::new(),
             map_reloading: false,
@@ -650,6 +665,11 @@ impl ShellWindow {
     /// map's file were last written, on a background thread. The window
     /// itself is woken when one of them changed, or at the moment a
     /// mark is due to go away. While no agent works it does nothing.
+    ///
+    /// The same watch hears of every file that is saved in the project
+    /// (`crate::watch`), by a person or by an agent without hooks. A
+    /// save ends the wait of a look at once: the saved file is marked,
+    /// and a moment later the project is read again.
     fn watch_agent(&mut self, cx: &mut Context<Self>) {
         /// The window is also asked now and then whether the project is
         /// still open, so that the looks stop after it was closed.
@@ -658,39 +678,72 @@ impl ShellWindow {
         self.agent = AgentTrail::default();
         self.agent_watch_gen = self.agent_watch_gen.wrapping_add(1);
         let watch = self.agent_watch_gen;
+        self.stop_agent_watch();
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return;
         };
+        // One message is enough to end a wait; more of them are dropped.
+        let (wake, mut woken) = futures::channel::mpsc::channel::<()>(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        self.agent_wake = Some((wake.clone(), stopped.clone()));
         let mut seen_map = self.map_stamp;
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            // The file watcher lives as long as this watch: it stops
+            // when the project closes or another one is opened. It is
+            // started off the main thread; on Linux that walks the
+            // project's folders.
+            let save_watch = {
+                let (root, mut wake) = (root.clone(), wake);
+                cx.background_executor()
+                    .spawn(async move {
+                        SaveWatch::start(&root, move || {
+                            let _ = wake.try_send(());
+                        })
+                    })
+                    .await
+            };
+            let saved = save_watch
+                .as_ref()
+                .map(|watch| watch.saved.clone())
+                .unwrap_or_default();
             let mut seen_trail = None;
             let mut after = 0;
             let mut wake_at = None;
             let mut first_look = true;
             loop {
                 let look = {
-                    let (root, executor) = (root.clone(), executor.clone());
+                    let (root, executor, saved) = (root.clone(), executor.clone(), saved.clone());
+                    let stopped = stopped.clone();
                     cx.background_executor().spawn(async move {
                         loop {
                             if !first_look {
-                                executor
-                                    .timer(Duration::from_millis(agent::ASK_EVERY_MS))
-                                    .await;
+                                // Until the next look, or until the
+                                // window has something due before that,
+                                // or until a file is saved.
+                                let wait = wake_at.map_or(agent::ASK_EVERY_MS as i64, |at: i64| {
+                                    (at - agent::now_ms())
+                                        .clamp(agent::SHORTEST_WAIT_MS, agent::ASK_EVERY_MS as i64)
+                                });
+                                let timer = executor.timer(Duration::from_millis(wait as u64));
+                                futures::future::select(timer, woken.next()).await;
                             }
+                            let saves = saved.take();
                             let trail_stamp = agent::trail_stamp(&root);
                             let map_stamp = agent::map_stamp(&root);
                             let new_events = first_look || trail_stamp != seen_trail;
                             first_look = false;
                             let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
-                            if new_events || map_stamp != seen_map || due {
+                            let news = new_events || map_stamp != seen_map || !saves.is_empty();
+                            if news || due || stopped.load(Ordering::Relaxed) {
                                 let events = new_events.then(|| agent::ask_trail(&root, after));
-                                return (events, trail_stamp, map_stamp);
+                                return (events, trail_stamp, map_stamp, saves, woken);
                             }
                         }
                     })
                 };
-                let (events, trail_stamp, map_stamp) = look.await;
+                let (events, trail_stamp, map_stamp, saves, back) = look.await;
+                woken = back;
                 seen_trail = trail_stamp;
                 first_look = false;
                 let next = this.update(cx, |view, cx| {
@@ -702,6 +755,10 @@ impl ShellWindow {
                     if let Some(events) = events {
                         view.agent.take(events, now);
                     }
+                    if let Some(newest) = saves.iter().map(|save| save.at_ms).max() {
+                        view.last_save_ms = Some(newest);
+                    }
+                    view.agent.take_saves(saves, now);
                     let edited = view.agent.rescan_due(now);
                     if edited || (map_stamp.is_some() && map_stamp != view.map_stamp) {
                         view.reload_map(edited, cx);
@@ -721,8 +778,35 @@ impl ShellWindow {
                 };
                 (after, wake_at, seen_map) = (last_id, Some(at), map);
             }
+            drop(save_watch);
+            if std::env::var_os("UND_WATCH_LOG").is_some() {
+                eprintln!("watch: stopped");
+            }
         })
         .detach();
+    }
+
+    /// Ends the watch of the project that was open: its wait ends at
+    /// once, it sees that it is no longer wanted, and its file watcher
+    /// stops.
+    fn stop_agent_watch(&mut self) {
+        if let Some((mut wake, stopped)) = self.agent_wake.take() {
+            stopped.store(true, Ordering::Relaxed);
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// `UND_WATCH_LOG=1`: says how long after the last save something
+    /// was shown.
+    fn log_after_save(&self, shown: &str) {
+        if let Some(saved) = self.last_save_ms {
+            if std::env::var_os("UND_WATCH_LOG").is_some() {
+                eprintln!(
+                    "watch: {shown} {} ms after the save",
+                    agent::now_ms() - saved
+                );
+            }
+        }
     }
 
     /// Reads the project again while it is open, so that a file the
@@ -795,6 +879,11 @@ impl ShellWindow {
                     files_print,
                 }) = reload
                 else {
+                    // The map is as it was, but a saved file that is
+                    // not on the map (a text file) is a change too.
+                    if scan_first {
+                        view.changes_follow(cx);
+                    }
                     return;
                 };
                 // `und pin` on the command line may have changed the pins.
@@ -819,13 +908,8 @@ impl ShellWindow {
                 view.stack.forget_scene();
                 view.cached_proof = None;
                 view.refresh_cached_proof();
-                let on_changes = view
-                    .project
-                    .as_ref()
-                    .is_some_and(|proj| proj.active_tab == ActiveTab::Changes);
-                if on_changes {
-                    view.refresh_changes(None, cx);
-                }
+                view.log_after_save("the map was read again");
+                view.changes_follow(cx);
                 // A file differs: a mark may now say "Changed since you
                 // understood it", and there may be more to catch up with.
                 view.refresh_catch_up(cx);
@@ -1027,6 +1111,7 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
         self._story_sub = None;
@@ -1165,11 +1250,37 @@ impl ShellWindow {
         proj.changes.commit_picker_open = false;
         proj.changes.copied_notice = None;
         proj.changes.loading = true;
+        cx.notify();
+        self.load_changes(cx);
+    }
 
+    /// The project was read again by itself, after a save or an edit by
+    /// the agent: the list of changes follows. On the Changes tab it is
+    /// read again now, without "Refreshing..." and without closing what
+    /// the person has open there. On another tab it is read when the
+    /// person next goes to Changes.
+    fn changes_follow(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if proj.active_tab == ActiveTab::Changes {
+            self.load_changes(cx);
+        } else if !proj.changes.loading {
+            proj.changes.loaded = false;
+        }
+    }
+
+    /// Reads the changes since the chosen commit off the main thread.
+    /// When a newer reading was started meanwhile, this one is dropped.
+    fn load_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        self.changes_gen = self.changes_gen.wrapping_add(1);
+        let reading = self.changes_gen;
         let root = proj.root.clone();
         let since = proj.changes.since.clone();
         let index = Arc::clone(&proj.index);
-        cx.notify();
 
         let task = cx.background_executor().spawn(async move {
             let commits = load_recent_commits(&root);
@@ -1181,6 +1292,9 @@ impl ShellWindow {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.changes_gen != reading {
+                    return;
+                }
                 if let Some(proj) = view.project.as_mut() {
                     match result {
                         Ok((impact, commits)) => {
@@ -1191,6 +1305,7 @@ impl ShellWindow {
                         }
                     }
                 }
+                view.log_after_save("the list of changes was read again");
                 cx.notify();
             });
         })
@@ -2708,6 +2823,7 @@ impl ShellWindow {
             ChangesCanvasProps {
                 index: &proj.index,
                 state: &proj.changes,
+                editing: &self.agent.editing(agent::now_ms()),
                 theme,
             },
             ChangesActions {
@@ -2856,6 +2972,8 @@ impl Render for ShellWindow {
                         None if key == "themes" => self.toggle_themes(cx),
                         // A click on "Not now" of the catch-up's offer.
                         None if key == "not-now" => self.catch_up_put_off = true,
+                        // A click on "Projects": the project closes.
+                        None if key == "projects" => self.return_to_welcome(cx),
                         None => self.press_key(key, false, window, cx),
                     }
                 }
@@ -3604,6 +3722,7 @@ fn agent_flags(
             AgentDid::Read => FlagSign::AgentRead,
             AgentDid::Searched => FlagSign::AgentSearched,
             AgentDid::Edited => FlagSign::AgentEdited,
+            AgentDid::Saved => FlagSign::EditedNow,
         };
         if mark.left < 1.0 {
             fading.push((block.clone(), mark.left));
