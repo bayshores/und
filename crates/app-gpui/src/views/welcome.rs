@@ -1973,9 +1973,11 @@ impl ShellWindow {
                         // The Welcome building only turns.
                         on_scroll: Rc::new(|_, _, _, _, _| {}),
                         on_back: Rc::new(|_, _| {}),
+                        on_look_back: Rc::new(|_, _| {}),
                     },
                     labels: false,
                     click_hint: "",
+                    look_back: None,
                 });
                 div()
                     .flex_1()
@@ -2839,8 +2841,9 @@ impl ShellWindow {
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The test keys wait for the list of changes on the Changes tab,
-        // and for the offer of a catch-up.
+        // for the offer of a catch-up, and for the camera of the Stack.
         let ready_for_keys = self.catch_up_read
+            && (self.stack.is_settled() || self.map_flat)
             && self.project.as_ref().is_some_and(|proj| {
                 proj.active_tab != ActiveTab::Changes || proj.changes.impact.is_some()
             });
@@ -3756,6 +3759,12 @@ fn stack_element(
     let near: Vec<String> = marks.flags.iter().map(|flag| flag.block.clone()).collect();
     stack.look_at((goes_near && !near.is_empty()).then_some(near));
     stack.settle_look(!reduce_motion);
+    // The user moved the picture away from what the panel talks about:
+    // one click brings it back.
+    let look_back = stack.left_its_look().then_some(match &shows {
+        StackShows::Quiz(_) => "Back to the question",
+        _ => "Back to this stop",
+    });
     // A sign of the agent that gets weaker is drawn again and again.
     let sign_fades = agent_did.iter().any(|mark| mark.fading);
     if stack.keeps_moving(reduce_motion) || sign_fades {
@@ -3765,7 +3774,7 @@ fn stack_element(
         });
     }
 
-    let on_back = weak.clone();
+    let (on_back, on_look_back) = (weak.clone(), weak.clone());
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -3778,7 +3787,14 @@ fn stack_element(
         log: stack.log.clone(),
         labels: true,
         click_hint,
+        look_back,
         actions: StackActions {
+            on_look_back: Rc::new(move |_window, cx| {
+                let _ = on_look_back.update(cx, |this, cx| {
+                    this.stack.look_again(!platform::reduce_motion_enabled());
+                    cx.notify();
+                });
+            }),
             on_back: Rc::new(move |_window, cx| {
                 let _ = on_back.update(cx, |this, cx| {
                     this.stack.close_folder();
