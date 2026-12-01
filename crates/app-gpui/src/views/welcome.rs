@@ -1825,11 +1825,27 @@ impl ShellWindow {
             )
         };
 
-        let wordmark = svg()
-            .path(UND_WORDMARK)
-            .w(px(111.0))
-            .h(px(60.0))
-            .text_color(rgb(theme.text_primary));
+        // The und wordmark: "und" in IBM Plex Mono plus a block cursor in
+        // the theme's accent. An SVG draws in one color, so the cursor is a
+        // div. Sizes come from the outlines in und-wordmark.svg at 48 px tall.
+        let wordmark = div()
+            .flex()
+            .items_start()
+            .gap(px(10.1))
+            .child(
+                svg()
+                    .path(UND_WORDMARK)
+                    .w(px(104.8))
+                    .h(px(48.0))
+                    .text_color(rgb(theme.text_primary)),
+            )
+            .child(
+                div()
+                    .w(px(28.2))
+                    .h(px(47.2))
+                    .rounded(px(1.0))
+                    .bg(rgb(theme.accent_primary)),
+            );
 
         let tagline = div()
             .font_family(FONT_UI_FAMILY)
