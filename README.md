@@ -98,7 +98,16 @@ Measured on this repository (103 files) on an Apple Silicon Mac:
 
 Version 0.1 is an early alpha: the first version other people can try. All files are on the [release page](https://github.com/bayshores/und/releases/tag/v0.1.0), with a list of checksums (`SHA256SUMS`).
 
-There are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal, shows the map in your browser, and is what a coding agent uses. You can use one without the other.
+**In Claude Code**, two lines install und as a plugin, and nothing else is needed. Type them one after the other:
+
+```
+/plugin marketplace add bayshores/und
+/plugin install und@und
+```
+
+Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
+
+**Without Claude Code**, there are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal, shows the map in your browser, and is what a coding agent uses. You can use one without the other.
 
 | Your computer | Desktop app | Command-line program |
 |---|---|---|
@@ -228,7 +237,14 @@ The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. 
 - **What it costs:** the tokens of the list on each prompt that gets one, and about 0.2 seconds before the agent starts (measured on a project with 2,000 files).
 - **To turn it on or off:** run `/config` in Claude Code and change the row "Add und's file list to each prompt".
 
-The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
+To install it, type these two lines in Claude Code, one after the other:
+
+```
+/plugin marketplace add bayshores/und
+/plugin install und@und
+```
+
+The first time a skill needs the `und` program, the plugin downloads it from the release for your computer, checks it against its checksum and keeps it. To use a program you built yourself, set the environment variable `UND_BIN` to its path.
 
 ## See what your agent did
 

@@ -1,0 +1,52 @@
+# Runs when a release is published. It writes the address and the
+# checksums of that release into the Claude Code plugin (plugin/bin/und),
+# so the plugin downloads exactly that release, and commits the change to
+# main. Nobody has to do it by hand.
+#
+# It takes about 10 seconds and compiles nothing.
+name: Pin release
+
+on:
+  release:
+    types: [published]
+  # Started by hand for a release that already exists:
+  # `gh workflow run pin-release.yml -f tag=v0.1.0`
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of a published release, like v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+# A newer run stops an older one.
+concurrency:
+  group: pin-release
+  cancel-in-progress: true
+
+jobs:
+  pin:
+    name: Pin the plugin to the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Write the release into the plugin
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: scripts/pin-release.sh "${{ github.repository }}" "$TAG"
+      - name: Commit the change, if there is one
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if git diff --quiet; then
+            echo "The plugin already names $TAG: nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet --all --message "Pin the Claude Code plugin to und $TAG"
+          git push origin HEAD:main
