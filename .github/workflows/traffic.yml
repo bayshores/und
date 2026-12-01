@@ -1,0 +1,83 @@
+# Saves the repo's visitor numbers once a day. GitHub keeps them for only
+# 14 days, so without this job there is no way to see later which post or
+# site brought people.
+#
+# The numbers go to the branch `traffic-data`, one JSON file per kind and
+# day, so `main` gets no daily commits and CI never starts from this job.
+#
+# GitHub only shows these numbers to a token with "Administration: Read"
+# access, which the built-in token cannot get. The job therefore reads the
+# repository secret TRAFFIC_TOKEN (a fine-grained personal access token for
+# this repository only). Without that secret the job stops early and says so.
+name: Visitor log
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: traffic
+  cancel-in-progress: true
+
+jobs:
+  save:
+    name: Save visitor numbers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Stop if the token is missing
+        id: token
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          if [ -z "$TRAFFIC_TOKEN" ]; then
+            echo "::warning::The secret TRAFFIC_TOKEN is not set, so no visitor numbers were saved. See the comment at the top of .github/workflows/traffic.yml."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the data branch
+        if: steps.token.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q data && cd data
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          if git fetch -q --depth 1 origin traffic-data; then
+            git checkout -q -b traffic-data FETCH_HEAD
+          else
+            git checkout -q --orphan traffic-data
+          fi
+
+      - name: Read the numbers
+        if: steps.token.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          day=$(date -u +%Y-%m-%d)
+          repo="${{ github.repository }}"
+          for kind in views clones popular/referrers popular/paths; do
+            name=${kind#popular/}
+            mkdir -p "data/$name"
+            gh api "repos/$repo/traffic/$kind" > "data/$name/$day.json"
+          done
+          ls -R data | head -20
+
+      - name: Save them on the data branch
+        if: steps.token.outputs.ok == 'true'
+        working-directory: data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new to save."
+          else
+            git commit -q -m "Visitor numbers for $(date -u +%Y-%m-%d)"
+            git push -q origin traffic-data
+          fi
