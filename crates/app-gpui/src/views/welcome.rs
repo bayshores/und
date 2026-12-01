@@ -909,7 +909,13 @@ impl ShellWindow {
                     proj.node_count = node_count;
                     proj.edge_count = edge_count;
                 }
-                view.stack.forget_scene();
+                // An open folder that is gone falls back to one that is
+                // still there, and that is what is saved.
+                if let Some(proj) = view.project.as_ref() {
+                    let index = Arc::clone(&proj.index);
+                    view.stack.map_read_again(&index);
+                    view.remember_stack_folders();
+                }
                 view.cached_proof = None;
                 view.refresh_cached_proof();
                 view.log_after_save("the map was read again");

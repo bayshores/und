@@ -336,19 +336,40 @@ impl StackState {
     /// of them is gone, or the project is no longer shown as folders, it
     /// starts at the top of the project.
     pub fn reopen(&mut self, index: &GraphIndex, folders: &[String]) {
-        self.opened = if self.settings.stress_faces.is_some() {
-            Vec::new()
-        } else {
-            folder_chain(index, folders, self.settings.max_blocks)
-        };
+        let mut chain = self.folders_still_there(index, folders);
+        // Half of the way down is a place the person never left the
+        // project at: the top is easier to find one's way from.
+        if chain.len() != folders.len() {
+            chain.clear();
+        }
+        self.opened = chain;
         self.scene = None;
         self.cursor = None;
     }
 
-    /// The project was read again: the building is built anew from it
-    /// at the next picture. The opened folder stays open.
-    pub fn forget_scene(&mut self) {
+    /// The project was read again while it stays open (a file was saved,
+    /// a folder was deleted): the building is built anew from it at the
+    /// next picture. The opened folders stay open as far as they still
+    /// exist: a folder that is gone falls back to the nearest outer
+    /// folder that is still there, or to the top of the project.
+    pub fn map_read_again(&mut self, index: &GraphIndex) {
+        let open = self.opened_folders();
+        let kept = self.folders_still_there(index, &open);
+        if kept.len() != open.len() {
+            self.cursor = None;
+        }
+        self.opened = kept;
         self.scene = None;
+    }
+
+    /// The folders of `folders` (the outer one first) that can still be
+    /// opened in the building of `index`, up to the first one that is
+    /// gone, each with how its building is cut.
+    fn folders_still_there(&self, index: &GraphIndex, folders: &[String]) -> Vec<(String, usize)> {
+        if self.settings.stress_faces.is_some() {
+            return Vec::new();
+        }
+        folder_chain(index, folders, self.settings.max_blocks)
     }
 
     /// Leaves the opened folder: back to the building it is a block of.
@@ -519,9 +540,10 @@ impl StackState {
 
 /// Checks saved folders against the project as it is now. Gives each
 /// folder with the `folder_levels` of the building it is a block of, as
-/// `StackState::opened` keeps them. Empty when any of them can no longer
-/// be opened: a folder that was deleted or renamed, or a project that
-/// got small enough to show every file as its own block.
+/// `StackState::opened` keeps them. It stops before the first folder that
+/// can no longer be opened: a folder that was deleted or renamed, or a
+/// project that got small enough to show every file as its own block.
+/// The folders outside that one are kept.
 fn folder_chain(index: &GraphIndex, folders: &[String], most: usize) -> Vec<(String, usize)> {
     let mut chain: Vec<(String, usize)> = Vec::new();
     if folders.is_empty() {
@@ -533,7 +555,8 @@ fn folder_chain(index: &GraphIndex, folders: &[String], most: usize) -> Vec<(Str
             scene = build_stack_folder(index, outer, *levels, most);
         }
         if !scene.grouped || scene.find(folder).is_none() {
-            return Vec::new();
+            // This folder is gone: the ones outside it still exist.
+            return chain;
         }
         chain.push((folder.clone(), scene.folder_levels));
     }
@@ -2807,6 +2830,91 @@ mod tests {
         small.reopen(&index, &["src/ui/".to_string()]);
         assert_eq!(small.opened_folder(), None);
         assert!(!small.scene_for(&root, &index).grouped);
+    }
+
+    /// The index of a project of these files, each a little code file.
+    fn index_of_files(paths: &[&str]) -> GraphIndex {
+        use und_core::extract::extract;
+        use und_core::lang::{classify, FileClass};
+        use und_core::resolve::{build_graph, ProjectFile};
+        let files: Vec<ProjectFile> = paths
+            .iter()
+            .map(|path| {
+                let src = "export const value = 1;\n";
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, grammar) => Some(extract(grammar, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(1),
+                }
+            })
+            .collect();
+        GraphIndex::new(build_graph(std::path::Path::new("/none"), &files).graph)
+    }
+
+    const NESTED: [&str; 12] = [
+        "src/main.ts",
+        "src/ui/menus/j.ts",
+        "src/ui/menus/k.ts",
+        "src/ui/menus/l.ts",
+        "src/ui/forms/a.ts",
+        "src/ui/forms/b.ts",
+        "src/ui/forms/c.ts",
+        "src/ui/lists/d.ts",
+        "src/ui/lists/e.ts",
+        "src/ui/lists/f.ts",
+        "src/data/g.ts",
+        "src/data/h.ts",
+    ];
+
+    #[test]
+    fn after_the_map_is_read_again_a_gone_folder_falls_back_to_the_nearest_one() {
+        let root = PathBuf::from("/project");
+        let before = index_of_files(&NESTED);
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        stack.reopen(
+            &before,
+            &["src/ui/".to_string(), "src/ui/forms/".to_string()],
+        );
+        assert_eq!(stack.opened_folders(), ["src/ui/", "src/ui/forms/"]);
+        stack.scene_for(&root, &before);
+
+        // Nothing was deleted: the same folders stay open.
+        stack.map_read_again(&before);
+        assert_eq!(stack.opened_folders(), ["src/ui/", "src/ui/forms/"]);
+
+        // "src/ui/forms/" was deleted while the project stays open: the
+        // Stack shows "src/ui/", the nearest folder that is still there.
+        let without_forms: Vec<&str> = NESTED
+            .iter()
+            .copied()
+            .filter(|path| !path.starts_with("src/ui/forms/"))
+            .collect();
+        let after = index_of_files(&without_forms);
+        stack.cursor = Some("src/ui/forms/a.ts".to_string());
+        stack.map_read_again(&after);
+        assert_eq!(stack.opened_folders(), ["src/ui/"]);
+        assert_eq!(stack.cursor, None, "the cursor was in the gone folder");
+        let scene = stack.scene_for(&root, &after);
+        assert!(scene.find("src/ui/lists/").is_some());
+        assert!(scene.find("src/ui/forms/").is_none());
+
+        // All of "src/ui/" is gone too: the top of the project.
+        let only_data = index_of_files(&[
+            "src/main.ts",
+            "src/data/g.ts",
+            "src/data/h.ts",
+            "src/data/i.ts",
+        ]);
+        stack.map_read_again(&only_data);
+        assert_eq!(stack.opened_folder(), None);
+        assert!(stack.scene_for(&root, &only_data).find("src/ui/").is_none());
     }
 
     #[test]
