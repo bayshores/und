@@ -4,6 +4,8 @@
 //! The linker joins the two (`resolve/http.rs`), so the map can follow a
 //! click in the app to the server code that answers it.
 
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use crate::lang::Grammar;
@@ -36,7 +38,8 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Vec<RawHttp> {
     match grammar {
         Grammar::TypeScript | Grammar::Tsx => javascript(root, bytes),
         Grammar::Python => python(root, bytes),
-        Grammar::Rust | Grammar::Go => Vec::new(),
+        Grammar::Rust => rust(root, bytes),
+        Grammar::Go => go(root, bytes),
     }
 }
 
@@ -110,7 +113,8 @@ pub(crate) fn normal_path(raw: &str) -> Option<String> {
             let changes = part.contains('\u{0}')
                 || (part.starts_with('{') && part.ends_with('}'))
                 || (part.starts_with('<') && part.ends_with('>'))
-                || part.starts_with(':');
+                || part.starts_with(':')
+                || part.starts_with('*');
             if changes {
                 "*"
             } else {
@@ -431,6 +435,553 @@ fn python(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
     found
 }
 
+// ---------------------------------------------------------------------------
+// Rust (axum, actix-web, rocket)
+// ---------------------------------------------------------------------------
+
+fn rust_string(node: Node, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string_literal" => {
+            let raw = text(node, bytes);
+            Some(raw.strip_prefix('"')?.strip_suffix('"')?.to_string())
+        }
+        "raw_string_literal" => {
+            let raw = text(node, bytes);
+            let start = raw.find('"')?;
+            let end = raw.rfind('"')?;
+            (end > start).then(|| raw[start + 1..end].to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Last segment of an identifier, scoped identifier, or field expression.
+fn rust_call_name<'a>(function: Node<'a>, bytes: &'a [u8]) -> Option<&'a str> {
+    match function.kind() {
+        "identifier" => Some(text(function, bytes)),
+        "scoped_identifier" => function.child_by_field_name("name").map(|n| text(n, bytes)),
+        "field_expression" => function
+            .child_by_field_name("field")
+            .map(|n| text(n, bytes)),
+        _ => None,
+    }
+}
+
+/// If `arg` names a local function (either `handler` or `mod::handler`),
+/// return that function's `start_byte` so the route attaches to it.
+fn rust_handler_byte(arg: Node, bytes: &[u8], fn_bytes: &HashMap<&str, usize>) -> Option<usize> {
+    let name = match arg.kind() {
+        "identifier" => text(arg, bytes),
+        "scoped_identifier" => text(arg.child_by_field_name("name")?, bytes),
+        _ => return None,
+    };
+    fn_bytes.get(name).copied()
+}
+
+/// Prefix from enclosing `.nest("/api", ...)` or `scope("/api")` calls.
+fn rust_enclosing_prefix(node: Node, bytes: &[u8]) -> String {
+    let mut prefixes = Vec::new();
+    let mut cur = node.parent();
+    while let Some(parent) = cur {
+        if parent.kind() == "call_expression" {
+            if let Some(func) = parent.child_by_field_name("function") {
+                if matches!(rust_call_name(func, bytes), Some("nest" | "scope")) {
+                    if let Some(args) = parent.child_by_field_name("arguments") {
+                        if let Some(first) = args.named_child(0) {
+                            if let Some(p) = rust_string(first, bytes) {
+                                if p.starts_with('/') {
+                                    prefixes.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = parent.parent();
+    }
+    prefixes.reverse();
+    prefixes.concat()
+}
+
+fn rust(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
+    let all = descendants(root);
+
+    // Map local function names to their start_byte so route registrations
+    // attach directly to the handler function when defined in the same file.
+    let mut fn_bytes: HashMap<&str, usize> = HashMap::new();
+    for node in &all {
+        if node.kind() == "function_item" {
+            if let Some(name) = node.child_by_field_name("name") {
+                fn_bytes
+                    .entry(text(name, bytes))
+                    .or_insert(node.start_byte());
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+
+    for node in &all {
+        // 1. Actix-web / Rocket attribute macros: `#[get("/scans")]`,
+        //    `#[actix_web::post("/scans")]`, `#[route("/scans", method = "GET")]`.
+        if node.kind() == "attribute_item" {
+            let Some(attr) = node.named_child(0).filter(|n| n.kind() == "attribute") else {
+                continue;
+            };
+            let mut cursor = attr.walk();
+            let children: Vec<Node> = attr.named_children(&mut cursor).collect();
+            let Some(head) = children.first() else {
+                continue;
+            };
+            let attr_name = match head.kind() {
+                "identifier" => text(*head, bytes),
+                "scoped_identifier" => head
+                    .child_by_field_name("name")
+                    .map(|n| text(n, bytes))
+                    .unwrap_or(""),
+                _ => continue,
+            };
+            let lower = attr_name.to_ascii_lowercase();
+            let is_method = METHODS.contains(&lower.as_str());
+            if !is_method && lower != "route" {
+                continue;
+            }
+            let Some(tree) = children.iter().find(|n| n.kind() == "token_tree") else {
+                continue;
+            };
+            let tree_nodes = descendants(*tree);
+            let strings: Vec<String> = tree_nodes
+                .iter()
+                .filter_map(|n| rust_string(*n, bytes))
+                .collect();
+            let Some(raw_path) = strings.first() else {
+                continue;
+            };
+            let Some(path) = normal_path(raw_path) else {
+                continue;
+            };
+            let method = if is_method {
+                Some(lower.to_uppercase())
+            } else {
+                // `#[route("/scans", method = "POST")]`
+                strings
+                    .iter()
+                    .skip(1)
+                    .find(|s| METHODS.contains(&s.to_ascii_lowercase().as_str()))
+                    .map(|s| s.to_uppercase())
+            };
+            // Attach to the following `function_item` (skipping sibling attributes/comments).
+            let mut sib = node.next_named_sibling();
+            let mut fn_byte = None;
+            while let Some(s) = sib {
+                match s.kind() {
+                    "attribute_item" | "line_comment" | "block_comment" => {
+                        sib = s.next_named_sibling();
+                    }
+                    "function_item" => {
+                        fn_byte = Some(s.start_byte());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let Some(byte) = fn_byte else {
+                continue;
+            };
+            found.push(RawHttp {
+                found: HttpUse {
+                    method,
+                    path,
+                    line: line(*node),
+                    in_def: None,
+                },
+                byte,
+                answered: true,
+            });
+            continue;
+        }
+
+        // 2. Axum `.route("/path", get(handler).post(handler2))` and
+        //    Actix `.route("/path", web::get().to(handler))` / `web::resource("/path").route(...)`.
+        if node.kind() != "call_expression" {
+            continue;
+        }
+        let Some(function) = node.child_by_field_name("function") else {
+            continue;
+        };
+        if rust_call_name(function, bytes) != Some("route") {
+            continue;
+        }
+        let Some(arguments) = node.child_by_field_name("arguments") else {
+            continue;
+        };
+        let mut arg_cursor = arguments.walk();
+        let args: Vec<Node> = arguments.named_children(&mut arg_cursor).collect();
+
+        // Determine `(raw_path, handler_expr)` from either `.route("/p", expr)`
+        // or `web::resource("/p").route(expr)`.
+        let (raw_path, handler_expr) = if args.len() >= 2 {
+            let Some(p) = rust_string(args[0], bytes) else {
+                continue;
+            };
+            (p, args[1])
+        } else if args.len() == 1 && function.kind() == "field_expression" {
+            let Some(recv) = function.child_by_field_name("value") else {
+                continue;
+            };
+            if recv.kind() != "call_expression" {
+                continue;
+            }
+            let Some(recv_fn) = recv.child_by_field_name("function") else {
+                continue;
+            };
+            if rust_call_name(recv_fn, bytes) != Some("resource") {
+                continue;
+            }
+            let Some(recv_args) = recv.child_by_field_name("arguments") else {
+                continue;
+            };
+            let mut rc = recv_args.walk();
+            let Some(first) = recv_args.named_children(&mut rc).next() else {
+                continue;
+            };
+            let Some(p) = rust_string(first, bytes) else {
+                continue;
+            };
+            (p, args[0])
+        } else {
+            continue;
+        };
+
+        let prefix = rust_enclosing_prefix(*node, bytes);
+        let full = if prefix.is_empty() {
+            raw_path
+        } else {
+            format!("{prefix}{raw_path}")
+        };
+        let Some(path) = normal_path(&full) else {
+            continue;
+        };
+
+        // Walk method calls inside `handler_expr` in source order:
+        // `get(h)`, `routing::post(h)`, `get(h1).post(h2)`, `web::get().to(h)`.
+        let mut method_calls: Vec<Node> = descendants(handler_expr)
+            .into_iter()
+            .filter(|sub| sub.kind() == "call_expression")
+            .collect();
+        method_calls.sort_by_key(|sub| {
+            sub.child_by_field_name("function")
+                .map(|f| match f.kind() {
+                    "field_expression" => f
+                        .child_by_field_name("field")
+                        .map_or(f.start_byte(), |field| field.start_byte()),
+                    _ => f.start_byte(),
+                })
+                .unwrap_or_else(|| sub.start_byte())
+        });
+        let mut added = false;
+        for sub in method_calls {
+            let Some(sub_fn) = sub.child_by_field_name("function") else {
+                continue;
+            };
+            let Some(sub_name) = rust_call_name(sub_fn, bytes) else {
+                continue;
+            };
+            let lower = sub_name.to_ascii_lowercase();
+            let method = if METHODS.contains(&lower.as_str()) {
+                Some(lower.to_uppercase())
+            } else if lower == "any" {
+                None
+            } else {
+                continue;
+            };
+
+            // Try to find the local handler function from `get(handler)` or `web::get().to(handler)`.
+            let mut byte = node.start_byte();
+            if let Some(sub_args) = sub.child_by_field_name("arguments") {
+                if let Some(first_arg) = sub_args.named_child(0) {
+                    if let Some(hb) = rust_handler_byte(first_arg, bytes, &fn_bytes) {
+                        byte = hb;
+                    }
+                }
+            }
+            if byte == node.start_byte() {
+                // Check Actix `web::get().to(handler)` where `sub` is the receiver of `.to(handler)`.
+                if let Some(field_parent) = sub.parent().filter(|p| p.kind() == "field_expression")
+                {
+                    if let Some(to_call) = field_parent
+                        .parent()
+                        .filter(|p| p.kind() == "call_expression")
+                    {
+                        if to_call
+                            .child_by_field_name("function")
+                            .and_then(|f| rust_call_name(f, bytes))
+                            == Some("to")
+                        {
+                            if let Some(to_args) = to_call.child_by_field_name("arguments") {
+                                if let Some(first_arg) = to_args.named_child(0) {
+                                    if let Some(hb) = rust_handler_byte(first_arg, bytes, &fn_bytes)
+                                    {
+                                        byte = hb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            found.push(RawHttp {
+                found: HttpUse {
+                    method,
+                    path: path.clone(),
+                    line: line(*node),
+                    in_def: None,
+                },
+                byte,
+                answered: true,
+            });
+            added = true;
+        }
+        if !added {
+            found.push(RawHttp {
+                found: HttpUse {
+                    method: None,
+                    path,
+                    line: line(*node),
+                    in_def: None,
+                },
+                byte: node.start_byte(),
+                answered: true,
+            });
+        }
+    }
+
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Go (net/http, chi, gin, echo, fiber)
+// ---------------------------------------------------------------------------
+
+const GO_NON_ROUTERS: &[&str] = &[
+    "headers", "header", "values", "query", "params", "env", "config", "cache", "store", "map",
+    "dict", "ctx", "context", "flags", "viper",
+];
+
+fn go_string(node: Node, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "interpreted_string_literal" => {
+            let raw = text(node, bytes);
+            Some(raw.strip_prefix('"')?.strip_suffix('"')?.to_string())
+        }
+        "raw_string_literal" => {
+            let raw = text(node, bytes);
+            Some(raw.strip_prefix('`')?.strip_suffix('`')?.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Go 1.22 net/http pattern: `"GET /scans/{id}"` -> `(Some("GET"), "/scans/{id}")`.
+fn split_go_pattern(raw: &str) -> (Option<String>, &str) {
+    if let Some((first, rest)) = raw.split_once(' ') {
+        let lower = first.to_ascii_lowercase();
+        let trimmed = rest.trim_start();
+        if METHODS.contains(&lower.as_str()) && trimmed.starts_with('/') {
+            return (Some(lower.to_uppercase()), trimmed);
+        }
+    }
+    (None, raw)
+}
+
+fn go_handler_byte(arg: Node, bytes: &[u8], fn_bytes: &HashMap<&str, usize>) -> Option<usize> {
+    let name = match arg.kind() {
+        "identifier" => text(arg, bytes),
+        "selector_expression" => text(arg.child_by_field_name("field")?, bytes),
+        _ => return None,
+    };
+    fn_bytes.get(name).copied()
+}
+
+fn go_walk(
+    node: Node,
+    bytes: &[u8],
+    enclosing_prefix: &str,
+    group_prefixes: &HashMap<String, String>,
+    fn_bytes: &HashMap<&str, usize>,
+    found: &mut Vec<RawHttp>,
+) {
+    if node.kind() == "call_expression" {
+        if let (Some(function), Some(arguments)) = (
+            node.child_by_field_name("function"),
+            node.child_by_field_name("arguments"),
+        ) {
+            if function.kind() == "selector_expression" {
+                let operand = function.child_by_field_name("operand");
+                let field = function.child_by_field_name("field");
+                if let (Some(operand), Some(field)) = (operand, field) {
+                    let recv = text(operand, bytes);
+                    let method_name = text(field, bytes);
+                    let lower = method_name.to_ascii_lowercase();
+                    let mut ac = arguments.walk();
+                    let args: Vec<Node> = arguments.named_children(&mut ac).collect();
+
+                    // Chi `r.Route("/scans", func(r chi.Router) { ... })`
+                    if lower == "route" && args.len() >= 2 {
+                        if let Some(seg) = go_string(args[0], bytes) {
+                            let next_prefix = format!("{enclosing_prefix}{seg}");
+                            let mut c = node.walk();
+                            for child in node.children(&mut c) {
+                                go_walk(
+                                    child,
+                                    bytes,
+                                    &next_prefix,
+                                    group_prefixes,
+                                    fn_bytes,
+                                    found,
+                                );
+                            }
+                            return;
+                        }
+                    }
+
+                    let recv_lower = recv.to_ascii_lowercase();
+                    if !GO_NON_ROUTERS.contains(&recv_lower.as_str()) && args.len() >= 2 {
+                        let is_handle = matches!(lower.as_str(), "handlefunc" | "handle");
+                        let is_http_method = METHODS.contains(&lower.as_str()) || lower == "any";
+                        if is_handle || is_http_method {
+                            if let Some(raw_str) = go_string(args[0], bytes) {
+                                let (pattern_method, raw_path) = if is_handle {
+                                    split_go_pattern(&raw_str)
+                                } else {
+                                    (None, raw_str.as_str())
+                                };
+                                let method = if is_handle {
+                                    pattern_method
+                                } else if lower == "any" {
+                                    None
+                                } else {
+                                    Some(lower.to_uppercase())
+                                };
+                                let group_prefix =
+                                    group_prefixes.get(recv).map(String::as_str).unwrap_or("");
+                                let combined =
+                                    format!("{enclosing_prefix}{group_prefix}{raw_path}");
+                                if let Some(path) = normal_path(&combined) {
+                                    // Gin/Chi allow middleware args before the final handler.
+                                    let byte = args[1..]
+                                        .iter()
+                                        .rev()
+                                        .find_map(|arg| go_handler_byte(*arg, bytes, fn_bytes))
+                                        .unwrap_or_else(|| node.start_byte());
+                                    found.push(RawHttp {
+                                        found: HttpUse {
+                                            method,
+                                            path,
+                                            line: line(node),
+                                            in_def: None,
+                                        },
+                                        byte,
+                                        answered: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        go_walk(
+            child,
+            bytes,
+            enclosing_prefix,
+            group_prefixes,
+            fn_bytes,
+            found,
+        );
+    }
+}
+
+fn go(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
+    let all = descendants(root);
+
+    let mut fn_bytes: HashMap<&str, usize> = HashMap::new();
+    let mut group_prefixes: HashMap<String, String> = HashMap::new();
+    for node in &all {
+        match node.kind() {
+            "function_declaration" | "method_declaration" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    fn_bytes
+                        .entry(text(name, bytes))
+                        .or_insert(node.start_byte());
+                }
+            }
+            // `v1 := r.Group("/api/v1")` (Gin / Echo / Fiber)
+            "short_var_declaration" | "assignment_statement" => {
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    continue;
+                };
+                let mut lc = left.walk();
+                let mut rc = right.walk();
+                let (Some(lhs), Some(rhs)) = (
+                    left.named_children(&mut lc).next(),
+                    right.named_children(&mut rc).next(),
+                ) else {
+                    continue;
+                };
+                if lhs.kind() != "identifier" || rhs.kind() != "call_expression" {
+                    continue;
+                }
+                let Some(func) = rhs.child_by_field_name("function") else {
+                    continue;
+                };
+                if func.kind() != "selector_expression" {
+                    continue;
+                }
+                let field_name = func
+                    .child_by_field_name("field")
+                    .map(|f| text(f, bytes))
+                    .unwrap_or("");
+                if !matches!(field_name, "Group" | "PathPrefix") {
+                    continue;
+                }
+                let Some(args) = rhs.child_by_field_name("arguments") else {
+                    continue;
+                };
+                if let Some(first) = args.named_child(0) {
+                    if let Some(prefix) = go_string(first, bytes) {
+                        if prefix.starts_with('/') {
+                            let parent_prefix = func
+                                .child_by_field_name("operand")
+                                .and_then(|op| group_prefixes.get(text(op, bytes)))
+                                .cloned()
+                                .unwrap_or_default();
+                            group_prefixes.insert(
+                                text(lhs, bytes).to_string(),
+                                format!("{parent_prefix}{prefix}"),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = Vec::new();
+    go_walk(root, bytes, "", &group_prefixes, &fn_bytes, &mut found);
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +1079,114 @@ export function list() { return api.get('/scans'); }
             "export async function createScan(): Promise<string> {\n  const data = await postJson<{ id: string }>('/scans', 'create scan failed')\n  return data.id\n}\n",
         );
         assert_eq!(found, [(Some("POST".to_string()), "/scans".to_string())]);
+    }
+
+    #[test]
+    fn rust_axum_and_actix_routes_are_found_and_attached_to_handlers() {
+        let axum_src = r#"
+async fn list_scans() {}
+async fn create_scan() {}
+
+fn app() {
+    let api = Router::new()
+        .route("/scans", get(list_scans).post(create_scan));
+    Router::new().nest("/api", api);
+}
+"#;
+        let facts = extract(Grammar::Rust, axum_src).unwrap();
+        let found: Vec<(Option<&str>, &str, Option<&str>)> = facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method.as_deref(),
+                    r.path.as_str(),
+                    r.in_def.map(|i| facts.defs[i].name.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (Some("GET"), "/scans", Some("list_scans")),
+                (Some("POST"), "/scans", Some("create_scan")),
+            ]
+        );
+
+        let actix_src = r#"
+#[get("/health")]
+async fn health() {}
+
+#[actix_web::post("/scans/{id}")]
+async fn update_scan() {}
+
+fn configure(cfg: &mut ServiceConfig) {
+    cfg.service(web::resource("/items/{id}").route(web::delete().to(delete_item)));
+}
+
+async fn delete_item() {}
+"#;
+        let actix_facts = extract(Grammar::Rust, actix_src).unwrap();
+        let actix_found: Vec<(Option<&str>, &str, Option<&str>)> = actix_facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method.as_deref(),
+                    r.path.as_str(),
+                    r.in_def.map(|i| actix_facts.defs[i].name.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actix_found,
+            vec![
+                (Some("GET"), "/health", Some("health")),
+                (Some("POST"), "/scans/*", Some("update_scan")),
+                (Some("DELETE"), "/items/*", Some("delete_item")),
+            ]
+        );
+    }
+
+    #[test]
+    fn go_net_http_chi_and_gin_routes_are_found() {
+        let go_src = r#"package server
+
+func listScans(w http.ResponseWriter, r *http.Request) {}
+func updateScan(w http.ResponseWriter, r *http.Request) {}
+func getItem(w http.ResponseWriter, r *http.Request) {}
+func createItem(c *gin.Context) {}
+
+func register(mux *http.ServeMux, r chi.Router, g *gin.Engine) {
+    http.HandleFunc("/scans", listScans)
+    mux.HandleFunc("POST /scans/{id}", updateScan)
+    r.Route("/api", func(r chi.Router) {
+        r.Get("/items/{id}", getItem)
+    })
+    v1 := g.Group("/v1")
+    v1.POST("/items/:id", authMiddleware, createItem)
+}
+"#;
+        let facts = extract(Grammar::Go, go_src).unwrap();
+        let found: Vec<(Option<&str>, &str, Option<&str>)> = facts
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.method.as_deref(),
+                    r.path.as_str(),
+                    r.in_def.map(|i| facts.defs[i].name.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (None, "/scans", Some("listScans")),
+                (Some("POST"), "/scans/*", Some("updateScan")),
+                (Some("GET"), "/api/items/*", Some("getItem")),
+                (Some("POST"), "/v1/items/*", Some("createItem")),
+            ]
+        );
     }
 }

@@ -256,6 +256,61 @@ impl GraphIndex {
         })
     }
 
+    /// For every file the program reaches: how many steps it is from the
+    /// start. A start file is 0 steps.
+    ///
+    /// The number is the length of the way `route` shows for the file, so
+    /// the two never disagree: along calls where calls lead there, along
+    /// imports where they do not, from a program's start before any other
+    /// start. Tests, and files that no start leads to, are left out.
+    pub fn steps_from_start(&self) -> BTreeMap<usize, usize> {
+        let entries = self.entry_files();
+        let programs: Vec<usize> = entries
+            .iter()
+            .copied()
+            .filter(|&entry| {
+                self.layer_of(entry)
+                    .is_some_and(|part| part.kind.is_program())
+            })
+            .collect();
+        let (calls, imports) = (self.call_links(), self.file_links().1);
+        let mut steps = BTreeMap::new();
+        for starts in [programs.as_slice(), entries] {
+            for links in [&calls, &imports] {
+                for (file, distance) in self.distances(starts, links) {
+                    steps.entry(file).or_insert(distance);
+                }
+            }
+        }
+        steps
+    }
+
+    /// The fewest links from any of `starts` to every file they lead to,
+    /// without passing tests. Breadth first from every start at once.
+    fn distances(
+        &self,
+        starts: &[usize],
+        links: &BTreeMap<usize, BTreeSet<usize>>,
+    ) -> BTreeMap<usize, usize> {
+        let mut distance: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for &start in starts {
+            if distance.insert(start, 0).is_none() {
+                queue.push_back(start);
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            let further = distance[&current] + 1;
+            for &next in links.get(&current).into_iter().flatten() {
+                if !self.is_test(next) && !distance.contains_key(&next) {
+                    distance.insert(next, further);
+                    queue.push_back(next);
+                }
+            }
+        }
+        distance
+    }
+
     /// For every file: the files whose code it runs (calls, or builds on
     /// with `extends` or `implements`).
     fn call_links(&self) -> BTreeMap<usize, BTreeSet<usize>> {
@@ -263,7 +318,11 @@ impl GraphIndex {
         for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
             if !matches!(
                 edge.kind,
-                EdgeKind::Calls | EdgeKind::Inherits | EdgeKind::Implements | EdgeKind::Requests
+                EdgeKind::Calls
+                    | EdgeKind::Renders
+                    | EdgeKind::Inherits
+                    | EdgeKind::Implements
+                    | EdgeKind::Requests
             ) {
                 continue;
             }
