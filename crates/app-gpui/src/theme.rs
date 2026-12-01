@@ -489,6 +489,10 @@ pub struct AppSettings {
     pub recent_projects: Vec<RecentProject>,
     #[serde(default)]
     pub imported_themes: Vec<ThemeTokens>,
+    /// The "Less motion" switch: views change at once and nothing moves
+    /// by itself, also when the computer's own setting is off.
+    #[serde(default)]
+    pub less_motion: bool,
 }
 
 impl Default for AppSettings {
@@ -500,6 +504,7 @@ impl Default for AppSettings {
             editor: EditorPreference::Auto,
             recent_projects: Vec::new(),
             imported_themes: Vec::new(),
+            less_motion: false,
         }
     }
 }
@@ -603,6 +608,7 @@ impl Global for ThemeStore {}
 
 impl ThemeStore {
     pub fn new(settings: AppSettings, system_mode: ThemeMode, use_glass: bool) -> Self {
+        crate::platform::set_less_motion(settings.less_motion);
         let active = settings.resolve_theme(system_mode);
         Self {
             settings,
@@ -634,6 +640,12 @@ impl ThemeStore {
     pub fn import_theme(&mut self, theme: ThemeTokens) {
         self.settings.add_and_select_imported(theme);
         self.active = self.settings.resolve_theme(self.system_mode);
+        let _ = self.settings.save();
+    }
+
+    pub fn set_less_motion(&mut self, on: bool) {
+        self.settings.less_motion = on;
+        crate::platform::set_less_motion(on);
         let _ = self.settings.save();
     }
 
