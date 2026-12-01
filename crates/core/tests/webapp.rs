@@ -159,3 +159,25 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
     );
     assert!(tour.explain.ends_with("2 test files check it."));
 }
+
+/// The scan report and the overview count the same code files. The
+/// sample has `index.html`: code on the map whose structure und does not
+/// read yet, so it is not in the scan's list of files that were read.
+#[test]
+fn the_scan_report_and_the_overview_count_the_same_code_files() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-webapp-count-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    assert!(report.files.iter().all(|file| file.path != "index.html"));
+    let overview = GraphIndex::new(graph).overview();
+    assert_eq!(report.code_files, overview.code_files);
+    assert_eq!(report.code_files, report.files.len() + 1);
+}
