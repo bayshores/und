@@ -11,6 +11,7 @@ use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
 
+mod agents_note;
 mod answers;
 mod mcp;
 
@@ -178,6 +179,16 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Show a short note that tells coding agents about the map, for the
+    /// project's AGENTS.md or CLAUDE.md. Writes it only with --write.
+    AgentsNote {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Add the note to the file. Without this, nothing is changed.
+        #[arg(long)]
+        write: bool,
+    },
     /// Ask the graph a question.
     Query {
         /// What to ask.
@@ -229,6 +240,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|| PathBuf::from("."));
             mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
         }
+        Command::AgentsNote { path, write } => run_agents_note(&path, write),
         Command::Diff {
             path,
             since,
@@ -430,6 +442,27 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
     }
     let store = Store::open(&db_path)?;
     print!("{}", query_text(what, &store, name)?);
+    Ok(())
+}
+
+fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
+    let file = agents_note::target(path);
+    let shown = file.display();
+    if agents_note::has_note(&file) {
+        println!("{shown} already has the note about und's map. Nothing to do.");
+        return Ok(());
+    }
+    if !write {
+        println!("This note would be added to the end of {shown}:\n");
+        print!("{}", agents_note::note());
+        println!("\nTo add it, run the same command with --write.");
+        return Ok(());
+    }
+    match agents_note::write(&file)? {
+        agents_note::Outcome::Created => println!("Made {shown} with the note about und's map."),
+        agents_note::Outcome::Added => println!("Added the note about und's map to {shown}."),
+        agents_note::Outcome::AlreadyThere => println!("{shown} already has the note."),
+    }
     Ok(())
 }
 

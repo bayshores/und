@@ -110,6 +110,8 @@ The plugin's launcher downloads the `und` program from a release. No release exi
 
 `und` must be on your `PATH` for these commands, or use the full path of the program you built.
 
+An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
+
 
 
 | Folder | What is in it |
