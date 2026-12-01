@@ -71,6 +71,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
+| `und pack "fix the login redirect" --path my-project` | Lists the files and functions that matter for that task, most relevant first, each with the reason |
 | `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
 und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
@@ -100,6 +101,12 @@ The plugin's launcher downloads the `und` program from a release. No release exi
 ## Use it from a coding agent
 
 `und mcp` lets a coding agent ask the map questions directly, through MCP (the Model Context Protocol): where something is defined, what calls it, what a file imports, and what a change affects. Every answer is read from the code, with file and line.
+
+At the start of a task an agent knows no names yet. For that there is `pack`: the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list. You can run it yourself:
+
+```sh
+und pack "fix the login redirect" --path my-project
+```
 
 - **Claude Code with the plugin:** nothing to do. The plugin starts `und mcp` by itself.
 - **Claude Code without the plugin:** run this once inside your project:

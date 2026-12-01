@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use clap::ValueEnum;
 use und_core::impact::{changes_since, ChangeStatus, Impact, Symbol};
 use und_core::model::Node;
+use und_core::pack::{Pack, PackOptions};
 use und_core::store::{EdgeRow, Store};
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
@@ -84,6 +85,101 @@ pub fn impact_of(root: &Path, since: &str, db: Option<&Path>) -> Result<Impact> 
     let report = rescan(root, db)?;
     let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
     Ok(index.impact(since, &changes))
+}
+
+/// The files and functions that matter for a task given in plain words,
+/// best first. Scans first, so the map matches the files as they are.
+pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
+    let report = rescan(root, db)?;
+    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    // Without git, or before the first commit, no file counts as changed.
+    let changed: Vec<String> = changes_since(root, "HEAD")
+        .map(|changes| changes.into_iter().map(|change| change.path).collect())
+        .unwrap_or_default();
+    Ok(index.pack(task, &changed, &PackOptions::default()))
+}
+
+/// About how many characters one token of an AI model holds. A size
+/// limit in tokens is turned into characters with it.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// The answer of `pack` as text, cut so it stays near `max_tokens`.
+/// The first file is always shown.
+pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
+    let mut out = String::new();
+    if pack.words.is_empty() {
+        say!(
+            out,
+            "This task has no word to look for. Name what the work is about, for example \"fix the login redirect\"."
+        );
+        return out;
+    }
+    let missing = pack
+        .unmatched
+        .iter()
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if pack.files.is_empty() {
+        say!(
+            out,
+            "Nothing on the map matches this task. No name, path or comment contains {missing}."
+        );
+        say!(
+            out,
+            "Try the name of a function, class or file, or other words for the same thing."
+        );
+        return out;
+    }
+    say!(out, "For \"{}\", most relevant first:", pack.task);
+    // Room for the closing lines.
+    let limit = (max_tokens * CHARS_PER_TOKEN).saturating_sub(300);
+    let mut shown = 0;
+    for (number, file) in pack.files.iter().enumerate() {
+        let mut entry = String::new();
+        let lines = file
+            .lines
+            .map(|n| format!("  ({n} lines)"))
+            .unwrap_or_default();
+        say!(entry, "\n{}. {}{lines}", number + 1, file.path);
+        if let Some(text) = &file.description {
+            say!(entry, "   what it is: {text}");
+        }
+        say!(entry, "   why: {}", file.reasons.join("; "));
+        for symbol in &file.symbols {
+            let location = match (symbol.start_line, symbol.end_line) {
+                (Some(start), Some(end)) => format!("{}:{start}-{end}", file.path),
+                _ => file.path.clone(),
+            };
+            let what = symbol
+                .signature
+                .clone()
+                .unwrap_or_else(|| format!("{} {}", symbol.kind, symbol.name));
+            say!(entry, "   {location}  {what}");
+        }
+        if shown > 0 && out.len() + entry.len() > limit {
+            break;
+        }
+        out.push_str(&entry);
+        shown += 1;
+    }
+    say!(out);
+    let hidden = pack.files.len() - shown + pack.left_out;
+    if hidden > 0 {
+        say!(
+            out,
+            "{} more match less well and were left out to keep this short.",
+            files(hidden)
+        );
+    }
+    if !pack.unmatched.is_empty() {
+        say!(out, "No name, path or comment contains {missing}.");
+    }
+    say!(
+        out,
+        "A link marked `likely` was matched by name only. Ask `about` a name for everything the map knows about it."
+    );
+    out
 }
 
 /// One answer with everything the graph knows about `name`. Made for an
