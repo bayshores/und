@@ -369,7 +369,7 @@ impl QuizSessionSlot {
     }
 
     /// Recomputes `subject_id`, `choice_ids`, `answered_id`, `correct_id`, and `wrong_id`
-    /// for `QuizCanvasOverlay` synchronization.
+    /// from the current question.
     pub fn sync_overlay_fields(&mut self, index: &GraphIndex) {
         let Some(question) = self.current_question().cloned() else {
             self.subject_id = None;

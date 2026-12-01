@@ -1,6 +1,6 @@
 //! 4-Shelf Territory Map canvas with micro-dot drafting background, peeking
 //! neighbor districts, zero-crossing parallel orthogonal fibers (`BusRoute`),
-//! pan/zoom camera, and clean Quiz mode hooks for Sub-Issue 5 reuse.
+//! and pan/zoom camera.
 
 use std::rc::Rc;
 
@@ -12,7 +12,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::layout_territory::{
-    build_territory, build_territory_for_quiz, BusKind, BusRoute, TerritoryCard, TerritoryScene,
+    build_territory, BusKind, BusRoute, TerritoryCard, TerritoryScene,
 };
 use und_core::overview::{Overview, OverviewPart};
 use und_core::plain::plain_role_for_file;
@@ -29,16 +29,6 @@ use crate::theme::{ThemeMode, ThemeTokens};
 /// vertically stacked shelf layout so cards never clip horizontally.
 pub const RESPONSIVE_STACK_WIDTH: f32 = 1200.0;
 
-/// Optional Quiz-mode visual overlay so Sub-Issue 5 can embed the exact same
-/// interactive `TerritoryCanvas` with custom click callbacks.
-#[derive(Debug, Clone, Default)]
-pub struct QuizCanvasOverlay {
-    pub subject_id: Option<String>,
-    pub choice_ids: Vec<String>,
-    pub correct_id: Option<String>,
-    pub wrong_id: Option<String>,
-}
-
 pub type CanvasUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type CardClickAction = Rc<dyn Fn(TerritoryCard, &mut Window, &mut gpui::App)>;
 pub type CardHoverAction = Rc<dyn Fn(Option<String>, &mut Window, &mut gpui::App)>;
@@ -48,7 +38,7 @@ pub type PanDeltaAction = Rc<dyn Fn(f32, f32, &mut Window, &mut gpui::App)>;
 pub type WheelZoomAction = Rc<dyn Fn(f32, &mut Window, &mut gpui::App)>;
 pub type DragPointAction = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>;
 
-/// Callbacks emitted by `TerritoryCanvas` back to its host view (`Map` or `Quiz`).
+/// Callbacks emitted by `TerritoryCanvas` back to its host view.
 pub struct TerritoryCallbacks {
     pub on_click_card: CardClickAction,
     pub on_hover_card: CardHoverAction,
@@ -77,7 +67,6 @@ pub struct TerritoryCanvasProps<'a> {
     pub camera: CameraState,
     pub theme: &'a ThemeTokens,
     pub window_width: f32,
-    pub quiz_overlay: Option<&'a QuizCanvasOverlay>,
 }
 
 /// Maps `TerritoryCard::icon_kind` or file path to a bundled icon.
@@ -118,19 +107,9 @@ pub fn render_territory_canvas(
     callbacks: TerritoryCallbacks,
 ) -> AnyElement {
     let theme = props.theme;
-    let is_quiz_mode = props.quiz_overlay.is_some();
-    let scene = if let Some(q) = props.quiz_overlay {
-        build_territory_for_quiz(
-            props.index,
-            props.active_view_id,
-            q.subject_id.as_deref(),
-            &q.choice_ids,
-        )
-    } else {
-        // When no card is clicked yet, hovering any card previews its live fibers.
-        let focus_id = props.selected_file_id.or(props.hovered_card_id);
-        build_territory(props.index, props.active_view_id, focus_id)
-    };
+    // When no card is clicked yet, hovering any card previews its live fibers.
+    let focus_id = props.selected_file_id.or(props.hovered_card_id);
+    let scene = build_territory(props.index, props.active_view_id, focus_id);
     let is_compact = props.window_width < RESPONSIVE_STACK_WIDTH;
 
     let Some(scene) = scene else {
@@ -160,16 +139,15 @@ pub fn render_territory_canvas(
         .map(|p| p.folder.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
 
-    let neighbor_rail =
-        (!is_compact && !is_quiz_mode && props.overview.parts.len() > 1).then(|| {
-            render_neighbor_districts(
-                props.index,
-                props.overview,
-                props.active_view_id,
-                theme,
-                Rc::clone(&callbacks.on_select_neighbor_part),
-            )
-        });
+    let neighbor_rail = (!is_compact && props.overview.parts.len() > 1).then(|| {
+        render_neighbor_districts(
+            props.index,
+            props.overview,
+            props.active_view_id,
+            theme,
+            Rc::clone(&callbacks.on_select_neighbor_part),
+        )
+    });
 
     let parent_view = props.active_view_id.split_once('|').map(|(head, _)| {
         let parent_name = active_part
@@ -188,7 +166,6 @@ pub fn render_territory_canvas(
                 .as_ref()
                 .map(|(id, name)| (id.as_str(), name.as_str())),
             props.label_mode,
-            props.quiz_overlay,
             theme,
             &callbacks,
         )
@@ -204,17 +181,12 @@ pub fn render_territory_canvas(
             props.label_mode,
             props.hovered_target_id,
             props.camera,
-            props.quiz_overlay,
             theme,
             &callbacks,
         )
     };
 
-    let bottom_legend = if is_quiz_mode {
-        render_quiz_legend(theme)
-    } else {
-        render_fiber_legend(theme)
-    };
+    let bottom_legend = render_fiber_legend(theme);
     let bottom_zoom = (!is_compact).then(|| {
         render_zoom_capsule(
             props.camera,
@@ -486,16 +458,12 @@ fn render_spatial_territory(
     label_mode: LabelMode,
     hovered_target_id: Option<&str>,
     camera: CameraState,
-    quiz_overlay: Option<&QuizCanvasOverlay>,
     theme: &ThemeTokens,
     callbacks: &TerritoryCallbacks,
 ) -> AnyElement {
-    let base_zoom = if quiz_overlay.is_some() && scene.height > 620.0 {
-        (620.0 / scene.height).clamp(0.68, 1.0)
-    } else {
-        1.0
-    };
-    let zoom = (camera.zoom * base_zoom).clamp(CameraState::MIN_ZOOM, CameraState::MAX_ZOOM);
+    let zoom = camera
+        .zoom
+        .clamp(CameraState::MIN_ZOOM, CameraState::MAX_ZOOM);
     let scene_w = scene.width * zoom;
     let scene_h = scene.height * zoom;
     let has_selection = scene
@@ -512,13 +480,7 @@ fn render_spatial_territory(
     let routes_for_paint: Vec<BusRoute> = scene.routes.clone();
     let incoming_color = theme.accent_incoming;
     let outgoing_color = theme.accent_outgoing;
-    let success_color = theme.accent_success;
     let hovered_owned = hovered_target_id.map(ToOwned::to_owned);
-    let quiz_proof_pts: Option<Vec<(f32, f32)>> = quiz_overlay.and_then(|q| {
-        let subject = q.subject_id.as_deref()?;
-        let answer = q.correct_id.as_deref()?;
-        build_quiz_proof_route(scene, subject, answer)
-    });
 
     let mut positioned_elements: Vec<AnyElement> = Vec::new();
 
@@ -543,7 +505,6 @@ fn render_spatial_territory(
                 has_selection,
                 label_mode,
                 zoom,
-                quiz_overlay,
                 theme,
                 Rc::clone(&callbacks.on_click_card),
                 Rc::clone(&callbacks.on_hover_card),
@@ -558,7 +519,6 @@ fn render_spatial_territory(
         file_count,
         parent_view,
         label_mode,
-        quiz_overlay.is_some(),
         theme,
         Rc::clone(&callbacks.on_toggle_label_mode),
         Rc::clone(&callbacks.on_select_neighbor_part),
@@ -595,25 +555,15 @@ fn render_spatial_territory(
                     canvas(
                         |_, _, _| (),
                         move |canvas_bounds, _, window, _| {
-                            if let Some(ref proof_pts) = quiz_proof_pts {
-                                paint_quiz_proof_wire(
-                                    canvas_bounds,
-                                    proof_pts,
-                                    zoom,
-                                    success_color,
-                                    window,
-                                );
-                            } else {
-                                paint_bus_routes(
-                                    canvas_bounds,
-                                    &routes_for_paint,
-                                    zoom,
-                                    incoming_color,
-                                    outgoing_color,
-                                    hovered_owned.as_deref(),
-                                    window,
-                                );
-                            }
+                            paint_bus_routes(
+                                canvas_bounds,
+                                &routes_for_paint,
+                                zoom,
+                                incoming_color,
+                                outgoing_color,
+                                hovered_owned.as_deref(),
+                                window,
+                            );
                         },
                     )
                     .absolute()
@@ -650,7 +600,6 @@ fn render_spatial_card(
     has_selection: bool,
     label_mode: LabelMode,
     zoom: f32,
-    quiz_overlay: Option<&QuizCanvasOverlay>,
     theme: &ThemeTokens,
     on_click: CardClickAction,
     on_hover: CardHoverAction,
@@ -671,83 +620,27 @@ fn render_spatial_card(
     };
 
     // Determine card visual elevation (calm bare row at rest, sculpted card when selected/connected).
-    let quiz_state = quiz_overlay.map(|q| {
-        if q.correct_id.as_deref() == Some(card.id.as_str()) {
-            QuizVisual::Correct
-        } else if q.wrong_id.as_deref() == Some(card.id.as_str()) {
-            QuizVisual::Wrong
-        } else if q.subject_id.as_deref() == Some(card.id.as_str()) {
-            QuizVisual::Subject
-        } else if q.choice_ids.iter().any(|id| id == &card.id) {
-            QuizVisual::Choice
-        } else {
-            QuizVisual::Background
-        }
-    });
+    let elevated = card.selected || card.connected.is_some();
+    let dimmed = has_selection && !card.selected && card.connected.is_none();
 
-    let elevated = card.selected
-        || card.connected.is_some()
-        || matches!(
-            quiz_state,
-            Some(
-                QuizVisual::Subject | QuizVisual::Choice | QuizVisual::Correct | QuizVisual::Wrong
-            )
-        );
-    let dimmed = (has_selection && !card.selected && card.connected.is_none())
-        || matches!(quiz_state, Some(QuizVisual::Background));
-
-    let border_col = match quiz_state {
-        Some(QuizVisual::Subject) => rgb(theme.accent_outgoing),
-        Some(QuizVisual::Correct) => rgb(theme.accent_success),
-        Some(QuizVisual::Wrong) => rgb(theme.accent_danger),
-        Some(QuizVisual::Choice) => rgba(theme.border_strong),
-        _ => {
-            if card.selected {
-                rgba(theme.border_strong)
-            } else if card.connected.is_some() {
-                rgba(theme.border_subtle)
-            } else {
-                rgba(0x0000_0000)
-            }
-        }
+    let border_col = if card.selected {
+        rgba(theme.border_strong)
+    } else if card.connected.is_some() {
+        rgba(theme.border_subtle)
+    } else {
+        rgba(0x0000_0000)
     };
 
-    let bg_col = match quiz_state {
-        Some(QuizVisual::Correct) => match theme.mode {
-            ThemeMode::Light => rgba((theme.accent_success << 8) | 0x14),
-            ThemeMode::Dark => rgba((theme.accent_success << 8) | 0x20),
-        },
-        Some(QuizVisual::Wrong) => match theme.mode {
-            ThemeMode::Light => rgba((theme.accent_danger << 8) | 0x14),
-            ThemeMode::Dark => rgba((theme.accent_danger << 8) | 0x22),
-        },
-        Some(QuizVisual::Subject) => rgb(theme.surface_elevated),
-        Some(QuizVisual::Choice) => rgb(theme.surface_sheet),
-        Some(QuizVisual::Background) => rgba(0x0000_0000),
-        None => {
-            if card.selected {
-                rgb(theme.surface_elevated)
-            } else if elevated {
-                rgb(theme.surface_sheet)
-            } else {
-                rgba(0x0000_0000)
-            }
-        }
+    let bg_col = if card.selected {
+        rgb(theme.surface_elevated)
+    } else if elevated {
+        rgb(theme.surface_sheet)
+    } else {
+        rgba(0x0000_0000)
     };
 
-    let show_sub_label = card.selected
-        || matches!(
-            quiz_state,
-            Some(QuizVisual::Subject | QuizVisual::Correct | QuizVisual::Wrong)
-        );
-    let bold_label = card.selected
-        || card.connected.is_some()
-        || matches!(
-            quiz_state,
-            Some(
-                QuizVisual::Subject | QuizVisual::Choice | QuizVisual::Correct | QuizVisual::Wrong
-            )
-        );
+    let show_sub_label = card.selected;
+    let bold_label = card.selected || card.connected.is_some();
 
     let text_col = if bold_label {
         rgb(theme.text_primary)
@@ -757,20 +650,12 @@ fn render_spatial_card(
         rgb(theme.text_secondary)
     };
 
-    let right_meta = if quiz_state.is_some() {
-        None
-    } else if card.opens.is_some() {
+    let right_meta = if card.opens.is_some() {
         Some(format_file_count(card.weight))
     } else if card.selected || card.connected.is_some() {
         card.loc.map(format_line_count)
     } else {
         None
-    };
-
-    let quiz_mark = match quiz_state {
-        Some(QuizVisual::Correct) => Some(render_quiz_mark(true, theme.accent_success)),
-        Some(QuizVisual::Wrong) => Some(render_quiz_mark(false, theme.accent_danger)),
-        _ => None,
     };
 
     let card_clone = card.clone();
@@ -779,12 +664,8 @@ fn render_spatial_card(
     let sub_font_size = (11.0 * zoom).clamp(10.0, 13.5);
     let icon_sz = (15.0 * zoom).clamp(12.0, 20.0);
 
-    let is_clickable = !matches!(
-        quiz_state,
-        Some(QuizVisual::Background | QuizVisual::Subject)
-    );
-
-    let mut container = div()
+    let hover_id = card.id.clone();
+    let container = div()
         .id(card_id)
         .absolute()
         .left(px(card.x * zoom))
@@ -802,45 +683,24 @@ fn render_spatial_card(
         .gap(px(8.0 * zoom))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(rgb(theme.surface_elevated))
+                .border_color(rgba(theme.border_strong))
+        })
+        .active(|s| s.opacity(0.82))
+        .on_hover(move |hovered, window, cx| {
+            if *hovered {
+                on_hover(Some(hover_id.clone()), window, cx);
+            } else {
+                on_hover(None, window, cx);
+            }
+        })
+        .on_click(move |_: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            on_click(card_clone.clone(), window, cx);
         });
-
-    if is_clickable {
-        let hover_id = card.id.clone();
-        let allow_hover_preview = quiz_overlay.is_none();
-        container = container
-            .cursor_pointer()
-            .hover(|s| {
-                s.bg(rgb(theme.surface_elevated))
-                    .border_color(rgba(theme.border_strong))
-            })
-            .active(|s| s.opacity(0.82))
-            .when(allow_hover_preview, |el| {
-                el.on_hover(move |hovered, window, cx| {
-                    if *hovered {
-                        on_hover(Some(hover_id.clone()), window, cx);
-                    } else {
-                        on_hover(None, window, cx);
-                    }
-                })
-            })
-            .on_click(move |_: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                on_click(card_clone.clone(), window, cx);
-            });
-    }
-
-    // Left rail accent for Quiz subject / answer focus.
-    if matches!(
-        quiz_state,
-        Some(QuizVisual::Subject | QuizVisual::Correct | QuizVisual::Wrong)
-    ) {
-        let rail = match quiz_state {
-            Some(QuizVisual::Correct) => rgb(theme.accent_success),
-            Some(QuizVisual::Wrong) => rgb(theme.accent_danger),
-            _ => rgb(theme.accent_outgoing),
-        };
-        container = container.border_l_2().border_color(rail);
-    }
 
     container
         .child(
@@ -894,7 +754,6 @@ fn render_spatial_card(
                         }),
                 ),
         )
-        .children(quiz_mark)
         .children(right_meta.map(|meta| {
             div()
                 .flex_shrink_0()
@@ -906,15 +765,6 @@ fn render_spatial_card(
         .into_any_element()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuizVisual {
-    Subject,
-    Choice,
-    Correct,
-    Wrong,
-    Background,
-}
-
 /// Responsive `< 1200px` stacked shelf fallback so narrow windows stay crisp and scrollable.
 #[allow(clippy::too_many_arguments)]
 fn render_stacked_territory(
@@ -924,7 +774,6 @@ fn render_stacked_territory(
     file_count: usize,
     parent_view: Option<(&str, &str)>,
     label_mode: LabelMode,
-    quiz_overlay: Option<&QuizCanvasOverlay>,
     theme: &ThemeTokens,
     callbacks: &TerritoryCallbacks,
 ) -> AnyElement {
@@ -940,7 +789,6 @@ fn render_stacked_territory(
         file_count,
         parent_view,
         label_mode,
-        quiz_overlay.is_some(),
         theme,
         Rc::clone(&callbacks.on_toggle_label_mode),
         Rc::clone(&callbacks.on_select_neighbor_part),
@@ -950,144 +798,101 @@ fn render_stacked_territory(
         .shelves
         .iter()
         .map(|shelf| {
-            let rows =
-                shelf
-                    .cards
-                    .iter()
-                    .map(|card| {
-                        let icon_path = icon_for_card(&card.icon_kind, &card.file_label);
-                        let primary = match label_mode {
-                            LabelMode::PlainEnglish => card.plain_label.clone(),
-                            LabelMode::FileNames => card.file_label.clone(),
-                        };
-                        let card_clone = card.clone();
-                        let cb = Rc::clone(&callbacks.on_click_card);
-                        let quiz_state = quiz_overlay.map(|q| {
-                            if q.subject_id.as_deref() == Some(card.id.as_str()) {
-                                QuizVisual::Subject
-                            } else if q.correct_id.as_deref() == Some(card.id.as_str()) {
-                                QuizVisual::Correct
-                            } else if q.wrong_id.as_deref() == Some(card.id.as_str()) {
-                                QuizVisual::Wrong
-                            } else if q.choice_ids.iter().any(|id| id == &card.id) {
-                                QuizVisual::Choice
-                            } else {
-                                QuizVisual::Background
-                            }
-                        });
-                        let elevated = card.selected
-                            || card.connected.is_some()
-                            || matches!(
-                                quiz_state,
-                                Some(
-                                    QuizVisual::Subject
-                                        | QuizVisual::Choice
-                                        | QuizVisual::Correct
-                                        | QuizVisual::Wrong
-                                )
-                            );
-                        let dimmed = (has_selection && !elevated)
-                            || matches!(quiz_state, Some(QuizVisual::Background));
-                        let row_bg = match quiz_state {
-                            Some(QuizVisual::Correct) => rgba((theme.accent_success << 8) | 0x18),
-                            Some(QuizVisual::Wrong) => rgba((theme.accent_danger << 8) | 0x18),
-                            Some(QuizVisual::Subject) => rgb(theme.surface_elevated),
-                            Some(QuizVisual::Choice) => rgb(theme.surface_sheet),
-                            Some(QuizVisual::Background) => rgba(0x0000_0000),
-                            None if card.selected => rgb(theme.surface_elevated),
-                            None if card.connected.is_some() => rgb(theme.surface_sheet),
-                            None => rgba(0x0000_0000),
-                        };
-                        let row_border = match quiz_state {
-                            Some(QuizVisual::Subject) => rgb(theme.accent_outgoing),
-                            Some(QuizVisual::Correct) => rgb(theme.accent_success),
-                            Some(QuizVisual::Wrong) => rgb(theme.accent_danger),
-                            Some(QuizVisual::Choice) => rgba(theme.border_strong),
-                            Some(QuizVisual::Background) => rgba(0x0000_0000),
-                            None if card.selected => rgba(theme.border_strong),
-                            None if card.connected.is_some() => rgba(theme.border_subtle),
-                            None => rgba(0x0000_0000),
-                        };
-                        let quiz_mark = match quiz_state {
-                            Some(QuizVisual::Correct) => {
-                                Some(render_quiz_mark(true, theme.accent_success))
-                            }
-                            Some(QuizVisual::Wrong) => {
-                                Some(render_quiz_mark(false, theme.accent_danger))
-                            }
-                            _ => None,
-                        };
+            let rows = shelf
+                .cards
+                .iter()
+                .map(|card| {
+                    let icon_path = icon_for_card(&card.icon_kind, &card.file_label);
+                    let primary = match label_mode {
+                        LabelMode::PlainEnglish => card.plain_label.clone(),
+                        LabelMode::FileNames => card.file_label.clone(),
+                    };
+                    let card_clone = card.clone();
+                    let cb = Rc::clone(&callbacks.on_click_card);
+                    let elevated = card.selected || card.connected.is_some();
+                    let dimmed = has_selection && !elevated;
+                    let row_bg = if card.selected {
+                        rgb(theme.surface_elevated)
+                    } else if card.connected.is_some() {
+                        rgb(theme.surface_sheet)
+                    } else {
+                        rgba(0x0000_0000)
+                    };
+                    let row_border = if card.selected {
+                        rgba(theme.border_strong)
+                    } else if card.connected.is_some() {
+                        rgba(theme.border_subtle)
+                    } else {
+                        rgba(0x0000_0000)
+                    };
 
-                        div()
-                            .id(SharedString::from(format!("stack-card-{}", card.id)))
-                            .w_full()
-                            .rounded(px(10.0))
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .bg(row_bg)
-                            .border_1()
-                            .border_color(row_border)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                cb(card_clone.clone(), window, cx);
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(9.0))
-                                    .children(icon_path.map(|path| {
-                                        svg()
-                                            .path(path)
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .flex_shrink_0()
-                                            .text_color(if dimmed {
-                                                rgb(theme.text_muted)
-                                            } else {
-                                                rgb(icon_tint(path, theme))
-                                            })
-                                    }))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(13.0))
-                                            .font_weight(if elevated {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if dimmed {
-                                                rgb(theme.text_muted)
-                                            } else {
-                                                rgb(theme.text_primary)
-                                            })
-                                            .child(primary),
-                                    ),
-                            )
-                            .children(quiz_mark)
-                            .children(quiz_overlay.is_none().then_some(card.loc).flatten().map(
-                                |loc| {
-                                    div()
+                    div()
+                        .id(SharedString::from(format!("stack-card-{}", card.id)))
+                        .w_full()
+                        .rounded(px(10.0))
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .bg(row_bg)
+                        .border_1()
+                        .border_color(row_border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(theme.surface_elevated)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            cb(card_clone.clone(), window, cx);
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(9.0))
+                                .children(icon_path.map(|path| {
+                                    svg()
+                                        .path(path)
+                                        .w(px(15.0))
+                                        .h(px(15.0))
                                         .flex_shrink_0()
+                                        .text_color(if dimmed {
+                                            rgb(theme.text_muted)
+                                        } else {
+                                            rgb(icon_tint(path, theme))
+                                        })
+                                }))
+                                .child(
+                                    div()
+                                        .truncate()
                                         .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(theme.text_muted))
-                                        .child(format_line_count(loc))
-                                },
-                            ))
-                    })
-                    .collect::<Vec<_>>();
+                                        .text_size(px(13.0))
+                                        .font_weight(if elevated {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if dimmed {
+                                            rgb(theme.text_muted)
+                                        } else {
+                                            rgb(theme.text_primary)
+                                        })
+                                        .child(primary),
+                                ),
+                        )
+                        .children(card.loc.map(|loc| {
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme.text_muted))
+                                .child(format_line_count(loc))
+                        }))
+                })
+                .collect::<Vec<_>>();
 
             div()
                 .flex()
@@ -1141,49 +946,44 @@ fn render_district_header(
     file_count: usize,
     parent_view: Option<(&str, &str)>,
     label_mode: LabelMode,
-    is_quiz_mode: bool,
     theme: &ThemeTokens,
     on_toggle_mode: LabelModeAction,
     on_select_parent: PartSelectAction,
 ) -> AnyElement {
     let cb_plain = Rc::clone(&on_toggle_mode);
     let cb_files = on_toggle_mode;
-    let back_to_parent =
-        (!is_quiz_mode)
-            .then_some(parent_view)
-            .flatten()
-            .map(|(parent_id, parent_name)| {
-                let pid = parent_id.to_string();
-                let cb = Rc::clone(&on_select_parent);
-                div()
-                    .id("territory-back-parent-btn")
-                    .flex_shrink_0()
-                    .h(px(28.0))
-                    .px(px(11.0))
-                    .rounded_full()
-                    .bg(rgba(theme.control_bg))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text_secondary))
-                    .hover(|s| {
-                        s.bg(rgba(theme.control_hover_bg))
-                            .text_color(rgb(theme.text_primary))
-                    })
-                    .active(|s| s.opacity(0.78))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        cb(pid.clone(), window, cx);
-                    })
-                    .child(format!("All of {parent_name}"))
-            });
+    let back_to_parent = parent_view.map(|(parent_id, parent_name)| {
+        let pid = parent_id.to_string();
+        let cb = Rc::clone(&on_select_parent);
+        div()
+            .id("territory-back-parent-btn")
+            .flex_shrink_0()
+            .h(px(28.0))
+            .px(px(11.0))
+            .rounded_full()
+            .bg(rgba(theme.control_bg))
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| {
+                s.bg(rgba(theme.control_hover_bg))
+                    .text_color(rgb(theme.text_primary))
+            })
+            .active(|s| s.opacity(0.78))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                cb(pid.clone(), window, cx);
+            })
+            .child(format!("All of {parent_name}"))
+    });
 
     let toggle = div()
         .flex_shrink_0()
@@ -1212,15 +1012,7 @@ fn render_district_header(
             move |w, cx| cb_files(LabelMode::FileNames, w, cx),
         ));
 
-    let subtitle_children: Vec<AnyElement> = if is_quiz_mode {
-        vec![div()
-            .truncate()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.5))
-            .text_color(rgb(theme.text_muted))
-            .child("Click one of the 4 highlighted files to answer")
-            .into_any_element()]
-    } else {
+    let subtitle_children: Vec<AnyElement> = {
         let mut items = Vec::new();
         if let Some(folder) = folder_subtitle {
             items.push(
@@ -1374,125 +1166,6 @@ fn paint_bus_routes(
     }
 }
 
-/// Computes a clean zero-crossing orthogonal route connecting the Quiz subject
-/// card and the proven answer card through the outer or center gutter.
-fn build_quiz_proof_route(
-    scene: &TerritoryScene,
-    subject_id: &str,
-    answer_id: &str,
-) -> Option<Vec<(f32, f32)>> {
-    if subject_id == answer_id {
-        return None;
-    }
-    let find_card = |id: &str| {
-        scene
-            .shelves
-            .iter()
-            .flat_map(|s| s.cards.iter())
-            .find(|c| c.id == id)
-    };
-    let a = find_card(subject_id)?;
-    let b = find_card(answer_id)?;
-
-    let ay = a.y + a.height * 0.5;
-    let by = b.y + b.height * 0.5;
-    let same_col = (a.x - b.x).abs() < 40.0;
-
-    if same_col {
-        let on_right_col = a.x > scene.width * 0.4;
-        if on_right_col {
-            let right_edge = (a.x + a.width).max(b.x + b.width);
-            let lane_x = (right_edge + 24.0).min(scene.width - 10.0);
-            Some(vec![
-                (a.x + a.width, ay),
-                (lane_x, ay),
-                (lane_x, by),
-                (b.x + b.width, by),
-            ])
-        } else {
-            let left_edge = a.x.min(b.x);
-            let lane_x = (left_edge - 24.0).max(10.0);
-            Some(vec![(a.x, ay), (lane_x, ay), (lane_x, by), (b.x, by)])
-        }
-    } else {
-        let (left_card, right_card) = if a.x < b.x { (a, b) } else { (b, a) };
-        let ly = left_card.y + left_card.height * 0.5;
-        let ry = right_card.y + right_card.height * 0.5;
-        let mid_x = (left_card.x + left_card.width + right_card.x) * 0.5;
-        Some(vec![
-            (left_card.x + left_card.width, ly),
-            (mid_x, ly),
-            (mid_x, ry),
-            (right_card.x, ry),
-        ])
-    }
-}
-
-/// Paints the emerald proof wire connecting the Quiz subject and right answer.
-fn paint_quiz_proof_wire(
-    canvas_bounds: Bounds<Pixels>,
-    pts: &[(f32, f32)],
-    zoom: f32,
-    color_hex: u32,
-    window: &mut Window,
-) {
-    if pts.len() < 2 {
-        return;
-    }
-    let ox = f32::from(canvas_bounds.origin.x);
-    let oy = f32::from(canvas_bounds.origin.y);
-    let scaled: Vec<(f32, f32)> = pts
-        .iter()
-        .map(|&(x, y)| (ox + x * zoom, oy + y * zoom))
-        .collect();
-    let radius = (10.0 * zoom).clamp(5.0, 14.0);
-    if let Some(glow) = build_rounded_polyline(&scaled, radius, (5.5 * zoom).clamp(3.5, 7.0)) {
-        window.paint_path(glow, rgba((color_hex << 8) | 0x2E));
-    }
-    if let Some(path) = build_rounded_polyline(&scaled, radius, (2.2 * zoom).clamp(1.6, 3.2)) {
-        window.paint_path(path, rgb(color_hex));
-    }
-}
-
-/// Paints a crisp vector checkmark (correct) or cross (wrong) on a Quiz card.
-fn render_quiz_mark(is_correct: bool, color: u32) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            let x = b.origin.x;
-            let y = b.origin.y;
-            let w = b.size.width;
-            let h = b.size.height;
-            if is_correct {
-                let mut builder = PathBuilder::stroke(px(1.8));
-                builder.move_to(point(x + w * 0.18, y + h * 0.54));
-                builder.line_to(point(x + w * 0.42, y + h * 0.78));
-                builder.line_to(point(x + w * 0.84, y + h * 0.24));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, rgb(color));
-                }
-            } else {
-                let mut b1 = PathBuilder::stroke(px(1.8));
-                b1.move_to(point(x + w * 0.24, y + h * 0.24));
-                b1.line_to(point(x + w * 0.76, y + h * 0.76));
-                if let Ok(path) = b1.build() {
-                    window.paint_path(path, rgb(color));
-                }
-                let mut b2 = PathBuilder::stroke(px(1.8));
-                b2.move_to(point(x + w * 0.76, y + h * 0.24));
-                b2.line_to(point(x + w * 0.24, y + h * 0.76));
-                if let Ok(path) = b2.build() {
-                    window.paint_path(path, rgb(color));
-                }
-            }
-        },
-    )
-    .w(px(14.0))
-    .h(px(14.0))
-    .flex_shrink_0()
-    .into_any_element()
-}
-
 /// The frame of a legend: a pill with a thin border. The legend of the
 /// Flat map and the legend of the Stack share it, so that they look alike.
 pub(crate) fn legend_capsule(theme: &ThemeTokens) -> gpui::Div {
@@ -1532,22 +1205,6 @@ pub(crate) fn legend_entry(
                 .text_color(rgb(theme.text_secondary))
                 .child(label),
         )
-}
-
-/// Bottom-left Quiz legend capsule matching `M89pYu.png` (horizontal wire bars, zero status dots).
-fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
-    legend_capsule(theme)
-        .child(legend_entry(
-            theme,
-            legend_bar(theme.accent_outgoing),
-            "Question focus",
-        ))
-        .child(legend_entry(
-            theme,
-            legend_bar(theme.accent_success),
-            "Proven answer link",
-        ))
-        .into_any_element()
 }
 
 /// Builds a GPUI stroke path along an orthogonal polyline with smooth rounded corners.
