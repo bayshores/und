@@ -854,6 +854,15 @@ impl ProjectState {
         }
     }
 
+    /// Selects the file with this graph id, wherever it was clicked.
+    pub fn select_file(&mut self, file_id: &str) {
+        if self.index.node_index(file_id).is_some() {
+            self.selected_file_id = Some(file_id.to_string());
+            self.hovered_proof_target_id = None;
+            self.persist_preference();
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         if self.selected_file_id.is_some() || self.hovered_proof_target_id.is_some() {
             self.selected_file_id = None;
