@@ -360,7 +360,9 @@ impl StorySheet {
                 div()
                     .id(chip_id)
                     .h(px(28.0))
-                    .max_w(px(124.0))
+                    // Room for a name with its part behind it
+                    // ("App Entry · Web app"); the row wraps.
+                    .max_w(px(210.0))
                     .px(px(9.0))
                     .rounded(px(8.0))
                     .bg(rgb(theme.surface_primary))
@@ -419,10 +421,10 @@ impl StorySheet {
                         .min_w_0()
                         .flex_1()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap(px(6.0))
-                        .overflow_hidden()
                         .children(chips),
                 )
                 .into_any_element(),
