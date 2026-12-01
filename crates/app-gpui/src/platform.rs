@@ -15,22 +15,131 @@ use gpui::{
 use crate::theme::EditorPreference;
 
 /// Backing surface material selected for the current OS and accessibility settings.
-// Only macOS makes the first two. On Linux and Windows they are unused,
-// and CI turns that warning into an error.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Only macOS makes the first two, and only Windows makes the third. On
+// the other systems they are unused, and CI turns that warning into an
+// error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlassSupport {
     /// macOS with `NSGlassEffectView` available and Reduce Transparency off.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     LiquidGlass,
     /// macOS with `NSVisualEffectView` fallback and Reduce Transparency off.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     VisualEffect,
-    /// Opaque themed surface (Reduce Transparency on, or Linux / Windows default).
+    /// Windows 11 with "Transparency effects" on: the blur behind the
+    /// window that Windows calls acrylic. GPUI 0.2.2 has no Mica.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    Acrylic,
+    /// Opaque themed surface (the person asked for less transparency, or
+    /// Windows 10, or Linux).
     Opaque,
 }
 
 impl GlassSupport {
     pub fn uses_translucency(self) -> bool {
-        matches!(self, Self::LiquidGlass | Self::VisualEffect)
+        matches!(self, Self::LiquidGlass | Self::VisualEffect | Self::Acrylic)
+    }
+}
+
+/// The first build of Windows 11. Windows 10 stays below it.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_11_BUILD: u32 = 22_000;
+
+/// What the window is made of on Windows. `build` is the build number
+/// of Windows, `None` when Windows did not say. `transparency_effects`
+/// is the switch in Settings, Personalization, Colors.
+///
+/// Windows 10 can blur too, but moving a blurred window is slow there,
+/// so it keeps the opaque window.
+#[cfg(any(target_os = "windows", test))]
+fn windows_glass_support(build: Option<u32>, transparency_effects: bool) -> GlassSupport {
+    match build {
+        Some(build) if build >= WINDOWS_11_BUILD && transparency_effects => GlassSupport::Acrylic,
+        _ => GlassSupport::Opaque,
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::c_void;
+
+    /// `RTL_OSVERSIONINFOW` of the Windows API. Windows fills all of it,
+    /// and only the build number is read here.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform_id: u32,
+        service_pack: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    /// `HKEY_CURRENT_USER`: the settings of the person who is signed in.
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    /// `RRF_RT_REG_DWORD`: only read the value when it is a 32-bit number.
+    const ONLY_A_NUMBER: u32 = 0x10;
+
+    /// The build number of Windows, like 22631 for Windows 11 23H2.
+    pub fn build_number() -> Option<u32> {
+        let mut info = OsVersionInfo {
+            size: std::mem::size_of::<OsVersionInfo>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform_id: 0,
+            service_pack: [0; 128],
+        };
+        // SAFETY: `RtlGetVersion` fills the structure it is given. `info`
+        // has the layout and the size the call expects, and lives until
+        // the call returns.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        (status == 0).then_some(info.build)
+    }
+
+    /// The switch "Transparency effects" in Settings, Personalization,
+    /// Colors. Windows has it on until the person turns it off, so a
+    /// value that cannot be read counts as on.
+    pub fn transparency_effects_on() -> bool {
+        let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+        let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value = wide("EnableTransparency");
+        let mut number: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: both names end in a zero, and `number` and `size`
+        // describe a buffer of 4 bytes, which is what a 32-bit number
+        // needs. All of them live until the call returns.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                value.as_ptr(),
+                ONLY_A_NUMBER,
+                std::ptr::null_mut(),
+                (&mut number as *mut u32).cast::<c_void>(),
+                &mut size,
+            )
+        };
+        status != 0 || number != 0
     }
 }
 
@@ -129,7 +238,11 @@ pub fn detect_glass_support() -> GlassSupport {
         }
         GlassSupport::Opaque
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_glass_support(windows::build_number(), windows::transparency_effects_on())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         GlassSupport::Opaque
     }
@@ -160,6 +273,8 @@ pub fn window_options(
     cx: &App,
 ) -> WindowOptions {
     let title = title.into();
+    // `Blurred` is the only see-through window with a blur that GPUI
+    // offers: vibrancy on macOS, acrylic on Windows.
     let window_background = if glass.uses_translucency() {
         WindowBackgroundAppearance::Blurred
     } else {
@@ -424,6 +539,33 @@ fn vscode_fallback_paths() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_11_with_transparency_effects_gets_a_see_through_window() {
+        // Windows 11, from its first build on.
+        assert_eq!(
+            windows_glass_support(Some(22_000), true),
+            GlassSupport::Acrylic
+        );
+        assert_eq!(
+            windows_glass_support(Some(26_100), true),
+            GlassSupport::Acrylic
+        );
+        assert!(GlassSupport::Acrylic.uses_translucency());
+        // The person turned "Transparency effects" off.
+        assert_eq!(
+            windows_glass_support(Some(26_100), false),
+            GlassSupport::Opaque
+        );
+        // Windows 10 stays as it is, and so does a Windows that does not
+        // say which one it is.
+        assert_eq!(
+            windows_glass_support(Some(19_045), true),
+            GlassSupport::Opaque
+        );
+        assert_eq!(windows_glass_support(None, true), GlassSupport::Opaque);
+        assert!(!GlassSupport::Opaque.uses_translucency());
+    }
 
     #[test]
     fn auto_detect_prefers_cursor_then_zed_then_vscode_then_os_default() {

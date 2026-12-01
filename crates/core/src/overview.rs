@@ -4,6 +4,7 @@
 
 use serde::Serialize;
 
+use crate::layout_stack::with_commas;
 use crate::manifest::{first_sentence, is_readme};
 use crate::model::NodeKind;
 use crate::parts::PartKind;
@@ -64,6 +65,42 @@ pub struct OverviewStart {
     pub view: String,
     /// What the file says about itself, in one sentence, if it says so.
     pub about: Option<String>,
+}
+
+/// "1 file", "1,122 files"
+fn count(number: usize, one: &str) -> String {
+    let more = if number == 1 { "" } else { "s" };
+    format!("{} {one}{more}", with_commas(number))
+}
+
+/// How many files were read, and how many of them are code:
+/// "278 files: 252 code files, 26 other files (documents and settings)".
+/// Every screen that names these numbers takes the words from here, so
+/// "files" is always every file and "code files" is always the code.
+pub fn files_line(code_files: usize, other_files: usize) -> String {
+    let all = count(code_files + other_files, "file");
+    match (code_files, other_files) {
+        (0, 0) => all,
+        (1, 0) => format!("{all}, a code file"),
+        (_, 0) => format!("{all}, all of them code files"),
+        _ => format!(
+            "{all}: {}, {} ({})",
+            count(code_files, "code file"),
+            count(other_files, "other file"),
+            if other_files == 1 {
+                "a document or a settings file"
+            } else {
+                "documents and settings"
+            }
+        ),
+    }
+}
+
+impl Overview {
+    /// `files_line` for the whole project.
+    pub fn files_line(&self) -> String {
+        files_line(self.code_files, self.other_files)
+    }
 }
 
 impl GraphIndex {
@@ -163,5 +200,30 @@ impl GraphIndex {
             [one] => format!("It holds {one}."),
             [first @ .., last] => format!("It holds {} and {last}.", first.join(", ")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::files_line;
+
+    #[test]
+    fn the_count_of_files_names_the_code_and_the_rest_once() {
+        assert_eq!(
+            files_line(252, 26),
+            "278 files: 252 code files, 26 other files (documents and settings)"
+        );
+        assert_eq!(
+            files_line(1_100, 1),
+            "1,101 files: 1,100 code files, 1 other file (a document or a settings file)"
+        );
+        assert_eq!(
+            files_line(0, 3),
+            "3 files: 0 code files, 3 other files (documents and settings)"
+        );
+        // Nothing but code: there is no rest to name.
+        assert_eq!(files_line(40, 0), "40 files, all of them code files");
+        assert_eq!(files_line(1, 0), "1 file, a code file");
+        assert_eq!(files_line(0, 0), "0 files");
     }
 }

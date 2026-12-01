@@ -375,7 +375,6 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
         surface_primary,
         surface_sheet,
         surface_elevated,
-        surface_tray,
         surface_code,
         popover_bg,
         control_bg: with_alpha(surface_tray, 0xD8),
