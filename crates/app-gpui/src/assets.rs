@@ -8,6 +8,8 @@ use gpui::{App, AssetSource, SharedString};
 
 pub const APP_ICON: &str = "app-icon.svg";
 pub const UND_MARK: &str = "und-mark.svg";
+/// "und" drawn in the same cut letters as the mark. 840 by 454.
+pub const UND_WORDMARK: &str = "und-wordmark.svg";
 
 pub const ICON_REACT: &str = "icons/react.svg";
 pub const ICON_TYPESCRIPT: &str = "icons/typescript.svg";
@@ -24,6 +26,7 @@ pub const FONT_MONO_FAMILY: &str = "IBM Plex Mono";
 const EMBEDDED_FILES: &[(&str, &[u8])] = &[
     (APP_ICON, include_bytes!("../assets/app-icon.svg")),
     (UND_MARK, include_bytes!("../assets/und-mark.svg")),
+    (UND_WORDMARK, include_bytes!("../assets/und-wordmark.svg")),
     (ICON_REACT, include_bytes!("../assets/icons/react.svg")),
     (
         ICON_TYPESCRIPT,

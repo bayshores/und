@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, AnyElement, App,
     Background, Bounds, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -310,6 +311,9 @@ pub struct StackCanvasProps<'a> {
     pub on_drag_start: DragAt,
     pub on_drag_move: DragAt,
     pub on_drag_end: DragEnd,
+    /// Show the file count and band names under the building. The Welcome
+    /// screen turns this off: there the building is a picture, not a tool.
+    pub show_caption: bool,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
@@ -322,6 +326,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         on_drag_start,
         on_drag_move,
         on_drag_end,
+        show_caption,
     } = props;
     let colors = StackColors::of(theme);
     let projection = StackProjection::new(turn, tilt);
@@ -376,30 +381,32 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             .absolute()
             .inset_0(),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .bottom(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child(caption),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(rgb(theme.text_muted))
-                        .child(format!("Bands: {}", band_names.join("  |  "))),
-                ),
-        )
+        .when(show_caption, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .bottom(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
+                            .child(caption),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("Bands: {}", band_names.join("  |  "))),
+                    ),
+            )
+        })
         .into_any_element()
 }
 

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -40 840 454">
+  <g fill="currentColor">
+    <g transform="translate(-124 0)">
+      <path d="M188 102l32 32v172l32 32 32-32V198l-32-32 64-64 32 32v188l40 40-48 48-56-56-40 40-88-88V198l-32-32z"/>
+    </g>
+    <g transform="translate(164 0) rotate(180 256 256)">
+      <path d="M188 102l32 32v172l32 32 32-32V198l-32-32 64-64 32 32v188l40 40-48 48-56-56-40 40-88-88V198l-32-32z"/>
+    </g>
+    <g transform="translate(452 0)">
+      <path fill-rule="evenodd" d="M124 166L188 102H284V12L316 -20L348 12V322L388 362L340 410L284 354L244 394L156 306V198Z M220 166H284V306L252 338L220 306Z"/>
+    </g>
+  </g>
+</svg>
