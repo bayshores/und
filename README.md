@@ -143,6 +143,20 @@ und serve my-project
 
 The command puts `und` in `~/.local/bin` (on Windows: `%LOCALAPPDATA%\Programs\und`). If your terminal does not find `und` afterward, the command's last lines say what to do. You can also download a file from the table by hand: make it runnable with `chmod +x`, and on Windows rename it to `und.exe`.
 
+With [Homebrew](https://brew.sh/), on a Mac or on Linux:
+
+```sh
+brew install bayshores/und/und
+```
+
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads the same ready-made program instead of compiling it:
+
+```sh
+cargo binstall und-cli
+```
+
+Both get each new release by themselves: `brew upgrade und`, or `cargo binstall und-cli` again.
+
 ## Build it
 
 To build und from the source code instead, you need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).

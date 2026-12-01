@@ -22,8 +22,9 @@ use und_core::{scan, ScanOptions};
 
 /// The built web UI. In a release build the files are inside the program.
 /// In a debug build they are read from disk, so UI changes show at once.
+/// `build.rs` sets `UND_UI_DIST` to the folder.
 #[derive(RustEmbed)]
-#[folder = "../../ui/dist"]
+#[folder = "$UND_UI_DIST"]
 struct Assets;
 
 /// The port we try first. If it is taken, the system picks a free one.

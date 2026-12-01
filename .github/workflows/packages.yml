@@ -1,0 +1,123 @@
+# Runs when a person publishes a release (the release workflow only makes
+# a draft). It updates the two package channels that install the ready-made
+# programs of that release:
+#
+#   brew install bayshores/und/und   the formula in github.com/bayshores/homebrew-und
+#   cargo binstall und-cli           the crates und-core, und-server and und-cli on crates.io
+#
+# Nothing is compiled here: both channels point at the files of the
+# release. The crates are published without a test build, because the
+# release workflow already built and started the same code.
+#
+# Settings it needs:
+#   HOMEBREW_TAP_KEY   repository secret: the private half of an SSH key
+#                      that is a deploy key with write access on
+#                      bayshores/homebrew-und
+#   crates.io          each of the three crates trusts this workflow
+#                      ("Trusted Publishing" in the crate's settings on
+#                      crates.io: owner bayshores, repository und, workflow
+#                      packages.yml). No crates.io token is stored.
+name: Packages
+
+on:
+  release:
+    types: [published]
+  # Started by hand for a release that is already published:
+  # `gh workflow run packages.yml -f tag=v0.1.0`
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of a published release, like v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  homebrew:
+    name: Homebrew formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - name: Write the formula and push it to the tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
+        run: |
+          version="${TAG#v}"
+          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          key="$RUNNER_TEMP/tap-key"
+          printf '%s\n' "$TAP_KEY" > "$key"
+          chmod 600 "$key"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes"
+          git clone --depth 1 git@github.com:bayshores/homebrew-und.git "$RUNNER_TEMP/tap"
+          scripts/homebrew-formula.sh "$version" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/tap/Formula/und.rb"
+          cd "$RUNNER_TEMP/tap"
+          if git diff --quiet; then
+            echo "The tap already has und $version."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --all --message "und $version"
+          git push
+
+  crates:
+    name: Crates on crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Lets crates.io check that this run is this workflow (Trusted Publishing).
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      # The server crate packs the web UI. A published crate can only hold
+      # files from its own folder, so the built UI is copied into it.
+      - name: Build the web UI and copy it into the server crate
+        run: |
+          (cd ui && pnpm install --frozen-lockfile && pnpm build)
+          cp -R ui/dist crates/server/ui-dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish the crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version="${TAG#v}"
+          workspace=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "und-cli") | .version')
+          if [ "$workspace" != "$version" ]; then
+            echo "The tag is $TAG, but Cargo.toml says $workspace. Change the version in Cargo.toml first."
+            exit 1
+          fi
+          # In this order, because each one needs the one before it.
+          for crate in und-core und-server und-cli; do
+            if curl --silent --fail --output /dev/null --user-agent "und release (github.com/bayshores/und)" \
+              "https://crates.io/api/v1/crates/$crate/$version"; then
+              echo "$crate $version is already on crates.io."
+              continue
+            fi
+            cargo publish --package "$crate" --no-verify --allow-dirty
+          done
