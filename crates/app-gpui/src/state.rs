@@ -624,7 +624,8 @@ impl Default for RepoPreference {
     }
 }
 
-/// Collection of per-repo visit preferences stored at `dirs::config_dir()/und/repos.json`.
+/// Collection of per-repo visit preferences stored in `repos.json` in the
+/// app's config folder (see [`crate::config::folder`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoPreferencesStore {
     #[serde(default)]
@@ -633,7 +634,7 @@ pub struct RepoPreferencesStore {
 
 impl RepoPreferencesStore {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("und").join("repos.json"))
+        crate::config::folder().map(|dir| dir.join("repos.json"))
     }
 
     pub fn load() -> Self {
@@ -1052,6 +1053,7 @@ fn resolve_file_query(index: &GraphIndex, query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TestConfigFolder;
     use und_core::extract::extract;
     use und_core::lang::{classify, FileClass};
     use und_core::resolve::{build_graph, ProjectFile};
@@ -1091,6 +1093,7 @@ mod tests {
 
     #[test]
     fn first_visit_opens_story_and_repeat_visit_opens_map() {
+        let _config = TestConfigFolder::new();
         let index = sample_index();
         let overview = index.overview();
         let root = PathBuf::from("/tmp/sample-und-state");
@@ -1144,6 +1147,7 @@ mod tests {
 
     #[test]
     fn jump_to_file_navigates_to_exact_home_view_and_tracks_history() {
+        let config = TestConfigFolder::new();
         let index = sample_index();
         let overview = index.overview();
         let mut store = RepoPreferencesStore::default();
@@ -1165,6 +1169,15 @@ mod tests {
         assert_eq!(state.selected_file_id.as_deref(), Some("ui/src/Quiz.tsx"));
         assert_eq!(state.active_tab, ActiveTab::Map);
         assert_ne!(state.active_view_id, ROOT_VIEW);
+        // The visit was saved in the test's own folder, not the real one.
+        let saved = RepoPreferencesStore::load_from(&config.path().join("repos.json"))
+            .expect("repos.json in the test folder");
+        assert_eq!(
+            saved
+                .get(Path::new("/tmp/sample-und-nav"))
+                .and_then(|pref| pref.last_selected_file_id.as_deref()),
+            Some("ui/src/Quiz.tsx")
+        );
     }
 
     #[test]
@@ -1190,6 +1203,7 @@ mod tests {
 
     #[test]
     fn the_open_stack_folders_are_saved_and_read_with_the_project() {
+        let _config = TestConfigFolder::new();
         let index = sample_index();
         let root = PathBuf::from("/tmp/sample-und-stack-folders");
         let folders = vec!["ui/".to_string(), "ui/src/".to_string()];
@@ -1484,6 +1498,7 @@ mod tests {
 
     #[test]
     fn quiz_session_persists_across_tab_switches_without_resetting() {
+        let _config = TestConfigFolder::new();
         let (index, sources) = rich_quiz_index();
         let overview = index.overview();
         let mut store = RepoPreferencesStore::default();

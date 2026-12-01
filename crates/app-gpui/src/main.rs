@@ -10,6 +10,7 @@ mod anim;
 mod assets;
 mod canvas;
 mod catchup;
+mod config;
 mod platform;
 mod state;
 mod syntax;
