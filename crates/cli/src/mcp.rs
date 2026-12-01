@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use und_core::store::Store;
 
-use crate::answers::{impact_of, impact_text, query_text, rescan, QueryKind};
+use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_text, rescan, QueryKind};
 
 /// Protocol versions this server can speak, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -25,7 +25,11 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const INSTRUCTIONS: &str = "und keeps an exact map of this project, read from its code: \
 every file, function and class, and every link between them (calls and imports). \
 Ask these tools before reading files to find where something is, what uses it, \
-or what a change affects. Links marked `likely` were matched by name only.";
+or what a change affects. At the start of a task, when you know no names yet, \
+call `pack` with the task in plain words. Links marked `likely` were matched by name only.";
+
+/// The size of a `pack` answer when the agent names none, in tokens.
+pub const PACK_TOKENS: usize = 1500;
 
 pub struct Server {
     root: PathBuf,
@@ -95,6 +99,17 @@ impl Server {
             let impact = impact_of(&self.root, since, self.db.as_deref())?;
             return Ok(impact_text(&impact));
         }
+        if tool == "pack" {
+            let Some(task) = arg("task").filter(|t| !t.trim().is_empty()) else {
+                anyhow::bail!("`pack` needs a `task`: what the work is about, in plain words");
+            };
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .map_or(PACK_TOKENS, |n| n as usize);
+            let pack = pack_of(&self.root, task, self.db.as_deref())?;
+            return Ok(pack_text(&pack, max_tokens));
+        }
         let Some(kind) = query_kind(tool) else {
             anyhow::bail!("there is no tool named `{tool}`");
         };
@@ -152,6 +167,25 @@ fn tools() -> Value {
         })
     };
     json!([
+        {
+            "name": "pack",
+            "description": "For a task in plain words (\"fix the login redirect\"), the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. Call this first when you start a task and know no names yet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "What the work is about, in plain words. Names of functions, classes or files help when you know them."
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "description": "About how long the answer may be, in tokens. The default is 1500."
+                    }
+                },
+                "required": ["task"]
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
         named("about", "Everything the map knows about a function, class or file: what it is, where it is (file and lines), its description, what it uses and what uses it. Start here."),
         named("find_definition", "Where a function, class or file is defined: its kind, file and line range."),
         named("callers", "Which functions call this function, with the line of each call."),
@@ -250,6 +284,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "pack",
                 "about",
                 "find_definition",
                 "callers",
@@ -279,6 +314,50 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("src/lib/math.ts#add"), "{text}");
         assert!(text.contains("src/app.ts#main"), "{text}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn packs_the_files_for_a_task_in_plain_words() {
+        let (server, dir) = server();
+        let call = |arguments: Value| {
+            let reply = server
+                .handle(&request(
+                    1,
+                    "tools/call",
+                    json!({ "name": "pack", "arguments": arguments }),
+                ))
+                .unwrap();
+            reply["result"].clone()
+        };
+        let result = call(json!({ "task": "the store keeps a circle" }));
+        assert!(result.get("isError").is_none(), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        // The file the task names comes first, with the reason and lines.
+        assert!(text.contains("\n1. src/store.ts"), "{text}");
+        assert!(text.contains("its path contains \"store\""), "{text}");
+        assert!(text.contains("src/store.ts:7-10"), "{text}");
+        // The same words as `und pack` prints.
+        let pack = pack_of(
+            &server.root,
+            "the store keeps a circle",
+            server.db.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(text, pack_text(&pack, PACK_TOKENS));
+        // A small size limit still shows the first file, and says what is missing.
+        let short = call(json!({ "task": "the store keeps a circle", "max_tokens": 1 }));
+        let short = short["content"][0]["text"].as_str().unwrap();
+        assert!(short.contains("\n1. src/store.ts"), "{short}");
+        assert!(!short.contains("\n2. "), "{short}");
+        assert!(short.contains("left out to keep this short"), "{short}");
+        // No match is an answer in plain words, not an error.
+        let none = call(json!({ "task": "payment webhook" }));
+        assert!(none.get("isError").is_none(), "{none}");
+        let none = none["content"][0]["text"].as_str().unwrap();
+        assert!(none.contains("Nothing on the map matches"), "{none}");
+        // No task is a tool error.
+        assert_eq!(call(json!({}))["isError"], true);
         std::fs::remove_dir_all(dir).ok();
     }
 

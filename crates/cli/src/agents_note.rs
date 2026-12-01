@@ -19,9 +19,11 @@ pub fn note() -> String {
 und keeps an exact map of this project, read from its code: every file,
 function and class, and every call and import between them. Before you read
 files to find where something is, what uses it or what a change affects,
-ask the map: the und tools (`about`, `find_definition`, `callers`, `callees`,
-`imports`, `importers`, `changes`) or the commands `und query about <name>`
-and `und diff`. A link marked `likely` was matched by name only.
+ask the map: the und tools (`pack`, `about`, `find_definition`, `callers`,
+`callees`, `imports`, `importers`, `changes`) or the commands
+`und pack \"<task>\"`, `und query about <name>` and `und diff`. Start a task
+with `pack`: it lists the files that matter for it. A link marked `likely`
+was matched by name only.
 {END}
 "
     )
