@@ -538,6 +538,26 @@ impl StackState {
     }
 }
 
+/// The hints at the bottom of the picture: what the mouse does, and
+/// whether the bands of steps cover the smaller part of the project (a
+/// library, or a framework that loads its code by name). How many files
+/// and folders there are is the title of the panel beside the picture
+/// (`outline_title`), so it is not said here again.
+fn stack_hints(scene: &StackScene, click_hint: &str) -> Vec<String> {
+    let mut hints = vec![
+        "Drag to turn".to_string(),
+        "Scroll to move".to_string(),
+        click_hint.to_string(),
+    ];
+    hints.retain(|hint| !hint.is_empty());
+    if scene.grouped {
+        hints.truncate(2);
+        hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
+    }
+    hints.extend(scene.no_start_of_these_note());
+    hints
+}
+
 /// Checks saved folders against the project as it is now. Gives each
 /// folder with the `folder_levels` of the building it is a block of, as
 /// `StackState::opened` keeps them. It stops before the first folder that
@@ -1138,22 +1158,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     } = actions;
     let colors = StackColors::of(theme);
     let legend = legend_entries(&marks);
-    let mut hints = vec![
-        "Drag to turn".to_string(),
-        "Scroll to move".to_string(),
-        click_hint.to_string(),
-    ];
-    hints.retain(|hint| !hint.is_empty());
-    if scene.grouped {
-        hints.truncate(2);
-        hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
-        // A library, or a framework that loads its code by name: the
-        // bands of steps cover the smaller part of it. The person is
-        // told so, here and below.
-        hints.push(scene.folders_note());
-    } else {
-        hints.extend(scene.no_start_note());
-    }
+    let hints = stack_hints(&scene, click_hint);
 
     div()
         .relative()
@@ -1910,10 +1915,28 @@ fn paint_pointed_sign(
     lines.paint(window, rgb(colors.uses))
 }
 
-/// What a sign draws on the roof besides its color, so that the signs of
-/// the Changes tab are told apart without color: slanted lines on an
-/// edited file, a plus on a new one, a ring on one that might be
-/// affected. Returns how many shapes that was.
+/// A check mark on a roof, from corner to corner of the roof as 0 to 1.
+const CHECK_LINES: [[(f32, f32); 2]; 2] =
+    [[(0.24, 0.52), (0.42, 0.74)], [(0.42, 0.74), (0.78, 0.26)]];
+/// A cross on a roof.
+const CROSS_LINES: [[(f32, f32); 2]; 2] =
+    [[(0.26, 0.26), (0.74, 0.74)], [(0.74, 0.26), (0.26, 0.74)]];
+
+/// The lines a quiz answer draws on its roof, so that a right and a wrong
+/// answer differ by shape and not only by color: a check mark on the
+/// right answer, a cross on the wrong one. Empty for any other sign.
+fn answer_sign_lines(sign: FlagSign) -> &'static [[(f32, f32); 2]] {
+    match sign {
+        FlagSign::Right(_) => &CHECK_LINES,
+        FlagSign::Wrong(_) => &CROSS_LINES,
+        _ => &[],
+    }
+}
+
+/// What a sign draws on the roof besides its color, so that signs are
+/// told apart without color: slanted lines on an edited file, a plus on a
+/// new one, a ring on one that might be affected, a check mark on a right
+/// quiz answer and a cross on a wrong one. Returns how many shapes that was.
 fn paint_roof_sign(
     window: &mut Window,
     sign: FlagSign,
@@ -1924,6 +1947,11 @@ fn paint_roof_sign(
     let on = |u: f32, v: f32| on_roof(roof, u, v);
     let mut lines = Outline::new(1.4);
     match sign {
+        FlagSign::Right(_) | FlagSign::Wrong(_) => {
+            for [from, to] in answer_sign_lines(sign) {
+                lines.line(on(from.0, from.1), on(to.0, to.1));
+            }
+        }
         FlagSign::Edited => {
             lines.line(on(0.5, 0.0), on(0.0, 0.5));
             lines.line(on(1.0, 0.0), on(0.0, 1.0));
@@ -1967,13 +1995,15 @@ fn paint_roof_sign(
         }
         // A check mark.
         FlagSign::Known => {
-            lines.line(on(0.24, 0.52), on(0.42, 0.74));
-            lines.line(on(0.42, 0.74), on(0.78, 0.26));
+            for [from, to] in CHECK_LINES {
+                lines.line(on(from.0, from.1), on(to.0, to.1));
+            }
         }
         // The check mark with a line through it: it no longer holds.
         FlagSign::KnownChanged => {
-            lines.line(on(0.24, 0.52), on(0.42, 0.74));
-            lines.line(on(0.42, 0.74), on(0.78, 0.26));
+            for [from, to] in CHECK_LINES {
+                lines.line(on(from.0, from.1), on(to.0, to.1));
+            }
             lines.line(on(0.2, 0.2), on(0.8, 0.8));
         }
         _ => return 0,
@@ -2682,6 +2712,39 @@ mod tests {
         let entries = legend_entries(&marks);
         assert_eq!(entries.len(), all.len());
         assert!(entries.iter().all(|entry| !entry.words.is_empty()));
+    }
+
+    #[test]
+    fn a_right_and_a_wrong_answer_differ_by_shape_not_only_by_color() {
+        let right = answer_sign_lines(FlagSign::Right('A'));
+        let wrong = answer_sign_lines(FlagSign::Wrong('B'));
+        assert!(!right.is_empty() && !wrong.is_empty());
+        assert_ne!(right, wrong);
+        // The shape does not hang on the letter of the choice.
+        assert_eq!(right, answer_sign_lines(FlagSign::Right('C')));
+        assert_eq!(wrong, answer_sign_lines(FlagSign::Wrong('D')));
+        // A choice that is not answered yet has no such mark.
+        assert!(answer_sign_lines(FlagSign::Choice('A')).is_empty());
+    }
+
+    #[test]
+    fn the_count_of_files_and_folders_is_not_in_the_hints() {
+        use crate::views::outline_sheet::outline_title;
+        let index = index_of_files(&NESTED);
+        for most in [3, MAX_BLOCKS] {
+            let mut scene = build_stack(&index, None, most);
+            assert_eq!(scene.grouped, most == 3);
+            // A library: no start leads to most of its files.
+            scene.no_start = scene.files;
+            let hints = stack_hints(&scene, "Click a block to see its code");
+            let count = format!("{} files", scene.files);
+            assert!(outline_title(&scene).contains(&count));
+            for hint in &hints {
+                assert!(!hint.contains(&count), "{hint:?} repeats the panel title");
+                assert!(!hint.contains("folders"), "{hint:?}");
+            }
+            assert!(hints.iter().any(|hint| hint.contains("of these files")));
+        }
     }
 
     #[test]

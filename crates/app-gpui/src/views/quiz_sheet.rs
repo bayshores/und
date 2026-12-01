@@ -369,15 +369,27 @@ fn answer_headline(outcome: Option<QuizQuestionOutcome>, right_role: &str) -> St
 /// The sentence on the end screen about answers that needed a second try.
 /// `None` when there were none.
 fn second_try_note(second_try_count: usize) -> Option<String> {
-    let counted = "The score counts only the answers that were right the first time.";
     match second_try_count {
         0 => None,
-        1 => Some(format!(
-            "1 more answer was right on the second try. {counted}"
-        )),
-        more => Some(format!(
-            "{more} more answers were right on the second try. {counted}"
-        )),
+        1 => Some("1 more answer was right on the second try.".to_string()),
+        more => Some(format!("{more} more answers were right on the second try.")),
+    }
+}
+
+/// The big line of the end screen: how many answers were right the first
+/// time. The note under it says how many more were right the second time.
+fn summary_headline(first_try_right: usize, questions: usize) -> String {
+    format!("{first_try_right} of {questions} right on the first try")
+}
+
+/// The sentence under the big line of the end screen, in plain words.
+fn summary_note(first_try_right: usize, questions: usize) -> &'static str {
+    if first_try_right == questions {
+        "You picked the right file every time. Each answer was checked against your code."
+    } else if first_try_right * 2 >= questions {
+        "Most of your answers were right. Click a row below to see that file and its links on the Map."
+    } else {
+        "Each answer showed you the line in your code that proves it. Another round helps you learn more of the project."
     }
 }
 
@@ -728,13 +740,7 @@ fn render_summary_quiz_sheet(
     theme: &ThemeTokens,
     actions: QuizSheetActions,
 ) -> AnyElement {
-    let summary_note = if quiz.score == quiz.total_questions {
-        "Every link matched the real source code on your first try."
-    } else if quiz.score * 2 >= quiz.total_questions {
-        "Solid spatial recall. Click any row below to inspect its full connections on the Map."
-    } else {
-        "Each answer showed the exact line in your code. Try another round to lock in the layout."
-    };
+    let summary_note = summary_note(quiz.score, quiz.total_questions);
 
     let review_rows = quiz
         .questions
@@ -858,10 +864,7 @@ fn render_summary_quiz_sheet(
                                 .text_size(px(22.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text_primary))
-                                .child(format!(
-                                    "Score: {} of {}",
-                                    quiz.score, quiz.total_questions
-                                )),
+                                .child(summary_headline(quiz.score, quiz.total_questions)),
                         )
                         .child(
                             div()
@@ -943,7 +946,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                         .line_height(px(20.0))
                         .text_color(rgb(theme.text_secondary))
                         .child(
-                            "Active recall needs at least 4 distinct connected files so every question has real code proof and fair choices.",
+                            "A quiz needs at least 4 files that are linked to each other, so that each question has a line of your code as proof and fair choices.",
                         ),
                 ),
         )
@@ -1199,16 +1202,30 @@ mod tests {
         assert_eq!(second_try_note(0), None);
         assert_eq!(
             second_try_note(1).as_deref(),
-            Some(
-                "1 more answer was right on the second try. The score counts only the answers that were right the first time."
-            )
+            Some("1 more answer was right on the second try.")
         );
         assert_eq!(
             second_try_note(3).as_deref(),
-            Some(
-                "3 more answers were right on the second try. The score counts only the answers that were right the first time."
-            )
+            Some("3 more answers were right on the second try.")
         );
+    }
+
+    #[test]
+    fn the_end_screen_uses_plain_words() {
+        assert_eq!(summary_headline(3, 5), "3 of 5 right on the first try");
+        let notes = [summary_note(5, 5), summary_note(3, 5), summary_note(1, 5)];
+        assert_ne!(notes[0], notes[1]);
+        assert_ne!(notes[1], notes[2]);
+        // Words a beginner does not know, and points or streaks.
+        let jargon = [
+            "recall", "spatial", "lock in", "inspect", "score", "points", "streak",
+        ];
+        for note in notes {
+            let lower = note.to_lowercase();
+            for word in jargon {
+                assert!(!lower.contains(word), "{note:?} has {word:?}");
+            }
+        }
     }
 
     #[test]

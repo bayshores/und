@@ -136,22 +136,16 @@ impl StackScene {
         })
     }
 
-    /// "1,122 files, shown as 235 folders", for a building whose blocks
-    /// are folders. When no start leads to at least half of the files,
-    /// it goes on: "; no start leads to 847 of them".
-    pub fn folders_note(&self) -> String {
-        let mut note = format!(
-            "{} files, shown as {} folders",
-            with_commas(self.files),
-            with_commas(self.block_count())
-        );
-        if self.no_start_note().is_some() {
-            note.push_str(&format!(
-                "; no start leads to {} of them",
+    /// "No start leads to 847 of these files": `no_start_note` for a
+    /// screen that already says how many files there are (the panel
+    /// beside a building of folders), so the count is not said twice.
+    pub fn no_start_of_these_note(&self) -> Option<String> {
+        self.no_start_note().map(|_| {
+            format!(
+                "No start leads to {} of these files",
                 with_commas(self.no_start)
-            ));
-        }
-        note
+            )
+        })
     }
 
     pub fn block_count(&self) -> usize {
@@ -1044,13 +1038,13 @@ mod tests {
             scene.no_start_note().as_deref(),
             Some("No start leads to 847 of the 1,122 files")
         );
-        // Beside the count of folders, the count of files is not said twice.
+        // Beside the count of files, the count is not said twice.
         assert_eq!(
-            scene.folders_note(),
-            "1,122 files, shown as 10 folders; no start leads to 847 of them"
+            scene.no_start_of_these_note().as_deref(),
+            Some("No start leads to 847 of these files")
         );
         scene.no_start = 3;
-        assert_eq!(scene.folders_note(), "1,122 files, shown as 10 folders");
+        assert_eq!(scene.no_start_of_these_note(), None);
         assert_eq!(with_commas(1_234_567), "1,234,567");
         assert_eq!(with_commas(999), "999");
     }
