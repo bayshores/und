@@ -169,9 +169,11 @@ enum Command {
     /// The agent starts this command and talks to it through standard
     /// input and output. See the README for how to set it up.
     Mcp {
-        /// The project folder. Defaults to the current folder.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
+        /// The project folder. Defaults to the folder in the environment
+        /// variable CLAUDE_PROJECT_DIR, which Claude Code sets, and else to
+        /// the current folder.
+        #[arg(long)]
+        path: Option<PathBuf>,
         /// Use this database file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
@@ -222,6 +224,9 @@ fn main() -> ExitCode {
             db,
         } => run_query(what, &name, path, db),
         Command::Mcp { path, db } => {
+            let path = path
+                .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
             mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
         }
         Command::Diff {
