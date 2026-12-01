@@ -156,6 +156,8 @@ pub struct StackState {
     /// still has to go there.
     looks_at: Option<Vec<String>>,
     look_pending: bool,
+    /// The user moved the camera by hand after it went to those blocks.
+    strayed: bool,
 }
 
 impl StackState {
@@ -177,6 +179,7 @@ impl StackState {
             log,
             looks_at: None,
             look_pending: false,
+            strayed: false,
         }
     }
 
@@ -189,6 +192,19 @@ impl StackState {
             self.looks_at = blocks;
             self.look_pending = true;
         }
+    }
+
+    /// `true` once the building was painted and the camera is where
+    /// the tab asked it to be. The test keys wait for this.
+    pub fn is_settled(&self) -> bool {
+        self.frame.get().is_some() && !self.look_pending
+    }
+
+    /// `true` when a tab sent the camera to some blocks and the user
+    /// moved it by hand since: the picture may no longer show what the
+    /// panel talks about. `look_again` goes back.
+    pub fn left_its_look(&self) -> bool {
+        self.strayed && self.looks_at.is_some() && !self.look_pending
     }
 
     /// "Fit": back to the blocks `look_at` asked for, or to the whole
@@ -207,6 +223,7 @@ impl StackState {
         if !self.look_pending {
             return;
         }
+        self.strayed = false;
         let Some(blocks) = self.looks_at.clone() else {
             self.look_pending = false;
             self.fit(glides);
@@ -385,6 +402,7 @@ impl StackState {
         // The hand takes over from a move under way.
         self.camera = self.resting_camera();
         self.glide = None;
+        self.strayed = true;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
         self.camera.tilt =
             (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(8.0, 88.0);
@@ -428,6 +446,7 @@ impl StackState {
     pub fn turn_by(&mut self, degrees: f32, glides: bool) {
         let mut camera = self.resting_camera();
         camera.turn += degrees;
+        self.strayed = true;
         self.move_camera(camera, glides);
     }
 
@@ -436,6 +455,7 @@ impl StackState {
         let mut camera = self.resting_camera();
         camera.pan_x = (camera.pan_x + dx).clamp(-2400.0, 2400.0);
         camera.pan_y = (camera.pan_y + dy).clamp(-2400.0, 2400.0);
+        self.strayed = true;
         self.move_camera(camera, false);
     }
 
@@ -444,6 +464,7 @@ impl StackState {
     pub fn zoom_by(&mut self, step: f32, glides: bool) {
         let mut camera = self.camera;
         camera.zoom = (camera.zoom * (1.0 + step)).clamp(0.5, 6.0);
+        self.strayed = true;
         self.move_camera(camera, glides);
     }
 
@@ -867,6 +888,8 @@ pub struct StackActions {
     pub on_scroll: ScrollAction,
     /// Leaves the opened folder.
     pub on_back: BackAction,
+    /// Sends the camera back to what the tab's panel talks about.
+    pub on_look_back: BackAction,
 }
 
 pub struct StackCanvasProps<'a> {
@@ -885,6 +908,10 @@ pub struct StackCanvasProps<'a> {
     pub labels: bool,
     /// What a click on a block does on this tab, said in the hint line.
     pub click_hint: &'static str,
+    /// The words of the button that sends the camera back to what the
+    /// panel talks about ("Back to this stop"). `None` while the picture
+    /// still shows it, and on a tab that sends the camera nowhere.
+    pub look_back: Option<&'static str>,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
@@ -899,6 +926,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         actions,
         labels,
         click_hint,
+        look_back,
     } = props;
     let StackActions {
         on_press,
@@ -906,6 +934,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         on_release,
         on_scroll,
         on_back,
+        on_look_back,
     } = actions;
     let colors = StackColors::of(theme);
     let mut hints = vec![
@@ -982,6 +1011,32 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     .text_size(px(12.0))
                     .text_color(rgb(theme.text_muted))
                     .children(hints),
+            )
+        })
+        .when_some(look_back.filter(|_| labels), |el, words| {
+            el.child(
+                div()
+                    .id("stack-look-back")
+                    .absolute()
+                    .bottom(px(12.0))
+                    .right(px(16.0))
+                    .px(px(14.0))
+                    .h(px(32.0))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(rgb(theme.primary_cta_bg))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.primary_cta_text))
+                    .cursor_pointer()
+                    // A press here is not a press on the building.
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_look_back(window, cx);
+                    })
+                    .child(words),
             )
         })
         .when_some(folder.filter(|_| labels), |el, folder| {
@@ -2015,6 +2070,44 @@ mod tests {
         stack.look_at(None);
         stack.settle_look(false);
         assert_eq!(stack.camera, StackCamera::default());
+    }
+
+    #[test]
+    fn after_a_move_by_hand_one_call_brings_the_asked_blocks_back() {
+        let mut stack = painted(stress_scene(240));
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[3]
+            .id
+            .clone();
+        // The whole building is shown: there is nothing to go back to.
+        stack.zoom_by(-0.2, false);
+        assert!(!stack.left_its_look());
+        stack.fit(false);
+
+        stack.look_at(Some(vec![id]));
+        stack.settle_look(false);
+        let at_blocks = stack.camera;
+        assert!(!stack.left_its_look());
+
+        // Each way of moving the camera by hand leaves the blocks.
+        let moves: [fn(&mut StackState); 3] = [
+            |stack| stack.zoom_by(-0.3, false),
+            |stack| stack.pan_by(120.0, -40.0),
+            |stack| stack.turn_by(90.0, false),
+        ];
+        for by_hand in moves {
+            by_hand(&mut stack);
+            assert!(stack.left_its_look());
+            assert_ne!(stack.camera, at_blocks);
+
+            stack.look_again(false);
+            stack.settle_look(false);
+            assert!(!stack.left_its_look());
+            let back = stack.camera;
+            assert_eq!(
+                (back.zoom, back.pan_x, back.pan_y),
+                (at_blocks.zoom, at_blocks.pan_x, at_blocks.pan_y)
+            );
+        }
     }
 
     #[test]
