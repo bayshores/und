@@ -8,7 +8,9 @@
 #   scripts/pin-release.sh someone/und 0.1.0
 #
 # Without the third argument the SHA256SUMS file is downloaded from the
-# release. Afterward, commit plugin/bin/und.
+# release. It also writes the version into plugin/.claude-plugin/plugin.json.
+# Afterward, commit both files. The workflow "Pin release" does all of
+# this by itself when a release is published.
 set -eu
 
 if [ $# -lt 2 ]; then
@@ -53,3 +55,9 @@ done
 
 cat "$edited" > "$launcher"
 echo "plugin/bin/und now downloads version $version from $repo."
+
+# Claude Code offers an update of the plugin when this number changes.
+manifest="$(dirname -- "$launcher")/../.claude-plugin/plugin.json"
+sed "s|^  \"version\": \".*\",\$|  \"version\": \"$version\",|" "$manifest" > "$edited"
+cat "$edited" > "$manifest"
+echo "plugin/.claude-plugin/plugin.json now says version $version."

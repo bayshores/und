@@ -12,12 +12,12 @@ VERSION="0.1.0"
 # The GitHub repository that holds the releases, as owner/name. The release
 # script fills this in together with the checksums below. While it is
 # empty, nothing is downloaded.
-REPO=""
-SUM_aarch64_apple_darwin=""
-SUM_x86_64_apple_darwin=""
-SUM_x86_64_unknown_linux_gnu=""
-SUM_aarch64_unknown_linux_gnu=""
-SUM_x86_64_pc_windows_msvc=""
+REPO="bayshores/und"
+SUM_aarch64_apple_darwin="5a969a408e125189e3ef3f838c8b291f3af542d3f785168ef80c38aff20309aa"
+SUM_x86_64_apple_darwin="58fc255e36fb132168629cdfc77947a8cbce2b757ed9078768fd67cf540cef25"
+SUM_x86_64_unknown_linux_gnu="beeea8f36c240f700bcc89500b60d2f8c89f797696ac98f2d522613b57f95130"
+SUM_aarch64_unknown_linux_gnu="5a74c0f84359e67d08aca9ff64ccd17378f0342b166859692909f30b98d239b7"
+SUM_x86_64_pc_windows_msvc="2d5b59d2a91be33b4d10733c8f06eca1ad4209e829b593e54ba9ad6056a1211a"
 
 if [ -n "${UND_BIN:-}" ]; then
   exec "$UND_BIN" "$@"
