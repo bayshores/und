@@ -87,6 +87,8 @@ pub struct StackBand {
 pub struct StackFloor {
     pub kind: ShelfKind,
     pub title: &'static str,
+    /// What puts a file on this floor, in plain words.
+    pub means: &'static str,
     /// How high the top of its plate is above the ground.
     pub base_y: f32,
     /// The plate covers the bands that hold blocks: from `x0` to `x1`.
@@ -255,7 +257,7 @@ fn build(
     let reach = index.reach();
     let reach_of = |file: usize| reach.get(&file).copied().unwrap_or(Reach::NoLinks);
     let starts: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
-    let (used_by, _) = index.file_links();
+    let (used_by, uses) = index.file_links();
     let (in_renders, out_renders) = render_degrees(index);
 
     let mut files: Vec<usize> = Vec::new();
@@ -291,6 +293,10 @@ fn build(
             starts.contains(&file),
             &in_renders,
             &out_renders,
+            users_of(file).len(),
+            uses.get(&file).map_or(0, |all| {
+                all.iter().filter(|&&used| !index.is_test(used)).count()
+            }),
         );
         FLOORS.iter().position(|&kind| kind == shelf).unwrap_or(0)
     };
@@ -536,6 +542,7 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
         floors.push(StackFloor {
             kind: FLOORS[floor],
             title: FLOORS[floor].title(),
+            means: FLOORS[floor].means(),
             base_y: (FLOORS.len() - 1 - floor) as f32 * FLOOR_GAP,
             x0,
             x1,
@@ -1218,6 +1225,68 @@ mod tests {
         let scene = build_stack(&index, None, 2);
         assert!(!scene.grouped, "one folder block would open onto itself");
         assert_eq!(scene.block_count(), 3);
+    }
+
+    #[test]
+    fn a_floor_comes_from_links_in_the_code_not_from_the_name_of_a_file() {
+        // Every name here says something else than the code does. Words
+        // in a path used to pick the floor ("component", "view", "tab",
+        // "api", a file named `index`), and half the floors of a web app
+        // were wrong.
+        let index = make_index(&[
+            (
+                "src/main.tsx",
+                "import { LoginPage } from './components/LoginPage';\nimport { load } from './store/index';\nexport function main() { load(); return <LoginPage />; }\n",
+            ),
+            // In a folder named `components`, but it is a whole screen.
+            (
+                "src/components/LoginPage.tsx",
+                "import { ErrorList } from './ErrorList';\nimport { check } from '../api/check';\nexport function LoginPage() { check(); return <ErrorList />; }\n",
+            ),
+            (
+                "src/components/ErrorList.tsx",
+                "export function ErrorList() { return <ul />; }\n",
+            ),
+            // "view" is in "preview", "tab" is in "table".
+            (
+                "src/previewTable.ts",
+                "export function rows() { return [1]; }\n",
+            ),
+            // Named like the start of something, and it is not one.
+            (
+                "src/store/index.ts",
+                "import { rows } from '../previewTable';\nimport { check } from '../api/check';\nexport function load() { check(); return rows(); }\n",
+            ),
+            // Two files use it and it uses another one.
+            (
+                "src/api/check.ts",
+                "import { rows } from '../previewTable';\nexport function check() { return rows().length; }\n",
+            ),
+            ("src/theme.css", "body { margin: 0; }\n"),
+        ]);
+        let scene = build_stack(&index, None, MAX_BLOCKS);
+        let floor_of = |id: &str| {
+            let (floor, _) = scene
+                .find(id)
+                .unwrap_or_else(|| panic!("{id} has no block"));
+            scene.floors[floor].title
+        };
+        for (id, floor) in [
+            ("src/main.tsx", "Starts & Shell"),
+            ("src/theme.css", "Starts & Shell"),
+            ("src/components/LoginPage.tsx", "Screens"),
+            ("src/components/ErrorList.tsx", "Shared Pieces"),
+            ("src/api/check.ts", "Shared Pieces"),
+            ("src/previewTable.ts", "Data & Helpers"),
+            ("src/store/index.ts", "Data & Helpers"),
+        ] {
+            assert_eq!(floor_of(id), floor, "{id}");
+        }
+        // The list beside the picture says what puts a file on a floor.
+        for floor in &scene.floors {
+            assert_eq!(floor.means, floor.kind.means());
+            assert!(!floor.means.is_empty());
+        }
     }
 
     #[test]

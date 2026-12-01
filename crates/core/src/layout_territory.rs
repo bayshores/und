@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use crate::model::{EdgeKind, NodeKind};
+use crate::model::EdgeKind;
 use crate::plain::plain_role_for_file_with_override;
 use crate::view::{GraphIndex, View, ViewNode};
 
@@ -33,7 +33,9 @@ const CENTER_GUTTER_BASE: f32 = 84.0;
 const LANE_SPACING: f32 = 10.0;
 const GUTTER_CLEARANCE: f32 = 16.0;
 
-/// The 4 semantic shelves of a Territory district.
+/// The 4 shelves of a Territory district, which are also the 4 floors
+/// of the Stack. Which one a file is on is decided by `shelf_from_facts`,
+/// from links read from the code. `means` says the rule in plain words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShelfKind {
@@ -50,6 +52,17 @@ impl ShelfKind {
             ShelfKind::Screens => "Screens",
             ShelfKind::SharedPieces => "Shared Pieces",
             ShelfKind::DataAndHelpers => "Data & Helpers",
+        }
+    }
+
+    /// What puts a file on this shelf, in plain words. It is a fact read
+    /// from the code, the same one `shelf_from_facts` checks.
+    pub fn means(self) -> &'static str {
+        match self {
+            ShelfKind::StartsAndShell => "The program starts here, or it is not code",
+            ShelfKind::Screens => "Shows other files, and no file but a start shows it",
+            ShelfKind::SharedPieces => "Shown by a file, or used by several and uses others",
+            ShelfKind::DataAndHelpers => "All other code",
         }
     }
 
@@ -213,6 +226,14 @@ pub fn build_territory_for_quiz(
     }
 
     let entry_ids: BTreeSet<String> = index.overview().starts.into_iter().map(|s| s.id).collect();
+    let (used_by, uses) = index.file_links();
+    // How many other files of the project a file is linked with, tests
+    // left out.
+    let linked = |links: &BTreeMap<usize, BTreeSet<usize>>, file: usize| {
+        links.get(&file).map_or(0, |all| {
+            all.iter().filter(|&&other| !index.is_test(other)).count()
+        })
+    };
     let pending_cards: Vec<PendingCard> = ordered_ids
         .iter()
         .filter_map(|id| {
@@ -227,21 +248,14 @@ pub fn build_territory_for_quiz(
                 .to_string();
             let icon_kind = icon_for_node(node);
             let starts = entry_ids.contains(&node.id);
-            let used_by = index.in_edges.get(idx).map_or(0, Vec::len);
-            let uses = index.out_edges.get(idx).map_or(0, Vec::len);
-            let shelf = classify_file_shelf(
+            let shelf = shelf_of_file(
                 index,
-                &node.id,
-                node.path.as_deref(),
-                &file_label,
-                node.kind.as_str(),
-                node.subkind.as_deref(),
+                idx,
                 starts,
-                used_by,
-                uses,
-                Some(idx),
                 &in_renders,
                 &out_renders,
+                linked(&used_by, idx),
+                linked(&uses, idx),
             );
             Some(PendingCard {
                 id: node.id.clone(),
@@ -515,8 +529,14 @@ impl SaturatingSubF32 for f32 {
     }
 }
 
-/// Count file-level incoming and outgoing `EdgeKind::Renders` links.
+/// For each file: how many other files show a part of it on screen, and
+/// how many it shows a part of (`EdgeKind::Renders`).
+///
+/// A file where the program starts is not counted among those that show
+/// a file: `main.tsx` puts `<App />` on the page, and that does not make
+/// the top screen of the program a piece of another screen.
 pub(crate) fn render_degrees(index: &GraphIndex) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+    let starts: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
     let mut in_deg: HashMap<usize, usize> = HashMap::new();
     let mut out_deg: HashMap<usize, usize> = HashMap::new();
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -529,7 +549,9 @@ pub(crate) fn render_degrees(index: &GraphIndex) -> (HashMap<usize, usize>, Hash
         };
         if sf != df && seen.insert((sf, df)) {
             *out_deg.entry(sf).or_insert(0) += 1;
-            *in_deg.entry(df).or_insert(0) += 1;
+            if !starts.contains(&sf) {
+                *in_deg.entry(df).or_insert(0) += 1;
+            }
         }
     }
     (in_deg, out_deg)
@@ -566,7 +588,7 @@ fn pending_card_from_view_node(
         )
     };
 
-    let shelf = classify_shelf(index, vnode, graph_idx, in_renders, out_renders);
+    let shelf = classify_shelf(vnode, graph_idx, in_renders, out_renders);
 
     PendingCard {
         id: vnode.id.clone(),
@@ -600,177 +622,89 @@ fn icon_for_node(node: &crate::model::Node) -> String {
 }
 
 fn classify_shelf(
-    index: &GraphIndex,
     vnode: &ViewNode,
     graph_idx: Option<usize>,
     in_renders: &HashMap<usize, usize>,
     out_renders: &HashMap<usize, usize>,
 ) -> ShelfKind {
-    classify_file_shelf(
-        index,
-        &vnode.id,
-        vnode.path.as_deref(),
-        &vnode.label,
-        vnode.kind.as_str(),
-        vnode.subkind.as_deref(),
-        vnode.starts,
-        vnode.used_by,
-        vnode.uses,
-        graph_idx,
-        in_renders,
-        out_renders,
-    )
+    let shown =
+        |by: &HashMap<usize, usize>| graph_idx.and_then(|idx| by.get(&idx).copied()).unwrap_or(0);
+    shelf_from_facts(ShelfFacts {
+        starts: vnode.starts,
+        not_code: not_code(vnode.kind.as_str(), vnode.subkind.as_deref()),
+        shown_by: shown(in_renders),
+        shows: shown(out_renders),
+        used_by: vnode.used_by,
+        uses: vnode.uses,
+    })
 }
 
 /// The shelf (the job group) of one file of the graph. `starts` says
-/// whether the program starts in it.
+/// whether the program starts in it. `used_by` and `uses` count the
+/// other files of the project it is linked with, tests left out.
 pub(crate) fn shelf_of_file(
     index: &GraphIndex,
     file: usize,
     starts: bool,
     in_renders: &HashMap<usize, usize>,
     out_renders: &HashMap<usize, usize>,
-) -> ShelfKind {
-    let node = &index.nodes()[file];
-    let file_label = node
-        .path
-        .as_deref()
-        .and_then(|path| path.rsplit('/').next())
-        .unwrap_or(&node.name);
-    classify_file_shelf(
-        index,
-        &node.id,
-        node.path.as_deref(),
-        file_label,
-        node.kind.as_str(),
-        node.subkind.as_deref(),
-        starts,
-        index.in_edges.get(file).map_or(0, Vec::len),
-        index.out_edges.get(file).map_or(0, Vec::len),
-        Some(file),
-        in_renders,
-        out_renders,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn classify_file_shelf(
-    index: &GraphIndex,
-    node_id: &str,
-    path: Option<&str>,
-    label: &str,
-    kind: &str,
-    subkind: Option<&str>,
-    starts: bool,
     used_by: usize,
     uses: usize,
-    graph_idx: Option<usize>,
-    in_renders: &HashMap<usize, usize>,
-    out_renders: &HashMap<usize, usize>,
 ) -> ShelfKind {
-    if starts {
-        return ShelfKind::StartsAndShell;
-    }
+    let node = &index.nodes()[file];
+    shelf_from_facts(ShelfFacts {
+        starts,
+        not_code: not_code(node.kind.as_str(), node.subkind.as_deref()),
+        shown_by: in_renders.get(&file).copied().unwrap_or(0),
+        shows: out_renders.get(&file).copied().unwrap_or(0),
+        used_by,
+        uses,
+    })
+}
 
-    let path_lower = path.unwrap_or(node_id).to_ascii_lowercase();
-    let file_lower = label.to_ascii_lowercase();
-    let stem = file_lower.split('.').next().unwrap_or(&file_lower);
+/// `true` for a file that is not program code: a document, a file of
+/// settings, a page (HTML) or a style sheet (CSS).
+fn not_code(kind: &str, subkind: Option<&str>) -> bool {
+    matches!(kind, "document" | "config") || matches!(subkind, Some("html" | "css"))
+}
 
-    // Non-code shell, styles, configs, docs, and entry-like files.
-    if matches!(kind, "document" | "config")
-        || matches!(subkind, Some("html" | "css"))
-        || matches!(
-            stem,
-            "main"
-                | "index"
-                | "app"
-                | "lib"
-                | "mod"
-                | "cli"
-                | "server"
-                | "__main__"
-                | "styles"
-                | "style"
-                | "theme"
-                | "tokens"
-        )
-    {
-        return ShelfKind::StartsAndShell;
-    }
+/// What was read from the code about one file, as far as its shelf
+/// needs it.
+#[derive(Debug, Clone, Copy, Default)]
+struct ShelfFacts {
+    /// The program starts in it.
+    starts: bool,
+    /// It is not program code.
+    not_code: bool,
+    /// How many other files show a part of it on screen, the files
+    /// where the program starts left out.
+    shown_by: usize,
+    /// How many other files it shows a part of.
+    shows: usize,
+    /// How many other files use it.
+    used_by: usize,
+    /// How many other files it uses.
+    uses: usize,
+}
 
-    let in_r = graph_idx
-        .and_then(|idx| in_renders.get(&idx).copied())
-        .unwrap_or(0);
-    let out_r = graph_idx
-        .and_then(|idx| out_renders.get(&idx).copied())
-        .unwrap_or(0);
-
-    let looks_like_screen = has_any_word(
-        &path_lower,
-        &[
-            "screen", "view", "page", "panel", "modal", "tab", "sheet", "window", "route",
-            "handler", "command",
-        ],
-    );
-    let looks_like_shared = has_any_word(
-        &path_lower,
-        &[
-            "component",
-            "widget",
-            "button",
-            "card",
-            "dock",
-            "toolbar",
-            "header",
-            "footer",
-            "icon",
-            "nav",
-            "layout",
-            "dialog",
-            "canvas",
-            "popover",
-        ],
-    );
-    let looks_like_data = has_any_word(
-        &path_lower,
-        &[
-            "api", "client", "store", "db", "data", "model", "type", "schema", "util", "helper",
-            "format", "parse", "extract", "resolve", "scan", "http", "plain", "impact", "tour",
-            "rehearse", "overview", "manifest", "walk", "lang", "export", "enrich",
-        ],
-    );
-
-    if looks_like_screen && in_r < 2 {
-        return ShelfKind::Screens;
-    }
-    if out_r > 0 && in_r <= 1 && !looks_like_shared {
-        return ShelfKind::Screens;
-    }
-    if in_r > 0 || looks_like_shared {
-        return ShelfKind::SharedPieces;
-    }
-    if looks_like_data {
-        return ShelfKind::DataAndHelpers;
-    }
-
-    // Fallback for folder/group rows or unclassified files using structural degrees.
-    if let Some(idx) = graph_idx {
-        let node = &index.nodes()[idx];
-        if node.kind == NodeKind::Document || node.kind == NodeKind::Config {
-            return ShelfKind::StartsAndShell;
-        }
-    }
-    if used_by > 0 && uses > 0 {
+/// The shelf of a file, from what was read from the code and nothing
+/// else. The name of a file and of its folder plays no part: a name is
+/// a hint a person gave, not a fact, and a shelf picked from names was
+/// wrong for half the files of a web app (issue #46). Each rule here is
+/// said in plain words by `ShelfKind::means`. The first one that holds
+/// decides.
+fn shelf_from_facts(facts: ShelfFacts) -> ShelfKind {
+    if facts.starts || facts.not_code {
+        ShelfKind::StartsAndShell
+    } else if facts.shown_by > 0 {
         ShelfKind::SharedPieces
-    } else if uses > 0 && used_by == 0 {
+    } else if facts.shows > 0 {
         ShelfKind::Screens
+    } else if facts.used_by >= 2 && facts.uses > 0 {
+        ShelfKind::SharedPieces
     } else {
         ShelfKind::DataAndHelpers
     }
-}
-
-fn has_any_word(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 /// Extract directed links `(src_id, dst_id)` from `View::edges` (expanding
@@ -1560,6 +1494,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_first_fact_that_holds_decides_the_shelf() {
+        let facts = ShelfFacts::default;
+        // A start, and a file that is not code, whatever else holds.
+        assert_eq!(
+            shelf_from_facts(ShelfFacts {
+                starts: true,
+                shows: 3,
+                shown_by: 2,
+                ..facts()
+            }),
+            ShelfKind::StartsAndShell
+        );
+        assert_eq!(
+            shelf_from_facts(ShelfFacts {
+                not_code: true,
+                used_by: 5,
+                uses: 1,
+                ..facts()
+            }),
+            ShelfKind::StartsAndShell
+        );
+        // Shown by a file: a piece, even when it shows others itself.
+        assert_eq!(
+            shelf_from_facts(ShelfFacts {
+                shown_by: 1,
+                shows: 4,
+                ..facts()
+            }),
+            ShelfKind::SharedPieces
+        );
+        // Shows others, and no file shows it.
+        assert_eq!(
+            shelf_from_facts(ShelfFacts {
+                shows: 1,
+                used_by: 1,
+                uses: 3,
+                ..facts()
+            }),
+            ShelfKind::Screens
+        );
+        // Used by several, and uses others.
+        assert_eq!(
+            shelf_from_facts(ShelfFacts {
+                used_by: 2,
+                uses: 1,
+                ..facts()
+            }),
+            ShelfKind::SharedPieces
+        );
+        // All other code: used by many but uses nothing, used by one
+        // file only, or linked with nothing.
+        for (used_by, uses) in [(24, 0), (1, 8), (0, 1), (0, 0)] {
+            assert_eq!(
+                shelf_from_facts(ShelfFacts {
+                    used_by,
+                    uses,
+                    ..facts()
+                }),
+                ShelfKind::DataAndHelpers,
+                "used by {used_by}, uses {uses}"
+            );
+        }
+        assert!(not_code("document", None));
+        assert!(not_code("config", None));
+        assert!(not_code("file", Some("css")));
+        assert!(not_code("file", Some("html")));
+        assert!(!not_code("file", Some("rust")));
     }
 
     #[test]
