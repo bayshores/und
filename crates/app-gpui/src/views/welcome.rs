@@ -2124,10 +2124,12 @@ impl ShellWindow {
                         on_scroll: Rc::new(|_, _, _, _, _| {}),
                         on_back: Rc::new(|_, _| {}),
                         on_look_back: Rc::new(|_, _| {}),
+                        on_legend: Rc::new(|_, _| {}),
                     },
                     labels: false,
                     click_hint: "",
                     look_back: None,
+                    legend_open: false,
                 });
                 div()
                     .flex_1()
@@ -3954,7 +3956,8 @@ fn stack_element(
         });
     }
 
-    let (on_back, on_look_back) = (weak.clone(), weak.clone());
+    let (on_back, on_look_back, on_legend) = (weak.clone(), weak.clone(), weak.clone());
+    let legend_open = stack.legend_open(f32::from(window.viewport_size().width));
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -3968,10 +3971,17 @@ fn stack_element(
         labels: true,
         click_hint,
         look_back,
+        legend_open,
         actions: StackActions {
             on_look_back: Rc::new(move |_window, cx| {
                 let _ = on_look_back.update(cx, |this, cx| {
                     this.stack.look_again(!platform::reduce_motion_enabled());
+                    cx.notify();
+                });
+            }),
+            on_legend: Rc::new(move |_window, cx| {
+                let _ = on_legend.update(cx, |this, cx| {
+                    this.stack.legend = Some(!legend_open);
                     cx.notify();
                 });
             }),
