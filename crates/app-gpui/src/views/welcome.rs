@@ -2370,7 +2370,6 @@ impl ShellWindow {
                     camera: visual_camera,
                     theme,
                     window_width,
-                    quiz_overlay: None,
                 },
                 territory_callbacks,
             )
