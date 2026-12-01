@@ -2,10 +2,6 @@
 
 <img src="docs/social-preview.png" alt="und: an exact map of your codebase, read from the code" width="100%" />
 
-<h1>
-  <img src="docs/logo.svg" alt="" width="44" align="center" />&nbsp;und
-</h1>
-
 <p><b>An exact map of your codebase, read from the code, so you can explain your own project.</b></p>
 
 <p>

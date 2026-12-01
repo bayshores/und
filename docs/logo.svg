@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <!-- A heavy blackletter (textura) lowercase u, built from the straight cuts of a broad pen. -->
-  <rect width="512" height="512" fill="#000000"/>
-  <g fill="#dce0e5" transform="translate(-64 -64) scale(1.25)">
-    <path d="M188 102l32 32v172l32 32 32-32V198l-32-32 64-64 32 32v188l40 40-48 48-56-56-40 40-88-88V198l-32-32z"/>
-  </g>
-</svg>
