@@ -141,6 +141,8 @@ pub struct CodeSheetActions {
     pub on_toggle_neighbor_list: SheetNeighborTabAction,
     pub on_toggle_full_file: SheetUnitAction,
     pub on_hover_target: SheetHoverAction,
+    /// Pins the file as a starting point for the agent, or unpins it.
+    pub on_toggle_pin: SheetUnitAction,
 }
 
 /// All data needed to render the Map panel.
@@ -152,6 +154,8 @@ pub struct CodeSheetProps<'a> {
     pub expanded_neighbors: Option<NeighborListTab>,
     pub show_full_file: bool,
     pub copied_notice: Option<&'a str>,
+    /// `true` when the person pinned this file ("Start here").
+    pub pinned: bool,
     pub theme: &'a ThemeTokens,
 }
 
@@ -196,6 +200,13 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
     let open_path = rel_path.to_string();
     let on_quiz = Rc::clone(&actions.on_practice_quiz);
     let on_copy = Rc::clone(&actions.on_copy_summary);
+    let on_pin = Rc::clone(&actions.on_toggle_pin);
+    // What the button does, not what a pin promises: see `PIN_NOTICE`.
+    let pin_label = if props.pinned {
+        "Unpin"
+    } else {
+        "Pin: start here"
+    };
 
     div()
         .id("docked-code-proof-sheet")
@@ -385,7 +396,14 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                     on_copy(clipboard_summary.clone(), window, cx);
                                 }),
                         ),
-                ),
+                )
+                .child(actions_row().child(
+                    quiet_pill("code-sheet-pin-btn", pin_label, theme).on_click(
+                        move |_: &ClickEvent, window, cx| {
+                            on_pin(window, cx);
+                        },
+                    ),
+                )),
         )
         .into_any_element()
 }

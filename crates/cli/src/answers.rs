@@ -9,6 +9,7 @@ use clap::ValueEnum;
 use und_core::impact::{changes_since, ChangeStatus, Impact, Symbol};
 use und_core::model::Node;
 use und_core::pack::{Pack, PackOptions};
+use und_core::pins::Pins;
 use und_core::store::{EdgeRow, Store};
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
@@ -96,7 +97,12 @@ pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
     let changed: Vec<String> = changes_since(root, "HEAD")
         .map(|changes| changes.into_iter().map(|change| change.path).collect())
         .unwrap_or_default();
-    Ok(index.pack(task, &changed, &PackOptions::default()))
+    // A pins file that cannot be read must not stop the answer.
+    let options = PackOptions {
+        pinned: Pins::load(root).map(|pins| pins.list()).unwrap_or_default(),
+        ..PackOptions::default()
+    };
+    Ok(index.pack(task, &changed, &options))
 }
 
 /// About how many characters one token of an AI model holds. A size
@@ -107,7 +113,7 @@ const CHARS_PER_TOKEN: usize = 4;
 /// The first file is always shown.
 pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
     let mut out = String::new();
-    if pack.words.is_empty() {
+    if pack.words.is_empty() && pack.files.is_empty() {
         say!(
             out,
             "This task has no word to look for. Name what the work is about, for example \"fix the login redirect\"."
@@ -131,7 +137,14 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
         );
         return out;
     }
-    say!(out, "For \"{}\", most relevant first:", pack.task);
+    if pack.words.is_empty() {
+        say!(
+            out,
+            "This task has no word to look for. The files pinned as starting points, and what they link to:"
+        );
+    } else {
+        say!(out, "For \"{}\", most relevant first:", pack.task);
+    }
     // Room for the closing lines.
     let limit = (max_tokens * CHARS_PER_TOKEN).saturating_sub(300);
     let mut shown = 0;

@@ -132,6 +132,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
 | `und pack "fix the login redirect" --path my-project` | Lists the files and functions that matter for that task, most relevant first, each with the reason |
+| `und pin add src/auth/login.ts --path my-project` | Pins a file or folder as a starting point: `und pack` lists it first |
 | `und trail show last --path my-project` | Lists what a coding agent read, searched and edited in its newest session |
 | `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
@@ -161,6 +162,19 @@ At the start of a task an agent knows no names yet. For that there is `pack`: th
 ```sh
 und pack "fix the login redirect" --path my-project
 ```
+
+**Tell the agent where to start.** You often know better than any ranking where the work begins. Pin that file or folder, and `und pack` lists it first, with the reason "you pinned it", and moves up what it links to.
+
+```sh
+und pin add src/auth/login.ts --path my-project   # a file, or a folder
+und pin list --path my-project
+und pin remove src/auth/login.ts --path my-project
+```
+
+In the desktop app: select a file on the Map and click "Pin: start here", or press P. A pinned block shows "Start here".
+
+> [!NOTE]
+> A pin is a hint, not a lock. It changes what und hands to the agent. The agent can still read any other file with its own tools. Pins are the file `.und/pins.json` inside your project.
 
 | Agent | What to do |
 |---|---|
