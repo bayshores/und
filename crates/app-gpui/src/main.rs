@@ -141,7 +141,7 @@ fn register_menus(cx: &mut App) {
                 MenuItem::action("Story", TabStory),
                 MenuItem::action("Quiz", TabQuiz),
                 MenuItem::action("Changes", TabChanges),
-                MenuItem::action("Find file or screen", OpenSearch),
+                MenuItem::action("Find a file", OpenSearch),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Fit Map", ZoomFit),
@@ -177,7 +177,11 @@ fn main() {
             cx.set_global(store);
 
             register_menus(cx);
-            cx.activate(true);
+            // `UND_NO_ACTIVATE=1`: open without taking the keyboard from the
+            // app in front. For window captures made by a script.
+            if std::env::var_os("UND_NO_ACTIVATE").is_none() {
+                cx.activate(true);
+            }
 
             if let Err(err) =
                 open_shell_window(args.project_path, args.open_themes, args.overrides, cx)

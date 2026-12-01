@@ -627,6 +627,7 @@ fn render_changed_file_row(
 ) -> AnyElement {
     let icon = icon_for_card("file", &file.path);
     let role = file_role_label(index, &file.path);
+    let file_path_line = path_line(&role, &file.path);
     let summary = describe_changed_file(file);
     let meter = compute_diff_meter(file.added_lines, file.deleted_lines);
     let target = file.path.clone();
@@ -712,14 +713,14 @@ fn render_changed_file_row(
                                         .text_color(rgb(theme.text_primary))
                                         .child(role),
                                 )
-                                .child(
+                                .children(file_path_line.map(|line| {
                                     div()
                                         .truncate()
                                         .font_family(FONT_MONO_FAMILY)
                                         .text_size(px(11.0))
                                         .text_color(rgb(theme.text_muted))
-                                        .child(file.path.clone()),
-                                ),
+                                        .child(line)
+                                })),
                         ),
                 )
                 .child(
@@ -775,6 +776,7 @@ fn render_affected_file_row(
 ) -> AnyElement {
     let icon = icon_for_card("file", &aff.path);
     let role = file_role_label(index, &aff.path);
+    let aff_path_line = path_line(&role, &aff.path);
     let reason = describe_affected_file(aff, index);
     let target = aff.path.clone();
 
@@ -847,14 +849,14 @@ fn render_affected_file_row(
                                         .text_color(rgb(theme.text_primary))
                                         .child(role),
                                 )
-                                .child(
+                                .children(aff_path_line.map(|line| {
                                     div()
                                         .truncate()
                                         .font_family(FONT_MONO_FAMILY)
                                         .text_size(px(11.0))
                                         .text_color(rgb(theme.text_muted))
-                                        .child(aff.path.clone()),
-                                ),
+                                        .child(line)
+                                })),
                         ),
                 )
                 .child(
@@ -1377,15 +1379,6 @@ pub fn suggested_test_command(test_path: &str) -> String {
     format!("Run test file {test_path}")
 }
 
-/// Formats the titlebar subtitle when viewing the Changes tab.
-pub fn changes_titlebar_subtitle(since: &str) -> String {
-    if since == "HEAD" {
-        "Changes since last commit".to_string()
-    } else {
-        format!("Changes since {since}")
-    }
-}
-
 /// Formats the comparison header title for a Git ref.
 pub fn comparison_title(since: &str) -> String {
     if since == "HEAD" {
@@ -1418,6 +1411,18 @@ pub fn format_changes_summary(changed: usize, affected: usize, tests: usize) -> 
 }
 
 /// Resolves the plain-English role for a file path inside `GraphIndex`.
+/// The second line under a file's name: where the file is. When the name
+/// already is the file name, only the folder is left to say, and a file
+/// at the top of the project has no second line.
+pub fn path_line(role: &str, path: &str) -> Option<String> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    if role != file_name {
+        return Some(path.to_string());
+    }
+    path.rsplit_once('/')
+        .map(|(folder, _)| format!("{folder}/"))
+}
+
 pub fn file_role_label(index: &GraphIndex, path: &str) -> String {
     if let Some(idx) = index.node_index(path) {
         return plain_role_for_file(&index.nodes()[idx]);
@@ -1469,6 +1474,21 @@ fn build_orthogonal_connector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_path_line_does_not_repeat_the_file_name() {
+        assert_eq!(
+            path_line("Quiz Sheet", "src/views/quiz_sheet.rs").as_deref(),
+            Some("src/views/quiz_sheet.rs"),
+            "a plain name says nothing about the file"
+        );
+        assert_eq!(
+            path_line("logo.svg", "docs/assets/logo.svg").as_deref(),
+            Some("docs/assets/"),
+            "the name is the file name: only the folder is new"
+        );
+        assert_eq!(path_line(".gitignore", ".gitignore"), None);
+    }
     use und_core::impact::Symbol;
 
     #[test]
