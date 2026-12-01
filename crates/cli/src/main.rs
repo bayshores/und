@@ -14,6 +14,7 @@ use und_core::{scan, ScanOptions, ScanReport};
 mod agents_note;
 mod answers;
 mod mcp;
+mod pins;
 mod trail;
 
 use answers::{impact_of, impact_text, query_text, QueryKind};
@@ -210,6 +211,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Mark files and folders as starting points: `und pack` lists a
+    /// pinned file first for your agent. A pin is a hint, not a lock.
+    /// Pins are kept in <path>/.und/pins.json.
+    Pin {
+        #[command(subcommand)]
+        command: PinCommand,
+    },
     /// The record of what a coding agent read, searched and edited in
     /// the project. It is kept in <path>/.und/trail.db and never leaves
     /// your computer.
@@ -223,6 +231,39 @@ enum Command {
         what: QueryKind,
         /// A name (`add`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).
         name: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PinCommand {
+    /// Pin one or more files or folders.
+    Add {
+        /// Files or folders of the project, for example src/auth/login.ts
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Take the pin of one or more files or folders away.
+    Remove {
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Show what is pinned.
+    List {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -304,6 +345,7 @@ fn main() -> ExitCode {
             tokens,
             json,
         } => run_pack(&task, &path, db, tokens, json),
+        Command::Pin { command } => run_pin(command),
         Command::Trail { command } => run_trail(command),
         Command::Mcp { path, db } => {
             let path = path
@@ -530,6 +572,18 @@ fn run_pack(
     } else {
         print!("{}", answers::pack_text(&pack, tokens));
     }
+    Ok(())
+}
+
+fn run_pin(command: PinCommand) -> Result<()> {
+    let said = match command {
+        PinCommand::Add { files, path, db } => {
+            pins::add(&mcp::project_root(&path)?, &files, db.as_deref())?
+        }
+        PinCommand::Remove { files, path } => pins::remove(&mcp::project_root(&path)?, &files)?,
+        PinCommand::List { path, db } => pins::list(&mcp::project_root(&path)?, db.as_deref())?,
+    };
+    print!("{said}");
     Ok(())
 }
 
