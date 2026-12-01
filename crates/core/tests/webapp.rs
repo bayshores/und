@@ -161,6 +161,28 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
     assert!(tour.explain.ends_with("2 test files check it."));
 }
 
+/// The scan report and the overview count the same code files. The
+/// sample has `index.html`: code on the map whose structure und does not
+/// read yet, so it is not in the scan's list of files that were read.
+#[test]
+fn the_scan_report_and_the_overview_count_the_same_code_files() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-webapp-count-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    assert!(report.files.iter().all(|file| file.path != "index.html"));
+    let overview = GraphIndex::new(graph).overview();
+    assert_eq!(report.code_files, overview.code_files);
+    assert_eq!(report.code_files, report.files.len() + 1);
+}
+
 /// The Story and the Map's panel count the files of a project in two
 /// ways. Both ways must add up to the number of files that were read.
 #[test]
@@ -179,12 +201,12 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
 
     // The Story: code files and other files.
     let page = index.overview();
-    assert_eq!(report.files_total, 12);
+    assert_eq!(report.files_total, 13);
     assert_eq!(page.code_files + page.other_files, report.files_total);
     assert_eq!(page.files, report.files_total);
     assert_eq!(
         page.files_line(),
-        "12 files: 9 code files, 3 other files (documents and settings)"
+        "13 files: 10 code files, 3 other files (documents and settings)"
     );
     // Each part is counted the same way, and no file is in two parts.
     for part in &page.parts {
@@ -197,11 +219,11 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
     // settings it leaves out.
     let scene = build_stack(&index, None, 800);
     assert_eq!(scene.files + scene.left_out, report.files_total);
-    assert_eq!(scene.files_title(), "7 files");
-    // "12 files" is what the Story's line starts with too.
+    assert_eq!(scene.files_title(), "8 files");
+    // "13 files" is what the Story's line starts with too.
     assert_eq!(
         scene.left_out_note().as_deref(),
-        Some("The other 5 of the 12 files read are tests, documents and settings")
+        Some("The other 5 of the 13 files read are tests, documents and settings")
     );
     // With folders as blocks, the numbers stay the same.
     let folders = build_stack(&index, None, 3);

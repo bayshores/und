@@ -504,7 +504,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("und").join("settings.json"))
+        crate::config::folder().map(|dir| dir.join("settings.json"))
     }
 
     pub fn load() -> Self {

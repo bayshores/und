@@ -41,7 +41,9 @@ pub struct OverviewPart {
     /// its files are spread over the project.
     pub folder: String,
     pub files: usize,
-    /// Source code files in this part (`NodeKind::File`).
+    /// Source code files in this part (`NodeKind::File`), also the ones
+    /// in a language whose structure is not read yet (like shell, HTML or
+    /// CSS). Counted the same way as `ScanReport::code_files`.
     pub code_files: usize,
     /// Non-code files in this part (documents and config files).
     pub other_files: usize,
