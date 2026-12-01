@@ -955,7 +955,48 @@ fn build_six_stops(
         key_files: Vec::new(),
     };
 
-    vec![stop1, stop2, stop3, stop4, stop5, stop6]
+    let mut stops = vec![stop1, stop2, stop3, stop4, stop5, stop6];
+    for stop in &mut stops {
+        tell_same_names_apart(&mut stop.key_files);
+    }
+    stops
+}
+
+/// Two key files of one stop can have the same plain name, for example
+/// "App Entry" for the start file of two parts. Shown like that, they
+/// read as one file listed twice. Each of them gets what tells it apart
+/// behind its name: its part ("App Entry · Web app"), or its file name
+/// when they are in one part, or its path when the file names are the
+/// same too. A name that is there once stays as it is.
+fn tell_same_names_apart(files: &mut [StoryKeyFile]) {
+    let ways: [fn(&StoryKeyFile) -> &str; 3] = [
+        |file| file.part_name.as_str(),
+        |file| file.file_name.as_str(),
+        |file| file.id.as_str(),
+    ];
+    let mut told: Vec<Option<String>> = vec![None; files.len()];
+    for (number, file) in files.iter().enumerate() {
+        let same: Vec<&StoryKeyFile> = files
+            .iter()
+            .filter(|other| other.plain_role == file.plain_role)
+            .collect();
+        if same.len() < 2 {
+            continue;
+        }
+        // The first way that gives each of them something else.
+        let way = ways.iter().find(|way| {
+            let said: BTreeSet<&str> = same.iter().map(|other| way(other)).collect();
+            said.len() == same.len() && !said.contains("")
+        });
+        if let Some(way) = way {
+            told[number] = Some(format!("{} · {}", file.plain_role, way(file)));
+        }
+    }
+    for (file, name) in files.iter_mut().zip(told) {
+        if let Some(name) = name {
+            file.plain_role = name;
+        }
+    }
 }
 
 fn build_30s_summary(
@@ -1267,6 +1308,63 @@ mod tests {
             assert!(!stop.title.contains("01"));
             assert!(!stop.title.contains("->"));
             assert!(!stop.title.contains("<-"));
+        }
+    }
+
+    #[test]
+    fn two_key_files_with_the_same_plain_name_are_told_apart() {
+        let file = |id: &str, role: &str, part: &str| StoryKeyFile {
+            id: id.to_string(),
+            plain_role: role.to_string(),
+            file_name: id.rsplit('/').next().unwrap().to_string(),
+            part_name: part.to_string(),
+            icon_path: None,
+        };
+        let names = |mut files: Vec<StoryKeyFile>| -> Vec<String> {
+            tell_same_names_apart(&mut files);
+            files.into_iter().map(|file| file.plain_role).collect()
+        };
+        // In two parts: the part says which is which. The name that is
+        // there once stays as it is.
+        assert_eq!(
+            names(vec![
+                file("ui/src/main.tsx", "App Entry", "Web app"),
+                file("ui/src/view.ts", "View", "Web app"),
+                file("cli/src/main.rs", "App Entry", "Command line"),
+            ]),
+            ["App Entry · Web app", "View", "App Entry · Command line"]
+        );
+        // In one part: the file's name does.
+        assert_eq!(
+            names(vec![
+                file("ui/src/main.tsx", "App Entry", "Web app"),
+                file("ui/src/index.tsx", "App Entry", "Web app"),
+            ]),
+            ["App Entry · main.tsx", "App Entry · index.tsx"]
+        );
+        // The same file name in one part: the path does.
+        assert_eq!(
+            names(vec![
+                file("ui/a/main.tsx", "App Entry", "Web app"),
+                file("ui/b/main.tsx", "App Entry", "Web app"),
+            ]),
+            ["App Entry · ui/a/main.tsx", "App Entry · ui/b/main.tsx"]
+        );
+    }
+
+    #[test]
+    fn no_stop_of_a_story_lists_the_same_key_file_name_twice() {
+        let state = sample_story_state();
+        for stop in &state.stops {
+            let mut names: Vec<&str> = stop
+                .key_files
+                .iter()
+                .map(|file| file.plain_role.as_str())
+                .collect();
+            let all = names.len();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), all, "{}: {:?}", stop.title, stop.key_files);
         }
     }
 
