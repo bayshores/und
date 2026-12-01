@@ -3,23 +3,26 @@
 //! GPUI has no 3D engine. So this file works out where every corner of
 //! every block lands on screen (`StackProjection`) and fills each face as
 //! a flat shape, the farthest first, so that nearer faces cover the ones
-//! behind them. All of it is painted in one `canvas()`.
+//! behind them. All of it is painted in one `canvas()`: the floors, the
+//! blocks, the beams of the selected file and the name tags.
 //!
-//! This is the test build of issue #43: it draws the building and measures
-//! how long a frame takes. Clicks, name tags and beams come later.
+//! Nothing here is a GPUI element with its own click handler. The app asks
+//! `StackState::block_under` which block is under the mouse.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, AnyElement, App,
-    Background, Bounds, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Path, Pixels, Point, Styled, Window,
+    canvas, div, fill, font, linear_color_stop, linear_gradient, point, px, rgb, rgba, size,
+    AnyElement, App, Background, Bounds, Font, FontWeight, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, Pixels, Point,
+    ScrollWheelEvent, SharedString, Styled, TextRun, Window,
 };
 use und_core::layout_stack::{
-    build_stack, stress_scene, StackProjection, StackScene, MAX_BLOCKS, SLAB,
+    build_stack, stress_scene, StackBlock, StackProjection, StackScene, MAX_BLOCKS, SLAB,
 };
 use und_core::view::GraphIndex;
 
@@ -32,9 +35,12 @@ const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 const WARM_UP_FRAMES: usize = 30;
 /// How fast the building turns by itself, in degrees a second.
 const SPIN_SPEED: f32 = 30.0;
+/// The mouse may move this far between press and release and still click.
+const CLICK_SLACK: f32 = 3.0;
+/// At most this many name tags of connected files, so they stay readable.
+const MOST_TAGS: usize = 14;
 
-/// What the environment asks of the test build. `None` unless
-/// `UND_SCENE=stack` is set.
+/// What the environment asks for when measuring.
 #[derive(Debug, Clone)]
 pub struct StackSettings {
     /// `UND_STACK_STRESS=2500`: draw a made-up building with this many
@@ -52,36 +58,79 @@ pub struct StackSettings {
 }
 
 impl StackSettings {
-    pub fn from_env() -> Option<Self> {
+    pub fn from_env() -> Self {
         let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str| set(name).and_then(|value| value.parse::<usize>().ok());
         let on = |name: &str| set(name).is_some_and(|value| value != "0");
-        if set("UND_SCENE").as_deref() != Some("stack") {
-            return None;
-        }
-        Some(Self {
+        Self {
             stress_faces: number("UND_STACK_STRESS"),
             max_blocks: number("UND_STACK_MAX_BLOCKS").unwrap_or(MAX_BLOCKS),
             spin: on("UND_STACK_SPIN"),
             frame_log: on("UND_FRAME_LOG"),
             quit_after: number("UND_FRAME_LOG_FRAMES"),
-        })
+        }
     }
 }
 
-/// The state of the test build between frames.
-pub struct StackSpike {
+/// From where the building is seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackCamera {
+    /// Degrees around the upright axis.
+    pub turn: f32,
+    /// Degrees the viewer looks down: 0 from the side, 90 from above.
+    pub tilt: f32,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for StackCamera {
+    fn default() -> Self {
+        Self {
+            turn: 32.0,
+            tilt: 27.0,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+/// Where the last painted picture put the building: enough to turn a
+/// place of the window back into a place of the building.
+#[derive(Debug, Clone, Copy)]
+pub struct StackFrame {
+    left: f32,
+    top: f32,
+    scale: f32,
+    projection: StackProjection,
+}
+
+/// What a release of the mouse button was.
+pub enum StackClick {
+    /// The end of a drag: nothing to do.
+    Drag,
+    /// A click on the block with this id.
+    Block(String),
+    /// A click beside every block.
+    Empty,
+}
+
+/// The state of the Stack between frames.
+pub struct StackState {
     pub settings: StackSettings,
     scene: Option<(PathBuf, Rc<StackScene>)>,
-    /// How far the user turned and tilted the building by dragging.
-    pub turn: f32,
-    pub tilt: f32,
-    pub drag_from: Option<Point<Pixels>>,
+    pub camera: StackCamera,
+    /// Where the mouse was pressed, where it is now, and whether it moved.
+    drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
+    /// The id of the block under the mouse.
+    pub hovered: Option<String>,
+    pub frame: Rc<Cell<Option<StackFrame>>>,
     started: Instant,
     pub log: Option<Rc<RefCell<FrameLog>>>,
 }
 
-impl StackSpike {
+impl StackState {
     pub fn new(settings: StackSettings) -> Self {
         let log = settings
             .frame_log
@@ -89,9 +138,10 @@ impl StackSpike {
         Self {
             settings,
             scene: None,
-            turn: 32.0,
-            tilt: 27.0,
-            drag_from: None,
+            camera: StackCamera::default(),
+            drag: None,
+            hovered: None,
+            frame: Rc::new(Cell::new(None)),
             started: Instant::now(),
             log,
         }
@@ -113,12 +163,13 @@ impl StackSpike {
             let bands: Vec<String> = scene
                 .bands
                 .iter()
-                .map(|band| {
+                .enumerate()
+                .map(|(number, band)| {
                     let blocks: usize = scene
                         .floors
                         .iter()
                         .flat_map(|floor| &floor.blocks)
-                        .filter(|block| scene.bands[block.band].label == band.label)
+                        .filter(|block| block.band == number)
                         .count();
                     format!("{} {}", band.label, blocks)
                 })
@@ -137,6 +188,8 @@ impl StackSpike {
             );
         }
         self.scene = Some((root.to_path_buf(), scene.clone()));
+        self.hovered = None;
+        self.camera = StackCamera::default();
         scene
     }
 
@@ -145,15 +198,79 @@ impl StackSpike {
         self.settings.frame_log || (self.settings.spin && !reduce_motion)
     }
 
-    /// How far the building is turned now, in degrees.
-    pub fn turn_now(&self, reduce_motion: bool) -> f32 {
+    /// The camera now: the building may be turning by itself.
+    pub fn camera_now(&self, reduce_motion: bool) -> StackCamera {
         // A measurement always turns, so that every run draws the same frames.
         let spins = self.settings.spin && (self.settings.frame_log || !reduce_motion);
+        let mut camera = self.camera;
         if spins {
-            self.turn + self.started.elapsed().as_secs_f32() * SPIN_SPEED
-        } else {
-            self.turn
+            camera.turn += self.started.elapsed().as_secs_f32() * SPIN_SPEED;
         }
+        camera
+    }
+
+    /// The id of the block drawn at this place of the window.
+    pub fn block_under(&self, position: Point<Pixels>) -> Option<String> {
+        let frame = self.frame.get()?;
+        let (_, scene) = self.scene.as_ref()?;
+        let x = (f32::from(position.x) - frame.left) / frame.scale;
+        let y = (f32::from(position.y) - frame.top) / frame.scale;
+        let (floor, block) = scene.block_at(&frame.projection, x, y)?;
+        Some(scene.floors[floor].blocks[block].id.clone())
+    }
+
+    pub fn press(&mut self, position: Point<Pixels>) {
+        self.drag = Some((position, position, false));
+    }
+
+    /// The mouse moved. With the button down it turns and tilts the
+    /// building, without it the block under the mouse lights up.
+    /// `true` when the picture changed.
+    pub fn pointer_moved(&mut self, position: Point<Pixels>, pressed: bool) -> bool {
+        if !pressed {
+            self.drag = None;
+            let under = self.block_under(position);
+            let changed = under != self.hovered;
+            self.hovered = under;
+            return changed;
+        }
+        let Some((from, last, moved)) = self.drag else {
+            return false;
+        };
+        let far = f32::from(position.x - from.x).abs() + f32::from(position.y - from.y).abs();
+        if !moved && far <= CLICK_SLACK {
+            return false;
+        }
+        self.camera.turn += f32::from(position.x - last.x) * 0.4;
+        self.camera.tilt =
+            (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(8.0, 88.0);
+        self.drag = Some((from, position, true));
+        self.hovered = None;
+        true
+    }
+
+    pub fn release(&mut self, position: Point<Pixels>) -> StackClick {
+        match self.drag.take() {
+            Some((_, _, false)) => match self.block_under(position) {
+                Some(id) => StackClick::Block(id),
+                None => StackClick::Empty,
+            },
+            _ => StackClick::Drag,
+        }
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.camera.pan_x = (self.camera.pan_x + dx).clamp(-2400.0, 2400.0);
+        self.camera.pan_y = (self.camera.pan_y + dy).clamp(-2400.0, 2400.0);
+    }
+
+    pub fn zoom_by(&mut self, step: f32) {
+        self.camera.zoom = (self.camera.zoom * (1.0 + step)).clamp(0.5, 6.0);
+    }
+
+    /// Back to the whole building, seen from where it first was.
+    pub fn fit(&mut self) {
+        self.camera = StackCamera::default();
     }
 }
 
@@ -232,7 +349,7 @@ fn spread(times: &[Duration]) -> (f64, f64, f64) {
     (at(0.5), at(0.95), at(1.0))
 }
 
-/// The colors of the building, from the design boards.
+/// The colors of the building, from the design boards and the theme.
 #[derive(Clone, Copy)]
 struct StackColors {
     plate: u32,
@@ -244,8 +361,18 @@ struct StackColors {
     side_x: (u32, u32),
     side_z: (u32, u32),
     edge: u32,
-    /// The top of a block, one tint per floor.
+    /// The top of a block, one tint per floor, and the pure tint beside
+    /// the floor's name.
     tops: [u32; 4],
+    hues: [u32; 4],
+    selected_top: u32,
+    /// Blue: the selected file, and the files it uses.
+    uses: u32,
+    /// Gold: the files that use the selected file.
+    used_by: u32,
+    text: u32,
+    text_quiet: u32,
+    tag: u32,
 }
 
 impl StackColors {
@@ -257,9 +384,21 @@ impl StackColors {
             (0x3A3D4E, [0xB5A2F0, 0xE79BB6, 0x6FCFC0, 0x9AA6BF], 0.30)
         };
         let tops = hues.map(|hue| mix(top, hue, share));
+        let shared = |colors: Self| Self {
+            tops,
+            hues,
+            selected_top: mix(top, theme.accent_outgoing, 0.55),
+            uses: theme.accent_outgoing,
+            used_by: theme.accent_incoming,
+            text: theme.text_primary,
+            text_quiet: theme.text_secondary,
+            tag: theme.surface_elevated,
+            ..colors
+        };
         if light {
-            Self {
-                plate: 0xFFFFFFA6,
+            shared(Self {
+                // Thin, so that an upper floor does not fog the blocks under it.
+                plate: 0xFFFFFF4D,
                 plate_side_x: 0x14171F14,
                 plate_side_z: 0x14171F1F,
                 plate_edge: 0x14171F2E,
@@ -268,10 +407,10 @@ impl StackColors {
                 side_x: (0xDAD5CA, 0xC8C2B5),
                 side_z: (0xE9E5DC, 0xD9D4C8),
                 edge: 0x14171F3D,
-                tops,
-            }
+                ..Self::blank()
+            })
         } else {
-            Self {
+            shared(Self {
                 plate: 0xFFFFFF0B,
                 plate_side_x: 0xFFFFFF0D,
                 plate_side_z: 0xFFFFFF17,
@@ -281,8 +420,30 @@ impl StackColors {
                 side_x: (0x21222D, 0x15161D),
                 side_z: (0x2C2E3C, 0x1C1D27),
                 edge: 0xFFFFFF42,
-                tops,
-            }
+                ..Self::blank()
+            })
+        }
+    }
+
+    fn blank() -> Self {
+        Self {
+            plate: 0,
+            plate_side_x: 0,
+            plate_side_z: 0,
+            plate_edge: 0,
+            band: 0,
+            band_line: 0,
+            side_x: (0, 0),
+            side_z: (0, 0),
+            edge: 0,
+            tops: [0; 4],
+            hues: [0; 4],
+            selected_top: 0,
+            uses: 0,
+            used_by: 0,
+            text: 0,
+            text_quiet: 0,
+            tag: 0,
         }
     }
 }
@@ -296,47 +457,96 @@ fn mix(a: u32, b: u32, share: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-/// Called with where the mouse is, when a drag starts and while it goes on.
-pub type DragAt = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
-/// Called when a drag ends.
-pub type DragEnd = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Which blocks stand out, by graph id.
+#[derive(Debug, Clone, Default)]
+pub struct StackMarks {
+    pub selected: Option<String>,
+    /// The files that use the selected file.
+    pub used_by: Vec<String>,
+    /// The files the selected file uses.
+    pub uses: Vec<String>,
+    pub hovered: Option<String>,
+}
+
+/// How a block is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Plain,
+    Hovered,
+    Selected,
+    UsedBy,
+    Uses,
+}
+
+impl StackMarks {
+    fn of(&self, id: &str) -> Mark {
+        let has = |ids: &[String]| ids.iter().any(|other| other == id);
+        if self.selected.as_deref() == Some(id) {
+            Mark::Selected
+        } else if has(&self.used_by) {
+            Mark::UsedBy
+        } else if has(&self.uses) {
+            Mark::Uses
+        } else if self.hovered.as_deref() == Some(id) {
+            Mark::Hovered
+        } else {
+            Mark::Plain
+        }
+    }
+}
+
+/// Called with where the mouse is.
+pub type PointAction = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+/// Called with where the mouse is and whether its left button is down.
+pub type MoveAction = Rc<dyn Fn(Point<Pixels>, bool, &mut Window, &mut App)>;
+/// Called with how far the wheel scrolled, and `true` when it asks to zoom.
+pub type ScrollAction = Rc<dyn Fn(f32, f32, bool, &mut Window, &mut App)>;
+
+/// Called with `true` for "Flat" and `false` for "3D".
+pub type PickAction = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+pub struct StackActions {
+    pub on_press: PointAction,
+    pub on_move: MoveAction,
+    pub on_release: PointAction,
+    pub on_scroll: ScrollAction,
+}
 
 pub struct StackCanvasProps<'a> {
     pub scene: Rc<StackScene>,
-    pub turn: f32,
-    pub tilt: f32,
+    pub camera: StackCamera,
     pub theme: &'a ThemeTokens,
+    pub marks: StackMarks,
+    /// The painted picture writes here where it put the building.
+    pub frame: Rc<Cell<Option<StackFrame>>>,
     pub log: Option<Rc<RefCell<FrameLog>>>,
-    pub on_drag_start: DragAt,
-    pub on_drag_move: DragAt,
-    pub on_drag_end: DragEnd,
+    pub actions: StackActions,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     let StackCanvasProps {
         scene,
-        turn,
-        tilt,
+        camera,
         theme,
+        marks,
+        frame,
         log,
-        on_drag_start,
-        on_drag_move,
-        on_drag_end,
+        actions,
     } = props;
+    let StackActions {
+        on_press,
+        on_move,
+        on_release,
+        on_scroll,
+    } = actions;
     let colors = StackColors::of(theme);
-    let projection = StackProjection::new(turn, tilt);
-    let caption = format!(
-        "{} files  ·  {} blocks{}  ·  drag to turn",
-        scene.files,
-        scene.block_count(),
-        if scene.grouped {
-            " (one per folder)"
-        } else {
-            ""
-        }
-    );
-    let band_names: Vec<String> = scene.bands.iter().map(|band| band.label.clone()).collect();
-    let paint_scene = scene.clone();
+    let note = scene.grouped.then(|| {
+        format!(
+            "{} files, shown as {} folders",
+            scene.files,
+            scene.block_count()
+        )
+    });
 
     div()
         .relative()
@@ -348,16 +558,23 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
-                on_drag_start(event.position, window, cx);
+                on_press(event.position, window, cx);
             },
         )
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-            if event.pressed_button == Some(MouseButton::Left) {
-                on_drag_move(event.position, window, cx);
-            }
+            let pressed = event.pressed_button == Some(MouseButton::Left);
+            on_move(event.position, pressed, window, cx);
         })
-        .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, window, cx| {
-            on_drag_end(window, cx);
+        .on_mouse_up(
+            MouseButton::Left,
+            move |event: &MouseUpEvent, window, cx| {
+                on_release(event.position, window, cx);
+            },
+        )
+        .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+            let delta = event.delta.pixel_delta(px(24.0));
+            let zooms = event.modifiers.platform || event.modifiers.control;
+            on_scroll(f32::from(delta.x), f32::from(delta.y), zooms, window, cx);
         })
         .child(
             canvas(
@@ -365,7 +582,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                 move |bounds, _, window, cx| {
                     let began = Instant::now();
                     let (shapes, faces) =
-                        paint_stack(&paint_scene, &projection, bounds, &colors, window);
+                        paint_stack(&scene, camera, bounds, &colors, &marks, &frame, window, cx);
                     if let Some(log) = &log {
                         if log.borrow_mut().record(began, shapes, faces) {
                             cx.quit();
@@ -376,51 +593,106 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             .absolute()
             .inset_0(),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .bottom(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child(caption),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(rgb(theme.text_muted))
-                        .child(format!("Bands: {}", band_names.join("  |  "))),
-                ),
-        )
+        .when_some(note, |el, note| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .bottom(px(16.0))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child(note),
+            )
+        })
+        .into_any_element()
+}
+
+/// The 3D / Flat switch at the top right of the map.
+pub fn render_view_switch(flat: bool, theme: &ThemeTokens, on_pick: PickAction) -> AnyElement {
+    let option = |label: &'static str, is_flat: bool| {
+        let on_pick = on_pick.clone();
+        let active = flat == is_flat;
+        div()
+            .id(label)
+            .px(px(12.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if active {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            }))
+            .when(active, |el| el.bg(rgba(theme.control_active_bg)))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_pick(is_flat, window, cx);
+            })
+            .child(label)
+    };
+    div()
+        .absolute()
+        .top(px(14.0))
+        .right(px(16.0))
+        .p(px(3.0))
+        .flex()
+        .gap(px(2.0))
+        .rounded_full()
+        .bg(rgba(theme.control_bg))
+        .border_1()
+        .border_color(rgba(theme.border_subtle))
+        .child(option("3D", false))
+        .child(option("Flat", true))
         .into_any_element()
 }
 
 /// Paints the whole building. Returns how many shapes it painted, and how
 /// many of them are faces of blocks.
+#[allow(clippy::too_many_arguments)]
 fn paint_stack(
     scene: &StackScene,
-    projection: &StackProjection,
+    camera: StackCamera,
     bounds: Bounds<Pixels>,
     colors: &StackColors,
+    marks: &StackMarks,
+    frame: &Cell<Option<StackFrame>>,
     window: &mut Window,
+    cx: &mut App,
 ) -> (usize, usize) {
-    const MARGIN: f32 = 44.0;
-    let width = f32::from(bounds.size.width) - 2.0 * MARGIN;
+    // Room at the left for the floor names, at the bottom for the band names.
+    const LEFT: f32 = 150.0;
+    const MARGIN: f32 = 48.0;
+    let width = f32::from(bounds.size.width) - LEFT - MARGIN;
     let height = f32::from(bounds.size.height) - 2.0 * MARGIN;
     if width < 40.0 || height < 40.0 {
+        frame.set(None);
         return (0, 0);
     }
-    let (scale, (offset_x, offset_y)) = projection.fit(scene, width, height);
-    let left = f32::from(bounds.origin.x) + MARGIN + offset_x;
-    let top = f32::from(bounds.origin.y) + MARGIN + offset_y;
+    let projection = StackProjection::new(camera.turn, camera.tilt);
+    let (fit_scale, (offset_x, offset_y)) = projection.fit(scene, width, height);
+    let scale = fit_scale * camera.zoom;
+    let left = f32::from(bounds.origin.x)
+        + LEFT
+        + width / 2.0
+        + (offset_x - width / 2.0) * camera.zoom
+        + camera.pan_x;
+    let top = f32::from(bounds.origin.y)
+        + MARGIN
+        + height / 2.0
+        + (offset_y - height / 2.0) * camera.zoom
+        + camera.pan_y;
+    frame.set(Some(StackFrame {
+        left,
+        top,
+        scale,
+        projection,
+    }));
     let (middle_x, middle_z) = (scene.width / 2.0, scene.depth / 2.0);
     let at = |x: f32, y: f32, z: f32| -> Point<Pixels> {
         let (flat_x, flat_y) = projection.project(x - middle_x, y, z - middle_z);
@@ -430,6 +702,7 @@ fn paint_stack(
     let mut shapes = 0;
     let mut faces = 0;
     let depth = scene.depth;
+    let side_z = if projection.sees_low_z() { 0.0 } else { depth };
     // The bottom floor first: an upper floor covers what is under it.
     for (number, floor) in scene.floors.iter().enumerate().rev() {
         if floor.blocks.is_empty() {
@@ -440,7 +713,6 @@ fn paint_stack(
 
         // The plate: the side faces that look at the viewer, then its top.
         let side_x = if projection.sees_low_x() { x0 } else { x1 };
-        let side_z = if projection.sees_low_z() { 0.0 } else { depth };
         fill_quad(
             window,
             [
@@ -496,12 +768,22 @@ fn paint_stack(
         let mut edge = Outline::new(1.0);
         edge.ring(&plate);
         shapes += edge.paint(window, rgba(colors.plate_edge));
+        // A faint outline of the whole floor, so that the same band is
+        // seen in the same place on every floor.
+        let mut whole = Outline::new(1.0);
+        whole.ring(&[
+            at(0.0, y, 0.0),
+            at(scene.width, y, 0.0),
+            at(scene.width, y, depth),
+            at(0.0, y, depth),
+        ]);
+        shapes += whole.paint(window, rgba(colors.band));
 
-        let top_color = rgb(colors.tops[number]);
         let side_x_color = gradient(colors.side_x);
         let side_z_color = gradient(colors.side_z);
-        for block_number in floor.paint_order(projection) {
+        for block_number in floor.paint_order(&projection) {
             let block = &floor.blocks[block_number];
+            let mark = marks.of(&block.id);
             let (bx0, bx1) = (block.x, block.x + block.width);
             let (bz0, bz1) = (block.z, block.z + block.depth);
             let (y0, y1) = (y, y + block.height);
@@ -533,14 +815,363 @@ fn paint_stack(
                 at(bx1, y1, bz1),
                 at(bx0, y1, bz1),
             ];
-            fill_quad(window, roof, top_color);
-            let mut outline = Outline::new(1.0);
+            let (top_color, edge_color, edge_width) = match mark {
+                Mark::Plain => (colors.tops[number], rgba(colors.edge), 1.0),
+                Mark::Hovered => (
+                    mix(colors.tops[number], colors.text, 0.18),
+                    rgb(colors.text),
+                    1.4,
+                ),
+                Mark::Selected => (colors.selected_top, rgb(colors.uses), 1.8),
+                Mark::UsedBy => (colors.tops[number], rgb(colors.used_by), 1.8),
+                Mark::Uses => (colors.tops[number], rgb(colors.uses), 1.8),
+            };
+            fill_quad(window, roof, rgb(top_color));
+            let mut outline = Outline::new(edge_width);
             outline.ring(&roof);
-            shapes += 3 + outline.paint(window, rgba(colors.edge));
+            shapes += 3 + outline.paint(window, edge_color);
             faces += 3;
         }
     }
+
+    // What is drawn over the building: beams, then names.
+    let roof_of = |id: &str| -> Option<(f32, f32, f32)> {
+        let (floor, block) = scene.find(id)?;
+        let block: &StackBlock = &scene.floors[floor].blocks[block];
+        Some((
+            block.x + block.width / 2.0,
+            scene.floors[floor].base_y + block.height,
+            block.z + block.depth / 2.0,
+        ))
+    };
+    if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
+        let mut beam = |other: &str, color: u32, toward_selected: bool| {
+            let Some(other) = roof_of(other) else {
+                return;
+            };
+            let (from, to) = if toward_selected {
+                (other, selected)
+            } else {
+                (selected, other)
+            };
+            // Up from one roof, across above both, down onto the other.
+            let lift = from.1.max(to.1) + 26.0;
+            let way = [
+                at(from.0, from.1, from.2),
+                at(from.0, lift, from.2),
+                at(to.0, lift, from.2),
+                at(to.0, lift, to.2),
+                at(to.0, to.1, to.2),
+            ];
+            for (width, alpha) in [(6.0, 0x30), (2.0, 0xFF)] {
+                let mut line = Outline::new(width);
+                for pair in way.windows(2) {
+                    line.line(pair[0], pair[1]);
+                }
+                shapes += line.paint(window, rgba((color << 8) | alpha));
+            }
+        };
+        for id in &marks.used_by {
+            beam(id, colors.used_by, true);
+        }
+        for id in &marks.uses {
+            beam(id, colors.uses, false);
+        }
+    }
+
+    // Thin upright lines down the front mark the band edges on all floors.
+    let used: Vec<f32> = scene
+        .floors
+        .iter()
+        .filter(|floor| !floor.blocks.is_empty())
+        .map(|floor| floor.base_y)
+        .collect();
+    if let (Some(&highest), Some(&lowest)) = (used.first(), used.last()) {
+        let mut uprights = Outline::new(1.0);
+        let edges = scene.bands.iter().map(|band| band.x0).chain([scene.width]);
+        for x in edges {
+            uprights.line(at(x, highest, side_z), at(x, lowest - SLAB, side_z));
+        }
+        shapes += uprights.paint(window, rgba(colors.band));
+    }
+
+    paint_floor_names(scene, &at, colors, f32::from(bounds.origin.x), window, cx);
+    paint_band_names(scene, &at, side_z, colors, window, cx);
+
+    // Name tags, the most wanted first: the selected file, the file under
+    // the mouse, then the connected files. A tag that would cover another
+    // one moves up, and is left out when there is still no room.
+    let mut wanted: Vec<(&str, u32)> = Vec::new();
+    if let Some(id) = marks.selected.as_deref() {
+        wanted.push((id, colors.uses));
+    }
+    if let Some(id) = marks.hovered.as_deref() {
+        wanted.push((id, colors.text_quiet));
+    }
+    let connected = marks
+        .used_by
+        .iter()
+        .map(|id| (id.as_str(), colors.used_by))
+        .chain(marks.uses.iter().map(|id| (id.as_str(), colors.uses)));
+    wanted.extend(connected.take(MOST_TAGS));
+    let mut tags: Vec<Tag> = Vec::new();
+    for (number, &(id, edge)) in wanted.iter().enumerate() {
+        if wanted[..number].iter().any(|(other, _)| *other == id) {
+            continue;
+        }
+        let (Some((floor, block)), Some(roof)) = (scene.find(id), roof_of(id)) else {
+            continue;
+        };
+        let block = &scene.floors[floor].blocks[block];
+        let mut tag = Tag::new(
+            &block.plain_label,
+            &block.file_label,
+            at(roof.0, roof.1, roof.2),
+            edge,
+            colors,
+            window,
+        );
+        for _ in 0..4 {
+            if !tags.iter().any(|other| other.covers(&tag)) {
+                break;
+            }
+            tag.top -= Tag::HEIGHT + 4.0;
+        }
+        if !tags.iter().any(|other| other.covers(&tag)) {
+            tags.push(tag);
+        }
+    }
+    // The most wanted tag last, so that its line lies over the others.
+    for tag in tags.into_iter().rev() {
+        tag.paint(colors, window, cx);
+    }
     (shapes, faces)
+}
+
+/// The name of each floor at its left, with a square of the floor's tint.
+fn paint_floor_names(
+    scene: &StackScene,
+    at: &impl Fn(f32, f32, f32) -> Point<Pixels>,
+    colors: &StackColors,
+    canvas_left: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for (number, floor) in scene.floors.iter().enumerate() {
+        if floor.blocks.is_empty() {
+            continue;
+        }
+        // The corner of the plate that is farthest left in the picture.
+        let corner = [
+            (floor.x0, 0.0),
+            (floor.x1, 0.0),
+            (floor.x1, scene.depth),
+            (floor.x0, scene.depth),
+        ]
+        .into_iter()
+        .map(|(x, z)| at(x, floor.base_y, z))
+        .min_by(|a, b| f32::from(a.x).total_cmp(&f32::from(b.x)));
+        let Some(corner) = corner else {
+            continue;
+        };
+        let name = shape(
+            floor.title,
+            12.0,
+            colors.text_quiet,
+            FontWeight::MEDIUM,
+            false,
+            window,
+        );
+        let name_width = f32::from(name.width);
+        let right = (f32::from(corner.x) - 30.0).max(canvas_left + name_width + 28.0);
+        let middle = f32::from(corner.y);
+        let _ = name.paint(
+            point(px(right - name_width), px(middle - 8.0)),
+            px(16.0),
+            window,
+            cx,
+        );
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(px(right + 8.0), px(middle - 4.5)),
+                    size: size(px(9.0), px(9.0)),
+                },
+                rgb(colors.hues[number]),
+            )
+            .corner_radii(px(2.0)),
+        );
+        let mut leader = Outline::new(1.0);
+        leader.line(point(px(right + 21.0), px(middle)), corner);
+        leader.paint(window, rgba(colors.band_line));
+    }
+}
+
+/// The name of each band ("Start", "1 step", ...) under the bottom floor,
+/// along the edge that faces the viewer.
+fn paint_band_names(
+    scene: &StackScene,
+    at: &impl Fn(f32, f32, f32) -> Point<Pixels>,
+    side_z: f32,
+    colors: &StackColors,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(bottom) = scene.floors.iter().rev().find(|f| !f.blocks.is_empty()) else {
+        return;
+    };
+    let y = bottom.base_y - SLAB;
+    for band in &scene.bands {
+        let anchor = at((band.x0 + band.x1) / 2.0, y, side_z);
+        let name = shape(
+            &band.label,
+            11.0,
+            colors.text_quiet,
+            FontWeight::NORMAL,
+            true,
+            window,
+        );
+        let _ = name.paint(
+            point(anchor.x - name.width / 2.0, anchor.y + px(10.0)),
+            px(15.0),
+            window,
+            cx,
+        );
+        let mut tick = Outline::new(1.0);
+        tick.line(
+            at(band.x0, y, side_z),
+            at(band.x0, y, side_z) + point(px(0.0), px(7.0)),
+        );
+        tick.paint(window, rgba(colors.band_line));
+    }
+}
+
+/// A name tag above a block: the plain name, the file name, and a thin
+/// line down to the block.
+struct Tag {
+    name: gpui::ShapedLine,
+    detail: gpui::ShapedLine,
+    /// The place on the block's roof the tag belongs to.
+    anchor: Point<Pixels>,
+    left: f32,
+    top: f32,
+    width: f32,
+    edge: u32,
+}
+
+impl Tag {
+    const HEIGHT: f32 = 24.0;
+
+    fn new(
+        plain: &str,
+        file: &str,
+        anchor: Point<Pixels>,
+        edge: u32,
+        colors: &StackColors,
+        window: &mut Window,
+    ) -> Self {
+        let name = shape(plain, 12.0, colors.text, FontWeight::MEDIUM, false, window);
+        let detail = shape(
+            file,
+            11.0,
+            colors.text_quiet,
+            FontWeight::NORMAL,
+            true,
+            window,
+        );
+        let width = f32::from(name.width) + 8.0 + f32::from(detail.width) + 18.0;
+        Self {
+            name,
+            detail,
+            anchor,
+            left: f32::from(anchor.x) - width / 2.0,
+            top: f32::from(anchor.y) - 20.0 - Self::HEIGHT,
+            width,
+            edge,
+        }
+    }
+
+    /// `true` when the two tags would lie over each other.
+    fn covers(&self, other: &Tag) -> bool {
+        self.left < other.left + other.width + 4.0
+            && other.left < self.left + self.width + 4.0
+            && self.top < other.top + Self::HEIGHT + 2.0
+            && other.top < self.top + Self::HEIGHT + 2.0
+    }
+
+    fn paint(self, colors: &StackColors, window: &mut Window, cx: &mut App) {
+        let mut stem = Outline::new(1.0);
+        stem.line(
+            self.anchor,
+            point(self.anchor.x, px(self.top + Self::HEIGHT)),
+        );
+        stem.paint(window, rgb(self.edge));
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: self.anchor - point(px(2.5), px(2.5)),
+                    size: size(px(5.0), px(5.0)),
+                },
+                rgb(self.edge),
+            )
+            .corner_radii(px(2.5)),
+        );
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: point(px(self.left), px(self.top)),
+                    size: size(px(self.width), px(Self::HEIGHT)),
+                },
+                rgb(colors.tag),
+            )
+            .corner_radii(px(6.0))
+            .border_widths(px(1.0))
+            .border_color(Hsla::from(rgb(self.edge))),
+        );
+        let name_width = f32::from(self.name.width);
+        let _ = self.name.paint(
+            point(px(self.left + 9.0), px(self.top + 4.0)),
+            px(16.0),
+            window,
+            cx,
+        );
+        let _ = self.detail.paint(
+            point(px(self.left + 9.0 + name_width + 8.0), px(self.top + 5.0)),
+            px(15.0),
+            window,
+            cx,
+        );
+    }
+}
+
+/// One line of text, measured and ready to paint.
+fn shape(
+    text: &str,
+    font_size: f32,
+    color: u32,
+    weight: FontWeight,
+    mono: bool,
+    window: &mut Window,
+) -> gpui::ShapedLine {
+    let text: SharedString = text.to_string().into();
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            weight,
+            ..font(if mono {
+                FONT_MONO_FAMILY
+            } else {
+                FONT_UI_FAMILY
+            })
+        },
+        color: Hsla::from(rgb(color)),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, px(font_size), &[run], None)
 }
 
 fn gradient((from, to): (u32, u32)) -> Background {

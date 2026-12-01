@@ -541,6 +541,79 @@ impl StackProjection {
     }
 }
 
+impl StackScene {
+    /// The floor number and the block number of the block with this id.
+    pub fn find(&self, id: &str) -> Option<(usize, usize)> {
+        self.floors
+            .iter()
+            .enumerate()
+            .find_map(|(floor, on_floor)| {
+                on_floor
+                    .blocks
+                    .iter()
+                    .position(|block| block.id == id)
+                    .map(|block| (floor, block))
+            })
+    }
+
+    /// The block seen at a place of the picture: its floor number and its
+    /// block number. Of two blocks at the same place, the one in front.
+    /// `x` and `y` are in the units of `StackProjection::project`, for a
+    /// building turned around its middle (see `StackProjection::fit`).
+    pub fn block_at(&self, projection: &StackProjection, x: f32, y: f32) -> Option<(usize, usize)> {
+        let (middle_x, middle_z) = (self.width / 2.0, self.depth / 2.0);
+        let at = |bx: f32, by: f32, bz: f32| projection.project(bx - middle_x, by, bz - middle_z);
+        // An upper floor is drawn over a lower one, so it is asked first.
+        for (number, floor) in self.floors.iter().enumerate() {
+            for block_number in floor.paint_order(projection).into_iter().rev() {
+                let block = &floor.blocks[block_number];
+                let (x0, x1) = (block.x, block.x + block.width);
+                let (z0, z1) = (block.z, block.z + block.depth);
+                let (y0, y1) = (floor.base_y, floor.base_y + block.height);
+                let side_x = if projection.sees_low_x() { x0 } else { x1 };
+                let side_z = if projection.sees_low_z() { z0 } else { z1 };
+                let faces = [
+                    [
+                        at(x0, y1, z0),
+                        at(x1, y1, z0),
+                        at(x1, y1, z1),
+                        at(x0, y1, z1),
+                    ],
+                    [
+                        at(side_x, y0, z0),
+                        at(side_x, y0, z1),
+                        at(side_x, y1, z1),
+                        at(side_x, y1, z0),
+                    ],
+                    [
+                        at(x0, y0, side_z),
+                        at(x1, y0, side_z),
+                        at(x1, y1, side_z),
+                        at(x0, y1, side_z),
+                    ],
+                ];
+                if faces.iter().any(|face| inside(face, x, y)) {
+                    return Some((number, block_number));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// `true` when the place is inside a shape with four corners and no dents.
+fn inside(corners: &[(f32, f32); 4], x: f32, y: f32) -> bool {
+    let mut left = false;
+    let mut right = false;
+    for (number, &(ax, ay)) in corners.iter().enumerate() {
+        let (bx, by) = corners[(number + 1) % 4];
+        let turn = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        left |= turn > 0.0;
+        right |= turn < 0.0;
+    }
+    !(left && right)
+}
+
 impl StackFloor {
     /// The numbers of the blocks in the order to draw them: the farthest
     /// first, so that a nearer block is drawn over the ones behind it.
@@ -849,6 +922,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_block_under_a_place_of_the_picture_is_found() {
+        let scene = stress_scene(300);
+        let above = StackProjection::new(20.0, 90.0);
+        let (middle_x, middle_z) = (scene.width / 2.0, scene.depth / 2.0);
+        // From straight above, the middle of a roof of the top floor shows
+        // that block and no other.
+        for (number, block) in scene.floors[0].blocks.iter().enumerate() {
+            let (x, y) = above.project(
+                block.x + block.width / 2.0 - middle_x,
+                scene.floors[0].base_y + block.height,
+                block.z + block.depth / 2.0 - middle_z,
+            );
+            assert_eq!(
+                scene.block_at(&above, x, y),
+                Some((0, number)),
+                "{}",
+                block.id
+            );
+        }
+        assert_eq!(scene.block_at(&above, 1.0e6, 0.0), None);
+        let (floor, block) = scene.find("stress/5").unwrap();
+        assert_eq!(scene.floors[floor].blocks[block].id, "stress/5");
+        assert_eq!(scene.find("nothing"), None);
+
+        // From the side, a place on the side face of a block that nothing
+        // stands in front of shows that block.
+        let side = StackProjection::new(0.0, 10.0);
+        let floor = &scene.floors[3];
+        let front = floor
+            .paint_order(&side)
+            .last()
+            .copied()
+            .map(|number| (number, &floor.blocks[number]))
+            .unwrap();
+        let (x, y) = side.project(
+            front.1.x + front.1.width / 2.0 - middle_x,
+            floor.base_y + front.1.height / 2.0,
+            front.1.z - middle_z,
+        );
+        assert_eq!(scene.block_at(&side, x, y), Some((3, front.0)));
     }
 
     #[test]
