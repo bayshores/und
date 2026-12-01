@@ -301,20 +301,18 @@ impl GraphIndex {
                 continue;
             };
             match event.kind {
-                TrailKind::Read => {
-                    if !read_since.iter().any(|seen| seen == path) {
-                        read_since.push(path.to_string());
-                    }
+                TrailKind::Read if !read_since.iter().any(|seen| seen == path) => {
+                    read_since.push(path.to_string());
                 }
-                TrailKind::Edit if self.is_map_file(path) => {
-                    if edited.iter().all(|(file, _)| file != path) {
-                        let before: Vec<String> = read_since
-                            .drain(..)
-                            .filter(|seen| seen != path)
-                            .map(|seen| base_name(&seen))
-                            .collect();
-                        edited.push((path.to_string(), before));
-                    }
+                TrailKind::Edit
+                    if self.is_map_file(path) && edited.iter().all(|(file, _)| file != path) =>
+                {
+                    let before: Vec<String> = read_since
+                        .drain(..)
+                        .filter(|seen| seen != path)
+                        .map(|seen| base_name(&seen))
+                        .collect();
+                    edited.push((path.to_string(), before));
                 }
                 _ => {}
             }
