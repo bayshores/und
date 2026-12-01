@@ -189,6 +189,26 @@ enum Command {
         #[arg(long)]
         write: bool,
     },
+    /// List the files and functions that matter for a task, most
+    /// relevant first, each with the reason it is listed. Made for a
+    /// coding agent that starts a task and knows no names yet.
+    Pack {
+        /// The task in plain words, in quotes: "fix the login redirect".
+        task: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// About how long the answer may be, in tokens (the pieces of
+        /// text an AI model counts in; one is about 4 letters).
+        #[arg(long, default_value_t = mcp::PACK_TOKENS)]
+        tokens: usize,
+        /// Print the result as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
     /// Ask the graph a question.
     Query {
         /// What to ask.
@@ -234,6 +254,13 @@ fn main() -> ExitCode {
             path,
             db,
         } => run_query(what, &name, path, db),
+        Command::Pack {
+            task,
+            path,
+            db,
+            tokens,
+            json,
+        } => run_pack(&task, &path, db, tokens, json),
         Command::Mcp { path, db } => {
             let path = path
                 .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
@@ -442,6 +469,23 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
     }
     let store = Store::open(&db_path)?;
     print!("{}", query_text(what, &store, name)?);
+    Ok(())
+}
+
+fn run_pack(
+    task: &str,
+    path: &std::path::Path,
+    db: Option<PathBuf>,
+    tokens: usize,
+    as_json: bool,
+) -> Result<()> {
+    let root = mcp::project_root(path)?;
+    let pack = answers::pack_of(&root, task, db.as_deref())?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&pack)?);
+    } else {
+        print!("{}", answers::pack_text(&pack, tokens));
+    }
     Ok(())
 }
 
