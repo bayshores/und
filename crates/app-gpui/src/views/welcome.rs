@@ -1669,6 +1669,7 @@ impl ShellWindow {
     }
 
     /// Quiz: A to D (or 1 to 4) answer, Enter goes to the next question.
+    /// After a wrong first answer, Enter is "Try again".
     /// On the result at the end, Enter plays again.
     fn handle_quiz_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
@@ -1697,9 +1698,12 @@ impl ShellWindow {
             _ => None,
         };
         if let Some(choice_idx) = picked {
-            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+            if proj.quiz.pick_choice(&proj.index, choice_idx) {
                 cx.notify();
             }
+        } else if key == "enter" && proj.quiz.try_again() {
+            // After a wrong first pick, Enter is the main button too.
+            cx.notify();
         }
     }
 
@@ -1968,6 +1972,10 @@ impl ShellWindow {
 
         let now = unix_now();
         let selected = self.welcome_selected;
+        // In a very low window five rows of two lines would not fit under
+        // the button, so there the rows keep one line.
+        let room_for_summaries =
+            f32::from(window.viewport_size().height) >= WELCOME_SUMMARY_MIN_HEIGHT;
         let rows: Vec<AnyElement> = recent_projects
             .iter()
             .take(WELCOME_RECENT_ROWS)
@@ -1976,11 +1984,15 @@ impl ShellWindow {
                 let path = proj.path.clone();
                 let group = SharedString::from(format!("recent-row-{idx}"));
                 let is_selected = selected == Some(idx);
+                // A second line under the name, only for a project that
+                // has a summary. Without one the row is as high as before.
+                let summary = recent_summary_line(proj).filter(|_| room_for_summaries);
+                let extra_height = if summary.is_some() { 20.0 } else { 0.0 };
                 div()
                     .id(SharedString::from(format!("recent-project-{idx}")))
                     .group(group.clone())
                     .w_full()
-                    .h(px(40.0))
+                    .h(px(40.0 + extra_height))
                     .border_t_1()
                     .border_color(rgba(theme.border_subtle))
                     .flex()
@@ -1993,45 +2005,64 @@ impl ShellWindow {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(32.0))
+                            .h(px(32.0 + extra_height))
                             .px(px(10.0))
                             .ml(px(-10.0))
                             .mr(px(-10.0))
                             .rounded(px(8.0))
                             .flex()
-                            .items_center()
-                            .gap(px(12.0))
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(3.0))
                             .when(is_selected, |el| el.bg(rgba(theme.control_hover_bg)))
                             .group_hover(group.clone(), |s| s.bg(rgba(theme.control_hover_bg)))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(proj.name.clone()),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text_primary))
+                                            .child(proj.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(FONT_MONO_FAMILY)
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.text_muted))
+                                            .group_hover(group.clone(), |s| {
+                                                s.text_color(rgb(theme.text_secondary))
+                                            })
+                                            .child(abbreviate_path(&proj.path)),
+                                    )
+                                    .children(proj.opened_at.map(|at| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme.text_muted))
+                                            .child(format_opened_ago(at, now))
+                                    })),
                             )
-                            .child(
+                            .children(summary.map(|line| {
+                                // `truncate` cuts once more if the window
+                                // is too narrow even for the cut line.
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
                                     .truncate()
-                                    .font_family(FONT_MONO_FAMILY)
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme.text_muted))
-                                    .group_hover(group.clone(), |s| {
-                                        s.text_color(rgb(theme.text_secondary))
-                                    })
-                                    .child(abbreviate_path(&proj.path)),
-                            )
-                            .children(proj.opened_at.map(|at| {
-                                div()
-                                    .flex_shrink_0()
                                     .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(format_opened_ago(at, now))
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(line)
                             })),
                     )
                     .into_any_element()
@@ -2672,7 +2703,7 @@ impl ShellWindow {
                     .into_iter()
                     .find(|(_, block)| *block == id);
                 if let Some((number, _)) = choice {
-                    if proj.quiz.answer_choice(&proj.index, number) {
+                    if proj.quiz.pick_choice(&proj.index, number) {
                         cx.notify();
                     }
                 }
@@ -2754,6 +2785,8 @@ impl ShellWindow {
         );
 
         let weak_pick = cx.weak_entity();
+        let weak_try_again = cx.weak_entity();
+        let weak_show_answer = cx.weak_entity();
         let weak_next = cx.weak_entity();
         let weak_skip = cx.weak_entity();
         let weak_restart = cx.weak_entity();
@@ -2771,7 +2804,25 @@ impl ShellWindow {
                 on_pick_choice: Rc::new(move |choice_idx, _window, cx| {
                     let _ = weak_pick.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
-                            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+                            if proj.quiz.pick_choice(&proj.index, choice_idx) {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_try_again: Rc::new(move |_window, cx| {
+                    let _ = weak_try_again.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.quiz.try_again() {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_show_answer: Rc::new(move |_window, cx| {
+                    let _ = weak_show_answer.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.quiz.show_answer(&proj.index) {
                                 cx.notify();
                             }
                         }
@@ -4123,6 +4174,56 @@ fn folder_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// The longest summary line of a row in the Welcome list, in characters.
+/// The list is 440 px wide, and about this many letters of its text fit.
+const WELCOME_SUMMARY_CHARS: usize = 66;
+
+/// The lowest window that shows the summary lines. Five rows with a summary
+/// are 100 px higher than five rows without one.
+const WELCOME_SUMMARY_MIN_HEIGHT: f32 = 620.0;
+
+/// The summary shown under a recent project's name, as one line. `None`
+/// when the project has no summary, or when the summary says only what the
+/// row shows already (the name or the folder).
+fn recent_summary_line(project: &RecentProject) -> Option<String> {
+    // A summary with line breaks or runs of spaces becomes one line.
+    let line = project
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    let same = |shown: &str| line.eq_ignore_ascii_case(shown.trim());
+    if same(&project.name)
+        || same(&abbreviate_path(&project.path))
+        || same(&project.path.display().to_string())
+    {
+        return None;
+    }
+    Some(cut_with_dots(&line, WELCOME_SUMMARY_CHARS))
+}
+
+/// `line` in at most `limit` characters. A line that is too long is cut
+/// after a whole word and ends with "…".
+fn cut_with_dots(line: &str, limit: usize) -> String {
+    if line.chars().count() <= limit {
+        return line.to_string();
+    }
+    // One place is kept for the "…".
+    let keep = limit.saturating_sub(1);
+    let kept: String = line.chars().take(keep).collect();
+    let cut_inside_a_word = line.chars().nth(keep).is_some_and(|next| next != ' ');
+    let whole_words = match kept.rfind(' ') {
+        Some(space) if cut_inside_a_word => &kept[..space],
+        // One long word with no space: it is cut where the room ends.
+        _ => kept.as_str(),
+    };
+    let tidy = whole_words.trim_end_matches([' ', ',', ';', ':', '.']);
+    format!("{tidy}\u{2026}")
+}
+
 fn abbreviate_path(path: &Path) -> String {
     if let Some(home) = dirs::home_dir() {
         if let Ok(rel) = path.strip_prefix(&home) {
@@ -4437,11 +4538,89 @@ mod tests {
             (2, "ui/src/cache.ts".to_string())
         );
 
-        // A wrong answer: the pick is red and the right choice green.
-        assert!(quiz.answer_choice(&index, 3));
+        // A wrong first pick: the pick is red, and the right choice is not
+        // given away while a second try is open.
+        assert!(quiz.pick_choice(&index, 3));
+        let tried = quiz_marks(&quiz, &index, &scene);
+        assert_eq!(signs(&tried)[2], ("ui/src/api.ts", FlagSign::Choice('B')));
+        assert_eq!(signs(&tried)[4], ("ui/src/App.tsx", FlagSign::Wrong('D')));
+
+        // "Show the answer": the pick is red and the right choice green.
+        assert!(quiz.show_answer(&index));
         let after = quiz_marks(&quiz, &index, &scene);
         assert_eq!(signs(&after)[2], ("ui/src/api.ts", FlagSign::Right('B')));
         assert_eq!(signs(&after)[4], ("ui/src/App.tsx", FlagSign::Wrong('D')));
+    }
+
+    fn recent(name: &str, summary: &str) -> RecentProject {
+        RecentProject {
+            path: PathBuf::from("/work/shop"),
+            name: name.to_string(),
+            summary: summary.to_string(),
+            file_count: 12,
+            code_file_count: 9,
+            opened_at: None,
+        }
+    }
+
+    #[test]
+    fn a_recent_project_shows_its_summary_in_one_line() {
+        // A short summary is shown as it is.
+        assert_eq!(
+            recent_summary_line(&recent("shop", "It holds a web app made with React.")).as_deref(),
+            Some("It holds a web app made with React.")
+        );
+        // Line breaks and runs of spaces become single spaces.
+        assert_eq!(
+            recent_summary_line(&recent("shop", "  It holds\n a   server.\n")).as_deref(),
+            Some("It holds a server.")
+        );
+        // A long summary is cut after a whole word, with "…" at the end.
+        let long = "It holds a web app made with React, a server made with FastAPI and machine-learning code made with PyTorch.";
+        let line = recent_summary_line(&recent("shop", long)).unwrap();
+        assert_eq!(
+            line,
+            "It holds a web app made with React, a server made with FastAPI…"
+        );
+        assert!(line.chars().count() <= WELCOME_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn a_recent_project_without_a_summary_gets_no_summary_line() {
+        assert_eq!(recent_summary_line(&recent("shop", "")), None);
+        assert_eq!(recent_summary_line(&recent("shop", " \n ")), None);
+    }
+
+    #[test]
+    fn a_summary_that_repeats_the_row_is_not_shown() {
+        // The name and the folder are in the row already.
+        assert_eq!(recent_summary_line(&recent("shop", "Shop")), None);
+        assert_eq!(recent_summary_line(&recent("shop", "/work/shop")), None);
+        assert!(recent_summary_line(&recent("shop", "A shop for books.")).is_some());
+    }
+
+    #[test]
+    fn cuts_a_long_line_after_a_whole_word() {
+        assert_eq!(cut_with_dots("one two three", 13), "one two three");
+        // "one two t" does not fit a whole third word: back to "one two".
+        assert_eq!(cut_with_dots("one two three", 10), "one two…");
+        // The cut falls right after a word: the word stays.
+        assert_eq!(cut_with_dots("one two three", 8), "one two…");
+        // No comma or period is left before the "…".
+        assert_eq!(cut_with_dots("one, two, three", 10), "one, two…");
+        assert_eq!(cut_with_dots("one. two three", 6), "one…");
+        // One long word with no space is cut where the room ends.
+        assert_eq!(cut_with_dots("abcdefghij", 5), "abcd…");
+        // Letters outside English count as one character each.
+        assert_eq!(cut_with_dots("über größe maß", 11), "über größe…");
+        for limit in 1..20 {
+            assert!(
+                cut_with_dots("one two three four five", limit)
+                    .chars()
+                    .count()
+                    <= limit
+            );
+        }
     }
 
     #[test]

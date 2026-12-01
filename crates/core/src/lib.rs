@@ -27,6 +27,7 @@ pub mod layout_stack;
 pub mod layout_territory;
 pub mod manifest;
 pub mod model;
+pub mod name_match;
 pub mod overview;
 pub mod pack;
 pub mod parts;

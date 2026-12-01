@@ -110,12 +110,35 @@ impl CameraState {
 /// Number of questions requested per active-recall Quiz round.
 pub const QUIZ_ROUND_SIZE: usize = 5;
 
-/// Outcome recorded for one question slot in a Quiz round.
+/// Outcome recorded for one question slot in a Quiz round. The number is
+/// the choice that was picked last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuizQuestionOutcome {
+    /// Right at the first try. Only this one counts in the score.
     Correct(usize),
+    /// Right at the second try, after one wrong pick: answered with help.
+    SecondTry(usize),
     Wrong(usize),
     Skipped,
+}
+
+/// Where a question is after a wrong first pick, until it has an outcome.
+/// The number is the choice that was wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuizSecondTry {
+    /// The person is asked: "Try again" or "Show the answer".
+    Offered(usize),
+    /// The person chose "Try again": the wrong choice is left out.
+    Trying(usize),
+}
+
+impl QuizSecondTry {
+    /// The choice that was wrong at the first try.
+    pub fn wrong_choice(self) -> usize {
+        match self {
+            Self::Offered(choice) | Self::Trying(choice) => choice,
+        }
+    }
 }
 
 /// Persisted active-recall Quiz session stored inside `ProjectState` so
@@ -136,7 +159,11 @@ pub struct QuizSessionSlot {
     pub answered_id: Option<String>,
     pub correct_id: Option<String>,
     pub wrong_id: Option<String>,
+    /// The questions that were right at the first try.
     pub score: usize,
+    /// Set after a wrong first pick in the Quiz tab, while the question
+    /// asked now has no outcome yet.
+    pub second_try: Option<QuizSecondTry>,
 }
 
 impl QuizSessionSlot {
@@ -175,6 +202,7 @@ impl QuizSessionSlot {
         self.questions = questions;
         self.question_index = 0;
         self.score = 0;
+        self.second_try = None;
         self.finished = false;
         self.active = !self.questions.is_empty();
         self.sync_overlay_fields(index);
@@ -194,22 +222,104 @@ impl QuizSessionSlot {
     pub fn is_current_answered(&self) -> bool {
         matches!(
             self.current_outcome(),
-            Some(QuizQuestionOutcome::Correct(_) | QuizQuestionOutcome::Wrong(_))
+            Some(
+                QuizQuestionOutcome::Correct(_)
+                    | QuizQuestionOutcome::SecondTry(_)
+                    | QuizQuestionOutcome::Wrong(_)
+            )
         )
     }
 
+    /// Whether the answer given last to the current question is the right
+    /// one, at the first or at the second try.
     pub fn is_current_correct(&self) -> Option<bool> {
         match self.current_outcome() {
-            Some(QuizQuestionOutcome::Correct(_)) => Some(true),
+            Some(QuizQuestionOutcome::Correct(_) | QuizQuestionOutcome::SecondTry(_)) => Some(true),
             Some(QuizQuestionOutcome::Wrong(_)) => Some(false),
             _ => None,
         }
     }
 
-    /// Submits `choice_idx` (`0..choices.len()`) for the current question.
+    /// How many questions of this round were right only at the second try.
+    pub fn second_try_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Some(QuizQuestionOutcome::SecondTry(_))))
+            .count()
+    }
+
+    /// Picks `choice_idx` for the current question, with a second try: the
+    /// way the Quiz tab answers.
+    ///
+    /// A wrong first pick does not end the question. It offers the choice
+    /// between "Try again" (`try_again`) and "Show the answer"
+    /// (`show_answer`). A pick of another choice then is the second try, and
+    /// it ends the question: right gives `SecondTry`, wrong gives `Wrong`.
+    /// Returns `true` if the pick changed something.
+    pub fn pick_choice(&mut self, index: &GraphIndex, choice_idx: usize) -> bool {
+        let Some(second_try) = self.second_try else {
+            let Some(question) = self.current_question() else {
+                return false;
+            };
+            let first_is_wrong = choice_idx < question.choices.len()
+                && choice_idx != question.answer
+                // With two choices, leaving out the wrong one would give
+                // the answer away.
+                && question.choices.len() > 2;
+            if self.is_current_answered() || !first_is_wrong {
+                return self.answer_choice(index, choice_idx);
+            }
+            self.second_try = Some(QuizSecondTry::Offered(choice_idx));
+            self.sync_overlay_fields(index);
+            return true;
+        };
+        let Some(question) = self.current_question() else {
+            return false;
+        };
+        if choice_idx >= question.choices.len() || choice_idx == second_try.wrong_choice() {
+            return false;
+        }
+        let outcome = if choice_idx == question.answer {
+            QuizQuestionOutcome::SecondTry(choice_idx)
+        } else {
+            QuizQuestionOutcome::Wrong(choice_idx)
+        };
+        self.outcomes[self.question_index] = Some(outcome);
+        self.second_try = None;
+        self.sync_overlay_fields(index);
+        true
+    }
+
+    /// "Try again" after a wrong first pick: the choices are shown again
+    /// without the wrong one. Returns `true` if that changed something.
+    pub fn try_again(&mut self) -> bool {
+        match self.second_try {
+            Some(QuizSecondTry::Offered(wrong)) => {
+                self.second_try = Some(QuizSecondTry::Trying(wrong));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// "Show the answer" after a wrong first pick: the question is counted
+    /// as wrong. Returns `true` if that changed something.
+    pub fn show_answer(&mut self, index: &GraphIndex) -> bool {
+        let Some(second_try) = self.second_try.take() else {
+            return false;
+        };
+        self.outcomes[self.question_index] =
+            Some(QuizQuestionOutcome::Wrong(second_try.wrong_choice()));
+        self.sync_overlay_fields(index);
+        true
+    }
+
+    /// Submits `choice_idx` (`0..choices.len()`) for the current question,
+    /// with one try only: the way a catch-up answers. The Quiz tab uses
+    /// `pick_choice`.
     /// Returns `true` if a new answer was recorded.
     pub fn answer_choice(&mut self, index: &GraphIndex, choice_idx: usize) -> bool {
-        if self.finished || self.is_current_answered() {
+        if self.finished || self.is_current_answered() || self.second_try.is_some() {
             return false;
         }
         let Some(question) = self.questions.get(self.question_index) else {
@@ -234,6 +344,7 @@ impl QuizSessionSlot {
         if self.questions.is_empty() || self.finished {
             return;
         }
+        self.second_try = None;
         if self.question_index + 1 >= self.questions.len() {
             self.finished = true;
         } else {
@@ -248,7 +359,11 @@ impl QuizSessionSlot {
             return;
         }
         if self.outcomes[self.question_index].is_none() {
-            self.outcomes[self.question_index] = Some(QuizQuestionOutcome::Skipped);
+            // Skipped after a wrong first pick: that pick stays the answer.
+            self.outcomes[self.question_index] = Some(match self.second_try {
+                Some(second_try) => QuizQuestionOutcome::Wrong(second_try.wrong_choice()),
+                None => QuizQuestionOutcome::Skipped,
+            });
         }
         self.next_question(index);
     }
@@ -283,7 +398,7 @@ impl QuizSessionSlot {
             .collect();
 
         match self.current_outcome() {
-            Some(QuizQuestionOutcome::Correct(picked)) => {
+            Some(QuizQuestionOutcome::Correct(picked) | QuizQuestionOutcome::SecondTry(picked)) => {
                 let picked_file = question.choices.get(picked).and_then(|c| {
                     c.file
                         .clone()
@@ -309,9 +424,17 @@ impl QuizSessionSlot {
                 self.wrong_id = picked_file;
             }
             _ => {
+                // Not answered yet. After a wrong first pick, that pick is
+                // marked as wrong and the right choice is not given away.
                 self.answered_id = None;
                 self.correct_id = None;
-                self.wrong_id = None;
+                self.wrong_id = self.second_try.and_then(|second_try| {
+                    let choice = question.choices.get(second_try.wrong_choice())?;
+                    choice
+                        .file
+                        .clone()
+                        .or_else(|| resolve_node_file_id(index, &choice.id))
+                });
             }
         }
     }
@@ -1217,6 +1340,146 @@ mod tests {
         assert!(quiz.finished);
         assert_eq!(quiz.score, 1);
         assert!(quiz.current_question().is_none());
+    }
+
+    /// Three questions about the files of `rich_quiz_index`, each with four
+    /// choices. The right answers are B, A and D.
+    fn second_try_quiz(index: &GraphIndex) -> QuizSessionSlot {
+        use und_core::rehearse::Choice;
+
+        let choice = |path: &str| Choice {
+            label: path.to_string(),
+            id: path.to_string(),
+            file: Some(path.to_string()),
+        };
+        let question = |answer: usize| Question {
+            kind: "imports",
+            prompt: "Which file does TourPanel use?".to_string(),
+            choices: vec![
+                choice("ui/src/api.ts"),
+                choice("ui/src/format.ts"),
+                choice("ui/src/theme.ts"),
+                choice("ui/src/router.ts"),
+            ],
+            answer,
+            explanation: String::new(),
+            node: "ui/src/TourPanel.tsx".to_string(),
+            view: String::new(),
+        };
+        let mut quiz = QuizSessionSlot::default();
+        quiz.load_questions(index, 1, vec![question(1), question(0), question(3)]);
+        quiz
+    }
+
+    #[test]
+    fn a_wrong_quiz_pick_can_be_tried_again() {
+        let (index, _) = rich_quiz_index();
+        let mut quiz = second_try_quiz(&index);
+
+        // A wrong first pick does not end the question and does not give
+        // the right choice away. The wrong pick is marked on the map.
+        assert!(quiz.pick_choice(&index, 2));
+        assert_eq!(quiz.second_try, Some(QuizSecondTry::Offered(2)));
+        assert!(!quiz.is_current_answered());
+        assert_eq!(quiz.is_current_correct(), None);
+        assert_eq!(quiz.wrong_id.as_deref(), Some("ui/src/theme.ts"));
+        assert_eq!(quiz.correct_id, None);
+        assert_eq!(quiz.answered_id, None);
+
+        // "Try again" leaves the wrong choice out: it cannot be picked again.
+        assert!(quiz.try_again());
+        assert_eq!(quiz.second_try, Some(QuizSecondTry::Trying(2)));
+        assert!(!quiz.try_again());
+        assert!(!quiz.pick_choice(&index, 2));
+        assert!(!quiz.pick_choice(&index, 9));
+        // The way a catch-up answers (one try) does not get in between.
+        assert!(!quiz.answer_choice(&index, 1));
+        assert!(!quiz.is_current_answered());
+
+        // Right at the second try: answered with help, not in the score.
+        assert!(quiz.pick_choice(&index, 1));
+        assert_eq!(
+            quiz.current_outcome(),
+            Some(QuizQuestionOutcome::SecondTry(1))
+        );
+        assert_eq!(quiz.second_try, None);
+        assert!(quiz.is_current_answered());
+        assert_eq!(quiz.is_current_correct(), Some(true));
+        assert_eq!(quiz.score, 0);
+        assert_eq!(quiz.second_try_count(), 1);
+        assert_eq!(quiz.correct_id.as_deref(), Some("ui/src/format.ts"));
+        assert_eq!(quiz.wrong_id, None);
+        // The question is over: nothing more can be picked.
+        assert!(!quiz.pick_choice(&index, 0));
+        assert!(!quiz.try_again());
+        assert!(!quiz.show_answer(&index));
+    }
+
+    #[test]
+    fn show_the_answer_counts_the_question_as_wrong() {
+        let (index, _) = rich_quiz_index();
+        let mut quiz = second_try_quiz(&index);
+        quiz.skip_question(&index);
+        assert_eq!(quiz.question_index, 1);
+
+        assert!(quiz.pick_choice(&index, 3));
+        assert!(quiz.show_answer(&index));
+        assert_eq!(quiz.current_outcome(), Some(QuizQuestionOutcome::Wrong(3)));
+        assert_eq!(quiz.second_try, None);
+        assert_eq!(quiz.is_current_correct(), Some(false));
+        assert_eq!(quiz.correct_id.as_deref(), Some("ui/src/api.ts"));
+        assert_eq!(quiz.wrong_id.as_deref(), Some("ui/src/router.ts"));
+        assert_eq!(quiz.score, 0);
+        assert_eq!(quiz.second_try_count(), 0);
+    }
+
+    #[test]
+    fn a_second_wrong_pick_ends_the_question_as_wrong() {
+        let (index, _) = rich_quiz_index();
+        let mut quiz = second_try_quiz(&index);
+
+        // Wrong, then wrong again without pressing "Try again" first: a
+        // pick of another choice is the second try.
+        assert!(quiz.pick_choice(&index, 0));
+        assert!(quiz.pick_choice(&index, 2));
+        assert_eq!(quiz.current_outcome(), Some(QuizQuestionOutcome::Wrong(2)));
+        assert_eq!(quiz.is_current_correct(), Some(false));
+        assert_eq!(quiz.correct_id.as_deref(), Some("ui/src/format.ts"));
+        assert_eq!(quiz.wrong_id.as_deref(), Some("ui/src/theme.ts"));
+
+        // The next question starts without a second try in progress.
+        quiz.next_question(&index);
+        assert_eq!(quiz.second_try, None);
+        assert_eq!(quiz.wrong_id, None);
+
+        // Right at the first try: this one counts in the score.
+        assert!(quiz.pick_choice(&index, 0));
+        assert_eq!(
+            quiz.current_outcome(),
+            Some(QuizQuestionOutcome::Correct(0))
+        );
+        assert_eq!(quiz.score, 1);
+        assert_eq!(quiz.second_try_count(), 0);
+
+        // Leaving a question after a wrong first pick keeps it as wrong.
+        quiz.next_question(&index);
+        assert!(quiz.pick_choice(&index, 1));
+        quiz.skip_question(&index);
+        assert!(quiz.finished);
+        assert_eq!(quiz.outcomes[2], Some(QuizQuestionOutcome::Wrong(1)));
+        assert_eq!(quiz.second_try, None);
+        assert_eq!(quiz.score, 1);
+    }
+
+    #[test]
+    fn a_question_with_two_choices_has_no_second_try() {
+        let (index, _) = rich_quiz_index();
+        let mut quiz = second_try_quiz(&index);
+        quiz.questions[0].choices.truncate(2);
+        // Leaving out the wrong one of two would give the answer away.
+        assert!(quiz.pick_choice(&index, 0));
+        assert_eq!(quiz.second_try, None);
+        assert_eq!(quiz.current_outcome(), Some(QuizQuestionOutcome::Wrong(0)));
     }
 
     #[test]
