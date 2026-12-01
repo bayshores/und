@@ -190,6 +190,8 @@ und trail show --path my-project        # the sessions, newest first
 und trail show last --path my-project   # the newest session, event by event
 ```
 
+**Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a sign within a second: "Agent read this", "Agent searched here" or "Agent edited this", each with its own shape. The sign goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
+
 > [!NOTE]
 > **Recorded:** the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search.<br />
 > **Never recorded:** what is inside a file, and the text of your prompts.
