@@ -97,7 +97,20 @@ The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. 
 
 The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
 
-## How the code is laid out
+## Use it from a coding agent
+
+`und mcp` lets a coding agent ask the map questions directly, through MCP (the Model Context Protocol): where something is defined, what calls it, what a file imports, and what a change affects. Every answer is read from the code, with file and line.
+
+- **Claude Code with the plugin:** nothing to do. The plugin starts `und mcp` by itself.
+- **Claude Code without the plugin:** run this once inside your project:
+  ```sh
+  claude mcp add --transport stdio und -- und mcp
+  ```
+- **Other agents** (Cursor, Codex, and others that read an MCP settings file): add a server named `und` with the command `und` and the arguments `mcp --path /path/to/your/project`.
+
+`und` must be on your `PATH` for these commands, or use the full path of the program you built.
+
+
 
 | Folder | What is in it |
 |---|---|

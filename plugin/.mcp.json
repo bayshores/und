@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "und": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/und",
+      "args": ["mcp", "--path", "${CLAUDE_PROJECT_DIR}"]
+    }
+  }
+}
