@@ -206,13 +206,35 @@ mod tests {
         woken
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("the save was heard of");
+        // One save can be told of in several messages (emptied, written,
+        // closed), and they need not all be here yet.
         let saves = watch.saved.take();
         assert!(saves
             .iter()
             .any(|save| save.path == "src/cart/add.ts" && !save.gone));
-        assert!(saves.iter().all(|save| save.path.starts_with("src/")));
-        assert!(watch.saved.take().is_empty(), "taken once");
+        // The system may also tell of the folders that were just made.
+        // What a build writes is never among it.
+        assert!(saves.iter().all(|save| save.path.starts_with("src")));
         drop(watch);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_change_is_handed_out_once() {
+        let saved = Saved::default();
+        let save = |path: &str| Save {
+            path: path.to_string(),
+            at_ms: 1,
+            gone: false,
+        };
+        saved.add(vec![save("a.ts")]);
+        saved.add(vec![save("b.ts")]);
+        // Oldest first, and what was taken is not kept.
+        assert_eq!(saved.take(), [save("a.ts"), save("b.ts")]);
+        assert!(saved.take().is_empty());
+        // The watcher and the window hold the same store.
+        let other = saved.clone();
+        other.add(vec![save("c.ts")]);
+        assert_eq!(saved.take(), [save("c.ts")]);
     }
 }
