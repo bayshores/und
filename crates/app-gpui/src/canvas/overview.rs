@@ -744,12 +744,7 @@ fn build_six_stops(
     };
     let step2_text = find_page("parts")
         .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| {
-            format!(
-                "{project_name} is organized into {part_names_list}, keeping {} code files cleanly separated.",
-                overview.code_files
-            )
-        });
+        .unwrap_or_else(|| format!("{project_name} is organized into {part_names_list}."));
     let stop2 = StoryStop {
         index: 1,
         title: parts_heading,
@@ -758,7 +753,15 @@ fn build_six_stops(
         } else {
             part_names_list.clone()
         },
-        explanation: concise_two_sentences(&step2_text),
+        // The Map's panel says how many of these files it shows. Both
+        // take the words for the numbers from `und_core`.
+        explanation: format!(
+            "{} In all, {}.",
+            concise_two_sentences(&step2_text),
+            overview.files_line()
+        )
+        .trim_start()
+        .to_string(),
         highlighted_parts: all_part_ids.clone(),
         highlighted_files: Vec::new(),
         active_corridor: None,
@@ -1010,9 +1013,12 @@ fn build_30s_summary(
 
     let bullet1 = sentences.first().cloned().unwrap_or_else(|| {
         format!(
-            "{project_name} contains {} code files across {} parts.",
-            overview.code_files,
-            parts.len().max(1)
+            "{project_name} has {} in {}.",
+            overview.files_line(),
+            match parts.len() {
+                0 | 1 => "1 part".to_string(),
+                more => format!("{more} parts"),
+            }
         )
     });
 
@@ -1309,6 +1315,21 @@ mod tests {
             assert!(!stop.title.contains("->"));
             assert!(!stop.title.contains("<-"));
         }
+    }
+
+    #[test]
+    fn the_stop_about_the_parts_counts_the_code_and_the_other_files() {
+        let state = sample_story_state();
+        let parts = &state.stops[1].explanation;
+        // The sample has 5 files of code, 2 settings files and a README.
+        // The rest is named once, at the end of what the stop says.
+        assert!(
+            parts.ends_with(
+                " In all, 8 files: 5 code files, 3 other files (documents and settings)."
+            ),
+            "{parts}"
+        );
+        assert_eq!(parts.matches("code files").count(), 1, "{parts}");
     }
 
     #[test]

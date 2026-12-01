@@ -111,19 +111,6 @@ pub fn outline_file_labels(scene: &StackScene) -> BTreeMap<&str, String> {
     labels
 }
 
-/// "21 files", or "950 files in 38 folders" when a block is a folder.
-pub fn outline_title(scene: &StackScene) -> String {
-    let files = match scene.files {
-        1 => "1 file".to_string(),
-        count => format!("{count} files"),
-    };
-    if scene.grouped {
-        format!("{files} in {} folders", scene.block_count())
-    } else {
-        files
-    }
-}
-
 pub fn render_outline_sheet(
     props: OutlineSheetProps<'_>,
     on_pick: OutlinePickAction,
@@ -418,30 +405,45 @@ pub fn render_outline_sheet(
                 .border_b_1()
                 .border_color(rgba(theme.border_subtle))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .flex_col()
+                .gap(px(6.0))
                 .child(
                     div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child(outline_title(scene)),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.text_primary))
+                                .child(scene.files_title()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text_muted))
+                                // What the keys do here, said where they work.
+                                .child(if cursor.is_some() {
+                                    "Arrows move, Enter opens, Esc leaves"
+                                } else {
+                                    "Press O to use the arrow keys here"
+                                }),
+                        ),
                 )
-                .child(
+                // The Story counts every file that was read. This line
+                // says why the Map shows fewer.
+                .children(scene.left_out_note().map(|note| {
                     div()
-                        .flex_shrink_0()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.0))
                         .text_color(rgb(theme.text_muted))
-                        // What the keys do here, said where they work.
-                        .child(if cursor.is_some() {
-                            "Arrows move, Enter opens, Esc leaves"
-                        } else {
-                            "Press O to use the arrow keys here"
-                        }),
-                ),
+                        .child(note)
+                })),
         )
         .children(agent_part)
         .child(
