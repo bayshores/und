@@ -145,6 +145,10 @@ pub struct StackState {
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
     /// The id of the block under the mouse.
     pub hovered: Option<String>,
+    /// The id of the block the keyboard is at, when the keys move a
+    /// cursor and not the selection: in the outline list, and in a
+    /// building of folders.
+    pub cursor: Option<String>,
     pub frame: Rc<Cell<Option<StackFrame>>>,
     started: Instant,
     pub log: Option<Rc<RefCell<FrameLog>>>,
@@ -167,6 +171,7 @@ impl StackState {
             glide: None,
             drag: None,
             hovered: None,
+            cursor: None,
             frame: Rc::new(Cell::new(None)),
             started: Instant::now(),
             log,
@@ -284,6 +289,7 @@ impl StackState {
     pub fn close_folder(&mut self) {
         if self.opened.pop().is_some() {
             self.scene = None;
+            self.cursor = None;
         }
     }
 
@@ -384,7 +390,7 @@ impl StackState {
     pub fn release(&mut self, position: Point<Pixels>) -> StackClick {
         match self.drag.take() {
             Some((_, _, false)) => match self.block_under(position) {
-                Some(id) => self.clicked(id),
+                Some(id) => self.pick(id),
                 None => StackClick::Empty,
             },
             _ => StackClick::Drag,
@@ -392,7 +398,10 @@ impl StackState {
     }
 
     /// A click on a block: a folder block opens, a file is selected.
-    fn clicked(&mut self, id: String) -> StackClick {
+    /// What a click on a block does, and the Enter key on it: a folder
+    /// block opens, a file block is given back to be selected.
+    pub fn pick(&mut self, id: String) -> StackClick {
+        self.cursor = None;
         let folder_levels = self
             .scene
             .as_ref()
@@ -406,6 +415,14 @@ impl StackState {
             }
             None => StackClick::Block(id),
         }
+    }
+
+    /// Turns the building, for the keyboard: by a quarter, the camera
+    /// comes to the next of the four corner views.
+    pub fn turn_by(&mut self, degrees: f32, glides: bool) {
+        let mut camera = self.resting_camera();
+        camera.turn += degrees;
+        self.move_camera(camera, glides);
     }
 
     /// The scroll wheel moves the picture. It follows the hand: no glide.
@@ -847,7 +864,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     hints.retain(|hint| !hint.is_empty());
     if scene.grouped {
         hints.truncate(2);
-        hints.push("Click a folder to open".to_string());
+        hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
         hints.push(format!(
             "{} files, shown as {} folders",
             scene.files,
@@ -1782,6 +1799,29 @@ mod tests {
             block.z + block.depth / 2.0 - scene.depth / 2.0,
         );
         at(500.0 + 2.0 * x, 400.0 + 2.0 * y)
+    }
+
+    #[test]
+    fn a_key_turns_the_building_by_a_quarter_and_back() {
+        let mut stack = painted(stress_scene(240));
+        let before = stack.camera;
+        stack.turn_by(90.0, false);
+        assert_eq!(stack.camera.turn, before.turn + 90.0);
+        assert_eq!(stack.camera.tilt, before.tilt);
+        assert_eq!(stack.camera.zoom, before.zoom);
+        stack.turn_by(-90.0, false);
+        assert_eq!(stack.camera, before);
+    }
+
+    #[test]
+    fn the_keyboard_cursor_ends_when_its_block_is_picked() {
+        let mut stack = painted(stress_scene(240));
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[0]
+            .id
+            .clone();
+        stack.cursor = Some(id.clone());
+        assert!(matches!(stack.pick(id.clone()), StackClick::Block(picked) if picked == id));
+        assert_eq!(stack.cursor, None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use gpui::{
     div, hsla, point, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext,
     BorrowAppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use und_core::layout_territory::TerritoryCard;
@@ -48,6 +48,7 @@ use crate::views::code_sheet::{
 };
 use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
 use crate::views::frame::workspace;
+use crate::views::outline_sheet::{outline_child_index, render_outline_sheet, OutlineSheetProps};
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{
     render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
@@ -60,7 +61,7 @@ use crate::{
     ZoomOut,
 };
 use gpui::prelude::FluentBuilder;
-use und_core::layout_stack::{build_stack, stress_scene, StackScene};
+use und_core::layout_stack::{build_stack, stress_scene, StackScene, StackStep};
 
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
@@ -122,6 +123,13 @@ pub struct ShellWindow {
     stack: StackState,
     /// `true` when the Map tab shows the flat shelves instead of the Stack.
     map_flat: bool,
+    /// The arrow keys walk the outline list (after the O key), and do
+    /// not step from block to block in the building.
+    list_keys: bool,
+    outline_scroll: ScrollHandle,
+    /// `UND_KEYS=down,down,enter`: keys pressed once after the project
+    /// opened, to test the keyboard without a hand on it.
+    test_keys: Option<String>,
     /// The building that turns on the Welcome screen.
     welcome_stack: WelcomeStack,
     /// The recent project picked with the arrow keys on the Welcome screen.
@@ -187,6 +195,9 @@ impl ShellWindow {
             launch_overrides,
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
+            list_keys: false,
+            outline_scroll: ScrollHandle::new(),
+            test_keys: std::env::var("UND_KEYS").ok(),
             welcome_stack: WelcomeStack::new(),
             welcome_selected: None,
             welcome_tick_pending: false,
@@ -820,7 +831,7 @@ impl ShellWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> CameraState {
-        if self.drag_last_pos.is_some() {
+        if self.drag_last_pos.is_some() || platform::reduce_motion_enabled() {
             self.visual_camera = target;
             self.last_target_camera = target;
             self.camera_tween = None;
@@ -858,35 +869,240 @@ impl ShellWindow {
     fn handle_root_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt {
+            return;
+        }
+        self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
+    }
+
+    /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
+    fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.themes_open {
             return;
         }
-        if self.project.is_none() {
-            let plain = !(event.keystroke.modifiers.platform
-                || event.keystroke.modifiers.control
-                || event.keystroke.modifiers.alt);
-            if plain {
-                self.handle_welcome_key(event.keystroke.key.as_str(), cx);
-            }
+        let Some(proj) = self.project.as_ref() else {
+            self.handle_welcome_key(key, cx);
+            return;
+        };
+        if proj.search_open {
             return;
         }
+        let tab = proj.active_tab;
+        let glides = !platform::reduce_motion_enabled();
+
+        // Keys of every tab.
+        match key {
+            "/" => {
+                self.open_search(window, cx);
+                return;
+            }
+            // A quarter turn: to the next of the four corner views.
+            "r" => {
+                self.stack.turn_by(if back { -90.0 } else { 90.0 }, glides);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        match tab {
+            ActiveTab::Map => self.handle_map_key(key, back, cx),
+            ActiveTab::Story => self.handle_story_key(key, cx),
+            ActiveTab::Quiz => self.handle_quiz_key(key, cx),
+            ActiveTab::Changes => self.handle_changes_key(key, cx),
+        }
+    }
+
+    /// Escape, when no window is open over the tab: one level back. On
+    /// the Map that is out of the list keys, then out of the selected
+    /// file, then out of the opened folder. On Changes it is back to the
+    /// list of all changes.
+    fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
-        if proj.search_open || proj.active_tab != ActiveTab::Quiz {
-            return;
+        match proj.active_tab {
+            ActiveTab::Map if self.list_keys || self.stack.cursor.is_some() => {
+                self.list_keys = false;
+                self.stack.cursor = None;
+            }
+            ActiveTab::Map if proj.selected_file_id.is_some() => {
+                proj.clear_selection();
+                self.cached_proof = None;
+                self.expanded_neighbors = None;
+            }
+            ActiveTab::Map => self.stack.close_folder(),
+            ActiveTab::Changes => {
+                proj.changes.selected_file = None;
+                proj.changes.copied_notice = None;
+            }
+            ActiveTab::Story | ActiveTab::Quiz => return,
         }
-        if event.keystroke.modifiers.platform
-            || event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-        {
-            return;
-        }
+        cx.notify();
+    }
 
-        let key = event.keystroke.key.as_str();
+    /// Map: the arrow keys go from block to block, Enter opens, O gives
+    /// the arrow keys to the outline list, F lays the building flat, and
+    /// Tab follows a beam.
+    fn handle_map_key(&mut self, key: &str, back: bool, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let scene = self.stack.scene_for(&proj.root, &proj.index);
+        let selected = proj
+            .selected_file_id
+            .as_deref()
+            .and_then(|id| block_of(&scene, &proj.index, id));
+        match key {
+            "f" => {
+                self.map_flat = !self.map_flat;
+                cx.notify();
+            }
+            "o" => {
+                self.list_keys = !self.list_keys;
+                if self.list_keys {
+                    // The list is the panel while no file is selected.
+                    let start = selected.or_else(|| scene.step_from(None, StackStep::After));
+                    proj.clear_selection();
+                    self.cached_proof = None;
+                    self.expanded_neighbors = None;
+                    self.move_cursor(start, &scene);
+                } else {
+                    self.stack.cursor = None;
+                }
+                cx.notify();
+            }
+            "left" | "right" | "up" | "down" if self.list_keys => {
+                let order: Vec<&str> = scene
+                    .outline()
+                    .map(|(_, block)| block.id.as_str())
+                    .collect();
+                let at = self
+                    .stack
+                    .cursor
+                    .as_deref()
+                    .and_then(|cursor| order.iter().position(|id| *id == cursor));
+                let to = match (at, key) {
+                    (None, _) => 0,
+                    (Some(at), "left" | "up") => at.saturating_sub(1),
+                    (Some(at), _) => (at + 1).min(order.len().saturating_sub(1)),
+                };
+                let to = order.get(to).map(|id| id.to_string());
+                self.move_cursor(to, &scene);
+                cx.notify();
+            }
+            "left" | "right" | "up" | "down" => {
+                let step = match key {
+                    "left" => StackStep::Before,
+                    "right" => StackStep::After,
+                    "up" => StackStep::Up,
+                    _ => StackStep::Down,
+                };
+                // A file block is selected at once. A folder block cannot
+                // be selected, so there the keys move a cursor.
+                if scene.grouped {
+                    let to = scene.step_from(self.stack.cursor.as_deref(), step);
+                    self.stack.cursor = to;
+                    cx.notify();
+                } else if let Some(to) = scene.step_from(selected.as_deref(), step) {
+                    self.select_on_map(&to, cx);
+                }
+            }
+            "enter" => {
+                if let Some(cursor) = self.stack.cursor.clone() {
+                    self.pick_block(cursor, cx);
+                } else if let Some(path) = selected {
+                    self.open_project_file(&path, 1, cx);
+                }
+            }
+            // Along a blue beam to a file this one uses. With Shift:
+            // along a gold beam to a file that uses this one.
+            "tab" => {
+                let marks = map_marks(proj, &scene);
+                let next = if back { marks.used_by } else { marks.uses };
+                if let Some(to) = next.into_iter().next().filter(|_| !scene.grouped) {
+                    self.select_on_map(&to, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts the keyboard cursor on a block and brings its row into view.
+    fn move_cursor(&mut self, to: Option<String>, scene: &StackScene) {
+        if let Some(child) = to.as_deref().and_then(|id| outline_child_index(scene, id)) {
+            self.outline_scroll.scroll_to_item(child);
+        }
+        self.stack.cursor = to;
+    }
+
+    /// A click on a block or on its row in the outline list, and Enter on
+    /// it: a folder opens, a file is selected.
+    fn pick_block(&mut self, id: String, cx: &mut Context<Self>) {
+        self.list_keys = false;
+        match self.stack.pick(id) {
+            StackClick::Block(id) => self.select_on_map(&id, cx),
+            _ => cx.notify(),
+        }
+    }
+
+    /// Selects a file on the Map: its panel opens and its beams show.
+    fn select_on_map(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let before = proj.selected_file_id.clone();
+        proj.select_file(id);
+        proj.notice_message = None;
+        if proj.selected_file_id != before {
+            self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+        }
+        self.list_keys = false;
+        self.stack.cursor = None;
+        self.refresh_cached_proof();
+        cx.notify();
+    }
+
+    /// Story: the left and right arrows step through the stops. Enter on
+    /// the last stop goes on to the quiz.
+    fn handle_story_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(story) = self.story_state.clone() else {
+            return;
+        };
+        let at_end = {
+            let state = story.read(cx);
+            state.step_number() >= state.total_steps()
+        };
+        match key {
+            "right" | "space" => story.update(cx, |state, cx| {
+                state.next_step();
+                cx.notify();
+            }),
+            "left" => story.update(cx, |state, cx| {
+                state.prev_step();
+                cx.notify();
+            }),
+            "enter" if at_end => self.select_tab(ActiveTab::Quiz, cx),
+            _ => {}
+        }
+    }
+
+    /// Quiz: A to D (or 1 to 4) answer, Enter goes to the next question.
+    /// On the result at the end, Enter plays again.
+    fn handle_quiz_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if proj.quiz.finished {
+            if key == "enter" {
+                proj.quiz.restart_fresh(&proj.index, &proj.root);
+                cx.notify();
+            }
+            return;
+        }
         if proj.quiz.is_current_answered() {
             if matches!(key, "enter" | "space") {
                 proj.quiz.next_question(&proj.index);
@@ -906,6 +1122,36 @@ impl ShellWindow {
             if proj.quiz.answer_choice(&proj.index, choice_idx) {
                 cx.notify();
             }
+        }
+    }
+
+    /// Changes: the up and down arrows open the changed files one after
+    /// the other. Escape goes back to the list.
+    fn handle_changes_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let Some(impact) = proj.changes.impact.as_ref() else {
+            return;
+        };
+        let at = proj
+            .changes
+            .selected_file
+            .as_deref()
+            .and_then(|path| impact.changed.iter().position(|file| file.path == path));
+        let to = match (key, at) {
+            ("down", None) => 0,
+            ("down", Some(at)) => (at + 1).min(impact.changed.len().saturating_sub(1)),
+            ("up", Some(at)) => at.saturating_sub(1),
+            _ => return,
+        };
+        if let Some(file) = impact.changed.get(to) {
+            if at != Some(to) {
+                self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+            }
+            proj.changes.selected_file = Some(file.path.clone());
+            proj.changes.copied_notice = None;
+            cx.notify();
         }
     }
 
@@ -1618,7 +1864,22 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        workspace(theme, territory_el, code_sheet_animated)
+        let panel = code_sheet_animated.or_else(|| {
+            let scene = self.stack.scene_for(&proj.root, &proj.index);
+            let weak_pick = cx.weak_entity();
+            Some(render_outline_sheet(
+                OutlineSheetProps {
+                    scene: &scene,
+                    cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
+                    scroll: &self.outline_scroll,
+                    theme,
+                },
+                Rc::new(move |id, _window, cx| {
+                    let _ = weak_pick.update(cx, |this, cx| this.pick_block(id.clone(), cx));
+                }),
+            ))
+        });
+        workspace(theme, territory_el, panel)
     }
 
     /// A release of the mouse button over the Stack: the end of a drag,
@@ -1659,16 +1920,7 @@ impl ShellWindow {
         match (proj.active_tab, click) {
             (_, StackClick::Drag) => {}
             (_, StackClick::Folder) => cx.notify(),
-            (ActiveTab::Map, StackClick::Block(id)) => {
-                let before = proj.selected_file_id.clone();
-                proj.select_file(&id);
-                proj.notice_message = None;
-                if proj.selected_file_id != before {
-                    self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
-                }
-                self.refresh_cached_proof();
-                cx.notify();
-            }
+            (ActiveTab::Map, StackClick::Block(id)) => self.select_on_map(&id, cx),
             (ActiveTab::Map, StackClick::Empty) => {
                 proj.clear_selection();
                 self.cached_proof = None;
@@ -2002,6 +2254,22 @@ impl Render for ShellWindow {
             self.themes_closing,
             window.is_window_active()
         );
+        // The test keys wait for the list of changes on the Changes tab.
+        let ready_for_keys = self.project.as_ref().is_some_and(|proj| {
+            proj.active_tab != ActiveTab::Changes || proj.changes.impact.is_some()
+        });
+        if ready_for_keys {
+            if let Some(keys) = self.test_keys.take() {
+                for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+                    match key.strip_prefix("shift-") {
+                        Some(key) => self.press_key(key, true, window, cx),
+                        None if key == "escape" => self.go_back_one_level(cx),
+                        None if key == "themes" => self.toggle_themes(cx),
+                        None => self.press_key(key, false, window, cx),
+                    }
+                }
+            }
+        }
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
         let use_glass = store.use_glass;
@@ -2165,82 +2433,74 @@ impl Render for ShellWindow {
                 .into_any_element()
         };
 
-        let mut root =
-            div()
-                .id("und-shell-root")
-                .track_focus(&self.root_focus)
-                .relative()
-                .size_full()
-                .bg(theme.window_surface(use_glass))
-                .text_color(rgb(theme.text_primary))
-                .font_family(FONT_UI_FAMILY)
-                .flex()
-                .flex_col()
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.handle_root_key_down(event, window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
-                    this.prompt_open_folder(cx);
-                }))
-                .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
-                    this.open_search(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                    if this.themes_open && !this.themes_closing {
-                        this.close_themes(cx);
-                    } else if this.projects_open && !this.projects_closing {
-                        this.close_projects(cx);
-                    } else if this.project.as_ref().is_some_and(|p| p.search_open)
-                        && !this.search_closing
-                    {
-                        this.close_search(window, cx);
-                    } else if this.project.as_ref().is_some_and(|p| {
-                        p.active_tab == ActiveTab::Map && p.selected_file_id.is_some()
-                    }) {
-                        if let Some(proj) = this.project.as_mut() {
-                            proj.clear_selection();
-                        }
-                        this.cached_proof = None;
-                        this.expanded_neighbors = None;
-                        cx.notify();
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &TabMap, _, cx| {
-                    if this.project.is_some() {
-                        this.select_tab(ActiveTab::Map, cx);
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &TabStory, _, cx| {
-                    if this.project.is_some() {
-                        this.select_tab(ActiveTab::Story, cx);
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &TabQuiz, _, cx| {
-                    if this.project.is_some() {
-                        this.select_tab(ActiveTab::Quiz, cx);
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &TabChanges, _, cx| {
-                    if this.project.is_some() {
-                        this.select_tab(ActiveTab::Changes, cx);
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                    this.zoom_picture(Some(0.15), cx);
-                }))
-                .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                    this.zoom_picture(Some(-0.15), cx);
-                }))
-                .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
-                    this.zoom_picture(None, cx);
-                }))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    if let Some(first) = paths.paths().first() {
-                        this.start_scan(first.clone(), cx);
-                    }
-                }))
-                .child(toolbar_el)
-                .child(body);
+        let mut root = div()
+            .id("und-shell-root")
+            .track_focus(&self.root_focus)
+            .relative()
+            .size_full()
+            .bg(theme.window_surface(use_glass))
+            .text_color(rgb(theme.text_primary))
+            .font_family(FONT_UI_FAMILY)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_root_key_down(event, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
+                this.prompt_open_folder(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
+                this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.themes_open && !this.themes_closing {
+                    this.close_themes(cx);
+                } else if this.projects_open && !this.projects_closing {
+                    this.close_projects(cx);
+                } else if this.project.as_ref().is_some_and(|p| p.search_open)
+                    && !this.search_closing
+                {
+                    this.close_search(window, cx);
+                } else {
+                    this.go_back_one_level(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabMap, _, cx| {
+                if this.project.is_some() {
+                    this.select_tab(ActiveTab::Map, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabStory, _, cx| {
+                if this.project.is_some() {
+                    this.select_tab(ActiveTab::Story, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabQuiz, _, cx| {
+                if this.project.is_some() {
+                    this.select_tab(ActiveTab::Quiz, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabChanges, _, cx| {
+                if this.project.is_some() {
+                    this.select_tab(ActiveTab::Changes, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.zoom_picture(Some(0.15), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.zoom_picture(Some(-0.15), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
+                this.zoom_picture(None, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(first) = paths.paths().first() {
+                    this.start_scan(first.clone(), cx);
+                }
+            }))
+            .child(toolbar_el)
+            .child(body);
 
         // Live Find search modal overlay.
         if let Some(ref proj) = self.project {
@@ -2756,15 +3016,21 @@ fn stack_element(
     let reduce_motion = platform::reduce_motion_enabled();
     let scene = stack.scene_for(&proj.root, &proj.index);
     let (mut marks, click_hint) = match &shows {
-        StackShows::Map => (map_marks(proj, &scene), "Click a block to select"),
-        StackShows::Story { files, near } => (story_marks(proj, files, *near, &scene), ""),
+        StackShows::Map => (
+            map_marks(proj, &scene),
+            "Click a block, or use the arrow keys",
+        ),
+        StackShows::Story { files, near } => (
+            story_marks(proj, files, *near, &scene),
+            "Left and right arrows to step",
+        ),
         StackShows::Quiz => (
             quiz_marks(&proj.quiz, &proj.index, &scene),
             // Once answered, a click on a block does nothing more.
             if proj.quiz.answered_id.is_some() || proj.quiz.finished {
                 ""
             } else {
-                "Click a block to answer"
+                "Press A, B, C or D, or click a block"
             },
         ),
         StackShows::Changes => (
@@ -2776,7 +3042,7 @@ fn stack_element(
             "Click a block to see what changed in it",
         ),
     };
-    marks.hovered = stack.hovered.clone();
+    marks.hovered = stack.cursor.clone().or_else(|| stack.hovered.clone());
 
     // The Story goes to the files of its stop and the Quiz to the files
     // of its question. The other tabs show the whole building.
