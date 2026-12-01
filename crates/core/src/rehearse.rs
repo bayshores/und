@@ -106,6 +106,16 @@ fn label_of(id: &str) -> &str {
     id.rsplit_once('#').map(|(_, name)| name).unwrap_or(id)
 }
 
+/// The line that loads another file, in the words of the file's own
+/// language: Rust writes `use` or `mod`, the other languages `import`.
+fn import_line_of(path: &str) -> &'static str {
+    if path.ends_with(".rs") {
+        "a `use` or `mod` line"
+    } else {
+        "an `import` line"
+    }
+}
+
 /// `store` for `src/store.rs`: the name other files use for a file.
 fn stem_of(path: &str) -> &str {
     let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -410,7 +420,7 @@ impl Maker<'_> {
         )
     }
 
-    /// "Which of these files does `src/app.ts` import?"
+    /// "Which of these files does `src/app.ts` load with an `import` line?"
     fn imports(
         &self,
         rng: &mut Rng,
@@ -429,10 +439,14 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "imports",
-                prompt: format!("Which of these files does `{}` import?", self.id(src)),
+                prompt: format!(
+                    "Which of these files does `{}` load with {}?",
+                    self.id(src),
+                    import_line_of(self.id(src))
+                ),
                 right: dst,
                 wrong,
-                explanation: format!("{} imports {}{on_line}.", self.id(src), self.id(dst)),
+                explanation: format!("{} loads {}{on_line}.", self.id(src), self.id(dst)),
                 subject: src,
             },
         )

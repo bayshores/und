@@ -867,7 +867,7 @@ fn build_six_stops(
         } else {
             let first_part = parts.first().map(|p| p.id.clone()).into_iter().collect();
             let title = "What happens when it runs".to_string();
-            let sub = "How files work together at runtime".to_string();
+            let sub = "How files work together when the program runs".to_string();
             let text = tour
                 .steps
                 .iter()

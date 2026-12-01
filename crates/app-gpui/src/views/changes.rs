@@ -87,7 +87,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
 
     match kind {
         ChangesViewKind::Loading => render_status_card(
-            "Checking Git changes",
+            "Looking for changes",
             "Reading modified files and matching them against your code map.",
             theme,
             None,
@@ -95,14 +95,14 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
         ),
         ChangesViewKind::NotGitRepo => render_status_card(
             "Not a Git project",
-            "This folder does not track Git history yet. Run git init and make a first commit to review code changes here.",
+            "This folder does not keep a history with Git yet. Run git init and make a first commit to see your changes here. A commit is a saved version of your project.",
             theme,
             Some(("Return to Map", actions.on_return_to_map)),
             None,
         ),
         ChangesViewKind::NoCommitsYet => render_status_card(
             "No Git commits yet",
-            "Make a first commit in this folder so und has a baseline to compare your edits against.",
+            "Make a first commit in this folder so und has something to compare your edits with. A commit is a saved version of your project.",
             theme,
             Some(("Return to Map", actions.on_return_to_map)),
             Some(("Refresh", actions.on_refresh)),
@@ -113,9 +113,9 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
                 .state
                 .error
                 .as_deref()
-                .unwrap_or("Git could not read changes for this comparison target."),
+                .unwrap_or("Git could not read the changes for this comparison."),
             theme,
-            Some(("Compare with HEAD", {
+            Some(("Compare with the last commit", {
                 let cb = Rc::clone(&actions.on_select_commit);
                 Rc::new(move |w, cx| cb("HEAD".to_string(), w, cx))
             })),
@@ -710,7 +710,7 @@ pub fn load_recent_commits(root: &Path) -> Vec<GitCommitOption> {
     let mut options = vec![GitCommitOption {
         rev: "HEAD".to_string(),
         label: "Working tree".to_string(),
-        subject: "Uncommitted edits since last commit".to_string(),
+        subject: "Edits since the last commit".to_string(),
     }];
 
     let output = Command::new("git")

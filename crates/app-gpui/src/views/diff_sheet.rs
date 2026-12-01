@@ -99,7 +99,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
             )
         } else {
             format!(
-                "Paste the note below into Claude Code so it checks {} and other untouched callers before you commit.",
+                "Paste the note below into Claude Code so it checks {} and the other files that use this one and were not edited, before you commit.",
                 caller_names.join(", ")
             )
         };
@@ -361,7 +361,7 @@ fn render_diff_hunks_block(
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .text_color(rgb(theme.text_muted))
-            .child("No text diff lines to display for this file.")
+            .child("No changed lines to show for this file.")
             .into_any_element();
     }
 
@@ -523,7 +523,7 @@ fn render_diff_hunks_block(
                 .text_size(px(11.5))
                 .text_color(rgb(theme.text_muted))
                 .child(format!(
-                    "{} more diff lines available in editor",
+                    "{} more changed lines. Open the file in your editor to see them.",
                     total_lines - MAX_VISIBLE_LINES
                 ))
                 .into_any_element(),
@@ -554,7 +554,7 @@ pub fn build_diff_summary_copy(
         ChangeStatus::Deleted => {
             format!("Removed this file ({} lines deleted).", file.deleted_lines)
         }
-        ChangeStatus::Renamed => "Renamed or moved this file in the repository.".to_string(),
+        ChangeStatus::Renamed => "Renamed or moved this file in the project.".to_string(),
         ChangeStatus::Modified => {
             if file.symbols.is_empty() {
                 format!(
