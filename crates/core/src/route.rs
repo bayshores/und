@@ -148,6 +148,16 @@ impl GraphIndex {
                 self.nodes[child].name == "main" && self.nodes[child].kind == NodeKind::Function
             })
         };
+        // A start by the rules of the language, not by a guess from a
+        // name: Cargo builds a program from `src/main.rs` and from each
+        // file in `src/bin/`, and `python -m package` runs the package's
+        // `__main__.py`.
+        let by_rule = |file: usize| {
+            let node = &self.nodes[file];
+            node.id.ends_with("src/main.rs")
+                || node.id.contains("src/bin/")
+                || node.name.eq_ignore_ascii_case("__main__.py")
+        };
         // Part number -> (strong, score, file) of its candidates.
         let mut candidates: BTreeMap<usize, Vec<(bool, usize, usize)>> = BTreeMap::new();
         for file in 0..self.nodes.len() {
@@ -172,7 +182,7 @@ impl GraphIndex {
             };
             let name = node.name.to_lowercase();
             let stem = name.split('.').next().unwrap_or("");
-            let is_bin = node.id.ends_with("src/main.rs") || node.id.contains("src/bin/");
+            let is_bin = by_rule(file);
             let main = has_main(file);
             let says_so = node.doc.as_deref().is_some_and(|doc| {
                 let doc = doc.to_lowercase();
@@ -238,13 +248,18 @@ impl GraphIndex {
                     picked.push(second);
                 }
             }
+            // A start by the rules of the language comes before one that
+            // only has a start's name.
             picked.sort_by_key(|&file| {
                 let name = self.nodes[file].name.to_lowercase();
                 let stem = name.split('.').next().unwrap_or("").to_string();
-                ENTRY_NAMES
-                    .iter()
-                    .position(|entry| *entry == stem)
-                    .unwrap_or(ENTRY_NAMES.len())
+                (
+                    !by_rule(file),
+                    ENTRY_NAMES
+                        .iter()
+                        .position(|entry| *entry == stem)
+                        .unwrap_or(ENTRY_NAMES.len()),
+                )
             });
             match kind {
                 PartKind::Library => libraries.extend(picked),

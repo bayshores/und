@@ -490,6 +490,41 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("README.md", "# Demo\n"),
 ];
 
+/// A Python package that is run with `python -m shop`, and that has a
+/// file named `main.py` deeper inside which uses more files.
+const PYTHON_PACKAGE: &[(&str, &str)] = &[
+    ("shop/__init__.py", ""),
+    (
+        "shop/__main__.py",
+        "from shop.commands import run\n\nrun()\n",
+    ),
+    ("shop/commands.py", "def run():\n    pass\n"),
+    (
+        "shop/admin/views/main.py",
+        "from shop.admin import forms\nfrom shop.admin import lists\nfrom shop.admin import filters\n\n\ndef changelist():\n    forms.build()\n    lists.build()\n    filters.build()\n",
+    ),
+    ("shop/admin/forms.py", "def build():\n    pass\n"),
+    ("shop/admin/lists.py", "def build():\n    pass\n"),
+    ("shop/admin/filters.py", "def build():\n    pass\n"),
+];
+
+#[test]
+fn a_python_package_starts_in_its_dunder_main_file() {
+    // `python -m shop` runs `shop/__main__.py`: that is a rule of the
+    // language. A file that is only named `main.py` is a guess, however
+    // many files it uses (issue #103: Django's admin view `main.py`).
+    let index = index_of(PYTHON_PACKAGE);
+    let entries: Vec<&str> = index
+        .entry_files()
+        .iter()
+        .map(|&file| index.nodes[file].id.as_str())
+        .collect();
+    assert_eq!(entries.first(), Some(&"shop/__main__.py"), "{entries:?}");
+    let steps = index.steps_from_start();
+    assert_eq!(steps.get(&index.by_id["shop/__main__.py"]), Some(&0));
+    assert_eq!(steps.get(&index.by_id["shop/commands.py"]), Some(&1));
+}
+
 #[test]
 fn the_program_starts_in_files_that_nothing_else_uses() {
     let index = index_of(PROGRAMS);
