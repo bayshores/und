@@ -19,7 +19,9 @@ use crate::view::GraphIndex;
 #[derive(Debug, Clone, Serialize)]
 pub struct Route {
     /// `ok`: `steps` leads from a start to the node.
-    /// `not_reached`: no start leads to it, so it may be unused.
+    /// `not_reached`: no start leads to it along links that can be read
+    /// from the code. It may be run by hand, used from outside the
+    /// project or loaded by name; see `Reach`.
     /// `no_entry`: no start was found in the project.
     /// `test`: the node is a test, which the program itself never runs.
     /// `not_code`: the node is not code, like a document.
@@ -38,7 +40,87 @@ pub struct RouteStep {
     pub box_id: Option<String>,
 }
 
+/// How a file is reached, as far as it can be read from the code.
+///
+/// A project can hold many files that no start leads to: a library has
+/// no single start, an example or a script is run by hand, and a
+/// framework loads much of its code by name while it runs, which leaves
+/// no link in the code. That says nothing about whether a file is used.
+/// So such a file is not called "not reached"; it is sorted by what the
+/// code does say about it. The order here is the order of the bands on
+/// the Stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// A start of the program leads to the file in this many steps. A
+    /// start itself is 0 steps.
+    Steps(usize),
+    /// No start leads to it, and no code of the project uses it, but it
+    /// uses other files or a test uses it. It is a way into the code of
+    /// its own: an example, a script, a module that code outside the
+    /// project uses, or a file that is loaded by name.
+    OtherWayIn,
+    /// Code of the project uses it, but no start leads to that code: it
+    /// lies behind another way in.
+    FurtherIn,
+    /// No link to the file and none from it was read.
+    NoLinks,
+}
+
+impl Reach {
+    /// `true` when a start of the program leads to the file.
+    pub fn from_start(self) -> bool {
+        matches!(self, Reach::Steps(_))
+    }
+
+    /// The name of its band on the Stack.
+    pub fn label(self) -> String {
+        match self {
+            Reach::Steps(0) => "Start".to_string(),
+            Reach::Steps(1) => "1 step".to_string(),
+            Reach::Steps(count) => format!("{count} steps"),
+            Reach::OtherWayIn => "Other way in".to_string(),
+            Reach::FurtherIn => "Further in".to_string(),
+            Reach::NoLinks => "No links found".to_string(),
+        }
+    }
+}
+
 impl GraphIndex {
+    /// How each file of the project is reached. Tests are left out.
+    pub fn reach(&self) -> BTreeMap<usize, Reach> {
+        let steps = self.steps_from_start();
+        let (used_by, uses) = self.file_links();
+        let mut reach = BTreeMap::new();
+        for file in 0..self.nodes.len() {
+            if self.nodes[file].kind != NodeKind::File
+                || self.file_of[file] != Some(file)
+                || self.is_test(file)
+            {
+                continue;
+            }
+            let how = match steps.get(&file) {
+                Some(&count) => Reach::Steps(count),
+                None => {
+                    let users = used_by.get(&file);
+                    let by_code =
+                        users.is_some_and(|all| all.iter().any(|&user| !self.is_test(user)));
+                    let by_a_test = users.is_some_and(|all| !all.is_empty());
+                    let uses_some = uses.get(&file).is_some_and(|all| !all.is_empty());
+                    if by_code {
+                        Reach::FurtherIn
+                    } else if uses_some || by_a_test {
+                        Reach::OtherWayIn
+                    } else {
+                        Reach::NoLinks
+                    }
+                }
+            };
+            reach.insert(file, how);
+        }
+        reach
+    }
+
     /// The files where the program starts, best guess first. Worked out
     /// once per graph.
     pub fn entry_files(&self) -> &[usize] {
