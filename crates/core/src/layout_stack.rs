@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::layout_territory::{render_degrees, shelf_of_file, ShelfKind};
 use crate::parts::PartKind;
 use crate::plain::plain_role_for_file;
+use crate::route::Reach;
 use crate::view::GraphIndex;
 
 /// How far one floor is above the next.
@@ -67,12 +68,16 @@ pub struct StackBlock {
     pub height: f32,
 }
 
-/// One band of every floor: the files a number of steps from the start.
+/// One band of every floor: the files a number of steps from the start,
+/// or the files no start leads to that are alike in how the code links
+/// them (`Reach`).
 #[derive(Debug, Clone, Serialize)]
 pub struct StackBand {
-    /// `None` for the last band, which holds the files no start leads to.
+    /// `None` for the last bands, which hold the files no start leads to.
     pub steps: Option<usize>,
-    /// "Start", "1 step", "2 steps", "Not reached".
+    pub reach: Reach,
+    /// "Start", "1 step", "2 steps", then "Other way in", "Further in",
+    /// "No links found".
     pub label: String,
     pub x0: f32,
     pub x1: f32,
@@ -110,9 +115,43 @@ pub struct StackScene {
     pub folder_levels: usize,
     /// How many files the blocks stand for, together.
     pub files: usize,
+    /// How many of them no start leads to. In a library that is most of
+    /// them, and then the bands of steps say little.
+    pub no_start: usize,
 }
 
 impl StackScene {
+    /// "No start leads to 847 of the 1,122 files", when that holds for
+    /// at least half of them: the person should know that the bands of
+    /// steps cover the smaller part of this project.
+    pub fn no_start_note(&self) -> Option<String> {
+        (self.files > 0 && self.no_start * 2 >= self.files).then(|| {
+            format!(
+                "No start leads to {} of the {} files",
+                with_commas(self.no_start),
+                with_commas(self.files)
+            )
+        })
+    }
+
+    /// "1,122 files, shown as 235 folders", for a building whose blocks
+    /// are folders. When no start leads to at least half of the files,
+    /// it goes on: "; no start leads to 847 of them".
+    pub fn folders_note(&self) -> String {
+        let mut note = format!(
+            "{} files, shown as {} folders",
+            with_commas(self.files),
+            with_commas(self.block_count())
+        );
+        if self.no_start_note().is_some() {
+            note.push_str(&format!(
+                "; no start leads to {} of them",
+                with_commas(self.no_start)
+            ));
+        }
+        note
+    }
+
     pub fn block_count(&self) -> usize {
         self.floors.iter().map(|floor| floor.blocks.len()).sum()
     }
@@ -135,11 +174,26 @@ struct Row {
     plain_label: String,
     file_label: String,
     floor: usize,
-    /// `None` when no start leads to it.
-    steps: Option<usize>,
+    /// For a folder: the reach of its nearest file.
+    reach: Reach,
     loc: u32,
     users: usize,
     files: usize,
+    /// How many of its files no start leads to.
+    no_start: usize,
+}
+
+/// 1122 as "1,122".
+fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The building of the whole project (`part_id` is `None`) or of one of its
@@ -198,7 +252,8 @@ fn build(
     folder: Option<(&str, usize)>,
     max_blocks: usize,
 ) -> StackScene {
-    let steps = index.steps_from_start();
+    let reach = index.reach();
+    let reach_of = |file: usize| reach.get(&file).copied().unwrap_or(Reach::NoLinks);
     let starts: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
     let (used_by, _) = index.file_links();
     let (in_renders, out_renders) = render_degrees(index);
@@ -249,10 +304,11 @@ fn build(
                     plain_label: plain_role_for_file(node),
                     file_label: node.name.clone(),
                     floor: floor_of(file),
-                    steps: steps.get(&file).copied(),
+                    reach: reach_of(file),
                     loc: node.loc.unwrap_or(0),
                     users: users_of(file).len(),
                     files: 1,
+                    no_start: usize::from(!reach_of(file).from_start()),
                 }
             })
             .collect()
@@ -310,17 +366,21 @@ fn build(
                 },
                 file_label: format!("{} files", members.len()),
                 floor,
-                steps: members
+                reach: members
                     .iter()
-                    .filter_map(|file| steps.get(file))
+                    .map(|&file| reach_of(file))
                     .min()
-                    .copied(),
+                    .unwrap_or(Reach::NoLinks),
                 loc: members
                     .iter()
                     .map(|&file| index.nodes()[file].loc.unwrap_or(0))
                     .sum(),
                 users: users.len(),
                 files: members.len(),
+                no_start: members
+                    .iter()
+                    .filter(|&&file| !reach_of(file).from_start())
+                    .count(),
             }
         })
         .collect();
@@ -341,22 +401,14 @@ pub fn stress_scene(faces: usize) -> StackScene {
             plain_label: format!("File {number}"),
             file_label: format!("file{number}.rs"),
             floor: number % 4,
-            steps: Some((number / 4) % 6),
+            reach: Reach::Steps((number / 4) % 6),
             loc: 20 + next(900),
             users: next(24) as usize,
             files: 1,
+            no_start: 0,
         })
         .collect();
     layout(rows, None)
-}
-
-fn band_label(steps: Option<usize>) -> String {
-    match steps {
-        None => "Not reached".to_string(),
-        Some(0) => "Start".to_string(),
-        Some(1) => "1 step".to_string(),
-        Some(count) => format!("{count} steps"),
-    }
 }
 
 /// The size of a block: wider with more lines, taller with more users.
@@ -375,19 +427,20 @@ fn block_size(loc: u32, users: usize) -> (f32, f32, f32) {
 
 fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
     let files = rows.iter().map(|row| row.files).sum();
-    // The bands, in order of steps. Files no start leads to come last.
-    let mut step_values: Vec<Option<usize>> = rows
+    let no_start = rows.iter().map(|row| row.no_start).sum();
+    // The bands, in order of steps. Files no start leads to come last,
+    // in the order of `Reach`.
+    let step_values: Vec<Reach> = rows
         .iter()
-        .map(|row| row.steps)
+        .map(|row| row.reach)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    step_values.sort_by_key(|steps| (steps.is_none(), *steps));
-    let band_of = |steps: Option<usize>| step_values.iter().position(|&s| s == steps).unwrap_or(0);
+    let band_of = |reach: Reach| step_values.iter().position(|&s| s == reach).unwrap_or(0);
 
     let mut cells: Vec<Vec<Vec<StackBlock>>> = vec![vec![Vec::new(); step_values.len()]; 4];
     for row in rows {
-        let band = band_of(row.steps);
+        let band = band_of(row.reach);
         let (width, depth, height) = block_size(row.loc, row.users);
         cells[row.floor][band].push(StackBlock {
             id: row.id,
@@ -422,11 +475,15 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
 
     let mut bands = Vec::with_capacity(step_values.len());
     let mut x = 0.0;
-    for (number, &steps) in step_values.iter().enumerate() {
+    for (number, &reach) in step_values.iter().enumerate() {
         let x1 = x + band_widths[number] + 2.0 * LANE_PAD;
         bands.push(StackBand {
-            steps,
-            label: band_label(steps),
+            steps: match reach {
+                Reach::Steps(count) => Some(count),
+                _ => None,
+            },
+            reach,
+            label: reach.label(),
             x0: x,
             x1,
         });
@@ -495,6 +552,7 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
         grouped: folder_levels.is_some(),
         folder_levels: folder_levels.unwrap_or(0),
         files,
+        no_start,
     }
 }
 
@@ -849,6 +907,16 @@ mod tests {
                 "src/Orphan.ts",
                 "export function unused() { return 2; }\n",
             ),
+            // Run by hand: no start leads to it, and it uses a file that
+            // no start leads to either.
+            (
+                "src/seed.ts",
+                "import { rows } from './seedRows';\nexport function seed() { return rows(); }\n",
+            ),
+            (
+                "src/seedRows.ts",
+                "export function rows() { return [1, 2]; }\n",
+            ),
             (
                 "src/App.test.tsx",
                 "import { App } from './App';\ntest('app', () => { App(); });\n",
@@ -893,6 +961,94 @@ mod tests {
     }
 
     #[test]
+    fn a_file_no_start_leads_to_is_sorted_by_what_the_code_says() {
+        // A library with examples, like many open projects: it has one
+        // start by name, and most files hang on other ways in.
+        let index = make_index(&[
+            (
+                "src/index.ts",
+                "import { core } from './core';\nexport function lib() { return core(); }\n",
+            ),
+            ("src/core.ts", "export function core() { return 1; }\n"),
+            (
+                "examples/one.ts",
+                "import { helper } from './helper';\nexport function one() { return helper(); }\n",
+            ),
+            (
+                "examples/two.ts",
+                "import { helper } from './helper';\nexport function two() { return helper(); }\n",
+            ),
+            (
+                "examples/helper.ts",
+                "export function helper() { return 2; }\n",
+            ),
+            ("src/formats/de.ts", "export const DATE = 'd.m.Y';\n"),
+            ("src/formats/fr.ts", "export const DATE = 'd/m/Y';\n"),
+            // Only a test uses it: the test is its way in.
+            ("src/fake.ts", "export function fake() { return 0; }\n"),
+            (
+                "src/fake.test.ts",
+                "import { fake } from './fake';\ntest('fake', () => { fake(); });\n",
+            ),
+        ]);
+        let reach: BTreeMap<String, Reach> = index
+            .reach()
+            .into_iter()
+            .map(|(file, reach)| (index.nodes()[file].id.clone(), reach))
+            .collect();
+        let of = |id: &str| reach.get(id).copied();
+        assert_eq!(of("src/index.ts"), Some(Reach::Steps(0)));
+        assert_eq!(of("src/core.ts"), Some(Reach::Steps(1)));
+        assert_eq!(of("examples/helper.ts"), Some(Reach::FurtherIn));
+        assert_eq!(of("src/formats/de.ts"), Some(Reach::NoLinks));
+        assert_eq!(of("src/fake.ts"), Some(Reach::OtherWayIn));
+        assert_eq!(of("src/fake.test.ts"), None, "tests are left out");
+        // One of the two examples may be picked as a start of its own.
+        // The other one is another way in.
+        let examples = [of("examples/one.ts"), of("examples/two.ts")];
+        assert!(examples.contains(&Some(Reach::OtherWayIn)), "{examples:?}");
+
+        let scene = build_stack(&index, None, MAX_BLOCKS);
+        assert_eq!(scene.files, 8);
+        assert_eq!(
+            scene.no_start,
+            reach.values().filter(|reach| !reach.from_start()).count()
+        );
+        // With folders as blocks, the number counts files, not blocks.
+        let folders = build_stack(&index, None, 3);
+        assert!(folders.grouped);
+        assert_eq!(folders.no_start, scene.no_start);
+    }
+
+    #[test]
+    fn the_person_is_told_when_no_start_leads_to_half_of_the_files() {
+        let mut scene = stress_scene(30);
+        assert_eq!((scene.files, scene.no_start), (10, 0));
+        assert_eq!(scene.no_start_note(), None);
+        scene.no_start = 4;
+        assert_eq!(scene.no_start_note(), None);
+        scene.no_start = 5;
+        assert_eq!(
+            scene.no_start_note().as_deref(),
+            Some("No start leads to 5 of the 10 files")
+        );
+        (scene.files, scene.no_start) = (1_122, 847);
+        assert_eq!(
+            scene.no_start_note().as_deref(),
+            Some("No start leads to 847 of the 1,122 files")
+        );
+        // Beside the count of folders, the count of files is not said twice.
+        assert_eq!(
+            scene.folders_note(),
+            "1,122 files, shown as 10 folders; no start leads to 847 of them"
+        );
+        scene.no_start = 3;
+        assert_eq!(scene.folders_note(), "1,122 files, shown as 10 folders");
+        assert_eq!(with_commas(1_234_567), "1,234,567");
+        assert_eq!(with_commas(999), "999");
+    }
+
+    #[test]
     fn steps_are_as_long_as_the_way_the_panel_shows() {
         let index = web_app();
         let steps = steps_by_path(&index);
@@ -922,19 +1078,33 @@ mod tests {
         let index = web_app();
         let scene = build_stack(&index, None, MAX_BLOCKS);
         assert!(!scene.grouped);
-        assert_eq!(scene.block_count(), 7, "the test file is left out");
-        assert_eq!(scene.files, 7);
+        assert_eq!(scene.block_count(), 9, "the test file is left out");
+        assert_eq!(scene.files, 9);
         let labels: Vec<&str> = scene.bands.iter().map(|band| band.label.as_str()).collect();
+        // After the bands of steps: the files no start leads to, each
+        // under what the code says about it. None is called unused.
         assert_eq!(
             labels,
-            ["Start", "1 step", "2 steps", "3 steps", "Not reached"]
+            [
+                "Start",
+                "1 step",
+                "2 steps",
+                "3 steps",
+                "Other way in",
+                "Further in",
+                "No links found"
+            ]
         );
+        assert_eq!(scene.no_start, 3);
+        assert_eq!(scene.no_start_note(), None, "3 of 9 is not half");
         for (id, label) in [
             ("src/main.tsx", "Start"),
             ("src/App.tsx", "1 step"),
             ("src/RehearsePanel.tsx", "2 steps"),
             ("src/api.ts", "3 steps"),
-            ("src/Orphan.ts", "Not reached"),
+            ("src/seed.ts", "Other way in"),
+            ("src/seedRows.ts", "Further in"),
+            ("src/Orphan.ts", "No links found"),
         ] {
             let (floor, block) = find(&scene, id);
             let band = &scene.bands[block.band];
