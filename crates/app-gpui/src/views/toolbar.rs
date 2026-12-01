@@ -137,14 +137,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .items_center()
             .gap(px(9.0))
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                svg()
-                    .path(UND_MARK)
-                    .w(px(15.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .text_color(rgb(theme.text_primary)),
-            )
+            .child(und_mark(theme))
             .child(
                 div()
                     .min_w_0()
@@ -178,13 +171,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .flex()
             .items_center()
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                svg()
-                    .path(UND_MARK)
-                    .w(px(15.0))
-                    .h(px(18.0))
-                    .text_color(rgb(theme.text_primary)),
-            ),
+            .child(und_mark(theme)),
     };
 
     // Mathematically centered 4-tab capsule: Map | Story | Quiz | Changes.
@@ -543,4 +530,29 @@ fn render_chevron(pointing_left: bool, color: u32) -> AnyElement {
     .w(px(12.0))
     .h(px(12.0))
     .into_any_element()
+}
+
+/// The small und mark: a "u" in IBM Plex Mono and a block cursor in the
+/// theme's accent, 18 px tall. An SVG draws in one color, so the cursor is a
+/// div. Sizes come from the outline in und-mark.svg.
+fn und_mark(theme: &ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .items_end()
+        .gap(px(3.9))
+        .flex_shrink_0()
+        .child(
+            svg()
+                .path(UND_MARK)
+                .w(px(10.5))
+                .h(px(12.6))
+                .text_color(rgb(theme.text_primary)),
+        )
+        .child(
+            div()
+                .w(px(10.6))
+                .h(px(17.7))
+                .rounded(px(0.5))
+                .bg(rgb(theme.accent_primary)),
+        )
 }
