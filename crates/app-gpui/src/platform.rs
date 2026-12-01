@@ -145,8 +145,67 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use block2::RcBlock;
     use objc2::msg_send;
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
+
+    /// The listener for pinches that `watch_pinch` started. Dropping it
+    /// stops the listener.
+    pub struct PinchWatch {
+        monitor: Retained<AnyObject>,
+    }
+
+    impl Drop for PinchWatch {
+        fn drop(&mut self) {
+            let Some(event_cls) = AnyClass::get(c"NSEvent") else {
+                return;
+            };
+            // SAFETY: `+[NSEvent removeMonitor:]` takes the object that
+            // `addLocalMonitorForEventsMatchingMask:handler:` returned,
+            // and that is what `monitor` holds.
+            unsafe {
+                let _: () = msg_send![event_cls, removeMonitor: &*self.monitor];
+            }
+        }
+    }
+
+    /// Asks macOS for the pinches made on a trackpad over one of the
+    /// app's windows. GPUI 0.2.2 does not pass them on: macOS sends a
+    /// pinch as a "magnify" event, and GPUI's window has no method for
+    /// it. So the app listens for the event itself, with a monitor for
+    /// its own events. The event goes on unchanged.
+    ///
+    /// `on_pinch` gets how much nearer the fingers ask the picture to
+    /// come: 0.1 is 10% nearer, a negative number is farther away. It is
+    /// called on the main thread, while macOS hands out the event.
+    pub fn watch_pinch(on_pinch: impl Fn(f32) + 'static) -> Option<PinchWatch> {
+        /// `NSEventMaskMagnify`.
+        const MAGNIFY: u64 = 1 << 30;
+        let event_cls = AnyClass::get(c"NSEvent")?;
+        let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+            if !event.is_null() {
+                // SAFETY: the monitor only gets magnify events, and
+                // `-[NSEvent magnification]` returns a `CGFloat`, which is
+                // an `f64` on every Mac this app runs on.
+                let by: f64 = unsafe { msg_send![event, magnification] };
+                on_pinch(by as f32);
+            }
+            event
+        });
+        // SAFETY: `+[NSEvent addLocalMonitorForEventsMatchingMask:handler:]`
+        // takes an event mask (an unsigned 64-bit number) and a block that
+        // gets an `NSEvent` and returns one. AppKit copies the block. The
+        // result is an object, or nil.
+        let monitor: Option<Retained<AnyObject>> = unsafe {
+            msg_send![
+                event_cls,
+                addLocalMonitorForEventsMatchingMask: MAGNIFY,
+                handler: &*handler
+            ]
+        };
+        monitor.map(|monitor| PinchWatch { monitor })
+    }
 
     /// Reads macOS Accessibility -> Display -> Reduce Transparency at runtime.
     pub fn reduce_transparency_enabled() -> bool {
@@ -193,6 +252,21 @@ mod macos {
     pub fn has_visual_effect_class() -> bool {
         AnyClass::get(c"NSVisualEffectView").is_some()
     }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::{watch_pinch, PinchWatch};
+
+/// The listener for pinches. Only the Mac has one: see `watch_pinch` in
+/// the `macos` part of this file.
+#[cfg(not(target_os = "macos"))]
+pub struct PinchWatch;
+
+/// On Windows and Linux GPUI 0.2.2 gives the app no pinch, and there is
+/// no way around it as on the Mac. Nothing is listened for.
+#[cfg(not(target_os = "macos"))]
+pub fn watch_pinch(_on_pinch: impl Fn(f32) + 'static) -> Option<PinchWatch> {
+    None
 }
 
 /// The app's own "Less motion" switch, in the Themes panel.

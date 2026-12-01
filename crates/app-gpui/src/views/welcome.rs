@@ -197,6 +197,9 @@ pub struct ShellWindow {
     welcome_selected: Option<usize>,
     /// A redraw of the turning Welcome building is already on its way.
     welcome_tick_pending: bool,
+    /// Listens for pinches on the trackpad for as long as the window
+    /// lives (`platform::watch_pinch`).
+    _pinch_watch: Option<platform::PinchWatch>,
     _appearance_sub: Subscription,
 }
 
@@ -214,6 +217,28 @@ impl ShellWindow {
             });
             cx.refresh_windows();
         });
+
+        // A pinch on the trackpad zooms the picture. macOS hands it to
+        // `watch_pinch` in the middle of its own work, so it only puts
+        // the number into a channel, and the view takes it from there.
+        let (pinch_in, mut pinches) = futures::channel::mpsc::unbounded::<f32>();
+        let pinch_watch = platform::watch_pinch(move |by| {
+            let _ = pinch_in.unbounded_send(by);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(mut by) = pinches.next().await {
+                // The numbers that came since the last redraw are one step.
+                while let Ok(more) = pinches.try_recv() {
+                    by += more;
+                }
+                let alive = this.update_in(cx, |view, window, cx| view.pinched(by, window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let themes_popover = cx.new(|_| ThemesPopover::new());
         let root_focus = cx.focus_handle();
@@ -278,6 +303,7 @@ impl ShellWindow {
             welcome_stack: WelcomeStack::new(),
             welcome_selected: None,
             welcome_tick_pending: false,
+            _pinch_watch: pinch_watch,
             _appearance_sub: appearance_sub,
         };
         this.load_welcome_stack(cx);
@@ -2130,6 +2156,8 @@ impl ShellWindow {
                     marks: StackMarks::default(),
                     folder: None,
                     frame: Rc::new(Cell::new(None)),
+                    // The building of the Welcome screen is not zoomed.
+                    painted_at: Rc::new(Cell::new(None)),
                     log: None,
                     actions: StackActions {
                         on_press: Rc::new(move |position, _window, cx| {
@@ -2377,6 +2405,7 @@ impl ShellWindow {
                     camera: visual_camera,
                     theme,
                     window_width,
+                    painted_at: self.stack.painted_at.clone(),
                 },
                 territory_callbacks,
             )
@@ -2642,6 +2671,31 @@ impl ShellWindow {
 
     /// A release of the mouse button over the Stack: the end of a drag,
     /// or a click that selects the file under it.
+    /// A pinch on the trackpad. It zooms the picture under the pointer,
+    /// as Cmd or Ctrl with scrolling does.
+    fn pinched(&mut self, magnification: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let over_picture = self
+            .stack
+            .painted_at
+            .get()
+            .is_some_and(|picture| picture.contains(&window.mouse_position()));
+        let covered = self.themes_open
+            || self.projects_open
+            || self.project.as_ref().is_some_and(|proj| proj.search_open);
+        let Some(step) = pinch_step(magnification, over_picture, covered) else {
+            return;
+        };
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        if proj.active_tab == ActiveTab::Map && self.map_flat {
+            proj.camera.zoom_by(step);
+        } else {
+            self.stack.zoom_by(step, false);
+        }
+        cx.notify();
+    }
+
     /// The zoom keys. `by` is how much nearer the picture comes; `None`
     /// is "Fit". The Stack is the picture of every tab, but for the Map
     /// laid flat.
@@ -3053,6 +3107,9 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The picture that gets painted below says again where it is. A
+        // screen without one leaves this empty, and a pinch does nothing.
+        self.stack.painted_at.set(None);
         // The test keys wait for the list of changes on the Changes tab,
         // for the offer of a catch-up, and for the camera of the Stack.
         let ready_for_keys = self.catch_up_read
@@ -4028,6 +4085,7 @@ fn stack_element(
         marks,
         folder: stack.opened_folder().map(str::to_string),
         frame: stack.frame.clone(),
+        painted_at: stack.painted_at.clone(),
         log: stack.log.clone(),
         labels: true,
         click_hint,
@@ -4279,6 +4337,18 @@ pub fn open_shell_window(
         })
     })?;
     Ok(())
+}
+
+/// What a pinch does to the picture. `magnification` is what macOS
+/// reports: 0.1 asks for 10% nearer. The answer is the step to zoom by,
+/// with the same limit as one step of Cmd with scrolling. `None` when the
+/// pinch is not for the picture: the pointer is somewhere else, or a
+/// panel that covers the picture is open.
+fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f32> {
+    if !over_picture || covered || !magnification.is_finite() || magnification.abs() < 0.0005 {
+        return None;
+    }
+    Some(magnification.clamp(-0.18, 0.18))
 }
 
 #[cfg(test)]
@@ -4657,5 +4727,45 @@ mod tests {
         let (linking, link_frac) = format_scan_progress(ScanProgress::Linking);
         assert_eq!(linking, "Linking files into a map");
         assert!(link_frac > frac);
+    }
+
+    #[test]
+    fn a_pinch_over_the_picture_zooms_by_what_the_fingers_ask() {
+        assert_eq!(pinch_step(0.1, true, false), Some(0.1));
+        assert_eq!(pinch_step(-0.1, true, false), Some(-0.1));
+    }
+
+    #[test]
+    fn one_pinch_step_is_no_bigger_than_one_step_of_scrolling() {
+        assert_eq!(pinch_step(3.0, true, false), Some(0.18));
+        assert_eq!(pinch_step(-3.0, true, false), Some(-0.18));
+    }
+
+    #[test]
+    fn a_pinch_that_is_not_for_the_picture_does_nothing() {
+        // The pointer is over a panel beside the picture.
+        assert_eq!(pinch_step(0.1, false, false), None);
+        // "Find a file", Themes or Projects is open over the picture.
+        assert_eq!(pinch_step(0.1, true, true), None);
+        // Fingers that rest on the trackpad report almost nothing.
+        assert_eq!(pinch_step(0.0, true, false), None);
+        assert_eq!(pinch_step(f32::NAN, true, false), None);
+    }
+
+    #[test]
+    fn a_pinch_zooms_the_flat_map_by_a_share_and_stays_in_its_limits() {
+        let mut camera = CameraState::default();
+        camera.zoom_by(0.1);
+        assert!((camera.zoom - 1.1).abs() < 0.001);
+        camera.zoom_by(-0.1);
+        assert!((camera.zoom - 0.99).abs() < 0.001);
+        for _ in 0..40 {
+            camera.zoom_by(0.18);
+        }
+        assert_eq!(camera.zoom, CameraState::MAX_ZOOM);
+        for _ in 0..40 {
+            camera.zoom_by(-0.18);
+        }
+        assert_eq!(camera.zoom, CameraState::MIN_ZOOM);
     }
 }

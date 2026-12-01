@@ -156,6 +156,11 @@ pub struct StackState {
     /// building of folders.
     pub cursor: Option<String>,
     pub frame: Rc<Cell<Option<StackFrame>>>,
+    /// Where in the window the picture of the open project was last
+    /// painted: the Stack, or the Map laid flat. `None` while no such
+    /// picture is on screen. A pinch asks it whether the pointer is over
+    /// the picture.
+    pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     started: Instant,
     pub log: Option<Rc<RefCell<FrameLog>>>,
     /// The blocks a tab asked the camera to show, and whether the camera
@@ -184,6 +189,7 @@ impl StackState {
             hovered: None,
             cursor: None,
             frame: Rc::new(Cell::new(None)),
+            painted_at: Rc::new(Cell::new(None)),
             started: Instant::now(),
             log,
             looks_at: None,
@@ -1117,6 +1123,9 @@ pub struct StackCanvasProps<'a> {
     pub folder: Option<String>,
     /// The painted picture writes here where it put the building.
     pub frame: Rc<Cell<Option<StackFrame>>>,
+    /// The painted picture writes here where in the window it is
+    /// (`StackState::painted_at`).
+    pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub log: Option<Rc<RefCell<FrameLog>>>,
     pub actions: StackActions,
     /// `false` on the Welcome screen, where the building is a picture and
@@ -1140,6 +1149,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         marks,
         folder,
         frame,
+        painted_at,
         log,
         actions,
         labels,
@@ -1192,6 +1202,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
+                    painted_at.set(Some(bounds));
                     let began = Instant::now();
                     let (shapes, faces) = paint_stack(
                         &scene, camera, bounds, &colors, &marks, &frame, labels, window, cx,

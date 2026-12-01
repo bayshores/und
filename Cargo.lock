@@ -6193,6 +6193,7 @@ name = "und-app-gpui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2",
  "dirs 7.0.0",
  "futures",
  "gpui",
