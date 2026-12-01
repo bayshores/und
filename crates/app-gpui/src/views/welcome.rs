@@ -967,6 +967,17 @@ impl ShellWindow {
         cx.spawn(async move |this, cx| {
             let scene = task.await;
             let _ = this.update(cx, |view, cx| {
+                // A newer load may have started for another project; keep
+                // only the scene of the project that is first in the list now.
+                let current = cx
+                    .global::<ThemeStore>()
+                    .settings
+                    .recent_projects
+                    .first()
+                    .map(|p| p.path.clone());
+                if current != last_root {
+                    return;
+                }
                 view.welcome_stack.scene = Some(Rc::new(scene));
                 view.welcome_stack.built_for = last_root;
                 view.welcome_stack.shown_gen = view.welcome_stack.shown_gen.wrapping_add(1);
