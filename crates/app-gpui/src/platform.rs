@@ -14,6 +14,9 @@ use gpui::{
 use crate::theme::EditorPreference;
 
 /// Backing surface material selected for the current OS and accessibility settings.
+// Only macOS makes the first two. On Linux and Windows they are unused,
+// and CI turns that warning into an error.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlassSupport {
     /// macOS with `NSGlassEffectView` available and Reduce Transparency off.
