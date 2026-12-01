@@ -1,6 +1,10 @@
 # Runs when a tag like v0.1.0 is pushed. It builds the `und` program and
 # the desktop app for macOS, Linux and Windows and puts them in a draft
-# release, together with a list of checksums.
+# release, together with a list of checksums. A person then reads the
+# draft and publishes it.
+#
+# The text of the release is the file docs/releases/<tag>.md, when it
+# exists. A version that starts with 0 is marked as a pre-release.
 #
 # macOS signing uses these repository secrets (Settings > Secrets and
 # variables > Actions). Without them the build still works, but macOS
@@ -28,8 +32,15 @@ on:
   # Started by hand (Actions > Release > Run workflow, or
   # `gh workflow run release.yml --ref <branch>`). On a branch it builds
   # without signing or publishing, which is how to time a change to this
-  # file before it reaches main.
+  # file before it reaches main. With `-f sign=true` it also signs the
+  # Mac files and has Apple check them, as a tag does. It still publishes
+  # nothing: that is how to test the signing before a tag.
   workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the Mac files and have Apple check them, as a tag does
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -77,12 +88,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --release -p und-cli --target ${{ matrix.target }}
+      # Every build is started once on its own system, so a program that
+      # cannot start never reaches a release.
+      - name: Start the program once
+        shell: bash
+        run: |
+          program="target/${{ matrix.target }}/release/und${{ matrix.ext }}"
+          "$program" --version
+          "$program" scan fixtures/python --db "$RUNNER_TEMP/try.db"
       - name: Name the program after its target
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.sign
         shell: bash
         run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "und-${{ matrix.target }}${{ matrix.ext }}"
       - name: Sign and notarize (macOS)
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/') || inputs.sign)
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -112,12 +131,14 @@ jobs:
           ditto -c -k "$program" "$RUNNER_TEMP/und.zip"
           xcrun notarytool submit "$RUNNER_TEMP/und.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           security delete-keychain "$keychain"
+          codesign --verify --strict --verbose=2 "$program"
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.sign
         with:
           name: und-${{ matrix.target }}
           path: und-${{ matrix.target }}${{ matrix.ext }}
           if-no-files-found: error
+          retention-days: 3
 
   app-gpui:
     name: GPUI desktop app (${{ matrix.os }})
@@ -183,6 +204,22 @@ jobs:
           else
             cargo packager --version
           fi
+      # The tool that makes the .AppImage file puts a small start program
+      # (the "runtime") in front of it. Left alone, it downloads the
+      # newest one that day, with one try. Here it is one fixed version,
+      # downloaded with retries and checked against its checksum.
+      - name: Download the AppImage runtime (Linux)
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        env:
+          RUNTIME_VERSION: "20251108"
+          RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+        run: |
+          runtime="$RUNNER_TEMP/appimage-runtime-x86_64"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 3 \
+            --output "$runtime" \
+            "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-x86_64"
+          echo "$RUNTIME_SHA256  $runtime" | sha256sum --check
+          echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
       - name: Build universal GPUI binary (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -200,28 +237,30 @@ jobs:
       - name: Build GPUI binary (Linux and Windows)
         if: runner.os != 'macOS'
         run: cargo build --release -p und-app-gpui
-      - name: Use the signing secrets, if they are set (macOS)
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
+      # The packaging tool signs the app only when the name of the
+      # certificate stands in Packager.toml. It does not read it from an
+      # environment variable (issue #117). The name is a secret, so it is
+      # written into the file here and never printed.
+      - name: Set the signing identity, if the secrets are set (macOS)
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/') || inputs.sign)
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -n "$APPLE_CERTIFICATE" ]; then
-            {
-              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
-              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
-              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
-              echo "APPLE_ID=$APPLE_ID"
-              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
-              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-            } >> "$GITHUB_ENV"
-          else
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             echo "No signing secrets are set: the app stays unsigned."
+            exit 0
           fi
+          python3 - <<'EOF'
+          import os
+          path = "crates/app-gpui/Packager.toml"
+          text = open(path).read()
+          assert text.count("[macos]\n") == 1, "Packager.toml needs one [macos] section"
+          identity = os.environ["APPLE_SIGNING_IDENTITY"].replace("\\", "\\\\").replace('"', '\\"')
+          text = text.replace("[macos]\n", f'[macos]\nsigning-identity = "{identity}"\n')
+          open(path, "w").write(text)
+          EOF
+          echo "SIGN_MAC_APP=1" >> "$GITHUB_ENV"
       # On main, a run only compiles the program and fills the build cache.
       # A tag makes the installers and signs them. A run started by hand
       # makes the installers too, unsigned and unpublished: that is how to
@@ -231,17 +270,58 @@ jobs:
         working-directory: crates/app-gpui
         # `--config` is needed: without it the tool skips a settings file
         # it cannot read and only says that it found none.
+        #
+        # The certificate is only handed over when the app is signed. The
+        # Apple account is not handed over here: with it the tool would
+        # have Apple check the app, and the next step has Apple check the
+        # whole disk image, app included. One check is enough.
+        env:
+          APPLE_CERTIFICATE: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} ${{ matrix.target_args }} --out-dir ../../target/gpui-bundle
       - name: Notarize the disk image (macOS)
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
+        if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "$APPLE_ID" ]; then
-            echo "No signing secrets are set: the disk image stays unnotarized."
-            exit 0
-          fi
           dmg=$(find target/gpui-bundle -name "*.dmg" | head -n 1)
           xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           xcrun stapler staple "$dmg"
+      # Fails the job when macOS would not open the app without a warning.
+      - name: Check the signature as macOS does
+        if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
+        run: |
+          dmg=$(find target/gpui-bundle -name "*.dmg" | head -n 1)
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          app=$(find "$mount" -maxdepth 1 -name "*.app" | head -n 1)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          hdiutil detach "$mount"
+      # The Linux and Windows installers are installed once, so a package
+      # that cannot be installed never reaches a release. The app itself
+      # is not opened: these computers have no screen.
+      - name: Install the package once (Linux)
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        run: |
+          deb=$(find target/gpui-bundle -name "*.deb" | head -n 1)
+          sudo apt-get install -y --no-install-recommends "./$deb"
+          program=$(dpkg -L und-gpui | grep -E '/bin/und-gpui$')
+          ! ldd "$program" | grep "not found"
+      - name: Install the package once (Windows)
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem -Path target/gpui-bundle -Recurse -Filter *.msi | Select-Object -First 1
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart /l*v install.log" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { Get-Content install.log -Tail 40; exit 1 }
+          $program = Get-ChildItem -Path "$env:ProgramFiles", "$env:LOCALAPPDATA" -Recurse -Depth 2 -Filter und-gpui.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $program) { Write-Error "und-gpui.exe was not installed"; exit 1 }
+          Write-Output "Installed: $($program.FullName)"
       - name: Collect the GPUI installers
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
@@ -252,12 +332,15 @@ jobs:
             cp "$installer" "gpui-installers/$base"
           done < <(find target/gpui-bundle -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.msi" \) -print0)
           ls -la gpui-installers
+      # A run started by hand keeps the installers for 3 days, so that a
+      # person can download one and open it.
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: app-gpui-${{ matrix.os }}
           path: gpui-installers/*
           if-no-files-found: error
+          retention-days: 3
 
   publish:
     name: Draft release
@@ -266,6 +349,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs/releases
       - uses: actions/download-artifact@v4
         with:
           path: files
@@ -278,4 +364,17 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" files/* --repo "${{ github.repository }}" --draft --title "und ${{ github.ref_name }}" --generate-notes
+        run: |
+          tag="${{ github.ref_name }}"
+          options=(--draft --title "und $tag")
+          # The text of the release, written by a person. Without the
+          # file, GitHub lists the merged pull requests.
+          if [ -f "docs/releases/$tag.md" ]; then
+            options+=(--notes-file "docs/releases/$tag.md")
+          else
+            options+=(--generate-notes)
+          fi
+          # A version that starts with 0 is not finished: GitHub shows it
+          # as a pre-release.
+          case "$tag" in v0.*) options+=(--prerelease) ;; esac
+          gh release create "$tag" files/* --repo "${{ github.repository }}" "${options[@]}"
