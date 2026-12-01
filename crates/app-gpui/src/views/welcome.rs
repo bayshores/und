@@ -1508,6 +1508,7 @@ impl ShellWindow {
     fn stack_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         match self.stack.release(position) {
             StackClick::Drag => {}
+            StackClick::Folder => cx.notify(),
             StackClick::Block(id) => {
                 let Some(proj) = self.project.as_mut() else {
                     return;
@@ -2179,7 +2180,7 @@ impl Render for ShellWindow {
                         }
                     } else if let Some(proj) = this.project.as_mut() {
                         if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack.zoom_by(0.15);
+                            this.stack.zoom_by(0.15, !platform::reduce_motion_enabled());
                         } else {
                             proj.camera.zoom_in();
                         }
@@ -2200,7 +2201,8 @@ impl Render for ShellWindow {
                         }
                     } else if let Some(proj) = this.project.as_mut() {
                         if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack.zoom_by(-0.15);
+                            this.stack
+                                .zoom_by(-0.15, !platform::reduce_motion_enabled());
                         } else {
                             proj.camera.zoom_out();
                         }
@@ -2221,7 +2223,7 @@ impl Render for ShellWindow {
                         }
                     } else if let Some(proj) = this.project.as_mut() {
                         if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack.fit();
+                            this.stack.fit(!platform::reduce_motion_enabled());
                         } else {
                             proj.camera.reset_fit();
                         }
@@ -2544,38 +2546,43 @@ fn stack_map_element(
         });
     }
 
-    // A selected function or class marks the block of its file.
+    // A selected function or class marks the block of its file, and a
+    // file inside a folder block marks that folder.
     let selected_file = proj.selected_file_id.as_deref().and_then(|id| {
         let file = proj.index.file_of(proj.index.node_index(id)?)?;
-        Some(proj.index.nodes()[file].id.clone())
+        proj.index.nodes()[file].path.clone()
     });
-    let selected = selected_file.as_deref();
+    let selected = selected_file
+        .as_deref()
+        .and_then(|path| scene.block_id_of(path));
     let mut marks = StackMarks {
-        selected: selected_file.clone(),
+        selected: selected.clone(),
         hovered: stack.hovered.clone(),
         ..StackMarks::default()
     };
     let detail = proj
         .selected_file_id
         .as_deref()
+        .filter(|_| selected.is_some())
         .and_then(|id| proj.index.node_detail(id));
     if let Some(detail) = detail {
-        // The same lists as the panel's "Used by" and "Uses", as files.
-        let files = |neighbors: &[und_core::view::Neighbor]| {
+        // The same lists as the panel's "Used by" and "Uses", as blocks.
+        let blocks = |neighbors: &[und_core::view::Neighbor]| {
             let mut ids: Vec<String> = neighbors
                 .iter()
                 .filter(|neighbor| !neighbor.test)
-                .filter_map(|neighbor| neighbor.path.clone())
-                .filter(|path| Some(path.as_str()) != selected)
+                .filter_map(|neighbor| scene.block_id_of(neighbor.path.as_deref()?))
+                .filter(|id| Some(id) != selected.as_ref())
                 .collect();
             ids.sort();
             ids.dedup();
             ids
         };
-        marks.used_by = files(&detail.used_by);
-        marks.uses = files(&detail.uses);
+        marks.used_by = blocks(&detail.used_by);
+        marks.uses = blocks(&detail.uses);
     }
 
+    let on_back = weak.clone();
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -2583,9 +2590,16 @@ fn stack_map_element(
         camera: stack.camera_now(reduce_motion),
         theme,
         marks,
+        folder: stack.opened_folder().map(str::to_string),
         frame: stack.frame.clone(),
         log: stack.log.clone(),
         actions: StackActions {
+            on_back: Rc::new(move |_window, cx| {
+                let _ = on_back.update(cx, |this, cx| {
+                    this.stack.close_folder();
+                    cx.notify();
+                });
+            }),
             on_press: Rc::new(move |position, _window, cx| {
                 let _ = on_press.update(cx, |this, _| this.stack.press(position));
             }),
@@ -2602,7 +2616,7 @@ fn stack_map_element(
             on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                 let _ = on_scroll.update(cx, |this, cx| {
                     if zooms {
-                        this.stack.zoom_by((dy * 0.0035).clamp(-0.18, 0.18));
+                        this.stack.zoom_by((dy * 0.0035).clamp(-0.18, 0.18), false);
                     } else {
                         this.stack.pan_by(dx, dy);
                     }
