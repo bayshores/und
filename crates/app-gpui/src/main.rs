@@ -9,6 +9,7 @@ mod agent;
 mod anim;
 mod assets;
 mod canvas;
+mod catchup;
 mod platform;
 mod state;
 mod syntax;

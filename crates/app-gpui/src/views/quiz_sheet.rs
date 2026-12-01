@@ -268,7 +268,7 @@ fn render_progress_header(
 }
 
 /// Renders the 4 clickable choices (A through D) before the user answers.
-fn render_choices_body(
+pub(crate) fn render_choices_body(
     index: &GraphIndex,
     question: &Question,
     theme: &ThemeTokens,
@@ -379,7 +379,7 @@ fn render_choices_body(
 }
 
 /// Renders the post-answer confirmation card and inline syntax-highlighted code proof.
-fn render_answered_body(
+pub(crate) fn render_answered_body(
     is_correct: bool,
     right_role: &str,
     explanation: &str,

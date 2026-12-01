@@ -156,6 +156,8 @@ pub struct CodeSheetProps<'a> {
     pub copied_notice: Option<&'a str>,
     /// `true` when the person pinned this file ("Start here").
     pub pinned: bool,
+    /// The mark of the understood map, when the file has one.
+    pub knows: Option<und_core::catchup::Knows>,
     pub theme: &'a ThemeTokens,
 }
 
@@ -311,7 +313,17 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_muted))
                                 .child(rel_path.to_string()),
-                        ),
+                        )
+                        // The same words as on its block of the map.
+                        .children(props.knows.map(|knows| {
+                            div()
+                                .pt(px(2.0))
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_secondary))
+                                .child(knows.words())
+                        })),
                 )
                 // 2. Plain-English summary paragraph
                 .child(

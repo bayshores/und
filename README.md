@@ -215,6 +215,15 @@ und trail show last --path my-project   # the newest session, event by event
 
 **Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a sign within a second: "Agent read this", "Agent searched here" or "Agent edited this", each with its own shape. The sign goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
 
+**Catch up when you come back.** When an agent changed files since you last looked, the app offers "While you were away" beside the map. It takes about a minute:
+
+1. At most 6 stops, in the order the agent worked. The map goes to the file of each stop, and one line says what happened there: "The agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 3 other files use it."
+2. Then up to 3 questions about the changed files. You answer by clicking a block, and the answer is shown in your real code.
+
+A right answer puts a quiet mark on the block of that file: **"You know this"**. und keeps a fingerprint of the file's text with the mark. When the file changes, the same mark says **"Changed since you understood it"**. The marks say what is true now. There are no points, streaks or scores.
+
+"Not now" folds the offer to one row, and a click on it opens it again. What you caught up with and your marks are in `.und/understood.json` inside your project.
+
 > [!NOTE]
 > **Recorded:** the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search.<br />
 > **Never recorded:** what is inside a file, and the text of your prompts.
