@@ -187,6 +187,66 @@ fn jsx_references_produce_renders_edges_and_files_record_loc() {
 }
 
 #[test]
+fn a_component_wrapped_where_it_is_exported_is_still_shown() {
+    // `connect(...)(Name)`, `memo(Name)` and a wrapper around a wrapper:
+    // the file's default export is the component in the call.
+    let (graph, _) = graph_of(&[
+        (
+            "src/Actions.js",
+            "const Actions = props => {\n  return <span />;\n};\nexport default connect(() => ({}), mapDispatch)(Actions);\n",
+        ),
+        (
+            "src/Row.jsx",
+            "function Row() {\n  return <li />;\n}\nexport default memo(Row);\n",
+        ),
+        (
+            "src/Side.jsx",
+            "function Side() {\n  return <nav />;\n}\nexport default withRouter(connect(mapState)(Side));\n",
+        ),
+        // Not a component: a lowercase name, and a call with two things.
+        (
+            "src/store.js",
+            "function reducer() {}\nexport default createStore(reducer);\n",
+        ),
+        (
+            "src/pair.js",
+            "function Left() {}\nfunction Right() {}\nexport default both(Left, Right);\n",
+        ),
+        (
+            "src/Page.jsx",
+            "import Actions from \"./Actions\";\nimport Row from \"./Row\";\nimport Side from \"./Side\";\nimport store from \"./store\";\nimport Pair from \"./pair\";\nexport function Page() {\n  store();\n  return <div><Actions /><Row /><Side /><Pair /></div>;\n}\n",
+        ),
+    ]);
+    for shown in [
+        "src/Actions.js#Actions",
+        "src/Row.jsx#Row",
+        "src/Side.jsx#Side",
+    ] {
+        assert_eq!(
+            edge(&graph, "src/Page.jsx#Page", EdgeKind::Renders, shown),
+            Some(Confidence::Exact),
+            "{shown}"
+        );
+    }
+    for other in ["src/pair.js#Left", "src/pair.js#Right"] {
+        assert_eq!(
+            edge(&graph, "src/Page.jsx#Page", EdgeKind::Renders, other),
+            None,
+            "{other}"
+        );
+    }
+    assert_eq!(
+        edge(
+            &graph,
+            "src/Page.jsx#Page",
+            EdgeKind::Calls,
+            "src/store.js#reducer"
+        ),
+        None
+    );
+}
+
+#[test]
 fn awaited_generic_ts_calls_resolve_cleanly() {
     let (graph, _) = graph_of(&[
         ("src/api.ts", "export async function postJson<T>(url: string): Promise<T> { return {} as T; }\n"),
