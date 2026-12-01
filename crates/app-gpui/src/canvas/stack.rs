@@ -305,6 +305,29 @@ impl StackState {
         self.opened.last().map(|(folder, _)| folder.as_str())
     }
 
+    /// The folder blocks that are open, the outer one first. This is what
+    /// is saved, so that the project opens in the same folder next time.
+    pub fn opened_folders(&self) -> Vec<String> {
+        self.opened
+            .iter()
+            .map(|(folder, _)| folder.clone())
+            .collect()
+    }
+
+    /// A project was opened: the Stack goes into the folders that were
+    /// open when it was closed (`folders`, the outer one first). When one
+    /// of them is gone, or the project is no longer shown as folders, it
+    /// starts at the top of the project.
+    pub fn reopen(&mut self, index: &GraphIndex, folders: &[String]) {
+        self.opened = if self.settings.stress_faces.is_some() {
+            Vec::new()
+        } else {
+            folder_chain(index, folders, self.settings.max_blocks)
+        };
+        self.scene = None;
+        self.cursor = None;
+    }
+
     /// The project was read again: the building is built anew from it
     /// at the next picture. The opened folder stays open.
     pub fn forget_scene(&mut self) {
@@ -475,6 +498,29 @@ impl StackState {
     pub fn fit(&mut self, glides: bool) {
         self.move_camera(StackCamera::default(), glides);
     }
+}
+
+/// Checks saved folders against the project as it is now. Gives each
+/// folder with the `folder_levels` of the building it is a block of, as
+/// `StackState::opened` keeps them. Empty when any of them can no longer
+/// be opened: a folder that was deleted or renamed, or a project that
+/// got small enough to show every file as its own block.
+fn folder_chain(index: &GraphIndex, folders: &[String], most: usize) -> Vec<(String, usize)> {
+    let mut chain: Vec<(String, usize)> = Vec::new();
+    if folders.is_empty() {
+        return chain;
+    }
+    let mut scene = build_stack(index, None, most);
+    for folder in folders {
+        if let Some((outer, levels)) = chain.last() {
+            scene = build_stack_folder(index, outer, *levels, most);
+        }
+        if !scene.grouped || scene.find(folder).is_none() {
+            return Vec::new();
+        }
+        chain.push((folder.clone(), scene.folder_levels));
+    }
+    chain
 }
 
 /// The camera that shows `blocks` in the middle of the picture, as near
@@ -2172,6 +2218,100 @@ mod tests {
         assert!(stack.scene.is_none(), "the next frame builds the folder");
         stack.close_folder();
         assert_eq!(stack.opened_folder(), None);
+    }
+
+    /// Five files in three folders. With `max_blocks` 3 the building
+    /// shows one block per folder: `src/`, `src/ui/` and `src/data/`.
+    fn folders_index() -> GraphIndex {
+        use und_core::extract::extract;
+        use und_core::lang::{classify, FileClass};
+        use und_core::resolve::{build_graph, ProjectFile};
+        let sources = [
+            ("src/main.ts", "import { a } from './ui/a';\nimport { c } from './data/c';\nexport function start() { a(); c(); }\n"),
+            ("src/ui/a.ts", "import { b } from './b';\nexport function a() { b(); }\n"),
+            ("src/ui/b.ts", "export function b() { return 1; }\n"),
+            ("src/data/c.ts", "import { d } from './d';\nexport function c() { d(); }\n"),
+            ("src/data/d.ts", "export function d() { return 1; }\n"),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, grammar) => Some(extract(grammar, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(src.lines().count() as u32),
+                }
+            })
+            .collect();
+        let graph = build_graph(std::path::Path::new("/none"), &files).graph;
+        GraphIndex::new(graph)
+    }
+
+    #[test]
+    fn a_project_opens_in_the_folder_that_was_open_before() {
+        let index = folders_index();
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        let root = PathBuf::from("/project");
+        assert!(stack.scene_for(&root, &index).grouped);
+        assert!(matches!(
+            stack.pick("src/ui/".to_string()),
+            StackClick::Folder
+        ));
+        let saved = stack.opened_folders();
+        assert_eq!(saved, ["src/ui/"]);
+
+        // The app is closed and opened: a new Stack gets what was saved.
+        let mut next = state();
+        next.settings.max_blocks = 3;
+        next.reopen(&index, &saved);
+        assert_eq!(next.opened_folder(), Some("src/ui/"));
+        let scene = next.scene_for(&root, &index);
+        assert!(!scene.grouped, "the files of the folder, not folders");
+        assert_eq!(scene.files, 2);
+        assert!(scene.find("src/ui/a.ts").is_some());
+    }
+
+    #[test]
+    fn a_saved_folder_that_is_gone_opens_the_top_of_the_project() {
+        let index = folders_index();
+        let root = PathBuf::from("/project");
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        // Deleted or renamed since the last visit.
+        stack.reopen(&index, &["src/old/".to_string()]);
+        assert_eq!(stack.opened_folder(), None);
+        assert!(stack.opened_folders().is_empty());
+        assert_eq!(stack.scene_for(&root, &index).files, 5);
+
+        // An inner folder is gone: the top again, not half of the way.
+        stack.reopen(&index, &["src/ui/".to_string(), "src/ui/old/".to_string()]);
+        assert_eq!(stack.opened_folder(), None);
+
+        // The project is small enough now to show each file as a block.
+        let mut small = state();
+        small.reopen(&index, &["src/ui/".to_string()]);
+        assert_eq!(small.opened_folder(), None);
+        assert!(!small.scene_for(&root, &index).grouped);
+    }
+
+    #[test]
+    fn opening_another_project_leaves_the_folder_of_the_one_before() {
+        let index = folders_index();
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        stack.reopen(&index, &["src/ui/".to_string()]);
+        stack.scene_for(&PathBuf::from("/project"), &index);
+        // The other project was at its top when it was closed.
+        stack.reopen(&index, &[]);
+        assert_eq!(stack.opened_folder(), None);
+        assert!(stack.scene_for(&PathBuf::from("/other"), &index).grouped);
     }
 
     #[test]

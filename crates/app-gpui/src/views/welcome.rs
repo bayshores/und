@@ -636,7 +636,11 @@ impl ShellWindow {
                         view.visual_camera = state.camera;
                         view.last_target_camera = state.camera;
                         view.camera_tween = None;
+                        // Back into the folder that was open on the Stack.
+                        // One that is gone is forgotten here.
+                        view.stack.reopen(&state.index, &state.stack_folders);
                         view.project = Some(state);
+                        view.remember_stack_folders();
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
                             view.ensure_quiz_ready();
@@ -1458,7 +1462,10 @@ impl ShellWindow {
                 self.cached_proof = None;
                 self.expanded_neighbors = None;
             }
-            ActiveTab::Map => self.stack.close_folder(),
+            ActiveTab::Map => {
+                self.stack.close_folder();
+                proj.set_stack_folders(self.stack.opened_folders());
+            }
             ActiveTab::Changes => {
                 proj.changes.selected_file = None;
                 proj.changes.copied_notice = None;
@@ -1585,7 +1592,19 @@ impl ShellWindow {
         self.list_keys = false;
         match self.stack.pick(id) {
             StackClick::Block(id) => self.select_on_map(&id, cx),
-            _ => cx.notify(),
+            _ => {
+                self.remember_stack_folders();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Saves which folders are open on the Stack, so that the project
+    /// opens in the same folder next time. Called after a folder was
+    /// opened or closed.
+    fn remember_stack_folders(&mut self) {
+        if let Some(proj) = self.project.as_mut() {
+            proj.set_stack_folders(self.stack.opened_folders());
         }
     }
 
@@ -2620,7 +2639,10 @@ impl ShellWindow {
         let in_catch_up = proj.active_tab == ActiveTab::Map && self.catch_up.is_some();
         match (proj.active_tab, click) {
             (_, StackClick::Drag) => {}
-            (_, StackClick::Folder) => cx.notify(),
+            (_, StackClick::Folder) => {
+                proj.set_stack_folders(self.stack.opened_folders());
+                cx.notify();
+            }
             // In the catch-up a click answers the question that is asked,
             // and does nothing at a stop.
             (_, StackClick::Block(id)) if in_catch_up => {
@@ -3933,6 +3955,7 @@ fn stack_element(
             on_back: Rc::new(move |_window, cx| {
                 let _ = on_back.update(cx, |this, cx| {
                     this.stack.close_folder();
+                    this.remember_stack_folders();
                     cx.notify();
                 });
             }),
