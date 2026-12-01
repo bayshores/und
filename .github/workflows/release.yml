@@ -119,121 +119,6 @@ jobs:
           path: und-${{ matrix.target }}${{ matrix.ext }}
           if-no-files-found: error
 
-  app:
-    name: Desktop app (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # One Mac app that runs on both Apple and Intel processors.
-          - { os: macos-latest, args: "--target universal-apple-darwin", bundles: "target/universal-apple-darwin/release/bundle" }
-          - { os: ubuntu-22.04, args: "", bundles: "target/release/bundle" }
-          - { os: windows-latest, args: "", bundles: "target/release/bundle" }
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install the window libraries (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-      - name: Build the web UI
-        working-directory: ui
-        run: pnpm install --frozen-lockfile && pnpm build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      # The key is needed: CI also has a job named "app", and without a
-      # key of its own this job reads CI's cache and never saves this build.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The Tauri command-line tool, as a ready-made program for this
-      # machine's own processor, in a fixed version. Do not let the
-      # installer choose: on the Apple Silicon runner it picked the Intel
-      # program. macOS then ran it, and the linker it starts, through
-      # Rosetta, and that cost 1 to 4 minutes in every build.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-binstall
-      - name: Install the Tauri command-line tool
-        shell: bash
-        run: |
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          # Tauri's install settings name a .tgz file for Apple Silicon,
-          # but the file Tauri publishes is a .zip. That mismatch is why
-          # the installer fell back to the Intel program.
-          fmt=""
-          case "$host" in *-apple-darwin) fmt="--pkg-fmt zip" ;; esac
-          # Only Tauri's own release files: no compiling, no third-party builds.
-          cargo binstall --no-confirm --force --disable-strategies compile,quick-install --targets "$host" $fmt tauri-cli@2.12.6
-          file "$(command -v cargo-tauri)" || true
-      - name: Use the signing secrets, if they are set (macOS)
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          # The Tauri bundler signs and notarizes by itself when it finds
-          # these names. They are only passed on when they have a value.
-          if [ -n "$APPLE_CERTIFICATE" ]; then
-            {
-              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
-              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
-              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
-              echo "APPLE_ID=$APPLE_ID"
-              echo "APPLE_PASSWORD=$APPLE_PASSWORD"
-              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-            } >> "$GITHUB_ENV"
-          else
-            echo "No signing secrets are set: the app stays unsigned."
-          fi
-      - name: Build the app
-        working-directory: crates/app
-        # On main only the program is compiled: no installers are made.
-        run: cargo tauri build ${{ matrix.args }} ${{ !startsWith(github.ref, 'refs/tags/') && '--no-bundle' || '' }}
-      - name: Notarize the disk image too (macOS)
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          # The Tauri bundler notarizes the app, but not the .dmg file it
-          # is packed in. Apple checks the .dmg as well when someone
-          # downloads it, so it gets its own notarization and its own
-          # "staple" (Apple's proof, attached to the file).
-          if [ -z "$APPLE_ID" ]; then
-            echo "No signing secrets are set: the disk image stays unnotarized."
-            exit 0
-          fi
-          dmg=$(find "${{ matrix.bundles }}/dmg" -name "*.dmg" | head -n 1)
-          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-          xcrun stapler staple "$dmg"
-      - name: Collect the installers
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          mkdir installers
-          find "${{ matrix.bundles }}" -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*-setup.exe" \) -exec cp {} installers/ \;
-          ls -la installers
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          name: app-${{ matrix.os }}
-          path: installers/*
-          if-no-files-found: error
-
   app-gpui:
     name: GPUI desktop app (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -274,7 +159,7 @@ jobs:
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       # Dedicated per-OS cache key keeps this job separate from ci.yml's
-      # gpui-ci cache and from the CLI and legacy Tauri release jobs.
+      # gpui-ci cache and from the CLI release jobs.
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpui-release-${{ matrix.os }}
@@ -334,10 +219,12 @@ jobs:
           else
             echo "No signing secrets are set: the app stays unsigned."
           fi
-      # On main cache-warming runs and manual workflow_dispatch runs, only the
-      # binary is compiled: installers are packaged and signed only on tags.
+      # On main, a run only compiles the program and fills the build cache.
+      # A tag makes the installers and signs them. A run started by hand
+      # makes the installers too, unsigned and unpublished: that is how to
+      # test the packaging before a tag.
       - name: Package GPUI installers
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         working-directory: crates/app-gpui
         run: cargo packager --release --formats ${{ matrix.formats }} ${{ matrix.target_args }} --binaries-dir ${{ matrix.binaries_dir }} --out-dir ../../target/gpui-bundle
       - name: Notarize the disk image (macOS)
@@ -351,13 +238,13 @@ jobs:
           xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           xcrun stapler staple "$dmg"
       - name: Collect the GPUI installers
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           mkdir -p gpui-installers
           while IFS= read -r -d '' installer; do
             base=$(basename "$installer")
-            cp "$installer" "gpui-installers/gpui-$base"
+            cp "$installer" "gpui-installers/$base"
           done < <(find target/gpui-bundle -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.msi" \) -print0)
           ls -la gpui-installers
       - uses: actions/upload-artifact@v4
@@ -370,7 +257,7 @@ jobs:
   publish:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, app, app-gpui]
+    needs: [cli, app-gpui]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
