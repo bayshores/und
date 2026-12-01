@@ -772,6 +772,12 @@ pub enum FlagSign {
     AgentEdited,
     /// The person pinned this file as a starting point for their agent.
     Pinned,
+    /// The person answered a question about this file, and the file is
+    /// as it was then.
+    Known,
+    /// The person answered a question about this file, and it changed
+    /// after that.
+    KnownChanged,
 }
 
 impl FlagSign {
@@ -783,8 +789,16 @@ impl FlagSign {
             Self::AgentSearched => Some("Agent searched here"),
             Self::AgentEdited => Some("Agent edited this"),
             Self::Pinned => Some("Start here"),
+            Self::Known => Some("You know this"),
+            Self::KnownChanged => Some("Changed since you understood it"),
             _ => None,
         }
+    }
+
+    /// `true` for a sign whose words stand behind the file's name and
+    /// not in its place: the name is what the person looks for.
+    fn keeps_name(self) -> bool {
+        matches!(self, Self::Known | Self::KnownChanged)
     }
 
     fn letter(self) -> Option<char> {
@@ -1379,10 +1393,11 @@ fn paint_stack(
         wanted.push((id, colors.uses, None));
     }
     // A file that might be affected gets no name: there can be many.
+    // The same for a file the person knows.
     let flagged = marks
         .flags
         .iter()
-        .filter(|flag| flag.sign != FlagSign::Affected)
+        .filter(|flag| !matches!(flag.sign, FlagSign::Affected | FlagSign::Known))
         .map(|flag| {
             let (tint, _, _) = sign_look(flag.sign, colors);
             (flag.block.as_str(), tint, flag.sign.letter())
@@ -1408,13 +1423,17 @@ fn paint_stack(
         let block = &scene.floors[floor].blocks[block];
         // A quiz choice is named with its letter in front.
         // A sign of the agent says in words what the agent did.
-        let words = marks
+        let sign = marks
             .flags
             .iter()
             .find(|flag| flag.block == id)
-            .and_then(|flag| flag.sign.words());
+            .map(|flag| flag.sign);
+        let words = sign.and_then(FlagSign::words);
         let name = match (letter, words) {
             (Some(letter), _) => format!("{letter}   {}", block.plain_label),
+            (None, Some(words)) if sign.is_some_and(FlagSign::keeps_name) => {
+                format!("{}: {words}", block.plain_label)
+            }
             (None, Some(words)) => words.to_string(),
             (None, None) => block.plain_label.clone(),
         };
@@ -1512,6 +1531,17 @@ fn paint_roof_sign(
         FlagSign::Pinned => {
             lines.ring(&[on(0.5, 0.18), on(0.82, 0.5), on(0.5, 0.82), on(0.18, 0.5)]);
         }
+        // A check mark.
+        FlagSign::Known => {
+            lines.line(on(0.24, 0.52), on(0.42, 0.74));
+            lines.line(on(0.42, 0.74), on(0.78, 0.26));
+        }
+        // The check mark with a line through it: it no longer holds.
+        FlagSign::KnownChanged => {
+            lines.line(on(0.24, 0.52), on(0.42, 0.74));
+            lines.line(on(0.42, 0.74), on(0.78, 0.26));
+            lines.line(on(0.2, 0.2), on(0.8, 0.8));
+        }
         _ => return 0,
     }
     let (tint, _, _) = sign_look(sign, colors);
@@ -1533,6 +1563,8 @@ fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
         FlagSign::AgentSearched => (colors.text, 0.25, 2.2),
         FlagSign::AgentEdited => (colors.used_by, 0.55, 2.4),
         FlagSign::Pinned => (colors.text, 0.12, 1.8),
+        FlagSign::Known => (colors.right, 0.1, 1.6),
+        FlagSign::KnownChanged => (colors.used_by, 0.3, 1.8),
     }
 }
 
@@ -1910,6 +1942,13 @@ mod tests {
         assert_eq!(FlagSign::Edited.words(), None);
         // A pin says what it is for, and no more than that.
         assert_eq!(FlagSign::Pinned.words(), Some("Start here"));
+        // The two marks of the understood map are told apart by words.
+        assert_eq!(FlagSign::Known.words(), Some("You know this"));
+        assert_eq!(
+            FlagSign::KnownChanged.words(),
+            Some("Changed since you understood it")
+        );
+        assert!(FlagSign::Known.keeps_name() && !FlagSign::Pinned.keeps_name());
 
         let marks = StackMarks {
             flags: vec![StackFlag {

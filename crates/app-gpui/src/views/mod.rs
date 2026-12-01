@@ -1,5 +1,6 @@
 //! Top-level GPUI views for the application shell.
 
+pub mod catchup_sheet;
 pub mod changes;
 pub mod code_sheet;
 pub mod diff_sheet;

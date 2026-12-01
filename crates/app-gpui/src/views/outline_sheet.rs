@@ -11,11 +11,29 @@ use gpui::{
     div, px, rgb, rgba, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
     ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window,
 };
+use und_core::catchup::Knows;
 use und_core::layout_stack::StackScene;
 
 use crate::agent::AgentRow;
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::ThemeTokens;
+use crate::views::catchup_sheet::{changed_files_text, CATCH_UP_TITLE};
+use crate::views::frame::{actions_row, main_pill, quiet_pill};
+
+pub type OutlineUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+/// The offer of a catch-up, shown over the list while an agent changed
+/// files since the person last caught up.
+pub struct OutlineOffer {
+    /// How many files on the map changed.
+    pub changed_files: usize,
+    /// How many questions the catch-up ends with.
+    pub questions: usize,
+    /// The person said "Not now": the offer is one row that opens it.
+    pub put_off: bool,
+    pub on_start: OutlineUnitAction,
+    pub on_put_off: OutlineUnitAction,
+}
 
 /// A click on a row, or Enter on it: the id of its block.
 pub type OutlinePickAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
@@ -30,6 +48,9 @@ pub struct OutlineSheetProps<'a> {
     pub agent: &'a [AgentRow],
     /// The blocks the person pinned as starting points for their agent.
     pub pinned: &'a [String],
+    /// The blocks with a mark of the understood map.
+    pub known: &'a [(String, Knows)],
+    pub offer: Option<OutlineOffer>,
     pub theme: &'a ThemeTokens,
 }
 
@@ -113,6 +134,8 @@ pub fn render_outline_sheet(
         scroll,
         agent,
         pinned,
+        known,
+        offer,
         theme,
     } = props;
 
@@ -181,6 +204,20 @@ pub fn render_outline_sheet(
                             .text_color(rgb(theme.text_secondary))
                             .child("Start here")
                     }))
+                    .children(
+                        known
+                            .iter()
+                            .find(|(id, _)| *id == block.id)
+                            .map(|(_, knows)| {
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(knows.words())
+                            }),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
@@ -286,11 +323,84 @@ pub fn render_outline_sheet(
             .children(agent_rows)
     });
 
+    // The offer stands at the very top. Put off, it is one row.
+    let offer_part = offer.map(|offer| {
+        let OutlineOffer {
+            changed_files,
+            questions,
+            put_off,
+            on_start,
+            on_put_off,
+        } = offer;
+        let mut words = changed_files_text(changed_files);
+        if !put_off {
+            words.push_str(" See what it did in about a minute");
+            words.push_str(&match questions {
+                0 => ".".to_string(),
+                1 => ", then answer 1 question about it.".to_string(),
+                count => format!(", then answer {count} questions about it."),
+            });
+        }
+        let what = div()
+            .min_w_0()
+            .flex_1()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(13.0))
+            .line_height(px(19.0))
+            .text_color(rgb(theme.text_secondary))
+            .child(words);
+        let part = div()
+            .flex_shrink_0()
+            .px(px(22.0))
+            .border_b_1()
+            .border_color(rgba(theme.border_subtle));
+        if put_off {
+            return part
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(what)
+                .child(
+                    quiet_pill("catch-up-open-btn", "Catch up", theme)
+                        .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
+                );
+        }
+        part.py(px(16.0))
+            .bg(rgba(theme.control_bg))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.text_primary))
+                    .child(CATCH_UP_TITLE),
+            )
+            .child(what)
+            .child(
+                actions_row()
+                    .pt(px(6.0))
+                    .child(
+                        main_pill("catch-up-start-btn", "Catch up", theme)
+                            .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
+                    )
+                    .child(
+                        quiet_pill("catch-up-not-now-btn", "Not now", theme)
+                            .on_click(move |_: &ClickEvent, window, cx| on_put_off(window, cx)),
+                    ),
+            )
+    });
+
     div()
         .id("outline-sheet")
         .size_full()
         .flex()
         .flex_col()
+        .children(offer_part)
         .child(
             div()
                 .flex_shrink_0()
