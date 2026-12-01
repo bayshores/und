@@ -59,9 +59,7 @@ use crate::views::outline_sheet::{
     outline_child_index, render_outline_sheet, OutlineOffer, OutlineSheetProps,
 };
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
-use crate::views::search_modal::{
-    render_search_modal, search_project_files, SearchModalActions, SearchModalProps,
-};
+use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
@@ -463,7 +461,10 @@ impl ShellWindow {
             }
             "down" => {
                 if let Some(proj) = self.project.as_mut() {
-                    let count = search_project_files(&proj.index, &proj.search_query, 12).len();
+                    let count = proj
+                        .search_results
+                        .get(&proj.index, &proj.search_query)
+                        .len();
                     if count > 0 {
                         proj.search_selected_idx = (proj.search_selected_idx + 1).min(count - 1);
                         cx.notify();
@@ -472,8 +473,8 @@ impl ShellWindow {
                 return;
             }
             "enter" => {
-                let target = self.project.as_ref().and_then(|proj| {
-                    let hits = search_project_files(&proj.index, &proj.search_query, 12);
+                let target = self.project.as_mut().and_then(|proj| {
+                    let hits = proj.search_results.get(&proj.index, &proj.search_query);
                     hits.get(proj.search_selected_idx)
                         .or_else(|| hits.first())
                         .map(|h| h.file_id.clone())
@@ -909,7 +910,13 @@ impl ShellWindow {
                     proj.node_count = node_count;
                     proj.edge_count = edge_count;
                 }
-                view.stack.forget_scene();
+                // An open folder that is gone falls back to one that is
+                // still there, and that is what is saved.
+                if let Some(proj) = view.project.as_ref() {
+                    let index = Arc::clone(&proj.index);
+                    view.stack.map_read_again(&index);
+                    view.remember_stack_folders();
+                }
                 view.cached_proof = None;
                 view.refresh_cached_proof();
                 view.log_after_save("the map was read again");
@@ -3302,9 +3309,13 @@ impl Render for ShellWindow {
             .child(body);
 
         // Live Find search modal overlay.
-        if let Some(ref proj) = self.project {
+        if let Some(proj) = self.project.as_mut() {
             if proj.search_open {
-                let matches = search_project_files(&proj.index, &proj.search_query, 12);
+                // Searched once per typed word, not at each drawing.
+                let matches = proj
+                    .search_results
+                    .get(&proj.index, &proj.search_query)
+                    .to_vec();
                 let clamped_idx = proj
                     .search_selected_idx
                     .min(matches.len().saturating_sub(1));

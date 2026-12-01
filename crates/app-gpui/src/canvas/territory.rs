@@ -326,6 +326,60 @@ fn paint_dot_grid(
     }
 }
 
+/// About how many letters of a title fit on a neighbor card.
+const NEIGHBOR_TITLE_CHARS: usize = 17;
+
+/// The titles of the neighbor cards, each at most `most` letters. A title
+/// that is too long is cut at its end, unless another title starts the
+/// same way: then they would all look alike ("Web app (package…"), so
+/// the middle is cut instead and the end, where they differ, stays:
+/// "Web app…ages/web)" beside "Web app…es/admin)".
+fn neighbor_titles(names: &[&str], most: usize) -> Vec<String> {
+    let most = most.max(5);
+    let cut_end = |name: &str| -> String {
+        let letters: Vec<char> = name.chars().collect();
+        if letters.len() <= most {
+            return name.to_string();
+        }
+        letters[..most - 1]
+            .iter()
+            .chain(['\u{2026}'].iter())
+            .collect()
+    };
+    let shared_start = |a: &str, b: &str| -> usize {
+        a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(number, &name)| {
+            let letters: Vec<char> = name.chars().collect();
+            if letters.len() <= most {
+                return name.to_string();
+            }
+            let alike = names
+                .iter()
+                .enumerate()
+                .any(|(other, &them)| other != number && shared_start(name, them) >= most - 1);
+            if !alike {
+                return cut_end(name);
+            }
+            // The first word or words (the name before its folder in
+            // brackets), at most half of the room, then the end.
+            let base = name
+                .find(" (")
+                .map_or(letters.len(), |at| name[..at].chars().count());
+            let head = base.min((most - 1) / 2);
+            let tail = most - 1 - head;
+            letters[..head]
+                .iter()
+                .chain(['\u{2026}'].iter())
+                .chain(letters[letters.len() - tail..].iter())
+                .collect()
+        })
+        .collect()
+}
+
 /// Renders peeking neighbor districts along the left edge so spatial context is never lost.
 fn render_neighbor_districts(
     index: &GraphIndex,
@@ -345,11 +399,14 @@ fn render_neighbor_districts(
         .filter(|part| part.id != active_base && part.files > 0)
         .take(3)
         .collect();
+    let names: Vec<&str> = neighbors.iter().map(|part| part.name.as_str()).collect();
+    let titles = neighbor_titles(&names, NEIGHBOR_TITLE_CHARS);
 
     let cards = neighbors
         .into_iter()
+        .zip(titles)
         .enumerate()
-        .map(|(idx, part)| {
+        .map(|(idx, (part, title))| {
             let view_id = part.id.clone();
             let cb = Rc::clone(&on_select);
             let icon = sample_icon_for_part(index, part);
@@ -402,7 +459,7 @@ fn render_neighbor_districts(
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text_secondary))
-                                .child(part.name.clone()),
+                                .child(title),
                         )
                         .child(
                             div()
@@ -1482,5 +1539,41 @@ fn format_line_count(loc: u32) -> String {
         "1 line".to_string()
     } else {
         format!("{loc} lines")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbor_titles_that_start_alike_keep_the_end_where_they_differ() {
+        let names = [
+            "Web app (packages/web)",
+            "Web app (packages/admin)",
+            "Docs",
+            "Command-line tool and its helpers",
+        ];
+        let titles = neighbor_titles(&names, 17);
+        // A short title is not cut.
+        assert_eq!(titles[2], "Docs");
+        // A long one that no other title is like is cut at its end.
+        assert_eq!(titles[3], "Command-line too\u{2026}");
+        // The two alike ones keep their start and their own end.
+        assert_eq!(titles[0], "Web app\u{2026}ages/web)");
+        assert_eq!(titles[1], "Web app\u{2026}es/admin)");
+        assert_ne!(titles[0], titles[1]);
+        for title in &titles {
+            assert!(title.chars().count() <= 17, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn neighbor_titles_that_fit_are_left_as_they_are() {
+        assert_eq!(
+            neighbor_titles(&["Web app", "Web server"], 17),
+            ["Web app", "Web server"]
+        );
+        assert!(neighbor_titles(&[], 17).is_empty());
     }
 }
