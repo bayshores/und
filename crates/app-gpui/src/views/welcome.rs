@@ -17,6 +17,7 @@ use gpui::{
 };
 use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
+use und_core::pins::{in_pinned_folder, Pins};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan, scan_with_progress, ScanOptions, ScanProgress};
@@ -143,6 +144,9 @@ pub struct ShellWindow {
     /// not step from block to block in the building.
     list_keys: bool,
     outline_scroll: ScrollHandle,
+    /// The files and folders the person pinned as starting points for
+    /// their agent (`.und/pins.json`).
+    pins: Pins,
     /// What a coding agent does in the project right now.
     agent: AgentTrail,
     /// Counts the projects opened, so that the watch of an earlier
@@ -223,6 +227,7 @@ impl ShellWindow {
             map_flat: false,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
+            pins: Pins::default(),
             agent: AgentTrail::default(),
             agent_watch_gen: 0,
             map_stamp: None,
@@ -555,6 +560,7 @@ impl ShellWindow {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
+                        view.pins = Pins::load(&bundle.root).unwrap_or_default();
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -756,6 +762,10 @@ impl ShellWindow {
                 else {
                     return;
                 };
+                // `und pin` on the command line may have changed the pins.
+                if let Ok(pins) = Pins::load(&root) {
+                    view.pins = pins;
+                }
                 view.map_print = files_print;
                 if let Some(proj) = view.project.as_mut() {
                     // A selected file that is gone is selected no more.
@@ -1168,8 +1178,8 @@ impl ShellWindow {
     }
 
     /// Map: the arrow keys go from block to block, Enter opens, O gives
-    /// the arrow keys to the outline list, F lays the building flat, and
-    /// Tab follows a beam.
+    /// the arrow keys to the outline list, F lays the building flat, P
+    /// pins the block as a starting point, and Tab follows a beam.
     fn handle_map_key(&mut self, key: &str, back: bool, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
             return;
@@ -1183,6 +1193,13 @@ impl ShellWindow {
             "f" => {
                 self.map_flat = !self.map_flat;
                 cx.notify();
+            }
+            // Pins the block the keys are at, or the selected file.
+            "p" => {
+                let at = self.stack.cursor.clone().or(proj.selected_file_id.clone());
+                if let Some(id) = at {
+                    self.toggle_pin(&id, cx);
+                }
             }
             "o" => {
                 self.list_keys = !self.list_keys;
@@ -1270,6 +1287,25 @@ impl ShellWindow {
             StackClick::Block(id) => self.select_on_map(&id, cx),
             _ => cx.notify(),
         }
+    }
+
+    /// Pins a block as a starting point for the agent, or takes its pin
+    /// away. `id` is a file or a folder block.
+    fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let pinned = if self.pins.remove(id) {
+            false
+        } else {
+            self.pins.add(id)
+        };
+        proj.notice_message = Some(match self.pins.save(&proj.root) {
+            Ok(()) if pinned => PIN_NOTICE.to_string(),
+            Ok(()) => "Unpinned.".to_string(),
+            Err(err) => format!("Could not save the pin: {err}"),
+        });
+        cx.notify();
     }
 
     /// Selects a file on the Map: its panel opens and its beams show.
@@ -1969,9 +2005,12 @@ impl ShellWindow {
                 proj,
                 theme,
                 StackShows::Map,
-                &self
-                    .agent
-                    .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
+                Beside {
+                    agent_did: &self
+                        .agent
+                        .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
+                    pins: Some(&self.pins),
+                },
                 cx.weak_entity(),
                 window,
             )
@@ -1999,6 +2038,8 @@ impl ShellWindow {
                 let weak_neighbors = cx.weak_entity();
                 let weak_full = cx.weak_entity();
                 let weak_hover = cx.weak_entity();
+                let weak_pin = cx.weak_entity();
+                let pin_id = detail.node.id.clone();
 
                 Some(render_code_sheet(
                     CodeSheetProps {
@@ -2009,9 +2050,13 @@ impl ShellWindow {
                         expanded_neighbors: self.expanded_neighbors,
                         show_full_file: self.show_full_file,
                         copied_notice: proj.notice_message.as_deref(),
+                        pinned: self.pins.contains(&detail.node.id),
                         theme,
                     },
                     CodeSheetActions {
+                        on_toggle_pin: Rc::new(move |_window, cx| {
+                            let _ = weak_pin.update(cx, |this, cx| this.toggle_pin(&pin_id, cx));
+                        }),
                         on_close: Rc::new(move |_window, cx| {
                             let _ = weak_close.update(cx, |this, cx| {
                                 if let Some(proj) = this.project.as_mut() {
@@ -2099,6 +2144,7 @@ impl ShellWindow {
                     cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
                     scroll: &self.outline_scroll,
                     agent: &self.agent.rows(agent::now_ms()),
+                    pinned: &pin_blocks(&self.pins, &scene),
                     theme,
                 },
                 Rc::new(move |id, _window, cx| {
@@ -2213,7 +2259,7 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Story { files, near },
-            &[],
+            Beside::default(),
             cx.weak_entity(),
             window,
         );
@@ -2236,7 +2282,7 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Quiz,
-            &[],
+            Beside::default(),
             cx.weak_entity(),
             window,
         );
@@ -2336,9 +2382,12 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Changes,
-            &self
-                .agent
-                .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
+            Beside {
+                agent_did: &self
+                    .agent
+                    .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
+                pins: None,
+            },
             cx.weak_entity(),
             window,
         );
@@ -3182,6 +3231,40 @@ fn changes_marks(
     }
 }
 
+/// Said when a block is pinned. A pin changes what und hands to the
+/// agent; it cannot keep the agent from reading other files, and the
+/// words must not sound as if it could.
+const PIN_NOTICE: &str =
+    "Pinned. und pack lists this first for your agent. It is a hint, not a lock.";
+
+/// The blocks that show a pin: the block of a pinned file (its folder,
+/// where a block is a folder), and for a pinned folder its own block or
+/// the blocks of the files in it. Each block once.
+fn pin_blocks(pins: &Pins, scene: &StackScene) -> Vec<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut add = |block: String| {
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    };
+    for pin in pins.list() {
+        if !pin.ends_with('/') {
+            if let Some(block) = scene.block_id_of(&pin) {
+                add(block);
+            }
+        } else if scene.find(&pin).is_some() {
+            add(pin);
+        } else {
+            for (_, block) in scene.outline() {
+                if in_pinned_folder(&block.id, &pin) {
+                    add(block.id.clone());
+                }
+            }
+        }
+    }
+    blocks
+}
+
 /// The blocks of the files a coding agent just read, searched or
 /// edited, each with the sign of the newest thing done to it, and how
 /// much is left of each sign that is going away. Two files in one
@@ -3262,15 +3345,25 @@ fn story_marks(
 
 /// The Stack of a tab: the same building on every tab, with the marks of
 /// that tab. Its clicks arrive in `ShellWindow::stack_released`.
+/// What a tab shows on the blocks beside its own signs.
+#[derive(Clone, Copy, Default)]
+struct Beside<'a> {
+    /// What a coding agent just read, searched or edited.
+    agent_did: &'a [AgentMark],
+    /// The starting points the person pinned, where the tab shows them.
+    pins: Option<&'a Pins>,
+}
+
 fn stack_element(
     stack: &mut StackState,
     proj: &ProjectState,
     theme: &ThemeTokens,
     shows: StackShows,
-    agent_did: &[AgentMark],
+    beside: Beside<'_>,
     weak: gpui::WeakEntity<ShellWindow>,
     window: &mut Window,
 ) -> AnyElement {
+    let Beside { agent_did, pins } = beside;
     let reduce_motion = platform::reduce_motion_enabled();
     let scene = stack.scene_for(&proj.root, &proj.index);
     let (mut marks, click_hint) = match &shows {
@@ -3305,6 +3398,16 @@ fn stack_element(
     let (agent_signs, fading) = agent_flags(agent_did, &scene);
     marks.flags.splice(0..0, agent_signs);
     marks.fading = fading;
+    // A pin is the quietest sign: any other sign of the block wins.
+    if let Some(pins) = pins {
+        let pinned = pin_blocks(pins, &scene);
+        marks
+            .flags
+            .extend(pinned.into_iter().map(|block| StackFlag {
+                block,
+                sign: FlagSign::Pinned,
+            }));
+    }
     marks.hovered = stack.cursor.clone().or_else(|| stack.hovered.clone());
 
     // The Story goes to the files of its stop and the Quiz to the files
@@ -3590,6 +3693,34 @@ mod tests {
             deleted_lines: 0,
             diff_hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_pin_shows_on_the_block_of_its_file_and_a_folder_pin_on_each_file_in_it() {
+        let (_, scene) = sample();
+        let ids: Vec<String> = scene.outline().map(|(_, block)| block.id.clone()).collect();
+        let file = ids
+            .iter()
+            .find(|id| id.contains('/'))
+            .expect("a file in a folder");
+        let folder = format!("{}/", file.rsplit_once('/').unwrap().0);
+        let mut inside: Vec<String> = ids
+            .iter()
+            .filter(|id| in_pinned_folder(id, &folder))
+            .cloned()
+            .collect();
+        inside.sort();
+
+        let mut pins = Pins::default();
+        pins.add(file);
+        pins.add("no/such/file.ts");
+        assert_eq!(pin_blocks(&pins, &scene), std::slice::from_ref(file));
+
+        // The folder holds that file too: it is named once.
+        pins.add(&folder);
+        let mut shown = pin_blocks(&pins, &scene);
+        shown.sort();
+        assert_eq!(shown, inside);
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub mod model;
 pub mod overview;
 pub mod pack;
 pub mod parts;
+pub mod pins;
 pub mod plain;
 pub mod rehearse;
 pub mod resolve;
