@@ -16,6 +16,7 @@ mod syntax;
 mod theme;
 mod theme_import;
 mod views;
+mod watch;
 
 use std::path::PathBuf;
 

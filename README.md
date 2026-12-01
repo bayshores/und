@@ -215,6 +215,8 @@ und trail show last --path my-project   # the newest session, event by event
 
 **Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a sign within a second: "Agent read this", "Agent searched here" or "Agent edited this", each with its own shape. The sign goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
 
+**Without any setup, too:** the app notices every file that is saved in the project, by you in an editor or by an agent that has no hooks. The block of that file says "Being edited now" for 10 seconds, and the Changes tab lists it first, under the same words. The map and the list follow within about a second; there is no need to press Refresh. This works with every editor and every agent, and nothing leaves your computer.
+
 **Catch up when you come back.** When an agent changed files since you last looked, the app offers "While you were away" beside the map. It takes about a minute:
 
 1. At most 6 stops, in the order the agent worked. The map goes to the file of each stop, and one line says what happened there: "The agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 3 other files use it."
