@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use gpui::{
@@ -85,9 +86,24 @@ mod macos {
     }
 }
 
+/// The app's own "Less motion" switch, in the Themes panel.
+static LESS_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Sets the app's own "Less motion" switch. It is kept in the settings
+/// file (`AppSettings::less_motion`); this is the copy every screen reads.
+pub fn set_less_motion(on: bool) {
+    LESS_MOTION.store(on, Ordering::Relaxed);
+}
+
+/// `true` when views must change at once and nothing may move by itself:
+/// the app's own switch is on, or the computer was asked for less motion.
+pub fn reduce_motion_enabled() -> bool {
+    LESS_MOTION.load(Ordering::Relaxed) || system_reduce_motion()
+}
+
 /// `true` when the person asked their computer for less motion on screen.
 /// Read from the macOS setting; other systems answer `false` for now.
-pub fn reduce_motion_enabled() -> bool {
+pub fn system_reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::reduce_motion_enabled()

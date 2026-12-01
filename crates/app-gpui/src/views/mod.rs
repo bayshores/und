@@ -4,6 +4,7 @@ pub mod changes;
 pub mod code_sheet;
 pub mod diff_sheet;
 pub mod frame;
+pub mod outline_sheet;
 pub mod quiz_sheet;
 pub mod search_modal;
 pub mod story_sheet;

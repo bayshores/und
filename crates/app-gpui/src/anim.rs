@@ -34,8 +34,14 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - clamped).powi(3)
 }
 
-/// Standard crisp ease-out GPUI `Animation` for UI transitions.
+/// Standard crisp ease-out GPUI `Animation` for UI transitions. With
+/// less motion asked for, the change is there at once.
 pub fn ease_out_anim(ms: u64) -> Animation {
+    let ms = if crate::platform::reduce_motion_enabled() {
+        1
+    } else {
+        ms
+    };
     Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint())
 }
 
@@ -112,6 +118,17 @@ impl CameraTween {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_less_motion_a_change_is_there_at_once() {
+        crate::platform::set_less_motion(true);
+        assert!(crate::platform::reduce_motion_enabled());
+        assert_eq!(ease_out_anim(380).duration, Duration::from_millis(1));
+        crate::platform::set_less_motion(false);
+        if !crate::platform::system_reduce_motion() {
+            assert_eq!(ease_out_anim(380).duration, Duration::from_millis(380));
+        }
+    }
 
     #[test]
     fn tab_pill_positions_are_monotonic_and_evenly_spaced() {
