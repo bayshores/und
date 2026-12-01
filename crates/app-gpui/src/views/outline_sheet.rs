@@ -151,11 +151,20 @@ pub fn render_outline_sheet(
                 .pb(px(7.0))
                 .flex()
                 .items_end()
+                .justify_between()
+                .gap(px(12.0))
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_muted))
-                .child(floor.title)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(floor.title),
+                )
+                // What puts a file on this floor: a fact read from the
+                // code, never a guess from the file's name.
+                .child(div().min_w_0().truncate().child(floor.means))
                 .into_any_element(),
         );
         for block in &floor.blocks {
