@@ -1,7 +1,6 @@
-//! Rex-style Themes popover matching the approved Pen.dev Light/Dark theme
-//! gallery: Light Mode and Dark Mode recessed Built-in trays, 8 overlapping
-//! palette circles per swatch, offset cobalt active ring, Ghostty / Zed / iTerm
-//! file importer, and external editor preference selector.
+//! The Themes panel: a Light / Dark / System switch, every theme as a
+//! swatch (light ones, dark ones, imported ones, then a tile that imports a
+//! Ghostty, Zed or iTerm theme file), and the editor that opens code files.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -136,7 +135,7 @@ impl ThemesPopover {
             .items_center()
             .gap(px(6.0))
             .cursor_pointer()
-            .hover(|s| s.opacity(0.92))
+            .group(SharedString::from(format!("swatch-{}", swatch.name)))
             .active(|s| s.opacity(0.78))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_theme(swatch_id.clone(), swatch_mode, cx);
@@ -149,6 +148,11 @@ impl ThemesPopover {
                     .rounded(px(15.0))
                     .border_2()
                     .border_color(ring_color)
+                    .when(!is_active, |el| {
+                        el.group_hover(format!("swatch-{}", swatch.name), |s| {
+                            s.border_color(rgba(active_theme.border_strong))
+                        })
+                    })
                     .p(px(2.0))
                     .flex()
                     .items_center()
@@ -231,78 +235,122 @@ impl ThemesPopover {
             .into_any_element()
     }
 
-    fn render_mode_section(
+    /// Light, Dark or System: one switch instead of a label over each group.
+    fn render_mode_switch(
         &self,
-        title: &'static str,
-        mode: ThemeMode,
-        swatches: &[ThemeTokens],
-        active_theme: &ThemeTokens,
+        theme: &ThemeTokens,
+        follows_system: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_active_mode = active_theme.mode == mode;
-        let cards = swatches
-            .iter()
-            .map(|swatch| {
-                self.render_swatch(swatch, swatch.id == active_theme.id, active_theme, cx)
-            })
-            .collect::<Vec<_>>();
-
+        let choices: [(&'static str, Option<ThemeMode>); 3] = [
+            ("Light", Some(ThemeMode::Light)),
+            ("Dark", Some(ThemeMode::Dark)),
+            ("System", None),
+        ];
+        let buttons = choices.into_iter().map(|(label, mode)| {
+            let selected = match mode {
+                None => follows_system,
+                Some(mode) => !follows_system && theme.mode == mode,
+            };
+            div()
+                .id(SharedString::from(format!("theme-mode-{label}")))
+                .h(px(26.0))
+                .px(px(12.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if selected {
+                    rgb(theme.text_primary)
+                } else {
+                    rgb(theme.text_muted)
+                })
+                .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
+                .when(!selected, |el| {
+                    el.hover(|s| s.text_color(rgb(theme.text_secondary)))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match mode {
+                    None => this.follow_system(cx),
+                    Some(mode) => {
+                        let id = {
+                            let settings = &cx.global::<ThemeStore>().settings;
+                            match mode {
+                                ThemeMode::Light => settings.light_theme.clone(),
+                                ThemeMode::Dark => settings.dark_theme.clone(),
+                            }
+                        };
+                        this.select_theme(id, mode, cx);
+                    }
+                }))
+                .child(label)
+        });
         div()
+            .p(px(3.0))
+            .rounded_full()
+            .bg(rgba(theme.control_bg))
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .children(buttons)
+            .into_any_element()
+    }
+
+    /// The tile at the end of the last row that opens a theme file.
+    fn render_import_tile(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("import-theme-btn")
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .group("import-tile")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.prompt_import_theme(cx);
+            }))
             .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(active_theme.text_primary))
-                            .child(title),
-                    )
-                    .when(is_active_mode, |row| {
-                        row.child(
+                div().w(px(126.0)).h(px(84.0)).p(px(4.0)).child(
+                    div()
+                        .size_full()
+                        .rounded(px(11.0))
+                        .border_1()
+                        .border_color(rgba(theme.border_strong))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .group_hover("import-tile", |s| s.bg(rgba(theme.control_hover_bg)))
+                        .child(
                             div()
                                 .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(active_theme.text_muted))
-                                .child("Active"),
+                                .text_size(px(22.0))
+                                .line_height(px(24.0))
+                                .text_color(rgb(theme.text_secondary))
+                                .child("+"),
                         )
-                    }),
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child("Ghostty, Zed, iTerm"),
+                        ),
+                ),
             )
             .child(
                 div()
-                    .rounded(px(14.0))
-                    .bg(rgb(active_theme.surface_tray))
-                    .border_1()
-                    .border_color(rgba(active_theme.border_subtle))
-                    .px(px(12.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(2.0))
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(active_theme.text_muted))
-                            .child("Built-in"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .children(cards),
-                    ),
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_muted))
+                    .group_hover("import-tile", |s| s.text_color(rgb(theme.text_primary)))
+                    .child("Import a theme"),
             )
             .into_any_element()
     }
@@ -314,11 +362,14 @@ impl Default for ThemesPopover {
     }
 }
 
+/// Swatches in one row of the panel.
+const SWATCHES_PER_ROW: usize = 3;
+
 impl Render for ThemesPopover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
-        let mode_is_overridden = store.settings.mode_override.is_some();
+        let follows_system = store.settings.mode_override.is_none();
         let editor_pref = store.settings.editor;
         let imported_themes = store.settings.imported_themes.clone();
 
@@ -332,9 +383,32 @@ impl Render for ThemesPopover {
             .collect();
 
         let shadow_color = match theme.mode {
-            ThemeMode::Light => hsla(0.6, 0.2, 0.08, 0.14),
-            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.48),
+            ThemeMode::Light => hsla(0.6, 0.2, 0.08, 0.16),
+            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.55),
         };
+
+        // Light themes, then dark ones, then imported ones and the import
+        // tile, three to a row. The swatches show which is which.
+        let mut tiles: Vec<AnyElement> = light_swatches
+            .iter()
+            .chain(dark_swatches.iter())
+            .chain(imported_themes.iter())
+            .map(|swatch| self.render_swatch(swatch, swatch.id == theme.id, &theme, cx))
+            .collect();
+        tiles.push(self.render_import_tile(&theme, cx));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut tiles = tiles.into_iter().peekable();
+        while tiles.peek().is_some() {
+            let row: Vec<AnyElement> = tiles.by_ref().take(SWATCHES_PER_ROW).collect();
+            rows.push(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .children(row)
+                    .into_any_element(),
+            );
+        }
 
         let editor_buttons = EditorPreference::ALL
             .into_iter()
@@ -343,26 +417,23 @@ impl Render for ThemesPopover {
                 let id = SharedString::from(format!("editor-pref-{}", pref.label()));
                 div()
                     .id(id)
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
                     .cursor_pointer()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if selected {
                         rgb(theme.text_primary)
                     } else {
                         rgb(theme.text_muted)
                     })
-                    .when(selected, |el| {
-                        el.bg(rgb(theme.surface_primary))
-                            .border_1()
-                            .border_color(rgba(theme.border_subtle))
+                    .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
+                    .when(!selected, |el| {
+                        el.hover(|s| s.text_color(rgb(theme.text_secondary)))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.select_editor(pref, cx);
@@ -371,61 +442,30 @@ impl Render for ThemesPopover {
             })
             .collect::<Vec<_>>();
 
-        let imported_section = if imported_themes.is_empty() {
-            None
-        } else {
-            let cards = imported_themes
-                .iter()
-                .take(3)
-                .map(|swatch| self.render_swatch(swatch, swatch.id == theme.id, &theme, cx))
-                .collect::<Vec<_>>();
-            Some(
-                div()
-                    .rounded(px(14.0))
-                    .bg(rgb(theme.surface_tray))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .px(px(12.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(2.0))
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text_muted))
-                            .child("Imported"),
-                    )
-                    .child(div().flex().items_start().gap(px(6.0)).children(cards)),
-            )
-        };
-
         div()
             .id("themes-popover-card")
-            .w(px(446.0))
-            .rounded(px(18.0))
+            .w(px(436.0))
+            .rounded(px(16.0))
             .bg(rgb(theme.popover_bg))
             .border_1()
             .border_color(rgba(theme.border_subtle))
             .shadow(vec![BoxShadow {
                 color: shadow_color,
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(32.0),
-                spread_radius: px(0.0),
+                offset: point(px(0.0), px(18.0)),
+                blur_radius: px(44.0),
+                spread_radius: px(-4.0),
             }])
-            .p(px(18.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
             // Consume clicks inside the popover so backdrop clicks do not dismiss it.
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .child(
                 div()
+                    .px(px(18.0))
+                    .pt(px(16.0))
+                    .pb(px(14.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -437,142 +477,52 @@ impl Render for ThemesPopover {
                             .text_color(rgb(theme.text_primary))
                             .child("Themes"),
                     )
-                    .when(mode_is_overridden, |row| {
-                        row.child(
-                            div()
-                                .id("follow-system-theme-btn")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_secondary))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.follow_system(cx);
-                                }))
-                                .child("Match system"),
-                        )
-                    }),
-            )
-            .child(self.render_mode_section(
-                "Light Mode",
-                ThemeMode::Light,
-                &light_swatches,
-                &theme,
-                cx,
-            ))
-            .child(self.render_mode_section(
-                "Dark Mode",
-                ThemeMode::Dark,
-                &dark_swatches,
-                &theme,
-                cx,
-            ))
-            .children(imported_section)
-            .child(
-                // Import Theme card matching EFPzU.png.
-                div()
-                    .rounded(px(14.0))
-                    .bg(rgb(theme.surface_tray))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme.text_primary))
-                                            .child("Import Theme"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(theme.text_muted))
-                                            .child("Ghostty, Zed, or iTerm theme file"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("import-theme-btn")
-                                    .w(px(74.0))
-                                    .h(px(32.0))
-                                    .rounded(px(9.0))
-                                    .bg(rgb(theme.surface_primary))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_strong))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme.text_primary))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.prompt_import_theme(cx);
-                                    }))
-                                    .child("Import"),
-                            ),
-                    )
-                    .children(self.status_message.as_ref().map(|(is_err, msg)| {
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .text_color(if *is_err {
-                                rgb(theme.accent_danger)
-                            } else {
-                                rgb(theme.accent_success)
-                            })
-                            .child(msg.clone())
-                    })),
+                    .child(self.render_mode_switch(&theme, follows_system, cx)),
             )
             .child(
-                // Subtle external editor preference row.
                 div()
-                    .rounded(px(14.0))
-                    .bg(rgb(theme.surface_tray))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
                     .px(px(14.0))
-                    .py(px(10.0))
+                    .pb(px(14.0))
                     .flex()
                     .flex_col()
+                    .gap(px(12.0))
+                    .children(rows),
+            )
+            .children(self.status_message.as_ref().map(|(is_err, msg)| {
+                div()
+                    .px(px(18.0))
+                    .pb(px(12.0))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .text_color(if *is_err {
+                        rgb(theme.accent_danger)
+                    } else {
+                        rgb(theme.accent_success)
+                    })
+                    .child(msg.clone())
+            }))
+            .child(
+                div()
+                    .px(px(18.0))
+                    .h(px(48.0))
+                    .border_t_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
                             .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text_muted))
-                            .child("Open code files in"),
+                            .text_size(px(13.0))
+                            .text_color(rgb(theme.text_secondary))
+                            .child("Open code in"),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
+                            .gap(px(2.0))
                             .children(editor_buttons),
                     ),
             )
