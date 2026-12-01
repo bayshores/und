@@ -105,6 +105,9 @@ pub struct StackScene {
     pub floors: Vec<StackFloor>,
     /// `true` when there were too many files and a block is a folder.
     pub grouped: bool,
+    /// With folders as blocks: how many folder names of a path make the
+    /// block's id. `src/ui/a.ts` is in `src/ui/` with 2, in `src/` with 1.
+    pub folder_levels: usize,
     /// How many files the blocks stand for, together.
     pub files: usize,
 }
@@ -143,6 +146,58 @@ struct Row {
 /// parts. Tests, documents and settings are left out. With more than
 /// `max_blocks` files, a block is a folder.
 pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize) -> StackScene {
+    build(index, part_id, None, max_blocks)
+}
+
+/// The building of one folder block of a bigger building: the files that
+/// block stands for. `folder` is the block's id and `levels` the
+/// `folder_levels` of the scene the block is in.
+pub fn build_stack_folder(
+    index: &GraphIndex,
+    folder: &str,
+    levels: usize,
+    max_blocks: usize,
+) -> StackScene {
+    build(index, None, Some((folder, levels)), max_blocks)
+}
+
+/// A short name for each folder id: its last folder name, with as many
+/// names before it as it takes to tell it from the other folders.
+/// `crates/app/src/` and `crates/core/src/` become `app/src` and `core/src`.
+fn short_folder_names<'a>(ids: impl Iterator<Item = &'a String>) -> BTreeMap<String, String> {
+    let ids: Vec<&String> = ids.collect();
+    let tail = |id: &str, names: usize| -> String {
+        let parts: Vec<&str> = id.trim_end_matches('/').split('/').collect();
+        parts[parts.len().saturating_sub(names)..].join("/")
+    };
+    ids.iter()
+        .map(|id| {
+            let depth = id.trim_end_matches('/').split('/').count();
+            let names = (1..=depth)
+                .find(|&names| {
+                    let short = tail(id, names);
+                    !ids.iter()
+                        .any(|other| other != id && tail(other, names) == short)
+                })
+                .unwrap_or(depth);
+            ((*id).clone(), tail(id, names))
+        })
+        .collect()
+}
+
+/// The folder block a file is in, when a path keeps `levels` folder names.
+fn folder_id(path: &str, levels: usize) -> String {
+    let folders: Vec<&str> = path.split('/').collect();
+    let keep = folders.len().saturating_sub(1).min(levels);
+    format!("{}/", folders[..keep].join("/"))
+}
+
+fn build(
+    index: &GraphIndex,
+    part_id: Option<&str>,
+    folder: Option<(&str, usize)>,
+    max_blocks: usize,
+) -> StackScene {
     let steps = index.steps_from_start();
     let starts: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
     let (used_by, _) = index.file_links();
@@ -160,6 +215,10 @@ pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize)
     }
     files.sort_unstable();
     files.dedup();
+    let path_of = |file: usize| index.nodes()[file].path.as_deref().unwrap_or("");
+    if let Some((folder, levels)) = folder {
+        files.retain(|&file| folder_id(path_of(file), levels) == folder);
+    }
 
     let users_of = |file: usize| -> BTreeSet<usize> {
         used_by
@@ -180,15 +239,8 @@ pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize)
         );
         FLOORS.iter().position(|&kind| kind == shelf).unwrap_or(0)
     };
-    let folder_of = |file: usize, levels: usize| -> String {
-        let path = index.nodes()[file].path.as_deref().unwrap_or("");
-        let folders: Vec<&str> = path.split('/').collect();
-        let keep = folders.len().saturating_sub(1).min(levels);
-        folders[..keep].join("/")
-    };
-
-    if files.len() <= max_blocks {
-        let rows = files
+    let file_rows = |files: &[usize]| -> Vec<Row> {
+        files
             .iter()
             .map(|&file| {
                 let node = &index.nodes()[file];
@@ -203,30 +255,39 @@ pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize)
                     files: 1,
                 }
             })
-            .collect();
-        return layout(rows, false);
+            .collect()
+    };
+    if files.len() <= max_blocks {
+        return layout(file_rows(&files), None);
     }
 
     // Too many files: one block per folder. Take the deepest folders that
     // still give few enough blocks.
     let deepest = files
         .iter()
-        .map(|&file| folder_of(file, usize::MAX).split('/').count())
+        .map(|&file| path_of(file).split('/').count())
         .max()
         .unwrap_or(1);
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for levels in (0..=deepest).rev() {
+    let mut levels = deepest;
+    loop {
         groups.clear();
         for &file in &files {
             groups
-                .entry(folder_of(file, levels))
+                .entry(folder_id(path_of(file), levels))
                 .or_default()
                 .push(file);
         }
-        if groups.len() <= max_blocks {
+        if groups.len() <= max_blocks || levels == 0 {
             break;
         }
+        levels -= 1;
     }
+    // All files are in one folder: a single block would open onto itself.
+    if groups.len() == 1 {
+        return layout(file_rows(&files), None);
+    }
+    let short_names = short_folder_names(groups.keys());
     let rows = groups
         .into_iter()
         .map(|(folder, members)| {
@@ -239,9 +300,9 @@ pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize)
             }
             // The job most of its files have. Of two equal ones, the upper floor.
             let floor = (0..4).rev().max_by_key(|&f| floors[f]).unwrap_or(0);
-            let name = folder.rsplit('/').next().unwrap_or("").to_string();
+            let name = short_names.get(&folder).cloned().unwrap_or_default();
             Row {
-                id: format!("{folder}/"),
+                id: folder,
                 plain_label: if name.is_empty() {
                     "Top folder".to_string()
                 } else {
@@ -263,7 +324,7 @@ pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize)
             }
         })
         .collect();
-    layout(rows, true)
+    layout(rows, Some(levels))
 }
 
 /// A made-up building with about `faces` faces to draw, for measuring how
@@ -286,7 +347,7 @@ pub fn stress_scene(faces: usize) -> StackScene {
             files: 1,
         })
         .collect();
-    layout(rows, false)
+    layout(rows, None)
 }
 
 fn band_label(steps: Option<usize>) -> String {
@@ -312,7 +373,7 @@ fn block_size(loc: u32, users: usize) -> (f32, f32, f32) {
     (width, width * 0.72, height)
 }
 
-fn layout(rows: Vec<Row>, grouped: bool) -> StackScene {
+fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
     let files = rows.iter().map(|row| row.files).sum();
     // The bands, in order of steps. Files no start leads to come last.
     let mut step_values: Vec<Option<usize>> = rows
@@ -431,7 +492,8 @@ fn layout(rows: Vec<Row>, grouped: bool) -> StackScene {
         depth,
         bands,
         floors,
-        grouped,
+        grouped: folder_levels.is_some(),
+        folder_levels: folder_levels.unwrap_or(0),
         files,
     }
 }
@@ -554,6 +616,17 @@ impl StackScene {
                     .position(|block| block.id == id)
                     .map(|block| (floor, block))
             })
+    }
+
+    /// The id of the block that shows this file: the file's own block, or
+    /// the folder block it is in.
+    pub fn block_id_of(&self, file_path: &str) -> Option<String> {
+        let id = if self.grouped {
+            folder_id(file_path, self.folder_levels)
+        } else {
+            file_path.to_string()
+        };
+        self.find(&id).map(|_| id)
     }
 
     /// The block seen at a place of the picture: its floor number and its
@@ -856,6 +929,60 @@ mod tests {
         assert_eq!(ui.plain_label, "ui");
         assert_eq!(ui.users, 1, "only main.ts is outside the folder");
         assert_eq!(scene.bands[ui.band].label, "1 step", "its nearest file");
+    }
+
+    #[test]
+    fn a_folder_block_opens_onto_its_own_files() {
+        let index = make_index(&[
+            ("src/main.ts", "import { a } from './ui/a';\nimport { c } from './data/c';\nexport function start() { a(); c(); }\n"),
+            ("src/ui/a.ts", "import { b } from './b';\nexport function a() { b(); }\n"),
+            ("src/ui/b.ts", "export function b() { return 1; }\n"),
+            ("src/data/c.ts", "import { d } from './d';\nexport function c() { d(); }\n"),
+            ("src/data/d.ts", "export function d() { return 1; }\n"),
+        ]);
+        let all = build_stack(&index, None, 3);
+        let ids = ["crates/app/src/", "crates/core/src/", "docs/"].map(String::from);
+        let names = short_folder_names(ids.iter());
+        assert_eq!(names["crates/app/src/"], "app/src");
+        assert_eq!(names["crates/core/src/"], "core/src");
+        assert_eq!(names["docs/"], "docs");
+        assert_eq!(all.block_id_of("src/ui/b.ts").as_deref(), Some("src/ui/"));
+        assert_eq!(all.block_id_of("src/main.ts").as_deref(), Some("src/"));
+        assert_eq!(all.block_id_of("lib/none.ts"), None);
+
+        let ui = build_stack_folder(&index, "src/ui/", all.folder_levels, 3);
+        assert!(!ui.grouped);
+        assert_eq!(ui.files, 2);
+        assert_eq!(
+            ui.block_id_of("src/ui/b.ts").as_deref(),
+            Some("src/ui/b.ts")
+        );
+        // Steps are still counted from the start of the whole project.
+        let b = find(&ui, "src/ui/b.ts").1;
+        assert_eq!(ui.bands[b.band].label, "2 steps");
+
+        // The folder `src/` holds only main.ts: the files under `src/ui/`
+        // and `src/data/` have blocks of their own.
+        let top = build_stack_folder(&index, "src/", all.folder_levels, 3);
+        assert_eq!(top.files, 1);
+    }
+
+    #[test]
+    fn many_files_of_one_folder_stay_files() {
+        let index = make_index(&[
+            (
+                "src/main.ts",
+                "import { a } from './a';\nexport function start() { a(); }\n",
+            ),
+            (
+                "src/a.ts",
+                "import { b } from './b';\nexport function a() { b(); }\n",
+            ),
+            ("src/b.ts", "export function b() { return 1; }\n"),
+        ]);
+        let scene = build_stack(&index, None, 2);
+        assert!(!scene.grouped, "one folder block would open onto itself");
+        assert_eq!(scene.block_count(), 3);
     }
 
     #[test]

@@ -22,10 +22,12 @@ use gpui::{
     ScrollWheelEvent, SharedString, Styled, TextRun, Window,
 };
 use und_core::layout_stack::{
-    build_stack, stress_scene, StackBlock, StackProjection, StackScene, MAX_BLOCKS, SLAB,
+    build_stack, build_stack_folder, stress_scene, StackBlock, StackProjection, StackScene,
+    MAX_BLOCKS, SLAB,
 };
 use und_core::view::GraphIndex;
 
+use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::{ThemeMode, ThemeTokens};
 
@@ -55,6 +57,9 @@ pub struct StackSettings {
     pub frame_log: bool,
     /// `UND_FRAME_LOG_FRAMES=600`: quit after this many counted frames.
     pub quit_after: Option<usize>,
+    /// `UND_STACK_OPEN=src/ui/`: start inside this folder block, for
+    /// window captures. Only when the project is shown as folders.
+    pub open_folder: Option<String>,
 }
 
 impl StackSettings {
@@ -68,6 +73,7 @@ impl StackSettings {
             spin: on("UND_STACK_SPIN"),
             frame_log: on("UND_FRAME_LOG"),
             quit_after: number("UND_FRAME_LOG_FRAMES"),
+            open_folder: set("UND_STACK_OPEN"),
         }
     }
 }
@@ -112,6 +118,8 @@ pub enum StackClick {
     Drag,
     /// A click on the block with this id.
     Block(String),
+    /// A click on a folder block: the Stack now shows that folder.
+    Folder,
     /// A click beside every block.
     Empty,
 }
@@ -120,7 +128,13 @@ pub enum StackClick {
 pub struct StackState {
     pub settings: StackSettings,
     scene: Option<(PathBuf, Rc<StackScene>)>,
+    /// The folder blocks that were opened, the outer one first: the id of
+    /// each and the `folder_levels` of the scene it was in.
+    opened: Vec<(String, usize)>,
+    /// Where the camera is going. `camera_now` is where it is.
     pub camera: StackCamera,
+    /// A camera move under way: where it began, and when.
+    glide: Option<(StackCamera, Instant)>,
     /// Where the mouse was pressed, where it is now, and whether it moved.
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
     /// The id of the block under the mouse.
@@ -138,7 +152,9 @@ impl StackState {
         Self {
             settings,
             scene: None,
+            opened: Vec::new(),
             camera: StackCamera::default(),
+            glide: None,
             drag: None,
             hovered: None,
             frame: Rc::new(Cell::new(None)),
@@ -147,18 +163,30 @@ impl StackState {
         }
     }
 
-    /// The building of the open project. Built once per project.
+    /// The building of the open project, or of the folder that was opened
+    /// in it. Built once, and again when a folder is opened or closed.
     pub fn scene_for(&mut self, root: &std::path::Path, index: &GraphIndex) -> Rc<StackScene> {
-        if let Some((built_for, scene)) = &self.scene {
-            if built_for == root {
-                return scene.clone();
-            }
+        match &self.scene {
+            Some((built_for, scene)) if built_for == root => return scene.clone(),
+            // Another project: its folders are not the opened ones.
+            Some(_) => self.opened.clear(),
+            None => {}
         }
         let started = Instant::now();
-        let scene = Rc::new(match self.settings.stress_faces {
-            Some(faces) => stress_scene(faces),
-            None => build_stack(index, None, self.settings.max_blocks),
-        });
+        let most = self.settings.max_blocks;
+        let mut scene = match (self.settings.stress_faces, self.opened.last()) {
+            (Some(faces), _) => stress_scene(faces),
+            (None, Some((folder, levels))) => build_stack_folder(index, folder, *levels, most),
+            (None, None) => build_stack(index, None, most),
+        };
+        if let Some(folder) = self.settings.open_folder.take() {
+            if scene.grouped && scene.find(&folder).is_some() {
+                let levels = scene.folder_levels;
+                scene = build_stack_folder(index, &folder, levels, most);
+                self.opened.push((folder, levels));
+            }
+        }
+        let scene = Rc::new(scene);
         if self.settings.frame_log {
             let bands: Vec<String> = scene
                 .bands
@@ -189,20 +217,66 @@ impl StackState {
         }
         self.scene = Some((root.to_path_buf(), scene.clone()));
         self.hovered = None;
+        self.frame.set(None);
         self.camera = StackCamera::default();
+        self.glide = None;
         scene
+    }
+
+    /// The name of the opened folder, for the "back" button.
+    pub fn opened_folder(&self) -> Option<&str> {
+        self.opened.last().map(|(folder, _)| folder.as_str())
+    }
+
+    /// Leaves the opened folder: back to the building it is a block of.
+    pub fn close_folder(&mut self) {
+        if self.opened.pop().is_some() {
+            self.scene = None;
+        }
+    }
+
+    fn glide_running(&self) -> bool {
+        self.glide
+            .is_some_and(|(_, began)| began.elapsed() < Duration::from_millis(CAMERA_GLIDE_MS))
     }
 
     /// `true` when the picture must be drawn again right away.
     pub fn keeps_moving(&self, reduce_motion: bool) -> bool {
-        self.settings.frame_log || (self.settings.spin && !reduce_motion)
+        self.settings.frame_log || (self.settings.spin && !reduce_motion) || self.glide_running()
     }
 
-    /// The camera now: the building may be turning by itself.
+    /// Starts a camera move from where the camera is now to `target`.
+    /// With `glides` false it jumps.
+    fn move_camera(&mut self, target: StackCamera, glides: bool) {
+        let mut from = self.resting_camera();
+        // Turn the short way round, also after many turns by hand.
+        from.turn = target.turn + (from.turn - target.turn + 180.0).rem_euclid(360.0) - 180.0;
+        self.camera = target;
+        self.glide = glides.then(|| (from, Instant::now()));
+    }
+
+    /// The camera without the turn it makes by itself.
+    fn resting_camera(&self) -> StackCamera {
+        let to = self.camera;
+        let Some((from, began)) = self.glide.filter(|_| self.glide_running()) else {
+            return to;
+        };
+        let part = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        let t = ease_out_cubic(part.clamp(0.0, 1.0));
+        StackCamera {
+            turn: lerp(from.turn, to.turn, t),
+            tilt: lerp(from.tilt, to.tilt, t),
+            zoom: lerp(from.zoom, to.zoom, t),
+            pan_x: lerp(from.pan_x, to.pan_x, t),
+            pan_y: lerp(from.pan_y, to.pan_y, t),
+        }
+    }
+
+    /// The camera now: it may be gliding, or turning by itself.
     pub fn camera_now(&self, reduce_motion: bool) -> StackCamera {
         // A measurement always turns, so that every run draws the same frames.
         let spins = self.settings.spin && (self.settings.frame_log || !reduce_motion);
-        let mut camera = self.camera;
+        let mut camera = self.resting_camera();
         if spins {
             camera.turn += self.started.elapsed().as_secs_f32() * SPIN_SPEED;
         }
@@ -241,6 +315,9 @@ impl StackState {
         if !moved && far <= CLICK_SLACK {
             return false;
         }
+        // The hand takes over from a move under way.
+        self.camera = self.resting_camera();
+        self.glide = None;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
         self.camera.tilt =
             (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(8.0, 88.0);
@@ -252,25 +329,49 @@ impl StackState {
     pub fn release(&mut self, position: Point<Pixels>) -> StackClick {
         match self.drag.take() {
             Some((_, _, false)) => match self.block_under(position) {
-                Some(id) => StackClick::Block(id),
+                Some(id) => self.clicked(id),
                 None => StackClick::Empty,
             },
             _ => StackClick::Drag,
         }
     }
 
-    pub fn pan_by(&mut self, dx: f32, dy: f32) {
-        self.camera.pan_x = (self.camera.pan_x + dx).clamp(-2400.0, 2400.0);
-        self.camera.pan_y = (self.camera.pan_y + dy).clamp(-2400.0, 2400.0);
+    /// A click on a block: a folder block opens, a file is selected.
+    fn clicked(&mut self, id: String) -> StackClick {
+        let folder_levels = self
+            .scene
+            .as_ref()
+            .filter(|(_, scene)| scene.grouped && self.settings.stress_faces.is_none())
+            .map(|(_, scene)| scene.folder_levels);
+        match folder_levels {
+            Some(levels) => {
+                self.opened.push((id, levels));
+                self.scene = None;
+                StackClick::Folder
+            }
+            None => StackClick::Block(id),
+        }
     }
 
-    pub fn zoom_by(&mut self, step: f32) {
-        self.camera.zoom = (self.camera.zoom * (1.0 + step)).clamp(0.5, 6.0);
+    /// The scroll wheel moves the picture. It follows the hand: no glide.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        let mut camera = self.resting_camera();
+        camera.pan_x = (camera.pan_x + dx).clamp(-2400.0, 2400.0);
+        camera.pan_y = (camera.pan_y + dy).clamp(-2400.0, 2400.0);
+        self.move_camera(camera, false);
+    }
+
+    /// Zooms by a share: 0.15 is 15% nearer. `glides` for a key press,
+    /// not for the scroll wheel.
+    pub fn zoom_by(&mut self, step: f32, glides: bool) {
+        let mut camera = self.camera;
+        camera.zoom = (camera.zoom * (1.0 + step)).clamp(0.5, 6.0);
+        self.move_camera(camera, glides);
     }
 
     /// Back to the whole building, seen from where it first was.
-    pub fn fit(&mut self) {
-        self.camera = StackCamera::default();
+    pub fn fit(&mut self, glides: bool) {
+        self.move_camera(StackCamera::default(), glides);
     }
 }
 
@@ -505,11 +606,16 @@ pub type ScrollAction = Rc<dyn Fn(f32, f32, bool, &mut Window, &mut App)>;
 /// Called with `true` for "Flat" and `false` for "3D".
 pub type PickAction = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
+/// Called without anything: the "Back" button.
+pub type BackAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
 pub struct StackActions {
     pub on_press: PointAction,
     pub on_move: MoveAction,
     pub on_release: PointAction,
     pub on_scroll: ScrollAction,
+    /// Leaves the opened folder.
+    pub on_back: BackAction,
 }
 
 pub struct StackCanvasProps<'a> {
@@ -517,6 +623,8 @@ pub struct StackCanvasProps<'a> {
     pub camera: StackCamera,
     pub theme: &'a ThemeTokens,
     pub marks: StackMarks,
+    /// The folder block that was opened, when the Stack shows one.
+    pub folder: Option<String>,
     /// The painted picture writes here where it put the building.
     pub frame: Rc<Cell<Option<StackFrame>>>,
     pub log: Option<Rc<RefCell<FrameLog>>>,
@@ -529,6 +637,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         camera,
         theme,
         marks,
+        folder,
         frame,
         log,
         actions,
@@ -538,6 +647,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         on_move,
         on_release,
         on_scroll,
+        on_back,
     } = actions;
     let colors = StackColors::of(theme);
     let note = scene.grouped.then(|| {
@@ -603,6 +713,45 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     .text_size(px(12.0))
                     .text_color(rgb(theme.text_muted))
                     .child(note),
+            )
+        })
+        .when_some(folder, |el, folder| {
+            let name = folder.trim_end_matches('/');
+            let name = if name.is_empty() { "Top folder" } else { name };
+            el.child(
+                div()
+                    .id("stack-back")
+                    .absolute()
+                    .top(px(14.0))
+                    .left(px(16.0))
+                    .px(px(12.0))
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_back(window, cx);
+                    })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_primary))
+                            .child("Back"),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_color(rgb(theme.text_muted))
+                            .child(format!("{name}/")),
+                    ),
             )
         })
         .into_any_element()
@@ -845,6 +994,10 @@ fn paint_stack(
         ))
     };
     if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
+        // Many beams: thinner, and each crosses at its own height, so that
+        // they do not lie on each other.
+        let many = marks.used_by.len() + marks.uses.len() > 8;
+        let mut drawn = 0usize;
         let mut beam = |other: &str, color: u32, toward_selected: bool| {
             let Some(other) = roof_of(other) else {
                 return;
@@ -855,7 +1008,8 @@ fn paint_stack(
                 (selected, other)
             };
             // Up from one roof, across above both, down onto the other.
-            let lift = from.1.max(to.1) + 26.0;
+            let lift = from.1.max(to.1) + 22.0 + (drawn % 6) as f32 * 5.0;
+            drawn += 1;
             let way = [
                 at(from.0, from.1, from.2),
                 at(from.0, lift, from.2),
@@ -863,7 +1017,12 @@ fn paint_stack(
                 at(to.0, lift, to.2),
                 at(to.0, to.1, to.2),
             ];
-            for (width, alpha) in [(6.0, 0x30), (2.0, 0xFF)] {
+            let strokes: &[(f32, u32)] = if many {
+                &[(1.5, 0xD0)]
+            } else {
+                &[(6.0, 0x30), (2.0, 0xFF)]
+            };
+            for &(width, alpha) in strokes {
                 let mut line = Outline::new(width);
                 for pair in way.windows(2) {
                     line.line(pair[0], pair[1]);
@@ -1238,5 +1397,75 @@ impl Outline {
             }
             None => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> StackState {
+        StackState::new(StackSettings {
+            stress_faces: None,
+            max_blocks: MAX_BLOCKS,
+            spin: false,
+            frame_log: false,
+            quit_after: None,
+            open_folder: None,
+        })
+    }
+
+    fn at(x: f32, y: f32) -> Point<Pixels> {
+        point(px(x), px(y))
+    }
+
+    #[test]
+    fn a_press_and_release_in_one_place_is_a_click() {
+        let mut stack = state();
+        stack.press(at(100.0, 100.0));
+        assert!(!stack.pointer_moved(at(101.0, 101.0), true), "a shaky hand");
+        assert!(matches!(stack.release(at(101.0, 101.0)), StackClick::Empty));
+        assert_eq!(stack.camera, StackCamera::default());
+    }
+
+    #[test]
+    fn a_drag_turns_the_building_and_is_no_click() {
+        let mut stack = state();
+        stack.press(at(100.0, 100.0));
+        assert!(stack.pointer_moved(at(150.0, 80.0), true));
+        assert_eq!(stack.camera.turn, StackCamera::default().turn + 20.0);
+        assert_eq!(stack.camera.tilt, StackCamera::default().tilt - 5.0);
+        assert!(matches!(stack.release(at(150.0, 80.0)), StackClick::Drag));
+    }
+
+    #[test]
+    fn the_tilt_stops_before_the_building_is_seen_from_below() {
+        let mut stack = state();
+        stack.press(at(0.0, 0.0));
+        stack.pointer_moved(at(0.0, -900.0), true);
+        assert_eq!(stack.camera.tilt, 8.0);
+        stack.pointer_moved(at(0.0, 900.0), true);
+        assert_eq!(stack.camera.tilt, 88.0);
+    }
+
+    #[test]
+    fn fit_glides_the_short_way_round() {
+        let mut stack = state();
+        stack.camera.turn = 32.0 + 720.0 + 90.0;
+        stack.camera.zoom = 3.0;
+        stack.fit(true);
+        assert!(stack.keeps_moving(false));
+        let now = stack.camera_now(false);
+        assert!(now.turn > 32.0 && now.turn <= 122.0, "{}", now.turn);
+        assert!(now.zoom > 1.0 && now.zoom <= 3.0);
+        assert_eq!(stack.camera, StackCamera::default(), "where it is going");
+    }
+
+    #[test]
+    fn with_less_motion_the_camera_jumps() {
+        let mut stack = state();
+        stack.zoom_by(0.15, false);
+        assert!(!stack.keeps_moving(true));
+        assert_eq!(stack.camera_now(true).zoom, 1.15);
     }
 }
