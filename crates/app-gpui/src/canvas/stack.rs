@@ -647,6 +647,9 @@ pub struct StackCanvasProps<'a> {
     pub frame: Rc<Cell<Option<StackFrame>>>,
     pub log: Option<Rc<RefCell<FrameLog>>>,
     pub actions: StackActions,
+    /// `false` on the Welcome screen, where the building is a picture and
+    /// not a tool: no names of floors and bands, no hints, no "Back".
+    pub labels: bool,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
@@ -659,6 +662,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         frame,
         log,
         actions,
+        labels,
     } = props;
     let StackActions {
         on_press,
@@ -715,8 +719,9 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
                     let began = Instant::now();
-                    let (shapes, faces) =
-                        paint_stack(&scene, camera, bounds, &colors, &marks, &frame, window, cx);
+                    let (shapes, faces) = paint_stack(
+                        &scene, camera, bounds, &colors, &marks, &frame, labels, window, cx,
+                    );
                     if let Some(log) = &log {
                         if log.borrow_mut().record(began, shapes, faces) {
                             cx.quit();
@@ -727,19 +732,21 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             .absolute()
             .inset_0(),
         )
-        .child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .bottom(px(16.0))
-                .flex()
-                .gap(px(18.0))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.0))
-                .text_color(rgb(theme.text_muted))
-                .children(hints),
-        )
-        .when_some(folder, |el, folder| {
+        .when(labels, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(20.0))
+                    .bottom(px(16.0))
+                    .flex()
+                    .gap(px(18.0))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.text_muted))
+                    .children(hints),
+            )
+        })
+        .when_some(folder.filter(|_| labels), |el, folder| {
             let name = folder.trim_end_matches('/');
             let name = if name.is_empty() { "Top folder" } else { name };
             el.child(
@@ -835,13 +842,15 @@ fn paint_stack(
     colors: &StackColors,
     marks: &StackMarks,
     frame: &Cell<Option<StackFrame>>,
+    labels: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> (usize, usize) {
     // Room at the left for the floor names, at the bottom for the band names.
     const LEFT: f32 = 150.0;
     const MARGIN: f32 = 48.0;
-    let width = f32::from(bounds.size.width) - LEFT - MARGIN;
+    let left_room = if labels { LEFT } else { MARGIN };
+    let width = f32::from(bounds.size.width) - left_room - MARGIN;
     let height = f32::from(bounds.size.height) - 2.0 * MARGIN;
     if width < 40.0 || height < 40.0 {
         frame.set(None);
@@ -851,7 +860,7 @@ fn paint_stack(
     let (fit_scale, (offset_x, offset_y)) = projection.fit(scene, width, height);
     let scale = fit_scale * camera.zoom;
     let left = f32::from(bounds.origin.x)
-        + LEFT
+        + left_room
         + width / 2.0
         + (offset_x - width / 2.0) * camera.zoom
         + camera.pan_x;
@@ -1102,16 +1111,18 @@ fn paint_stack(
         shapes += uprights.paint(window, rgba(colors.band));
     }
 
-    paint_floor_names(
-        scene,
-        &at,
-        colors,
-        lit_floor,
-        f32::from(bounds.origin.x),
-        window,
-        cx,
-    );
-    paint_band_names(scene, &at, side_z, colors, window, cx);
+    if labels {
+        paint_floor_names(
+            scene,
+            &at,
+            colors,
+            lit_floor,
+            f32::from(bounds.origin.x),
+            window,
+            cx,
+        );
+        paint_band_names(scene, &at, side_z, colors, window, cx);
+    }
 
     // Name tags, the most wanted first: the selected file, the file under
     // the mouse, then the connected files. A tag that would cover another

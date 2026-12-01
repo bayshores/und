@@ -88,6 +88,10 @@ pub struct RecentProject {
     pub summary: String,
     pub file_count: usize,
     pub code_file_count: usize,
+    /// When the project was last opened, in seconds since 1970 (UTC).
+    /// Lists saved before this field existed have no time.
+    #[serde(default)]
+    pub opened_at: Option<u64>,
 }
 
 /// Complete visual token set for a single theme.
@@ -709,6 +713,7 @@ mod tests {
             summary: "It holds a web app made with React.".to_string(),
             file_count: 18,
             code_file_count: 14,
+            opened_at: Some(1_764_500_000),
         });
         settings.save_to(&path).expect("save settings");
 
