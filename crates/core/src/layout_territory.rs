@@ -1615,4 +1615,123 @@ mod tests {
             );
         }
     }
+
+    // --- A measurement, not a check (issue #131) ---
+    //
+    // The desktop app lays the Flat map out again each time it draws the
+    // window, so one layout must fit into a frame with room to spare.
+    // `one_layout_of_the_flat_map` prints the time for every view of a
+    // project that the Flat map can show, without a selected file and
+    // with one. It is not part of the normal test run. Start it by hand,
+    // with an optimized build, as the app is shipped:
+    //
+    //   UND_MEASURE_PROJECT=<a project folder> cargo test --release -p und-core \
+    //     --lib one_layout_of_the_flat_map -- --ignored --nocapture
+
+    /// How often each layout is run. The middle time is the one reported.
+    const RUNS: usize = 25;
+    /// At most this many views are measured, the nearest to the top first.
+    const MOST_VIEWS: usize = 400;
+
+    /// The middle and the longest of `RUNS` runs, in milliseconds.
+    fn time_of(mut run: impl FnMut()) -> (f64, f64) {
+        let mut times: Vec<std::time::Duration> = (0..RUNS)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
+        (ms(times[RUNS / 2]), ms(times[RUNS - 1]))
+    }
+
+    #[test]
+    #[ignore = "a measurement, started by hand with UND_MEASURE_PROJECT set"]
+    fn one_layout_of_the_flat_map() {
+        let Some(root) = std::env::var_os("UND_MEASURE_PROJECT").map(std::path::PathBuf::from)
+        else {
+            panic!("set UND_MEASURE_PROJECT to the folder of the project to measure");
+        };
+        let db_path =
+            std::env::temp_dir().join(format!("und-layout-time-{}.db", std::process::id()));
+        let report = crate::scan(&crate::ScanOptions {
+            root,
+            db_path: Some(db_path.clone()),
+            force: true,
+        })
+        .unwrap();
+        let graph = crate::store::Store::open(&report.db_path)
+            .unwrap()
+            .load_graph()
+            .unwrap();
+        let _ = std::fs::remove_file(&db_path);
+        let index = GraphIndex::new(graph);
+
+        // Every view a person can reach: the top, each part of the project,
+        // and from there each card that opens a view of its own.
+        let mut views: Vec<String> = vec![crate::view::ROOT_VIEW.to_string()];
+        views.extend(index.overview().parts.iter().map(|part| part.id.clone()));
+        let mut seen: std::collections::BTreeSet<String> = views.iter().cloned().collect();
+        let mut next = 0;
+        while next < views.len() && views.len() < MOST_VIEWS {
+            if let Some(scene) = build_territory(&index, &views[next], None) {
+                let cards = scene.shelves.iter().flat_map(|shelf| &shelf.cards);
+                for opens in cards.filter_map(|card| card.opens.clone()) {
+                    if seen.insert(opens.clone()) {
+                        views.push(opens);
+                    }
+                }
+            }
+            next += 1;
+        }
+
+        // (middle ms, longest ms, cards, view, with a selected card)
+        let mut rows: Vec<(f64, f64, usize, String, bool)> = Vec::new();
+        for view in &views {
+            let Some(scene) = build_territory(&index, view, None) else {
+                continue;
+            };
+            let cards: Vec<&str> = scene
+                .shelves
+                .iter()
+                .flat_map(|shelf| &shelf.cards)
+                .map(|card| card.id.as_str())
+                .collect();
+            let (middle, longest) = time_of(|| {
+                std::hint::black_box(build_territory(&index, view, None));
+            });
+            rows.push((middle, longest, cards.len(), view.clone(), false));
+            // With a selected card the lines to and from it are laid out too.
+            // The card with the most lines is the slowest case.
+            let busiest = cards.iter().max_by_key(|card| {
+                build_territory(&index, view, Some(card)).map_or(0, |scene| scene.routes.len())
+            });
+            if let Some(card) = busiest {
+                let (middle, longest) = time_of(|| {
+                    std::hint::black_box(build_territory(&index, view, Some(card)));
+                });
+                rows.push((middle, longest, cards.len(), view.clone(), true));
+            }
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        println!(
+            "{} files ({} of code), {} views measured, {RUNS} runs each",
+            report.files_total,
+            report.code_files,
+            views.len()
+        );
+        println!("The slowest layouts (middle ms, longest ms, cards, view):");
+        for (middle, longest, cards, view, selected) in rows.iter().take(10) {
+            let selected = if *selected { ", one card selected" } else { "" };
+            println!("  {middle:7.3}  {longest:7.3}  {cards:4}  {view}{selected}");
+        }
+        let total: f64 = rows.iter().map(|row| row.0).sum();
+        println!(
+            "The middle of all layouts: {:.3} ms",
+            total / rows.len().max(1) as f64
+        );
+    }
 }

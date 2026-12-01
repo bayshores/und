@@ -1491,8 +1491,9 @@ fn render_quiz_mark(is_correct: bool, color: u32) -> AnyElement {
     .into_any_element()
 }
 
-/// Bottom-left Quiz legend capsule matching `M89pYu.png` (horizontal wire bars, zero status dots).
-fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
+/// The frame of a legend: a pill with a thin border. The legend of the
+/// Flat map and the legend of the Stack share it, so that they look alike.
+pub(crate) fn legend_capsule(theme: &ThemeTokens) -> gpui::Div {
     div()
         .h(px(34.0))
         .px(px(14.0))
@@ -1503,48 +1504,47 @@ fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(16.0))
+}
+
+/// The short bar that stands for a line on the map, in the line's color.
+pub(crate) fn legend_bar(color: u32) -> gpui::Div {
+    div().w(px(14.0)).h(px(2.5)).rounded_full().bg(rgb(color))
+}
+
+/// One entry of a legend: a small sample of the mark, then its name.
+pub(crate) fn legend_entry(
+    theme: &ThemeTokens,
+    sample: impl IntoElement,
+    label: &'static str,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(sample)
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_outgoing)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Question focus"),
-                ),
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_secondary))
+                .child(label),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_success)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Proven answer link"),
-                ),
-        )
+}
+
+/// Bottom-left Quiz legend capsule matching `M89pYu.png` (horizontal wire bars, zero status dots).
+fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
+    legend_capsule(theme)
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_outgoing),
+            "Question focus",
+        ))
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_success),
+            "Proven answer link",
+        ))
         .into_any_element()
 }
 
@@ -1596,60 +1596,24 @@ fn build_rounded_polyline(
 
 /// Bottom-left fiber legend capsule (uses horizontal wire bars, zero status dots).
 fn render_fiber_legend(theme: &ThemeTokens) -> AnyElement {
-    div()
-        .h(px(34.0))
-        .px(px(14.0))
-        .rounded_full()
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .flex()
-        .items_center()
-        .gap(px(16.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_incoming)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Used by"),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_outgoing)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Uses"),
-                ),
-        )
+    legend_capsule(theme)
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_incoming),
+            USED_BY_WORDS,
+        ))
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_outgoing),
+            USES_WORDS,
+        ))
         .into_any_element()
 }
+
+/// The names of the two kinds of lines, in the legend of the Flat map
+/// and in the legend of the Stack.
+pub(crate) const USED_BY_WORDS: &str = "Used by";
+pub(crate) const USES_WORDS: &str = "Uses";
 
 /// Bottom-right zoom and Fit control capsule (`- 100% + Fit`).
 fn render_zoom_capsule(
