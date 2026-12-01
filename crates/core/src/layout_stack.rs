@@ -1,0 +1,882 @@
+//! The Stack: the project drawn as a building.
+//!
+//! A floor is the job a group of files does (the same four groups as the
+//! shelves of `layout_territory`). A block is one file: a wide block has
+//! many lines of code, a tall block is used by many other files. The place
+//! of a block along its floor says how many steps the file is from the
+//! start of the program (`GraphIndex::steps_from_start`): every floor is
+//! cut into the same bands, one band per number of steps.
+//!
+//! This file places the blocks and holds the math that turns a place in
+//! the building into a place on screen. It draws nothing. The layout is a
+//! port of `docs/und-stack-scene.js`, which draws the design boards.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use crate::layout_territory::{render_degrees, shelf_of_file, ShelfKind};
+use crate::parts::PartKind;
+use crate::plain::plain_role_for_file;
+use crate::view::GraphIndex;
+
+/// How far one floor is above the next.
+pub const FLOOR_GAP: f32 = 165.0;
+/// How thick the plate of a floor is.
+pub const SLAB: f32 = 8.0;
+/// A scene with more files than this shows one block per folder. A block
+/// has 3 faces to draw, so 800 blocks are about 2,400 faces.
+pub const MAX_BLOCKS: usize = 800;
+
+/// The four floors, top floor first.
+pub const FLOORS: [ShelfKind; 4] = [
+    ShelfKind::StartsAndShell,
+    ShelfKind::Screens,
+    ShelfKind::SharedPieces,
+    ShelfKind::DataAndHelpers,
+];
+
+const MIN_DEPTH: f32 = 270.0;
+/// A building wider than this many times its depth gets deeper instead.
+const WIDEST: f32 = 2.6;
+const LANE_PAD: f32 = 16.0;
+const COL_GAP: f32 = 22.0;
+const ROW_GAP: f32 = 20.0;
+const EDGE: f32 = 22.0;
+
+/// One file (or one folder of files) of the building.
+#[derive(Debug, Clone, Serialize)]
+pub struct StackBlock {
+    /// The graph id of the file. For a folder: its path, ending in `/`.
+    pub id: String,
+    pub plain_label: String,
+    pub file_label: String,
+    /// The number of its band in `StackScene::bands`.
+    pub band: usize,
+    pub loc: u32,
+    /// How many other files use it, not counting tests.
+    pub users: usize,
+    /// How many files the block stands for: 1 for a file.
+    pub files: usize,
+    /// The corner nearest the start of the floor, and the size. `x` runs
+    /// along the bands, `z` across them. `height` is how far it stands up.
+    pub x: f32,
+    pub z: f32,
+    pub width: f32,
+    pub depth: f32,
+    pub height: f32,
+}
+
+/// One band of every floor: the files a number of steps from the start.
+#[derive(Debug, Clone, Serialize)]
+pub struct StackBand {
+    /// `None` for the last band, which holds the files no start leads to.
+    pub steps: Option<usize>,
+    /// "Start", "1 step", "2 steps", "Not reached".
+    pub label: String,
+    pub x0: f32,
+    pub x1: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StackFloor {
+    pub kind: ShelfKind,
+    pub title: &'static str,
+    /// How high the top of its plate is above the ground.
+    pub base_y: f32,
+    /// The plate covers the bands that hold blocks: from `x0` to `x1`.
+    /// Both are 0 for a floor without blocks.
+    pub x0: f32,
+    pub x1: f32,
+    /// Sorted by column, then by `z`.
+    pub blocks: Vec<StackBlock>,
+    /// The blocks of each column as a range of `blocks`, columns in order
+    /// of `x`. No two columns share an `x`, and no two blocks of a column
+    /// share a `z`, which is what makes `paint_order` exact.
+    pub columns: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StackScene {
+    pub width: f32,
+    pub depth: f32,
+    pub bands: Vec<StackBand>,
+    /// Top floor first, in the order of `FLOORS`.
+    pub floors: Vec<StackFloor>,
+    /// `true` when there were too many files and a block is a folder.
+    pub grouped: bool,
+    /// How many files the blocks stand for, together.
+    pub files: usize,
+}
+
+impl StackScene {
+    pub fn block_count(&self) -> usize {
+        self.floors.iter().map(|floor| floor.blocks.len()).sum()
+    }
+
+    /// How high the building is, from the ground to above the top floor.
+    pub fn height(&self) -> f32 {
+        let tallest = self.floors[0]
+            .blocks
+            .iter()
+            .map(|block| block.height)
+            .fold(0.0, f32::max);
+        (FLOORS.len() - 1) as f32 * FLOOR_GAP + tallest.max(70.0)
+    }
+}
+
+/// What the layout needs to know about one block.
+#[derive(Debug, Clone)]
+struct Row {
+    id: String,
+    plain_label: String,
+    file_label: String,
+    floor: usize,
+    /// `None` when no start leads to it.
+    steps: Option<usize>,
+    loc: u32,
+    users: usize,
+    files: usize,
+}
+
+/// The building of the whole project (`part_id` is `None`) or of one of its
+/// parts. Tests, documents and settings are left out. With more than
+/// `max_blocks` files, a block is a folder.
+pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize) -> StackScene {
+    let steps = index.steps_from_start();
+    let starts: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
+    let (used_by, _) = index.file_links();
+    let (in_renders, out_renders) = render_degrees(index);
+
+    let mut files: Vec<usize> = Vec::new();
+    for part in index.parts() {
+        let wanted = match part_id {
+            Some(id) => part.id == id,
+            None => part.kind < PartKind::Tests,
+        };
+        if wanted {
+            files.extend_from_slice(index.files_in_layer(part));
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+
+    let users_of = |file: usize| -> BTreeSet<usize> {
+        used_by
+            .get(&file)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&user| !index.is_test(user))
+            .collect()
+    };
+    let floor_of = |file: usize| -> usize {
+        let shelf = shelf_of_file(
+            index,
+            file,
+            starts.contains(&file),
+            &in_renders,
+            &out_renders,
+        );
+        FLOORS.iter().position(|&kind| kind == shelf).unwrap_or(0)
+    };
+    let folder_of = |file: usize, levels: usize| -> String {
+        let path = index.nodes()[file].path.as_deref().unwrap_or("");
+        let folders: Vec<&str> = path.split('/').collect();
+        let keep = folders.len().saturating_sub(1).min(levels);
+        folders[..keep].join("/")
+    };
+
+    if files.len() <= max_blocks {
+        let rows = files
+            .iter()
+            .map(|&file| {
+                let node = &index.nodes()[file];
+                Row {
+                    id: node.id.clone(),
+                    plain_label: plain_role_for_file(node),
+                    file_label: node.name.clone(),
+                    floor: floor_of(file),
+                    steps: steps.get(&file).copied(),
+                    loc: node.loc.unwrap_or(0),
+                    users: users_of(file).len(),
+                    files: 1,
+                }
+            })
+            .collect();
+        return layout(rows, false);
+    }
+
+    // Too many files: one block per folder. Take the deepest folders that
+    // still give few enough blocks.
+    let deepest = files
+        .iter()
+        .map(|&file| folder_of(file, usize::MAX).split('/').count())
+        .max()
+        .unwrap_or(1);
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for levels in (0..=deepest).rev() {
+        groups.clear();
+        for &file in &files {
+            groups
+                .entry(folder_of(file, levels))
+                .or_default()
+                .push(file);
+        }
+        if groups.len() <= max_blocks {
+            break;
+        }
+    }
+    let rows = groups
+        .into_iter()
+        .map(|(folder, members)| {
+            let inside: BTreeSet<usize> = members.iter().copied().collect();
+            let mut floors = [0usize; 4];
+            let mut users: BTreeSet<usize> = BTreeSet::new();
+            for &file in &members {
+                floors[floor_of(file)] += 1;
+                users.extend(users_of(file).difference(&inside));
+            }
+            // The job most of its files have. Of two equal ones, the upper floor.
+            let floor = (0..4).rev().max_by_key(|&f| floors[f]).unwrap_or(0);
+            let name = folder.rsplit('/').next().unwrap_or("").to_string();
+            Row {
+                id: format!("{folder}/"),
+                plain_label: if name.is_empty() {
+                    "Top folder".to_string()
+                } else {
+                    name
+                },
+                file_label: format!("{} files", members.len()),
+                floor,
+                steps: members
+                    .iter()
+                    .filter_map(|file| steps.get(file))
+                    .min()
+                    .copied(),
+                loc: members
+                    .iter()
+                    .map(|&file| index.nodes()[file].loc.unwrap_or(0))
+                    .sum(),
+                users: users.len(),
+                files: members.len(),
+            }
+        })
+        .collect();
+    layout(rows, true)
+}
+
+/// A made-up building with about `faces` faces to draw, for measuring how
+/// fast the app draws. It is the same every time.
+pub fn stress_scene(faces: usize) -> StackScene {
+    let mut seed: u32 = 0x2545_F491;
+    let mut next = |below: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % below
+    };
+    let rows = (0..faces.div_ceil(3))
+        .map(|number| Row {
+            id: format!("stress/{number}"),
+            plain_label: format!("File {number}"),
+            file_label: format!("file{number}.rs"),
+            floor: number % 4,
+            steps: Some((number / 4) % 6),
+            loc: 20 + next(900),
+            users: next(24) as usize,
+            files: 1,
+        })
+        .collect();
+    layout(rows, false)
+}
+
+fn band_label(steps: Option<usize>) -> String {
+    match steps {
+        None => "Not reached".to_string(),
+        Some(0) => "Start".to_string(),
+        Some(1) => "1 step".to_string(),
+        Some(count) => format!("{count} steps"),
+    }
+}
+
+/// The size of a block: wider with more lines, taller with more users.
+/// The height stays below `FLOOR_GAP`, so a block never reaches the floor
+/// above, and it still grows with every user more.
+fn block_size(loc: u32, users: usize) -> (f32, f32, f32) {
+    let width = (26.0 + (loc as f32).sqrt() * 3.6).clamp(44.0, 170.0);
+    let users = users as f32;
+    let height = if users <= 9.0 {
+        14.0 + users * 8.0
+    } else {
+        86.0 + 54.0 * (users - 9.0) / (users - 9.0 + 14.0)
+    };
+    (width, width * 0.72, height)
+}
+
+fn layout(rows: Vec<Row>, grouped: bool) -> StackScene {
+    let files = rows.iter().map(|row| row.files).sum();
+    // The bands, in order of steps. Files no start leads to come last.
+    let mut step_values: Vec<Option<usize>> = rows
+        .iter()
+        .map(|row| row.steps)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    step_values.sort_by_key(|steps| (steps.is_none(), *steps));
+    let band_of = |steps: Option<usize>| step_values.iter().position(|&s| s == steps).unwrap_or(0);
+
+    let mut cells: Vec<Vec<Vec<StackBlock>>> = vec![vec![Vec::new(); step_values.len()]; 4];
+    for row in rows {
+        let band = band_of(row.steps);
+        let (width, depth, height) = block_size(row.loc, row.users);
+        cells[row.floor][band].push(StackBlock {
+            id: row.id,
+            plain_label: row.plain_label,
+            file_label: row.file_label,
+            band,
+            loc: row.loc,
+            users: row.users,
+            files: row.files,
+            x: 0.0,
+            z: 0.0,
+            width,
+            depth,
+            height,
+        });
+    }
+    for cell in cells.iter_mut().flatten() {
+        cell.sort_by(|a, b| b.loc.cmp(&a.loc).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    // Blocks stand in columns inside their band. A deeper building has
+    // longer columns, so it is tried deeper until it is not too wide.
+    let mut depth = MIN_DEPTH;
+    let (columns, band_widths) = loop {
+        let (columns, band_widths) = columns_for(&cells, depth);
+        let width: f32 = band_widths.iter().map(|w| w + 2.0 * LANE_PAD).sum();
+        if width <= depth * WIDEST || depth > 20_000.0 {
+            break (columns, band_widths);
+        }
+        depth *= 1.25;
+    };
+
+    let mut bands = Vec::with_capacity(step_values.len());
+    let mut x = 0.0;
+    for (number, &steps) in step_values.iter().enumerate() {
+        let x1 = x + band_widths[number] + 2.0 * LANE_PAD;
+        bands.push(StackBand {
+            steps,
+            label: band_label(steps),
+            x0: x,
+            x1,
+        });
+        x = x1;
+    }
+    let width = x;
+
+    let mut floors = Vec::with_capacity(4);
+    for (floor, floor_columns) in columns.into_iter().enumerate() {
+        let mut blocks: Vec<StackBlock> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut used: Vec<usize> = Vec::new();
+        for (band, band_columns) in floor_columns.into_iter().enumerate() {
+            if band_columns.is_empty() {
+                continue;
+            }
+            used.push(band);
+            let widths: Vec<f32> = band_columns
+                .iter()
+                .map(|column| column.iter().map(|b| b.width).fold(0.0, f32::max))
+                .collect();
+            let total: f32 = widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * COL_GAP;
+            let mut column_x = (bands[band].x0 + bands[band].x1) / 2.0 - total / 2.0;
+            for (mut column, column_width) in band_columns.into_iter().zip(widths) {
+                // Short blocks in front, so that tall ones hide less.
+                column.sort_by(|a, b| {
+                    a.height
+                        .total_cmp(&b.height)
+                        .then_with(|| b.loc.cmp(&a.loc))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let filled: f32 = column.iter().map(|b| b.depth).sum::<f32>()
+                    + (column.len() - 1) as f32 * ROW_GAP;
+                let mut z = (depth - filled) / 2.0;
+                let first = blocks.len();
+                for mut block in column {
+                    block.x = column_x + (column_width - block.width) / 2.0;
+                    block.z = z;
+                    z += block.depth + ROW_GAP;
+                    blocks.push(block);
+                }
+                ranges.push((first, blocks.len()));
+                column_x += column_width + COL_GAP;
+            }
+        }
+        let (x0, x1) = match (used.first(), used.last()) {
+            (Some(&first), Some(&last)) => (bands[first].x0, bands[last].x1),
+            _ => (0.0, 0.0),
+        };
+        floors.push(StackFloor {
+            kind: FLOORS[floor],
+            title: FLOORS[floor].title(),
+            base_y: (FLOORS.len() - 1 - floor) as f32 * FLOOR_GAP,
+            x0,
+            x1,
+            blocks,
+            columns: ranges,
+        });
+    }
+
+    StackScene {
+        width,
+        depth,
+        bands,
+        floors,
+        grouped,
+        files,
+    }
+}
+
+/// Cuts every cell (one floor, one band) into columns that fit `depth`,
+/// and says how wide each band must be for its widest floor.
+#[allow(clippy::type_complexity)]
+fn columns_for(
+    cells: &[Vec<Vec<StackBlock>>],
+    depth: f32,
+) -> (Vec<Vec<Vec<Vec<StackBlock>>>>, Vec<f32>) {
+    let bands = cells.first().map_or(0, Vec::len);
+    let mut band_widths = vec![0.0f32; bands];
+    let mut all = Vec::with_capacity(cells.len());
+    for floor in cells {
+        let mut floor_columns = Vec::with_capacity(bands);
+        for (band, cell) in floor.iter().enumerate() {
+            let mut columns: Vec<Vec<StackBlock>> = Vec::new();
+            let mut filled = 0.0;
+            for block in cell {
+                if columns.is_empty() || filled + ROW_GAP + block.depth > depth - 2.0 * EDGE {
+                    columns.push(Vec::new());
+                    filled = block.depth;
+                } else {
+                    filled += ROW_GAP + block.depth;
+                }
+                if let Some(column) = columns.last_mut() {
+                    column.push(block.clone());
+                }
+            }
+            let width: f32 = columns
+                .iter()
+                .map(|column| column.iter().map(|b| b.width).fold(0.0, f32::max))
+                .sum::<f32>()
+                + columns.len().saturating_sub(1) as f32 * COL_GAP;
+            band_widths[band] = band_widths[band].max(width);
+            floor_columns.push(columns);
+        }
+        all.push(floor_columns);
+    }
+    (all, band_widths)
+}
+
+/// Where the building is seen from. It turns a place in the building into
+/// a place on a flat picture, with no perspective: lines that are parallel
+/// in the building stay parallel in the picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackProjection {
+    sin_turn: f32,
+    cos_turn: f32,
+    sin_tilt: f32,
+    cos_tilt: f32,
+}
+
+impl StackProjection {
+    /// `turn_degrees`: how far the building is turned around its upright
+    /// axis. `tilt_degrees`: how far the viewer looks down, 0 = from the
+    /// side, 90 = from straight above.
+    pub fn new(turn_degrees: f32, tilt_degrees: f32) -> Self {
+        let (sin_turn, cos_turn) = turn_degrees.to_radians().sin_cos();
+        let (sin_tilt, cos_tilt) = tilt_degrees.to_radians().sin_cos();
+        Self {
+            sin_turn,
+            cos_turn,
+            sin_tilt,
+            cos_tilt,
+        }
+    }
+
+    /// The place in the picture of a place in the building. `x` and `z`
+    /// lie on a floor, `y` is the height. In the picture, `y` grows downward.
+    pub fn project(&self, x: f32, y: f32, z: f32) -> (f32, f32) {
+        (
+            x * self.cos_turn - z * self.sin_turn,
+            -(x * self.sin_turn + z * self.cos_turn) * self.sin_tilt - y * self.cos_tilt,
+        )
+    }
+
+    /// How far away a place on a floor is. Larger is farther.
+    pub fn distance(&self, x: f32, z: f32) -> f32 {
+        x * self.sin_turn + z * self.cos_turn
+    }
+
+    /// `true` when the side of a block at its smaller `x` faces the viewer.
+    pub fn sees_low_x(&self) -> bool {
+        self.sin_turn > 0.0
+    }
+
+    /// `true` when the side of a block at its smaller `z` faces the viewer.
+    pub fn sees_low_z(&self) -> bool {
+        self.cos_turn > 0.0
+    }
+
+    /// The scale and the offset that fit `scene` into a picture of
+    /// `width` by `height`, turned around its middle. The scale does not
+    /// change while the building turns, so it does not grow and shrink.
+    /// A place `(x, y, z)` of the building lands at
+    /// `offset + scale * project(x - scene.width / 2, y, z - scene.depth / 2)`.
+    pub fn fit(&self, scene: &StackScene, width: f32, height: f32) -> (f32, (f32, f32)) {
+        let reach = (scene.width.powi(2) + scene.depth.powi(2)).sqrt();
+        let tall = scene.height() + SLAB;
+        let needs_height = reach * self.sin_tilt + tall * self.cos_tilt;
+        let scale = (width / reach.max(1.0)).min(height / needs_height.max(1.0));
+        // Half of the height is below the middle of the ground floor, half above.
+        let middle = (scene.height() - SLAB) / 2.0 * self.cos_tilt;
+        (scale, (width / 2.0, height / 2.0 + middle * scale))
+    }
+}
+
+impl StackFloor {
+    /// The numbers of the blocks in the order to draw them: the farthest
+    /// first, so that a nearer block is drawn over the ones behind it.
+    ///
+    /// Columns never share an `x` and the blocks of a column never share
+    /// a `z`, so going through the columns from the far side, and through
+    /// each column from its far end, is always right. Nothing is sorted.
+    pub fn paint_order(&self, projection: &StackProjection) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.blocks.len());
+        let mut push_column = |&(first, last): &(usize, usize)| {
+            if projection.sees_low_z() {
+                order.extend((first..last).rev());
+            } else {
+                order.extend(first..last);
+            }
+        };
+        if projection.sees_low_x() {
+            self.columns.iter().rev().for_each(&mut push_column);
+        } else {
+            self.columns.iter().for_each(&mut push_column);
+        }
+        order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::extract::extract;
+    use crate::lang::{classify, FileClass};
+    use crate::manifest::{Family, Manifest};
+    use crate::resolve::{build_graph, ProjectFile};
+
+    fn make_index(sources: &[(&str, &str)]) -> GraphIndex {
+        let mut files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(src)),
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut graph = build_graph(Path::new("/none"), &files).graph;
+        graph.manifests = vec![Manifest {
+            folder: String::new(),
+            file: "package.json".to_string(),
+            family: Family::Js,
+            name: None,
+            deps: vec!["react".to_string()],
+            program: false,
+        }];
+        GraphIndex::new(graph)
+    }
+
+    /// main -> App -> MapView -> api, App -> RehearsePanel -> Dock -> api.
+    /// `Orphan` is used by nothing.
+    fn web_app() -> GraphIndex {
+        make_index(&[
+            (
+                "src/main.tsx",
+                "import { App } from './App';\nexport function start() { return <App />; }\n",
+            ),
+            (
+                "src/App.tsx",
+                "import { MapView } from './MapView';\nimport { RehearsePanel } from './RehearsePanel';\nexport function App() { return <div><MapView /><RehearsePanel /></div>; }\n",
+            ),
+            (
+                "src/MapView.tsx",
+                "import { fetchData } from './api';\nexport function MapView() { fetchData(); return <div />; }\n",
+            ),
+            (
+                "src/RehearsePanel.tsx",
+                "import { Dock } from './Dock';\nexport function RehearsePanel() { return <Dock />; }\n",
+            ),
+            (
+                "src/Dock.tsx",
+                "import { fetchData } from './api';\nexport function Dock() { fetchData(); return <div />; }\n",
+            ),
+            (
+                "src/api.ts",
+                "export function fetchData() { return 1; }\n",
+            ),
+            (
+                "src/Orphan.ts",
+                "export function unused() { return 2; }\n",
+            ),
+            (
+                "src/App.test.tsx",
+                "import { App } from './App';\ntest('app', () => { App(); });\n",
+            ),
+        ])
+    }
+
+    fn steps_by_path(index: &GraphIndex) -> BTreeMap<String, usize> {
+        index
+            .steps_from_start()
+            .into_iter()
+            .map(|(file, steps)| (index.nodes()[file].id.clone(), steps))
+            .collect()
+    }
+
+    fn find<'a>(scene: &'a StackScene, id: &str) -> (&'a StackFloor, &'a StackBlock) {
+        scene
+            .floors
+            .iter()
+            .find_map(|floor| {
+                floor
+                    .blocks
+                    .iter()
+                    .find(|block| block.id == id)
+                    .map(|block| (floor, block))
+            })
+            .unwrap_or_else(|| panic!("no block {id}"))
+    }
+
+    #[test]
+    fn steps_count_the_fewest_links_from_the_start() {
+        let steps = steps_by_path(&web_app());
+        assert_eq!(steps.get("src/main.tsx"), Some(&0));
+        assert_eq!(steps.get("src/App.tsx"), Some(&1));
+        assert_eq!(steps.get("src/MapView.tsx"), Some(&2));
+        assert_eq!(steps.get("src/RehearsePanel.tsx"), Some(&2));
+        assert_eq!(steps.get("src/Dock.tsx"), Some(&3));
+        // Through MapView, not through the longer way over Dock.
+        assert_eq!(steps.get("src/api.ts"), Some(&3));
+        assert_eq!(steps.get("src/Orphan.ts"), None);
+        assert_eq!(steps.get("src/App.test.tsx"), None);
+    }
+
+    #[test]
+    fn steps_are_as_long_as_the_way_the_panel_shows() {
+        let index = web_app();
+        let steps = steps_by_path(&index);
+        let mut compared = 0;
+        for node in index.nodes() {
+            if node.kind != crate::model::NodeKind::File {
+                continue;
+            }
+            let route = index.route(&node.id, "").unwrap();
+            if route.reason == "ok" {
+                assert_eq!(
+                    steps.get(&node.id),
+                    Some(&(route.steps.len() - 1)),
+                    "{}",
+                    node.id
+                );
+                compared += 1;
+            } else {
+                assert_eq!(steps.get(&node.id), None, "{}", node.id);
+            }
+        }
+        assert_eq!(compared, 6);
+    }
+
+    #[test]
+    fn every_file_is_one_block_in_the_band_of_its_steps() {
+        let index = web_app();
+        let scene = build_stack(&index, None, MAX_BLOCKS);
+        assert!(!scene.grouped);
+        assert_eq!(scene.block_count(), 7, "the test file is left out");
+        assert_eq!(scene.files, 7);
+        let labels: Vec<&str> = scene.bands.iter().map(|band| band.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Start", "1 step", "2 steps", "3 steps", "Not reached"]
+        );
+        for (id, label) in [
+            ("src/main.tsx", "Start"),
+            ("src/App.tsx", "1 step"),
+            ("src/RehearsePanel.tsx", "2 steps"),
+            ("src/api.ts", "3 steps"),
+            ("src/Orphan.ts", "Not reached"),
+        ] {
+            let (floor, block) = find(&scene, id);
+            let band = &scene.bands[block.band];
+            assert_eq!(band.label, label, "{id}");
+            assert!(
+                block.x >= band.x0 && block.x + block.width <= band.x1,
+                "{id}"
+            );
+            assert!(
+                block.z >= 0.0 && block.z + block.depth <= scene.depth,
+                "{id}"
+            );
+            assert!(
+                floor.x0 <= block.x && block.x + block.width <= floor.x1,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            find(&scene, "src/main.tsx").0.kind,
+            ShelfKind::StartsAndShell
+        );
+    }
+
+    #[test]
+    fn a_file_with_more_users_is_taller() {
+        let index = web_app();
+        let scene = build_stack(&index, None, MAX_BLOCKS);
+        let api = find(&scene, "src/api.ts").1;
+        let dock = find(&scene, "src/Dock.tsx").1;
+        assert_eq!(api.users, 2);
+        assert_eq!(dock.users, 1);
+        assert!(api.height > dock.height);
+        // Taller with every user more, and never up to the floor above.
+        let mut before = 0.0;
+        for users in 0..2000 {
+            let height = block_size(100, users).2;
+            assert!(height > before && height < FLOOR_GAP - SLAB, "{users}");
+            before = height;
+        }
+    }
+
+    #[test]
+    fn too_many_files_become_one_block_per_folder() {
+        let index = make_index(&[
+            ("src/main.ts", "import { a } from './ui/a';\nimport { c } from './data/c';\nexport function start() { a(); c(); }\n"),
+            ("src/ui/a.ts", "import { b } from './b';\nexport function a() { b(); }\n"),
+            ("src/ui/b.ts", "export function b() { return 1; }\n"),
+            ("src/data/c.ts", "import { d } from './d';\nexport function c() { d(); }\n"),
+            ("src/data/d.ts", "export function d() { return 1; }\n"),
+        ]);
+        let scene = build_stack(&index, None, 3);
+        assert!(scene.grouped);
+        assert_eq!(scene.block_count(), 3);
+        assert_eq!(scene.files, 5);
+        let ui = find(&scene, "src/ui/").1;
+        assert_eq!(ui.files, 2);
+        assert_eq!(ui.plain_label, "ui");
+        assert_eq!(ui.users, 1, "only main.ts is outside the folder");
+        assert_eq!(scene.bands[ui.band].label, "1 step", "its nearest file");
+    }
+
+    #[test]
+    fn blocks_of_a_floor_do_not_overlap() {
+        let scene = stress_scene(2500);
+        assert_eq!(scene.block_count(), 834);
+        assert!(scene.width <= scene.depth * WIDEST);
+        for floor in &scene.floors {
+            assert_eq!(
+                floor.columns.iter().map(|&(a, b)| b - a).sum::<usize>(),
+                floor.blocks.len()
+            );
+            for (i, a) in floor.blocks.iter().enumerate() {
+                for b in &floor.blocks[i + 1..] {
+                    let apart_x = a.x + a.width <= b.x || b.x + b.width <= a.x;
+                    let apart_z = a.z + a.depth <= b.z || b.z + b.depth <= a.z;
+                    assert!(apart_x || apart_z, "{} and {}", a.id, b.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearer_block_is_drawn_after_the_one_behind_it() {
+        let scene = stress_scene(600);
+        for turn in [-170.0, -95.0, -40.0, 0.0, 32.0, 89.0, 91.0, 140.0, 180.0] {
+            let projection = StackProjection::new(turn, 27.0);
+            for floor in &scene.floors {
+                let order = floor.paint_order(&projection);
+                assert_eq!(order.len(), floor.blocks.len());
+                for (drawn, &first) in order.iter().enumerate() {
+                    let a = &floor.blocks[first];
+                    for &later in &order[drawn + 1..] {
+                        let b = &floor.blocks[later];
+                        // `a` hides `b` only when every corner of `a` is
+                        // nearer than every corner of `b` on an axis.
+                        let near_x = if projection.sees_low_x() {
+                            a.x + a.width <= b.x
+                        } else {
+                            a.x >= b.x + b.width
+                        };
+                        let near_z = if projection.sees_low_z() {
+                            a.z + a.depth <= b.z
+                        } else {
+                            a.z >= b.z + b.depth
+                        };
+                        let far_x = if projection.sees_low_x() {
+                            a.x >= b.x + b.width
+                        } else {
+                            a.x + a.width <= b.x
+                        };
+                        let far_z = if projection.sees_low_z() {
+                            a.z >= b.z + b.depth
+                        } else {
+                            a.z + a.depth <= b.z
+                        };
+                        assert!(
+                            !((near_x || near_z) && !(far_x || far_z)),
+                            "turn {turn}: {} is in front of {} but drawn first",
+                            a.id,
+                            b.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_is_flat_from_above_and_fits_its_frame() {
+        let above = StackProjection::new(0.0, 90.0);
+        let (x, y) = above.project(3.0, 50.0, 4.0);
+        assert!((x - 3.0).abs() < 1e-4 && (y + 4.0).abs() < 1e-3);
+
+        let scene = stress_scene(300);
+        for turn in [0.0, 32.0, 77.0, 200.0] {
+            let projection = StackProjection::new(turn, 27.0);
+            let (scale, (ox, oy)) = projection.fit(&scene, 900.0, 700.0);
+            for floor in &scene.floors {
+                for block in &floor.blocks {
+                    for (x, z) in [
+                        (block.x, block.z),
+                        (block.x + block.width, block.z + block.depth),
+                    ] {
+                        for y in [floor.base_y - SLAB, floor.base_y + block.height] {
+                            let (px, py) =
+                                projection.project(x - scene.width / 2.0, y, z - scene.depth / 2.0);
+                            let (sx, sy) = (ox + px * scale, oy + py * scale);
+                            assert!((0.0..=900.0).contains(&sx), "turn {turn}: x {sx}");
+                            assert!((0.0..=700.0).contains(&sy), "turn {turn}: y {sy}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

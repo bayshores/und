@@ -541,10 +541,89 @@ fn program_description(kind: PartKind, made_with: Option<&str>) -> String {
 
 /// The description, then the first sentence of the folder's own README.
 /// The README of the whole project is about all of it, so it is left out.
+/// Duplicate or overlapping sentences are dropped so descriptions never read
+/// as two glued copies.
 fn with_readme(description: String, folder: &str, readmes: &BTreeMap<String, String>) -> String {
     match readmes.get(folder).filter(|_| !folder.is_empty()) {
-        Some(readme) => format!("{description} {}", shorten(first_sentence(readme), 200)),
-        None => description,
+        Some(readme) => {
+            let readme_line = shorten(first_sentence(readme), 200);
+            if description.starts_with("Code in ") {
+                clean_join_sentences(&[&readme_line])
+            } else {
+                clean_join_sentences(&[&description, &readme_line])
+            }
+        }
+        None => clean_join_sentences(&[&description]),
+    }
+}
+
+/// Join sentence fragments cleanly without double punctuation or repeated
+/// sentences.
+pub(crate) fn clean_join_sentences(fragments: &[&str]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for fragment in fragments {
+        for raw in split_sentences(fragment) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_sentence(trimmed);
+            if norm.is_empty() {
+                continue;
+            }
+            // Drop if identical to, or already contained in, an earlier sentence.
+            if seen
+                .iter()
+                .any(|prev| prev == &norm || prev.contains(&norm))
+            {
+                continue;
+            }
+            // If this sentence completely expands an earlier shorter fragment, replace it.
+            if let Some(pos) = seen.iter().position(|prev| norm.contains(prev.as_str())) {
+                seen[pos] = norm;
+                kept[pos] = ensure_period(trimmed);
+            } else {
+                seen.push(norm);
+                kept.push(ensure_period(trimmed));
+            }
+        }
+    }
+    kept.join(" ")
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let first = first_sentence(rest);
+        out.push(first.trim());
+        rest = rest[first.len()..].trim_start();
+    }
+    out
+}
+
+fn normalize_sentence(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ensure_period(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.ends_with(['.', '!', '?', '…']) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.")
     }
 }
 
@@ -751,6 +830,30 @@ mod tests {
         let ids: Vec<&str> = parts.iter().map(|part| part.id.as_str()).collect();
         assert_eq!(ids, ["server", "test"]);
         assert_eq!(parts[0].folder, "backend/");
+        assert_eq!(
+            parts[0].description,
+            "Runs on a server and answers requests from apps, made with FastAPI."
+        );
+    }
+
+    #[test]
+    fn glued_and_duplicate_part_descriptions_are_deduplicated() {
+        assert_eq!(
+            clean_join_sentences(&[
+                "Runs on a server.",
+                "Runs on a server.",
+                "Handles scan uploads",
+            ]),
+            "Runs on a server. Handles scan uploads."
+        );
+        let mut readmes = BTreeMap::new();
+        readmes.insert(
+            "backend/".to_string(),
+            "Runs on a server and answers requests from apps, made with FastAPI.".to_string(),
+        );
+        let manifests = [manifest("backend/", Family::Python, &["fastapi"], false)];
+        let files = [file("backend/app/main.py")];
+        let (parts, _) = find_parts(&files, &manifests, &readmes);
         assert_eq!(
             parts[0].description,
             "Runs on a server and answers requests from apps, made with FastAPI."

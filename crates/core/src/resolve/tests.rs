@@ -24,6 +24,7 @@ fn graph_at(root: &str, sources: &[(&str, &str)]) -> (Graph, super::ResolveStats
                 path: path.to_string(),
                 class,
                 facts,
+                loc: Some(crate::extract::count_lines(source)),
             }
         })
         .collect();
@@ -151,6 +152,57 @@ fn calls_follow_imports_and_re_exports() {
             "src/math.ts#add"
         ),
         exact
+    );
+}
+
+#[test]
+fn jsx_references_produce_renders_edges_and_files_record_loc() {
+    let (graph, _) = graph_of(&[
+        ("src/Button.tsx", "export function Button() {\n  return <span />;\n}\n"),
+        (
+            "src/Page.tsx",
+            "import { Button } from \"./Button\";\nexport function Page() {\n  return <Button />;\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        edge(
+            &graph,
+            "src/Page.tsx#Page",
+            EdgeKind::Renders,
+            "src/Button.tsx#Button"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(
+        edge(
+            &graph,
+            "src/Page.tsx#Page",
+            EdgeKind::Calls,
+            "src/Button.tsx#Button"
+        ),
+        None
+    );
+    let page_node = graph.nodes.iter().find(|n| n.id == "src/Page.tsx").unwrap();
+    assert_eq!(page_node.loc, Some(4));
+}
+
+#[test]
+fn awaited_generic_ts_calls_resolve_cleanly() {
+    let (graph, _) = graph_of(&[
+        ("src/api.ts", "export async function postJson<T>(url: string): Promise<T> { return {} as T; }\n"),
+        (
+            "src/app.ts",
+            "import { postJson } from \"./api\";\nexport async function run() {\n  return await postJson<{ id: string }>('/scans');\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        edge(
+            &graph,
+            "src/app.ts#run",
+            EdgeKind::Calls,
+            "src/api.ts#postJson"
+        ),
+        Some(Confidence::Exact)
     );
 }
 

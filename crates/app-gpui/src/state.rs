@@ -1,0 +1,1288 @@
+//! Unified per-window project state, camera controls, navigation history, and
+//! persisted per-repo preferences (first-visit Story vs repeat-visit Map, last
+//! viewed district, and last selected file).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use und_core::impact::Impact;
+use und_core::layout_territory::TerritoryCard;
+use und_core::overview::Overview;
+use und_core::rehearse::Question;
+use und_core::view::{GraphIndex, ROOT_VIEW};
+
+/// The four core navigation pillars of the desktop application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveTab {
+    Map,
+    Story,
+    Quiz,
+    Changes,
+}
+
+impl ActiveTab {
+    pub const ALL: [Self; 4] = [Self::Map, Self::Story, Self::Quiz, Self::Changes];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Map => "Map",
+            Self::Story => "Story",
+            Self::Quiz => "Quiz",
+            Self::Changes => "Changes",
+        }
+    }
+
+    pub fn from_cli_arg(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "map" => Some(Self::Map),
+            "story" => Some(Self::Story),
+            "quiz" => Some(Self::Quiz),
+            "changes" => Some(Self::Changes),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the Territory Map shows plain-English roles or raw file names first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelMode {
+    #[default]
+    PlainEnglish,
+    FileNames,
+}
+
+/// Pan and zoom camera transform for the Territory Map canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraState {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+impl CameraState {
+    pub const MIN_ZOOM: f32 = 0.55;
+    pub const MAX_ZOOM: f32 = 2.0;
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom + 0.15);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom - 0.15);
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan_x = (self.pan_x + dx).clamp(-1600.0, 1600.0);
+        self.pan_y = (self.pan_y + dy).clamp(-1600.0, 1600.0);
+    }
+
+    pub fn reset_fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
+
+    pub fn zoom_percent(self) -> u32 {
+        (self.zoom * 100.0).round() as u32
+    }
+}
+
+/// Number of questions requested per active-recall Quiz round.
+pub const QUIZ_ROUND_SIZE: usize = 5;
+
+/// Outcome recorded for one question slot in a Quiz round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuizQuestionOutcome {
+    Correct(usize),
+    Wrong(usize),
+    Skipped,
+}
+
+/// Persisted active-recall Quiz session stored inside `ProjectState` so
+/// switching tabs (`Quiz -> Map -> Quiz` or `Quiz -> Changes -> Quiz`)
+/// never resets current question, score, or answered state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuizSessionSlot {
+    pub initialized: bool,
+    pub active: bool,
+    pub finished: bool,
+    pub seed: u64,
+    pub questions: Vec<Question>,
+    pub question_index: usize,
+    pub total_questions: usize,
+    pub outcomes: Vec<Option<QuizQuestionOutcome>>,
+    pub subject_id: Option<String>,
+    pub choice_ids: Vec<String>,
+    pub answered_id: Option<String>,
+    pub correct_id: Option<String>,
+    pub wrong_id: Option<String>,
+    pub score: usize,
+}
+
+impl QuizSessionSlot {
+    /// Ensures a Quiz round has been generated for this project without
+    /// discarding progress if a session already exists.
+    pub fn ensure_started(&mut self, index: &GraphIndex, root: &Path) {
+        if self.initialized {
+            return;
+        }
+        let seed = if self.seed == 0 { 1 } else { self.seed };
+        self.start_with_seed(index, root, seed);
+    }
+
+    /// Starts a fresh round with the next deterministic seed.
+    pub fn restart_fresh(&mut self, index: &GraphIndex, root: &Path) {
+        let next_seed = self.seed.wrapping_add(1).max(1);
+        self.start_with_seed(index, root, next_seed);
+    }
+
+    /// Generates a new Quiz round using `rehearse_distinct_files` (4 distinct
+    /// file choices per question, tautology-filtered), prioritizing questions
+    /// whose subject and choices are directly clickable on the same Territory Map.
+    pub fn start_with_seed(&mut self, index: &GraphIndex, root: &Path, seed: u64) {
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
+        let pool = index.rehearse_distinct_files(QUIZ_ROUND_SIZE * 8, seed, &read);
+        let selected = prioritize_on_map_questions(index, pool, QUIZ_ROUND_SIZE);
+        self.load_questions(index, seed, selected);
+    }
+
+    /// Loads pre-generated questions into the session (also used by unit tests).
+    pub fn load_questions(&mut self, index: &GraphIndex, seed: u64, questions: Vec<Question>) {
+        self.initialized = true;
+        self.seed = seed;
+        self.total_questions = questions.len();
+        self.outcomes = vec![None; questions.len()];
+        self.questions = questions;
+        self.question_index = 0;
+        self.score = 0;
+        self.finished = false;
+        self.active = !self.questions.is_empty();
+        self.sync_overlay_fields(index);
+    }
+
+    pub fn current_question(&self) -> Option<&Question> {
+        if self.finished {
+            return None;
+        }
+        self.questions.get(self.question_index)
+    }
+
+    pub fn current_outcome(&self) -> Option<QuizQuestionOutcome> {
+        self.outcomes.get(self.question_index).copied().flatten()
+    }
+
+    pub fn is_current_answered(&self) -> bool {
+        matches!(
+            self.current_outcome(),
+            Some(QuizQuestionOutcome::Correct(_) | QuizQuestionOutcome::Wrong(_))
+        )
+    }
+
+    pub fn is_current_correct(&self) -> Option<bool> {
+        match self.current_outcome() {
+            Some(QuizQuestionOutcome::Correct(_)) => Some(true),
+            Some(QuizQuestionOutcome::Wrong(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Submits `choice_idx` (`0..choices.len()`) for the current question.
+    /// Returns `true` if a new answer was recorded.
+    pub fn answer_choice(&mut self, index: &GraphIndex, choice_idx: usize) -> bool {
+        if self.finished || self.is_current_answered() {
+            return false;
+        }
+        let Some(question) = self.questions.get(self.question_index) else {
+            return false;
+        };
+        if choice_idx >= question.choices.len() {
+            return false;
+        }
+        let is_right = choice_idx == question.answer;
+        if is_right {
+            self.score += 1;
+            self.outcomes[self.question_index] = Some(QuizQuestionOutcome::Correct(choice_idx));
+        } else {
+            self.outcomes[self.question_index] = Some(QuizQuestionOutcome::Wrong(choice_idx));
+        }
+        self.sync_overlay_fields(index);
+        true
+    }
+
+    /// Submits whichever choice corresponds to a clicked file card on the Territory Map.
+    pub fn answer_by_file_id(&mut self, index: &GraphIndex, file_id: &str) -> bool {
+        let Some(question) = self.current_question() else {
+            return false;
+        };
+        let matched = question
+            .choices
+            .iter()
+            .position(|choice| choice.file.as_deref() == Some(file_id) || choice.id == file_id);
+        match matched {
+            Some(idx) => self.answer_choice(index, idx),
+            None => false,
+        }
+    }
+
+    /// Advances to the next question or finishes the round after the final question.
+    pub fn next_question(&mut self, index: &GraphIndex) {
+        if self.questions.is_empty() || self.finished {
+            return;
+        }
+        if self.question_index + 1 >= self.questions.len() {
+            self.finished = true;
+        } else {
+            self.question_index += 1;
+        }
+        self.sync_overlay_fields(index);
+    }
+
+    /// Skips the current unanswered question and moves forward.
+    pub fn skip_question(&mut self, index: &GraphIndex) {
+        if self.questions.is_empty() || self.finished {
+            return;
+        }
+        if self.outcomes[self.question_index].is_none() {
+            self.outcomes[self.question_index] = Some(QuizQuestionOutcome::Skipped);
+        }
+        self.next_question(index);
+    }
+
+    /// Resolves the active Territory view ID containing the current question's subject.
+    pub fn active_view_id(&self, index: &GraphIndex, fallback_view: &str) -> String {
+        if let Some(question) = self.current_question() {
+            if !question.view.is_empty() && index.view(&question.view).is_some() {
+                return question.view.clone();
+            }
+            if let Some(subject_file) = resolve_node_file_id(index, &question.node) {
+                if let Some(home) = index.home_view(&subject_file) {
+                    if index.view(&home).is_some() {
+                        return home;
+                    }
+                }
+            }
+        }
+        fallback_view.to_string()
+    }
+
+    /// Recomputes `subject_id`, `choice_ids`, `answered_id`, `correct_id`, and `wrong_id`
+    /// for `QuizCanvasOverlay` synchronization.
+    pub fn sync_overlay_fields(&mut self, index: &GraphIndex) {
+        let Some(question) = self.current_question().cloned() else {
+            self.subject_id = None;
+            self.choice_ids.clear();
+            self.answered_id = None;
+            self.correct_id = None;
+            self.wrong_id = None;
+            return;
+        };
+
+        // `defined_in` asks which file holds a symbol, so highlighting the
+        // symbol's file as a focus card would give away the answer.
+        self.subject_id = if question.kind == "defined_in" {
+            None
+        } else {
+            resolve_node_file_id(index, &question.node)
+        };
+        self.choice_ids = question
+            .choices
+            .iter()
+            .filter_map(|c| {
+                c.file
+                    .clone()
+                    .or_else(|| resolve_node_file_id(index, &c.id))
+            })
+            .collect();
+
+        match self.current_outcome() {
+            Some(QuizQuestionOutcome::Correct(picked)) => {
+                let picked_file = question.choices.get(picked).and_then(|c| {
+                    c.file
+                        .clone()
+                        .or_else(|| resolve_node_file_id(index, &c.id))
+                });
+                self.answered_id = picked_file.clone();
+                self.correct_id = picked_file;
+                self.wrong_id = None;
+            }
+            Some(QuizQuestionOutcome::Wrong(picked)) => {
+                let picked_file = question.choices.get(picked).and_then(|c| {
+                    c.file
+                        .clone()
+                        .or_else(|| resolve_node_file_id(index, &c.id))
+                });
+                let right_file = question.choices.get(question.answer).and_then(|c| {
+                    c.file
+                        .clone()
+                        .or_else(|| resolve_node_file_id(index, &c.id))
+                });
+                self.answered_id = picked_file.clone();
+                self.correct_id = right_file;
+                self.wrong_id = picked_file;
+            }
+            _ => {
+                self.answered_id = None;
+                self.correct_id = None;
+                self.wrong_id = None;
+            }
+        }
+    }
+}
+
+/// Resolves a graph node ID (file or symbol) to its containing file node ID.
+pub fn resolve_node_file_id(index: &GraphIndex, node_id: &str) -> Option<String> {
+    if let Some(idx) = index.node_index(node_id) {
+        if let Some(file_idx) = index.file_of(idx) {
+            return Some(index.nodes()[file_idx].id.clone());
+        }
+        return Some(index.nodes()[idx].id.clone());
+    }
+    node_id.split_once('#').map(|(file, _)| file.to_string())
+}
+
+/// Scores candidate Quiz questions so questions whose subject, right answer, and
+/// clickable choices appear together on a rich 4-shelf Territory Map come first.
+fn prioritize_on_map_questions(
+    index: &GraphIndex,
+    pool: Vec<Question>,
+    limit: usize,
+) -> Vec<Question> {
+    use std::collections::{HashMap, HashSet};
+    use und_core::layout_territory::build_territory;
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct QuestionRank {
+        both_on_map: bool,
+        rich_district: bool,
+        visible_choices: usize,
+        compact_district: bool,
+    }
+
+    let mut view_cards_cache: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut scored: Vec<(QuestionRank, usize, Question)> = pool
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, q)| {
+            let cards = view_cards_cache.entry(q.view.clone()).or_insert_with(|| {
+                build_territory(index, &q.view, None)
+                    .map(|scene| {
+                        scene
+                            .shelves
+                            .into_iter()
+                            .flat_map(|s| s.cards.into_iter().map(|c| c.id))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let subject_file = (q.kind != "defined_in")
+                .then(|| resolve_node_file_id(index, &q.node))
+                .flatten();
+            let right_file = q.choices.get(q.answer).and_then(|c| {
+                c.file
+                    .clone()
+                    .or_else(|| resolve_node_file_id(index, &c.id))
+            });
+            let subject_on_map = subject_file
+                .as_deref()
+                .is_some_and(|id| cards.contains(id) && right_file.as_deref() != Some(id));
+            let right_on_map = right_file.as_deref().is_some_and(|id| cards.contains(id));
+            let visible_choices = q
+                .choices
+                .iter()
+                .filter(|c| {
+                    c.file
+                        .as_deref()
+                        .or_else(|| index.node_index(&c.id).map(|_| c.id.as_str()))
+                        .is_some_and(|id| cards.contains(id))
+                })
+                .count();
+            let rank = QuestionRank {
+                both_on_map: subject_on_map && right_on_map,
+                rich_district: cards.len() >= 5,
+                visible_choices,
+                compact_district: cards.len() >= 5 && cards.len() <= 14,
+            };
+            (rank, orig_idx, q)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, q)| q).collect()
+}
+
+/// One selectable Git comparison point shown in the `Change commit` picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitOption {
+    pub rev: String,
+    pub label: String,
+    pub subject: String,
+}
+
+/// Persisted Changes tab state inside `ProjectState` so switching tabs never
+/// discards the active Git diff comparison or selected changed file.
+#[derive(Debug, Clone)]
+pub struct ChangesStateSlot {
+    pub since: String,
+    pub loading: bool,
+    pub loaded: bool,
+    pub impact: Option<Impact>,
+    pub error: Option<String>,
+    pub selected_file: Option<String>,
+    pub commit_picker_open: bool,
+    pub recent_commits: Vec<GitCommitOption>,
+    pub copied_notice: Option<String>,
+}
+
+impl Default for ChangesStateSlot {
+    fn default() -> Self {
+        Self {
+            since: "HEAD".to_string(),
+            loading: false,
+            loaded: false,
+            impact: None,
+            error: None,
+            selected_file: None,
+            commit_picker_open: false,
+            recent_commits: Vec::new(),
+            copied_notice: None,
+        }
+    }
+}
+
+impl ChangesStateSlot {
+    /// Picks the best default changed file when new impact data arrives:
+    /// prefers preserving the current selection, otherwise selects the first
+    /// changed file that has untouched affected callers, or else the first file.
+    pub fn apply_impact(&mut self, impact: Impact, recent_commits: Vec<GitCommitOption>) {
+        let keep_existing = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|sel| impact.changed.iter().any(|file| &file.path == sel));
+        if !keep_existing {
+            self.selected_file = pick_initial_changed_file(&impact);
+        }
+        self.since = impact.since.clone();
+        self.impact = Some(impact);
+        self.recent_commits = recent_commits;
+        self.error = None;
+        self.loading = false;
+        self.loaded = true;
+    }
+
+    pub fn apply_error(&mut self, message: String) {
+        self.impact = None;
+        self.selected_file = None;
+        self.error = Some(message);
+        self.loading = false;
+        self.loaded = true;
+    }
+}
+
+/// Chooses the most informative changed file to focus initially on the Changes tab.
+pub fn pick_initial_changed_file(impact: &Impact) -> Option<String> {
+    if impact.changed.is_empty() {
+        return None;
+    }
+    for file in &impact.changed {
+        let has_caller = impact.affected.iter().any(|aff| {
+            aff.imports.iter().any(|imp| imp == &file.path)
+                || aff
+                    .uses
+                    .iter()
+                    .any(|sym| file.symbols.iter().any(|s| s.id == sym.id))
+        });
+        if has_caller {
+            return Some(file.path.clone());
+        }
+    }
+    impact.changed.first().map(|f| f.path.clone())
+}
+
+/// Extensible slot preserving Story tour progress and zoom recovery state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoryStateSlot {
+    pub step_index: usize,
+    pub camera_drifted: bool,
+}
+
+/// Saved per-repository state remembered between app launches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPreference {
+    pub visited: bool,
+    #[serde(default)]
+    pub last_view_id: Option<String>,
+    #[serde(default)]
+    pub last_selected_file_id: Option<String>,
+    #[serde(default)]
+    pub label_mode: LabelMode,
+}
+
+impl Default for RepoPreference {
+    fn default() -> Self {
+        Self {
+            visited: true,
+            last_view_id: None,
+            last_selected_file_id: None,
+            label_mode: LabelMode::PlainEnglish,
+        }
+    }
+}
+
+/// Collection of per-repo visit preferences stored at `dirs::config_dir()/und/repos.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPreferencesStore {
+    #[serde(default)]
+    pub repos: BTreeMap<String, RepoPreference>,
+}
+
+impl RepoPreferencesStore {
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("und").join("repos.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::default_path() else {
+            return Self::default();
+        };
+        Self::load_from(&path).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let parsed = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON in {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn get(&self, root: &Path) -> Option<&RepoPreference> {
+        self.repos.get(&repo_key(root))
+    }
+
+    pub fn upsert(&mut self, root: &Path, pref: RepoPreference) {
+        self.repos.insert(repo_key(root), pref);
+    }
+}
+
+fn repo_key(root: &Path) -> String {
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Optional launch overrides applied when opening a project from CLI arguments.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOverrides {
+    pub initial_tab: Option<ActiveTab>,
+    pub initial_view: Option<String>,
+    pub initial_select: Option<String>,
+}
+
+/// Complete live state for an open project inside one GPUI window.
+pub struct ProjectState {
+    pub root: PathBuf,
+    pub name: String,
+    pub index: Arc<GraphIndex>,
+    pub overview: Overview,
+    #[allow(dead_code)]
+    pub node_count: usize,
+    #[allow(dead_code)]
+    pub edge_count: usize,
+    pub elapsed_ms: u128,
+    pub active_tab: ActiveTab,
+    pub active_view_id: String,
+    pub history: Vec<String>,
+    pub history_index: usize,
+    pub selected_file_id: Option<String>,
+    pub hovered_proof_target_id: Option<String>,
+    pub label_mode: LabelMode,
+    pub camera: CameraState,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_selected_idx: usize,
+    pub quiz: QuizSessionSlot,
+    pub changes: ChangesStateSlot,
+    #[allow(dead_code)]
+    pub story: StoryStateSlot,
+    pub notice_message: Option<String>,
+    #[allow(dead_code)]
+    pub is_first_visit: bool,
+}
+
+impl ProjectState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        root: PathBuf,
+        name: String,
+        index: Arc<GraphIndex>,
+        overview: Overview,
+        node_count: usize,
+        edge_count: usize,
+        elapsed_ms: u128,
+        prefs_store: &mut RepoPreferencesStore,
+        overrides: &LaunchOverrides,
+    ) -> Self {
+        let saved = prefs_store.get(&root).cloned();
+        let is_first_visit = saved.as_ref().is_none_or(|p| !p.visited);
+
+        let default_view = default_territory_view(&index, &overview);
+        let mut active_view_id = saved
+            .as_ref()
+            .and_then(|p| p.last_view_id.clone())
+            .filter(|id| index.view(id).is_some())
+            .unwrap_or(default_view);
+        let mut selected_file_id = saved
+            .as_ref()
+            .and_then(|p| p.last_selected_file_id.clone())
+            .filter(|id| index.node_index(id).is_some());
+        let label_mode = saved
+            .as_ref()
+            .map(|p| p.label_mode)
+            .unwrap_or(LabelMode::PlainEnglish);
+
+        let mut active_tab = if is_first_visit {
+            ActiveTab::Story
+        } else {
+            ActiveTab::Map
+        };
+
+        if let Some(view) = overrides.initial_view.as_deref() {
+            if index.view(view).is_some() {
+                active_view_id = view.to_string();
+            }
+        }
+        if let Some(select) = overrides.initial_select.as_deref() {
+            if let Some(resolved) = resolve_file_query(&index, select) {
+                if let Some(home) = index.home_view(&resolved) {
+                    active_view_id = home;
+                }
+                selected_file_id = Some(resolved);
+                active_tab = ActiveTab::Map;
+            }
+        }
+        if let Some(tab) = overrides.initial_tab {
+            active_tab = tab;
+        }
+
+        // Persist visit record immediately so subsequent launches open straight on Map.
+        prefs_store.upsert(
+            &root,
+            RepoPreference {
+                visited: true,
+                last_view_id: Some(active_view_id.clone()),
+                last_selected_file_id: selected_file_id.clone(),
+                label_mode,
+            },
+        );
+        let _ = prefs_store.save();
+
+        Self {
+            root,
+            name,
+            index,
+            overview,
+            node_count,
+            edge_count,
+            elapsed_ms,
+            active_tab,
+            active_view_id: active_view_id.clone(),
+            history: vec![active_view_id],
+            history_index: 0,
+            selected_file_id,
+            hovered_proof_target_id: None,
+            label_mode,
+            camera: CameraState::default(),
+            search_open: false,
+            search_query: String::new(),
+            search_selected_idx: 0,
+            quiz: QuizSessionSlot::default(),
+            changes: ChangesStateSlot::default(),
+            story: StoryStateSlot::default(),
+            notice_message: None,
+            is_first_visit,
+        }
+    }
+
+    /// Saves the current view, selection, and label mode to `repos.json`.
+    pub fn persist_preference(&self) {
+        let mut store = RepoPreferencesStore::load();
+        store.upsert(
+            &self.root,
+            RepoPreference {
+                visited: true,
+                last_view_id: Some(self.active_view_id.clone()),
+                last_selected_file_id: self.selected_file_id.clone(),
+                label_mode: self.label_mode,
+            },
+        );
+        let _ = store.save();
+    }
+
+    pub fn set_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        self.hovered_proof_target_id = None;
+    }
+
+    pub fn set_label_mode(&mut self, mode: LabelMode) {
+        self.label_mode = mode;
+        self.persist_preference();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if !self.can_go_back() {
+            return false;
+        }
+        self.history_index -= 1;
+        self.active_view_id = self.history[self.history_index].clone();
+        self.hovered_proof_target_id = None;
+        self.camera.reset_fit();
+        self.persist_preference();
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if !self.can_go_forward() {
+            return false;
+        }
+        self.history_index += 1;
+        self.active_view_id = self.history[self.history_index].clone();
+        self.hovered_proof_target_id = None;
+        self.camera.reset_fit();
+        self.persist_preference();
+        true
+    }
+
+    /// Switches to `view_id`, pushing onto browser-style history when changed.
+    pub fn navigate_to_view(&mut self, view_id: String, select_file: Option<String>) {
+        if self.index.view(&view_id).is_none() {
+            return;
+        }
+        if self.active_view_id != view_id {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(view_id.clone());
+            self.history_index = self.history.len() - 1;
+            self.active_view_id = view_id;
+            self.camera.reset_fit();
+        }
+        self.selected_file_id = select_file;
+        self.hovered_proof_target_id = None;
+        self.active_tab = ActiveTab::Map;
+        self.persist_preference();
+    }
+
+    /// Jumps directly to `target_id` inside its exact home view, even when
+    /// crossing into another part of the project (never falling back to root).
+    pub fn jump_to_file(&mut self, target_id: &str) {
+        let resolved_id = if let Some(idx) = self.index.node_index(target_id) {
+            if let Some(file_idx) = self.index.file_of(idx) {
+                self.index.nodes()[file_idx].id.clone()
+            } else {
+                target_id.to_string()
+            }
+        } else {
+            return;
+        };
+
+        let target_view = self
+            .index
+            .home_view(&resolved_id)
+            .filter(|v| v != ROOT_VIEW || self.index.parts().is_empty())
+            .unwrap_or_else(|| self.active_view_id.clone());
+
+        self.navigate_to_view(target_view, Some(resolved_id));
+    }
+
+    /// Handles clicking a card on the Territory Map: folder/group cards drill
+    /// down into their sub-view, while file cards open inline Code Proof.
+    pub fn activate_card(&mut self, card: &TerritoryCard) {
+        if let Some(next_view) = &card.opens {
+            if next_view != &self.active_view_id && self.index.view(next_view).is_some() {
+                self.navigate_to_view(next_view.clone(), None);
+                return;
+            }
+        }
+        if self.index.node_index(&card.id).is_some() {
+            self.selected_file_id = Some(card.id.clone());
+            self.hovered_proof_target_id = None;
+            self.persist_preference();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selected_file_id.is_some() || self.hovered_proof_target_id.is_some() {
+            self.selected_file_id = None;
+            self.hovered_proof_target_id = None;
+            self.persist_preference();
+        }
+    }
+
+    /// Returns the active folder path shown beneath the repo name in the titlebar.
+    pub fn active_folder_display(&self) -> String {
+        self.folder_display_for_view(&self.active_view_id)
+    }
+
+    /// Returns the folder path corresponding to a specific Territory `view_id`.
+    pub fn folder_display_for_view(&self, view_id: &str) -> String {
+        if let Some(part) = self.part_for_view(view_id) {
+            let folder = part.folder.trim_end_matches('/');
+            if !folder.is_empty() {
+                return folder.to_string();
+            }
+        }
+        if let Some(file_id) = self
+            .quiz
+            .subject_id
+            .as_deref()
+            .or(self.quiz.correct_id.as_deref())
+            .or(self.selected_file_id.as_deref())
+        {
+            if let Some((dir, _)) = file_id.rsplit_once('/') {
+                return dir.to_string();
+            }
+        }
+        self.root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project")
+            .to_string()
+    }
+
+    /// Returns the `OverviewPart` represented by `view_id`, if any.
+    pub fn part_for_view(&self, view_id: &str) -> Option<&und_core::overview::OverviewPart> {
+        let base_layer = view_id
+            .split_once('|')
+            .map(|(head, _)| head)
+            .unwrap_or(view_id);
+        self.overview.parts.iter().find(|p| p.id == base_layer)
+    }
+}
+
+/// Picks the best initial Territory district view for a scanned repository.
+///
+/// Prefers the first program part with at least 2 files so beginners land
+/// immediately inside a rich 4-shelf Territory view with peeking neighbors.
+fn default_territory_view(index: &GraphIndex, overview: &Overview) -> String {
+    if let Some(part) = overview
+        .parts
+        .iter()
+        .find(|p| p.program && p.code_files >= 2 && index.view(&p.id).is_some())
+    {
+        return part.id.clone();
+    }
+    if let Some(part) = overview
+        .parts
+        .iter()
+        .find(|p| p.files > 0 && index.view(&p.id).is_some())
+    {
+        return part.id.clone();
+    }
+    ROOT_VIEW.to_string()
+}
+
+/// Resolves an exact node ID or suffix match (such as `RehearsePanel.tsx`) for CLI `--select`.
+fn resolve_file_query(index: &GraphIndex, query: &str) -> Option<String> {
+    if index.node_index(query).is_some() {
+        return Some(query.to_string());
+    }
+    let lower = query.to_ascii_lowercase();
+    index
+        .nodes()
+        .iter()
+        .find(|n| {
+            n.id.to_ascii_lowercase().ends_with(&lower) || n.name.to_ascii_lowercase() == lower
+        })
+        .map(|n| n.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use und_core::extract::extract;
+    use und_core::lang::{classify, FileClass};
+    use und_core::resolve::{build_graph, ProjectFile};
+
+    fn sample_index() -> Arc<GraphIndex> {
+        let sources = [
+            ("ui/src/main.tsx", "import { App } from './App';\nApp();\n"),
+            (
+                "ui/src/App.tsx",
+                "import { Quiz } from './Quiz';\nexport function App() { return <Quiz />; }\n",
+            ),
+            (
+                "ui/src/Quiz.tsx",
+                "import { load } from './api';\nexport function Quiz() { load(); return null; }\n",
+            ),
+            ("ui/src/api.ts", "export function load() { return 1; }\n"),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(src.lines().count() as u32),
+                }
+            })
+            .collect();
+        let graph = build_graph(Path::new("/tmp/sample-und-state"), &files).graph;
+        Arc::new(GraphIndex::new(graph))
+    }
+
+    #[test]
+    fn first_visit_opens_story_and_repeat_visit_opens_map() {
+        let index = sample_index();
+        let overview = index.overview();
+        let root = PathBuf::from("/tmp/sample-und-state");
+        let mut store = RepoPreferencesStore::default();
+
+        let first = ProjectState::new(
+            root.clone(),
+            "sample".to_string(),
+            Arc::clone(&index),
+            overview.clone(),
+            index.node_count(),
+            index.edge_count(),
+            12,
+            &mut store,
+            &LaunchOverrides::default(),
+        );
+        assert!(first.is_first_visit);
+        assert_eq!(first.active_tab, ActiveTab::Story);
+
+        let second = ProjectState::new(
+            root,
+            "sample".to_string(),
+            index,
+            overview,
+            4,
+            3,
+            10,
+            &mut store,
+            &LaunchOverrides::default(),
+        );
+        assert!(!second.is_first_visit);
+        assert_eq!(second.active_tab, ActiveTab::Map);
+    }
+
+    #[test]
+    fn camera_clamps_zoom_and_resets_cleanly() {
+        let mut cam = CameraState::default();
+        assert_eq!(cam.zoom_percent(), 100);
+        for _ in 0..20 {
+            cam.zoom_in();
+        }
+        assert!((cam.zoom - CameraState::MAX_ZOOM).abs() < 1e-4);
+        for _ in 0..20 {
+            cam.zoom_out();
+        }
+        assert!((cam.zoom - CameraState::MIN_ZOOM).abs() < 1e-4);
+        cam.pan_by(120.0, -80.0);
+        cam.reset_fit();
+        assert_eq!(cam, CameraState::default());
+    }
+
+    #[test]
+    fn jump_to_file_navigates_to_exact_home_view_and_tracks_history() {
+        let index = sample_index();
+        let overview = index.overview();
+        let mut store = RepoPreferencesStore::default();
+        let mut state = ProjectState::new(
+            PathBuf::from("/tmp/sample-und-nav"),
+            "sample".to_string(),
+            index,
+            overview,
+            4,
+            3,
+            10,
+            &mut store,
+            &LaunchOverrides {
+                initial_tab: Some(ActiveTab::Map),
+                ..LaunchOverrides::default()
+            },
+        );
+        state.jump_to_file("ui/src/Quiz.tsx");
+        assert_eq!(state.selected_file_id.as_deref(), Some("ui/src/Quiz.tsx"));
+        assert_eq!(state.active_tab, ActiveTab::Map);
+        assert_ne!(state.active_view_id, ROOT_VIEW);
+    }
+
+    #[test]
+    fn repo_preferences_round_trip_on_disk() {
+        let dir = std::env::temp_dir().join(format!("und-repo-prefs-{}", std::process::id()));
+        let file = dir.join("repos.json");
+        let mut store = RepoPreferencesStore::default();
+        store.upsert(
+            Path::new("/tmp/my-app"),
+            RepoPreference {
+                visited: true,
+                last_view_id: Some("layer:web".to_string()),
+                last_selected_file_id: Some("ui/src/App.tsx".to_string()),
+                label_mode: LabelMode::FileNames,
+            },
+        );
+        store.save_to(&file).expect("save repo preferences");
+        let loaded = RepoPreferencesStore::load_from(&file).expect("load repo preferences");
+        assert_eq!(loaded, store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn rich_quiz_index() -> (Arc<GraphIndex>, Vec<(&'static str, &'static str)>) {
+        let sources = vec![
+            (
+                "ui/src/TourPanel.tsx",
+                "import { fetchTour } from './api';\nexport function TourPanel() { return fetchTour(); }\n",
+            ),
+            (
+                "ui/src/RehearsePanel.tsx",
+                "import { fetchQuiz } from './api';\nexport function RehearsePanel() { return fetchQuiz(); }\n",
+            ),
+            (
+                "ui/src/api.ts",
+                "import { cleanText } from './format';\nexport function fetchTour() { return cleanText('t'); }\nexport function fetchQuiz() { return cleanText('q'); }\n",
+            ),
+            (
+                "ui/src/format.ts",
+                "export function cleanText(x: string) { return x; }\nexport function trimLabel(x: string) { return x; }\n",
+            ),
+            (
+                "ui/src/theme.ts",
+                "export function palette() { return '#fff'; }\n",
+            ),
+            (
+                "ui/src/router.ts",
+                "export function navigate() { return '/'; }\n",
+            ),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(src.lines().count() as u32),
+                }
+            })
+            .collect();
+        let graph = build_graph(Path::new("/tmp/sample-und-quiz"), &files).graph;
+        (Arc::new(GraphIndex::new(graph)), sources)
+    }
+
+    #[test]
+    fn quiz_session_transitions_scoring_and_distinct_files() {
+        use std::collections::BTreeSet;
+
+        let (index, sources) = rich_quiz_index();
+        let read = |path: &str| {
+            sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+        let questions = index.rehearse_distinct_files(5, 1, &read);
+        assert!(questions.len() >= 2, "expected multiple quiz questions");
+
+        let mut quiz = QuizSessionSlot::default();
+        quiz.load_questions(&index, 1, questions);
+        assert!(quiz.active);
+        assert!(!quiz.finished);
+        assert_eq!(quiz.question_index, 0);
+        assert_eq!(quiz.score, 0);
+
+        // Verify all choices map to distinct files on the Territory Map.
+        let unique_choices: BTreeSet<&str> = quiz.choice_ids.iter().map(String::as_str).collect();
+        assert_eq!(unique_choices.len(), quiz.choice_ids.len());
+
+        // Answer question 0 correctly by clicking its file card on the map.
+        let right_idx = quiz.current_question().unwrap().answer;
+        let right_file = quiz.current_question().unwrap().choices[right_idx]
+            .file
+            .clone()
+            .unwrap();
+        assert!(quiz.answer_by_file_id(&index, &right_file));
+        assert_eq!(quiz.score, 1);
+        assert_eq!(quiz.is_current_correct(), Some(true));
+        assert_eq!(quiz.correct_id.as_deref(), Some(right_file.as_str()));
+        assert_eq!(quiz.wrong_id, None);
+        // Answering a second time on the same question is ignored.
+        assert!(!quiz.answer_choice(&index, 0));
+
+        // Advance to question 1 and answer incorrectly.
+        quiz.next_question(&index);
+        assert_eq!(quiz.question_index, 1);
+        assert!(!quiz.is_current_answered());
+        let q1 = quiz.current_question().unwrap();
+        let wrong_idx = (q1.answer + 1) % q1.choices.len();
+        assert!(quiz.answer_choice(&index, wrong_idx));
+        assert_eq!(quiz.score, 1);
+        assert_eq!(quiz.is_current_correct(), Some(false));
+        assert!(quiz.correct_id.is_some());
+        assert!(quiz.wrong_id.is_some());
+        assert_ne!(quiz.correct_id, quiz.wrong_id);
+
+        // Skip remaining questions to reach finished summary state.
+        while !quiz.finished {
+            quiz.skip_question(&index);
+        }
+        assert!(quiz.finished);
+        assert_eq!(quiz.score, 1);
+        assert!(quiz.current_question().is_none());
+    }
+
+    #[test]
+    fn quiz_session_persists_across_tab_switches_without_resetting() {
+        let (index, sources) = rich_quiz_index();
+        let overview = index.overview();
+        let mut store = RepoPreferencesStore::default();
+        let mut state = ProjectState::new(
+            PathBuf::from("/tmp/sample-und-quiz-persist"),
+            "sample".to_string(),
+            Arc::clone(&index),
+            overview,
+            index.node_count(),
+            index.edge_count(),
+            8,
+            &mut store,
+            &LaunchOverrides {
+                initial_tab: Some(ActiveTab::Quiz),
+                ..LaunchOverrides::default()
+            },
+        );
+        let read = |path: &str| {
+            sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+        let questions = index.rehearse_distinct_files(5, 3, &read);
+        state.quiz.load_questions(&index, 3, questions);
+
+        let right_idx = state.quiz.current_question().unwrap().answer;
+        assert!(state.quiz.answer_choice(&index, right_idx));
+        let expected_correct = state.quiz.correct_id.clone();
+
+        // Switch Quiz -> Changes -> Map -> Quiz and confirm state is untouched.
+        state.set_tab(ActiveTab::Changes);
+        assert_eq!(state.active_tab, ActiveTab::Changes);
+        state.set_tab(ActiveTab::Map);
+        assert_eq!(state.active_tab, ActiveTab::Map);
+        state.set_tab(ActiveTab::Quiz);
+        // ensure_started must NOT reset an already-initialized session.
+        state.quiz.ensure_started(&state.index, &state.root);
+
+        assert_eq!(state.quiz.question_index, 0);
+        assert_eq!(state.quiz.score, 1);
+        assert!(state.quiz.is_current_answered());
+        assert_eq!(state.quiz.correct_id, expected_correct);
+    }
+
+    #[test]
+    fn changes_slot_prioritizes_file_with_untouched_callers() {
+        use und_core::impact::{AffectedFile, ChangeStatus, ChangedFile, Symbol};
+
+        let impact = Impact {
+            since: "HEAD".to_string(),
+            changed: vec![
+                ChangedFile {
+                    path: "ui/src/cache.ts".to_string(),
+                    status: ChangeStatus::Added,
+                    layer: None,
+                    in_map: true,
+                    symbols: Vec::new(),
+                    whole_file: true,
+                    added_lines: 48,
+                    deleted_lines: 0,
+                    diff_hunks: Vec::new(),
+                },
+                ChangedFile {
+                    path: "ui/src/api.ts".to_string(),
+                    status: ChangeStatus::Modified,
+                    layer: None,
+                    in_map: true,
+                    symbols: vec![Symbol {
+                        id: "ui/src/api.ts#fetchDeck".to_string(),
+                        name: "fetchDeck".to_string(),
+                    }],
+                    whole_file: false,
+                    added_lines: 24,
+                    deleted_lines: 11,
+                    diff_hunks: Vec::new(),
+                },
+            ],
+            affected: vec![AffectedFile {
+                path: "ui/src/TourPanel.tsx".to_string(),
+                layer: None,
+                symbols: Vec::new(),
+                uses: vec![Symbol {
+                    id: "ui/src/api.ts#fetchDeck".to_string(),
+                    name: "fetchDeck".to_string(),
+                }],
+                imports: Vec::new(),
+            }],
+            tests: vec!["ui/src/api.test.ts".to_string()],
+        };
+
+        let mut changes = ChangesStateSlot::default();
+        changes.apply_impact(impact, Vec::new());
+        assert_eq!(changes.selected_file.as_deref(), Some("ui/src/api.ts"));
+        assert!(changes.loaded);
+        assert!(!changes.loading);
+    }
+}

@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::manifest::{first_sentence, is_readme};
 use crate::model::NodeKind;
-use crate::parts::{Part, PartKind};
+use crate::parts::PartKind;
 use crate::view::GraphIndex;
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,9 +19,10 @@ pub struct Overview {
     /// One sentence built from the parts: "It holds a web app made with
     /// React and a server made with FastAPI."
     pub summary: String,
-    /// Every file of the map, and the files of code among them.
+    /// Every file of the map, split explicitly into code files and non-code files.
     pub files: usize,
     pub code_files: usize,
+    pub other_files: usize,
     /// The programs first, then the tests, settings and documents.
     pub parts: Vec<OverviewPart>,
     /// Where each program starts, in the order of `parts`.
@@ -39,6 +40,10 @@ pub struct OverviewPart {
     /// its files are spread over the project.
     pub folder: String,
     pub files: usize,
+    /// Source code files in this part (`NodeKind::File`).
+    pub code_files: usize,
+    /// Non-code files in this part (documents and config files).
+    pub other_files: usize,
     /// `true` for a program or library, `false` for the tests, settings,
     /// documents, scripts and extras beside them.
     pub program: bool,
@@ -62,30 +67,37 @@ pub struct OverviewStart {
 impl GraphIndex {
     /// The project's first page.
     pub fn overview(&self) -> Overview {
-        let files_of = |part: &Part| self.files_in_layer(part).len();
         let parts: Vec<OverviewPart> = self
             .parts
             .iter()
-            .map(|part| OverviewPart {
-                id: format!("layer:{}", part.id),
-                name: part.name.clone(),
-                line: first_sentence(&part.description).to_string(),
-                folder: part.folder.clone(),
-                files: files_of(part),
-                program: part.kind.is_program(),
-                named_by_ai: part.named_by_ai,
+            .map(|part| {
+                let members = self.files_in_layer(part);
+                let files = members.len();
+                let code_files = members
+                    .iter()
+                    .filter(|&&idx| self.nodes[idx].kind == NodeKind::File)
+                    .count();
+                let other_files = files.saturating_sub(code_files);
+                OverviewPart {
+                    id: format!("layer:{}", part.id),
+                    name: part.name.clone(),
+                    line: first_sentence(&part.description).to_string(),
+                    folder: part.folder.clone(),
+                    files,
+                    code_files,
+                    other_files,
+                    program: part.kind.is_program(),
+                    named_by_ai: part.named_by_ai,
+                }
             })
             .filter(|part| part.files > 0)
             .collect();
 
         let starts = self
-            .entry_files()
-            .iter()
-            .filter_map(|&file| {
+            .program_entry_files()
+            .into_iter()
+            .filter_map(|file| {
                 let part = self.layer_of(file)?;
-                if !part.kind.is_program() {
-                    return None;
-                }
                 let node = &self.nodes[file];
                 Some(OverviewStart {
                     id: node.id.clone(),
@@ -105,12 +117,16 @@ impl GraphIndex {
             node.kind == NodeKind::Document && !node.id.contains('/') && is_readme(&node.id)
         });
         let about = self.readmes.get("").cloned();
+        let files: usize = parts.iter().map(|part| part.files).sum();
+        let code_files: usize = parts.iter().map(|part| part.code_files).sum();
+        let other_files: usize = parts.iter().map(|part| part.other_files).sum();
         Overview {
             about_from: about.as_ref().and(readme.map(|node| node.id.clone())),
             about,
             summary: self.summary(),
-            files: parts.iter().map(|part| part.files).sum(),
-            code_files: self.languages().values().sum(),
+            files,
+            code_files,
+            other_files,
             parts,
             starts,
         }
