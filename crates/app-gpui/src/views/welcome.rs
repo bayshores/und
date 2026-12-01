@@ -254,7 +254,6 @@ impl ShellWindow {
     }
 
     pub fn close_themes(&mut self, cx: &mut Context<Self>) {
-        eprintln!("DEBUGC {}", std::backtrace::Backtrace::force_capture());
         if !self.themes_open || self.themes_closing {
             return;
         }
@@ -2248,12 +2247,6 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        eprintln!(
-            "DEBUGR open={} closing={} active={}",
-            self.themes_open,
-            self.themes_closing,
-            window.is_window_active()
-        );
         // The test keys wait for the list of changes on the Changes tab.
         let ready_for_keys = self.project.as_ref().is_some_and(|proj| {
             proj.active_tab != ActiveTab::Changes || proj.changes.impact.is_some()
