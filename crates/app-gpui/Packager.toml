@@ -10,6 +10,9 @@ description = "A map of your code that you can explain."
 long-description = "und reads a project on your computer and draws an exact map of its files and functions and how they connect, read from the code itself."
 category = "DeveloperTool"
 homepage = "https://github.com/bayshores/und"
+# Becomes the "Maintainer" of the .deb package. Without it, the Linux
+# package tools print a warning each time they read their list.
+authors = ["und contributors"]
 license-file = "../../LICENSE"
 
 out-dir = "../../target/gpui-bundle"

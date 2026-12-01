@@ -16,6 +16,7 @@ use serde::Serialize;
 use crate::layout::layered_layout_below;
 use crate::manifest::is_readme;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
+use crate::name_match::{NameMatch, TypedWord};
 use crate::parts::{find_parts, Part, PartFile, PartKind, TEST_PART};
 use crate::tour::{plain_name, FileLinks};
 
@@ -1938,10 +1939,13 @@ impl GraphIndex {
         })
     }
 
-    /// Find nodes by name. Best matches first.
+    /// Find nodes by name. Best matches first: the exact name, then names
+    /// that start with the typed word, names that contain it, ids (paths)
+    /// that contain it, and last the names that are only close to it (see
+    /// `name_match`), so a typing mistake still finds the name.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
+        let mut typed = TypedWord::new(query);
+        if typed.is_empty() {
             return Vec::new();
         }
         // Lower score = better match.
@@ -1951,16 +1955,15 @@ impl GraphIndex {
                 continue;
             }
             let name = node.name.to_lowercase();
-            let score = if name == query {
-                0
-            } else if name.starts_with(&query) {
-                1
-            } else if name.contains(&query) {
-                2
-            } else if node.id.to_lowercase().contains(&query) {
-                3
-            } else {
-                continue;
+            let score = match typed.rank(&name) {
+                Some(NameMatch::Exact) => 0,
+                Some(NameMatch::Start) => 1,
+                Some(NameMatch::Inside) => 2,
+                // A full match in the id (the path) comes before a name
+                // that is only close to the typed word.
+                _ if node.id.to_lowercase().contains(typed.as_str()) => 3,
+                Some(NameMatch::Close(far)) => 4_u8.saturating_add(far),
+                None => continue,
             };
             scored.push((score, node.name.len(), index));
         }

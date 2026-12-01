@@ -12,7 +12,11 @@
   <img src="https://img.shields.io/badge/AI%20tokens%20to%20map-0-1f2328?labelColor=0a0b0e" alt="AI tokens to map: 0" />
 </p>
 
+<p><b>Early alpha (v0.1).</b> und works, and parts of it will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>
+
 <p>
+  <a href="#download-it"><b>Download</b></a>
+  &nbsp;·&nbsp;
   <a href="#build-it"><b>Build it</b></a>
   &nbsp;·&nbsp;
   <a href="#use-it"><b>Commands</b></a>
@@ -90,9 +94,38 @@ Measured on this repository (103 files) on an Apple Silicon Mac:
 
 **Languages:** TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
 
+## Download it
+
+Version 0.1 is an early alpha: the first version other people can try. All files are on the [release page](https://github.com/bayshores/und/releases/tag/v0.1.0), with a list of checksums (`SHA256SUMS`).
+
+There are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal, shows the map in your browser, and is what a coding agent uses. You can use one without the other.
+
+| Your computer | Desktop app | Command-line program |
+|---|---|---|
+| Mac | [und_0.1.0_universal.dmg](https://github.com/bayshores/und/releases/download/v0.1.0/und_0.1.0_universal.dmg) | [Apple Silicon](https://github.com/bayshores/und/releases/download/v0.1.0/und-aarch64-apple-darwin) · [Intel](https://github.com/bayshores/und/releases/download/v0.1.0/und-x86_64-apple-darwin) |
+| Windows | [und-gpui_0.1.0_x64_en-US.msi](https://github.com/bayshores/und/releases/download/v0.1.0/und-gpui_0.1.0_x64_en-US.msi) | [und-x86_64-pc-windows-msvc.exe](https://github.com/bayshores/und/releases/download/v0.1.0/und-x86_64-pc-windows-msvc.exe) |
+| Linux | [.deb](https://github.com/bayshores/und/releases/download/v0.1.0/und-gpui_0.1.0_amd64.deb) · [.AppImage](https://github.com/bayshores/und/releases/download/v0.1.0/und-gpui_0.1.0_x86_64.AppImage) | [x86_64](https://github.com/bayshores/und/releases/download/v0.1.0/und-x86_64-unknown-linux-gnu) · [arm64](https://github.com/bayshores/und/releases/download/v0.1.0/und-aarch64-unknown-linux-gnu) |
+
+**Desktop app**
+
+- **Mac:** open the `.dmg` file and drag und into Applications. The app is signed, and Apple has checked it.
+- **Windows:** open the `.msi` file. It is not signed yet, so Windows shows "Windows protected your PC". Choose "More info", then "Run anyway".
+- **Linux:** install the `.deb` file with `sudo apt install ./und-gpui_0.1.0_amd64.deb`. Or make the `.AppImage` file runnable with `chmod +x und-gpui_0.1.0_x86_64.AppImage` and start it.
+
+**Command-line program**, on a Mac or on Linux (put the name of your file in place of `und-aarch64-apple-darwin`):
+
+```sh
+cd ~/Downloads
+chmod +x und-aarch64-apple-darwin
+mv und-aarch64-apple-darwin und
+./und serve my-project
+```
+
+On Windows, rename the file to `und.exe` and run `.\und.exe serve my-project` in the folder it is in.
+
 ## Build it
 
-There is no download yet, so you build und from the source code. You need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
+To build und from the source code instead, you need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
 
 1. Download this repository and go into its folder:
    ```sh
@@ -255,4 +288,4 @@ Copyright (C) 2026 bayshores.
 
 und is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
 
-Some logic is ported from Understand-Anything, which is MIT licensed. The text is set in IBM Plex Sans, under the SIL Open Font License. Details are in [NOTICE](NOTICE).
+Some logic is ported from Understand-Anything, which is MIT licensed. The text is set in IBM Plex Sans, under the SIL Open Font License. The small icons for the language of a file in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).

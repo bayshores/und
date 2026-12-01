@@ -19,8 +19,8 @@ use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
 
 use crate::assets::{
-    icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, ICON_CSS, ICON_GNUBASH, ICON_HTML5,
-    ICON_PYTHON, ICON_REACT, ICON_RUST, ICON_TYPESCRIPT, ICON_VITE,
+    icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, ICON_CSS, ICON_GNUBASH, ICON_GO,
+    ICON_HTML5, ICON_JAVASCRIPT, ICON_PYTHON, ICON_REACT, ICON_RUST, ICON_TYPESCRIPT, ICON_VITE,
 };
 use crate::state::{CameraState, LabelMode};
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -80,14 +80,16 @@ pub struct TerritoryCanvasProps<'a> {
     pub quiz_overlay: Option<&'a QuizCanvasOverlay>,
 }
 
-/// Maps `TerritoryCard::icon_kind` or file path to an official bundled Simple Icons SVG.
+/// Maps `TerritoryCard::icon_kind` or file path to a bundled icon.
 pub fn icon_for_card(icon_kind: &str, file_label: &str) -> Option<&'static str> {
     if let Some(by_file) = icon_path_for_file(file_label) {
         return Some(by_file);
     }
     match icon_kind.to_ascii_lowercase().as_str() {
         "react" | "tsx" | "jsx" => Some(ICON_REACT),
-        "typescript" | "javascript" | "ts" | "js" => Some(ICON_TYPESCRIPT),
+        "typescript" | "ts" => Some(ICON_TYPESCRIPT),
+        "javascript" | "js" => Some(ICON_JAVASCRIPT),
+        "go" => Some(ICON_GO),
         "html" | "html5" => Some(ICON_HTML5),
         "css" | "scss" => Some(ICON_CSS),
         "rust" | "rs" => Some(ICON_RUST),
@@ -98,13 +100,13 @@ pub fn icon_for_card(icon_kind: &str, file_label: &str) -> Option<&'static str> 
     }
 }
 
-/// Resolves a harmonious `ThemeTokens` color for an official Simple Icon path.
+/// Resolves a harmonious `ThemeTokens` color for a bundled icon path.
 pub fn icon_tint(icon_path: &str, theme: &ThemeTokens) -> u32 {
     match icon_path {
         ICON_REACT | ICON_TYPESCRIPT => theme.accent_outgoing,
-        ICON_RUST | ICON_HTML5 => theme.accent_incoming,
+        ICON_RUST | ICON_HTML5 | ICON_JAVASCRIPT => theme.accent_incoming,
         ICON_CSS | ICON_VITE => theme.syntax_keyword,
-        ICON_PYTHON => theme.syntax_type,
+        ICON_PYTHON | ICON_GO => theme.syntax_type,
         ICON_GNUBASH => theme.accent_success,
         _ => theme.text_secondary,
     }
@@ -1491,8 +1493,9 @@ fn render_quiz_mark(is_correct: bool, color: u32) -> AnyElement {
     .into_any_element()
 }
 
-/// Bottom-left Quiz legend capsule matching `M89pYu.png` (horizontal wire bars, zero status dots).
-fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
+/// The frame of a legend: a pill with a thin border. The legend of the
+/// Flat map and the legend of the Stack share it, so that they look alike.
+pub(crate) fn legend_capsule(theme: &ThemeTokens) -> gpui::Div {
     div()
         .h(px(34.0))
         .px(px(14.0))
@@ -1503,48 +1506,47 @@ fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(16.0))
+}
+
+/// The short bar that stands for a line on the map, in the line's color.
+pub(crate) fn legend_bar(color: u32) -> gpui::Div {
+    div().w(px(14.0)).h(px(2.5)).rounded_full().bg(rgb(color))
+}
+
+/// One entry of a legend: a small sample of the mark, then its name.
+pub(crate) fn legend_entry(
+    theme: &ThemeTokens,
+    sample: impl IntoElement,
+    label: &'static str,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(sample)
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_outgoing)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Question focus"),
-                ),
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_secondary))
+                .child(label),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_success)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Proven answer link"),
-                ),
-        )
+}
+
+/// Bottom-left Quiz legend capsule matching `M89pYu.png` (horizontal wire bars, zero status dots).
+fn render_quiz_legend(theme: &ThemeTokens) -> AnyElement {
+    legend_capsule(theme)
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_outgoing),
+            "Question focus",
+        ))
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_success),
+            "Proven answer link",
+        ))
         .into_any_element()
 }
 
@@ -1596,60 +1598,24 @@ fn build_rounded_polyline(
 
 /// Bottom-left fiber legend capsule (uses horizontal wire bars, zero status dots).
 fn render_fiber_legend(theme: &ThemeTokens) -> AnyElement {
-    div()
-        .h(px(34.0))
-        .px(px(14.0))
-        .rounded_full()
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .flex()
-        .items_center()
-        .gap(px(16.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_incoming)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Used by"),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(rgb(theme.accent_outgoing)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_secondary))
-                        .child("Uses"),
-                ),
-        )
+    legend_capsule(theme)
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_incoming),
+            USED_BY_WORDS,
+        ))
+        .child(legend_entry(
+            theme,
+            legend_bar(theme.accent_outgoing),
+            USES_WORDS,
+        ))
         .into_any_element()
 }
+
+/// The names of the two kinds of lines, in the legend of the Flat map
+/// and in the legend of the Stack.
+pub(crate) const USED_BY_WORDS: &str = "Used by";
+pub(crate) const USES_WORDS: &str = "Uses";
 
 /// Bottom-right zoom and Fit control capsule (`- 100% + Fit`).
 fn render_zoom_capsule(
@@ -1789,7 +1755,13 @@ fn sample_icon_for_part(index: &GraphIndex, part: &OverviewPart) -> Option<&'sta
     let is_primary_code_icon = |icon: &str| {
         matches!(
             icon,
-            ICON_REACT | ICON_TYPESCRIPT | ICON_RUST | ICON_PYTHON | ICON_GNUBASH
+            ICON_REACT
+                | ICON_TYPESCRIPT
+                | ICON_JAVASCRIPT
+                | ICON_GO
+                | ICON_RUST
+                | ICON_PYTHON
+                | ICON_GNUBASH
         )
     };
     if let Some(view) = index.view(&part.id) {

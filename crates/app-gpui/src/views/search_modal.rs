@@ -15,6 +15,7 @@ use gpui::{
     MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::model::NodeKind;
+use und_core::name_match::{NameMatch, TypedWord};
 use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
 
@@ -33,9 +34,22 @@ pub struct FindMatch {
     pub subtitle: Option<String>,
 }
 
+/// Sort keys of a match. A smaller one is listed first. The keys for a full
+/// match in a file's name, role or path are 0 to 3.
+const SCORE_SYMBOL: u8 = 4;
+/// A file whose name is only close to the typed word (a typing mistake).
+/// How far away it is, is added to this, so it must stay below the next one.
+const SCORE_CLOSE_FILE: u8 = 10;
+/// A file with a function or class whose name is only close to the typed word.
+const SCORE_CLOSE_SYMBOL: u8 = 100;
+
 /// Live-filters project files by filename, path, plain-English role, and symbol names.
+///
+/// A typing mistake in a name is forgiven (see `und_core::name_match`). Full
+/// matches are listed first, the forgiven ones after them.
 pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Vec<FindMatch> {
-    let trimmed = query.trim().to_ascii_lowercase();
+    let mut typed = TypedWord::new(query);
+    let trimmed = typed.as_str().to_string();
     let overview = index.overview();
     let part_for_path = |path: &str| -> String {
         overview
@@ -108,6 +122,8 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
             2
         } else if rel_lower.contains(&trimmed) {
             3
+        } else if let Some(far) = typed.close(&name_lower) {
+            SCORE_CLOSE_FILE + far.min(SCORE_CLOSE_SYMBOL - SCORE_CLOSE_FILE - 1)
         } else {
             continue;
         };
@@ -142,8 +158,14 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
             .path
             .clone()
             .unwrap_or_else(|| file_node.id.clone());
+        // `GraphIndex::search` also returns names that are only close to the
+        // typed word. They go after everything that matched in full.
+        let score = match typed.rank(&hit.name.to_lowercase()) {
+            Some(NameMatch::Close(far)) => SCORE_CLOSE_SYMBOL.saturating_add(far),
+            _ => SCORE_SYMBOL,
+        };
         scored.push((
-            4,
+            score,
             hit.name.len(),
             FindMatch {
                 file_id: file_node.id.clone(),
@@ -483,20 +505,8 @@ mod tests {
     use und_core::lang::{classify, FileClass};
     use und_core::resolve::{build_graph, ProjectFile};
 
-    #[test]
-    fn filters_by_plain_english_role_and_filename() {
-        let sources = [
-            ("ui/src/main.tsx", "import { App } from './App';\nApp();\n"),
-            ("ui/src/App.tsx", "export function App() { return null; }\n"),
-            (
-                "ui/src/RehearsePanel.tsx",
-                "export function RehearsePanel() { return null; }\n",
-            ),
-            (
-                "ui/src/api.ts",
-                "export function fetchQuiz() { return []; }\n",
-            ),
-        ];
+    /// Builds the index of a project from pairs of (path, text of the file).
+    fn index_of(sources: &[(&str, &str)]) -> GraphIndex {
         let files: Vec<ProjectFile> = sources
             .iter()
             .map(|(path, src)| {
@@ -514,7 +524,31 @@ mod tests {
             })
             .collect();
         let graph = build_graph(Path::new("/tmp/find-test"), &files).graph;
-        let index = GraphIndex::new(graph);
+        GraphIndex::new(graph)
+    }
+
+    /// The paths of the files found for `query`, best match first.
+    fn found(index: &GraphIndex, query: &str) -> Vec<String> {
+        search_project_files(index, query, 12)
+            .into_iter()
+            .map(|m| m.file_id)
+            .collect()
+    }
+
+    #[test]
+    fn filters_by_plain_english_role_and_filename() {
+        let index = index_of(&[
+            ("ui/src/main.tsx", "import { App } from './App';\nApp();\n"),
+            ("ui/src/App.tsx", "export function App() { return null; }\n"),
+            (
+                "ui/src/RehearsePanel.tsx",
+                "export function RehearsePanel() { return null; }\n",
+            ),
+            (
+                "ui/src/api.ts",
+                "export function fetchQuiz() { return []; }\n",
+            ),
+        ]);
 
         // Search by plain-English role ("Data Loader" matches ui/src/api.ts).
         let by_role = search_project_files(&index, "Data Loader", 8);
@@ -533,5 +567,140 @@ mod tests {
         // Empty query returns starting files first.
         let empty = search_project_files(&index, "", 8);
         assert!(!empty.is_empty());
+    }
+
+    const SHOP: &[(&str, &str)] = &[
+        ("shop/src/cart.ts", "export const total = 1;\n"),
+        ("shop/src/carts.ts", "export const all = 1;\n"),
+        ("shop/src/smart_cart.ts", "export const smart = 1;\n"),
+        ("shop/src/chart.ts", "export const bars = 1;\n"),
+        ("shop/src/router.ts", "export const routes = 1;\n"),
+        ("shop/src/footer.ts", "export const links = 1;\n"),
+    ];
+
+    #[test]
+    fn letters_in_order_find_a_file() {
+        let index = index_of(SHOP);
+        // "crt" is in no name, but c, r, t are in "cart.ts" in this order.
+        assert_eq!(
+            found(&index, "crt").first().map(String::as_str),
+            Some("shop/src/cart.ts")
+        );
+    }
+
+    #[test]
+    fn one_wrong_missing_or_swapped_letter_still_finds_a_file() {
+        let index = index_of(SHOP);
+        for typed in ["ruter", "roiter", "rotuer"] {
+            assert_eq!(
+                found(&index, typed),
+                vec!["shop/src/router.ts".to_string()],
+                "typed: {typed}"
+            );
+        }
+        // Too far from every name: nothing is found.
+        assert!(found(&index, "zzzzz").is_empty());
+    }
+
+    #[test]
+    fn exact_and_start_matches_stay_before_forgiven_ones() {
+        let index = index_of(SHOP);
+        assert_eq!(
+            found(&index, "cart"),
+            vec![
+                // Starts with "cart", shortest name first.
+                "shop/src/cart.ts".to_string(),
+                "shop/src/carts.ts".to_string(),
+                // Contains "cart".
+                "shop/src/smart_cart.ts".to_string(),
+                // Only close to "cart": c, a, r, t in order with an "h" between.
+                "shop/src/chart.ts".to_string(),
+            ]
+        );
+        assert_eq!(
+            found(&index, "cart.ts").first().map(String::as_str),
+            Some("shop/src/cart.ts")
+        );
+    }
+
+    #[test]
+    fn a_forgiven_name_of_a_function_comes_after_a_forgiven_file_name() {
+        let index = index_of(&[
+            ("app/src/router.ts", "export const routes = 1;\n"),
+            (
+                "app/src/links.ts",
+                "export function rooter() { return 1; }\n",
+            ),
+        ]);
+        let hits = search_project_files(&index, "roiter", 12);
+        let listed: Vec<(&str, Option<&str>)> = hits
+            .iter()
+            .map(|m| (m.file_id.as_str(), m.subtitle.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("app/src/router.ts", None),
+                ("app/src/links.ts", Some("Defines rooter")),
+            ]
+        );
+    }
+
+    /// The Find list is filled again on every key press, so one search of a
+    /// big project has to stay well below the time of one drawn frame or two.
+    #[test]
+    fn searching_10_000_files_is_fast() {
+        const WORDS: [&str; 20] = [
+            "cart", "router", "user", "profile", "order", "invoice", "button", "panel", "store",
+            "index", "login", "session", "report", "chart", "table", "form", "search", "theme",
+            "config", "helper",
+        ];
+        let paths: Vec<String> = (0..10_000)
+            .map(|n| {
+                format!(
+                    "app/src/area{}/{}_{}_{}.ts",
+                    n % 50,
+                    WORDS[n % 20],
+                    WORDS[(n / 20) % 20],
+                    n
+                )
+            })
+            .collect();
+        let sources: Vec<(&str, &str)> = paths
+            .iter()
+            .map(|path| (path.as_str(), "export const value = 1;\n"))
+            .collect();
+        let index = index_of(&sources);
+
+        // Words with a mistake are the slowest: no name matches in full, so
+        // every name is compared letter by letter.
+        let queries = ["crt", "roiter", "invoise_buton", "profile"];
+        let mut slowest = std::time::Duration::ZERO;
+        for query in queries {
+            // The best of three runs, so that one pause of the computer
+            // does not fail the test.
+            let best = (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let hits = search_project_files(&index, query, 12);
+                    std::hint::black_box(hits);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            println!("find {query:?} in 10,000 files: {best:?}");
+            slowest = slowest.max(best);
+        }
+        assert!(!search_project_files(&index, "ruter", 12).is_empty());
+        // The limit is for the app as people get it (a release build):
+        // `cargo test --release -p und-app-gpui searching_10_000 -- --nocapture`
+        // prints the times. A test build is not optimized and runs about
+        // ten times slower, so it gets a wide limit that only catches a
+        // search that became much slower.
+        let limit_ms = if cfg!(debug_assertions) { 1000 } else { 50 };
+        assert!(
+            slowest.as_millis() < limit_ms,
+            "the slowest search took {slowest:?}, the limit is {limit_ms} ms"
+        );
     }
 }
