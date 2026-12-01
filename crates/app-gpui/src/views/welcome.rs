@@ -26,22 +26,22 @@ use crate::anim::{
     SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
-use crate::canvas::overview::{OverviewCanvas, StoryState};
+use crate::canvas::overview::StoryState;
 use crate::canvas::stack::{
-    render_stack_canvas, render_view_switch, StackActions, StackCamera, StackCanvasProps,
-    StackClick, StackMarks, StackSettings, StackState,
+    render_stack_canvas, render_view_switch, FlagSign, StackActions, StackCamera, StackCanvasProps,
+    StackClick, StackFlag, StackMarks, StackSettings, StackState,
 };
 use crate::canvas::territory::{
-    render_territory_canvas, QuizCanvasOverlay, TerritoryCallbacks, TerritoryCanvasProps,
-    RESPONSIVE_STACK_WIDTH,
+    render_territory_canvas, TerritoryCallbacks, TerritoryCanvasProps, RESPONSIVE_STACK_WIDTH,
 };
 use crate::platform;
 use crate::state::{
-    ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, RepoPreferencesStore,
+    ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, QuizSessionSlot,
+    RepoPreferencesStore,
 };
 use crate::theme::{RecentProject, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::changes::{
-    load_recent_commits, render_changes_canvas, ChangesActions, ChangesCanvasProps,
+    load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
 };
 use crate::views::code_sheet::{
     render_code_sheet, CachedCodeProof, CodeSheetActions, CodeSheetProps, NeighborListTab,
@@ -100,7 +100,6 @@ pub struct ShellWindow {
     error_message: Option<String>,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
-    story_canvas: Option<Entity<OverviewCanvas>>,
     story_sheet: Option<Entity<StorySheet>>,
     _story_sub: Option<Subscription>,
     cached_proof: Option<CachedCodeProof>,
@@ -168,7 +167,6 @@ impl ShellWindow {
             error_message: None,
             project: None,
             story_state: None,
-            story_canvas: None,
             story_sheet: None,
             _story_sub: None,
             cached_proof: None,
@@ -568,50 +566,9 @@ impl ShellWindow {
                 }
             }
         }
-        if std::env::var("UND_STORY_ZOOMED_AWAY")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-        {
-            initial_state.apply_demo_zoom_away();
-        }
 
         let story = cx.new(|_| initial_state);
         let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
-
-        let shell_for_part = cx.entity().downgrade();
-        let on_open_part = Rc::new(
-            move |part_id: String, part_name: String, window: &mut Window, cx: &mut App| {
-                let _ = shell_for_part.update(cx, |this, cx| {
-                    let old_tab = this
-                        .project
-                        .as_ref()
-                        .map(|p| p.active_tab)
-                        .unwrap_or(ActiveTab::Story);
-                    if let Some(proj) = this.project.as_mut() {
-                        if proj.index.view(&part_id).is_some() {
-                            proj.navigate_to_view(part_id.clone(), None);
-                        } else {
-                            proj.set_tab(ActiveTab::Map);
-                        }
-                        proj.notice_message = Some(format!("Focused {part_name} on Map"));
-                    }
-                    if old_tab != ActiveTab::Map {
-                        this.prev_tab = old_tab;
-                        this.tab_change_gen = this.tab_change_gen.wrapping_add(1);
-                    }
-                    this.refresh_cached_proof();
-                    window.focus(&this.root_focus);
-                    cx.notify();
-                });
-            },
-        );
-
-        let shell_for_canvas_file = cx.entity().downgrade();
-        let on_canvas_file = Rc::new(move |file_id: String, window: &mut Window, cx: &mut App| {
-            let _ = shell_for_canvas_file.update(cx, |this, cx| {
-                this.jump_to_file(file_id.clone(), window, cx);
-            });
-        });
 
         let shell_for_sheet_file = cx.entity().downgrade();
         let on_sheet_file = Rc::new(move |file_id: String, window: &mut Window, cx: &mut App| {
@@ -628,15 +585,25 @@ impl ShellWindow {
             });
         });
 
-        let story_canvas = cx.new(|cx| {
-            OverviewCanvas::new(story.clone(), Some(on_open_part), Some(on_canvas_file), cx)
+        let shell_for_quiz = cx.entity().downgrade();
+        let on_take_quiz = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = shell_for_quiz.update(cx, |this, cx| {
+                this.select_tab(ActiveTab::Quiz, cx);
+                window.focus(&this.root_focus);
+            });
         });
+
         let story_sheet = cx.new(|cx| {
-            StorySheet::new(story.clone(), Some(on_jump_to_map), Some(on_sheet_file), cx)
+            StorySheet::new(
+                story.clone(),
+                Some(on_jump_to_map),
+                Some(on_take_quiz),
+                Some(on_sheet_file),
+                cx,
+            )
         });
 
         self.story_state = Some(story);
-        self.story_canvas = Some(story_canvas);
         self.story_sheet = Some(story_sheet);
         self._story_sub = Some(story_sub);
     }
@@ -644,7 +611,6 @@ impl ShellWindow {
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
         self.story_state = None;
-        self.story_canvas = None;
         self.story_sheet = None;
         self._story_sub = None;
         self.cached_proof = None;
@@ -1318,6 +1284,7 @@ impl ShellWindow {
                         on_back: Rc::new(|_, _| {}),
                     },
                     labels: false,
+                    click_hint: "",
                 });
                 div()
                     .flex_1()
@@ -1527,7 +1494,14 @@ impl ShellWindow {
                 territory_callbacks,
             )
         } else {
-            stack_map_element(&mut self.stack, proj, theme, cx.weak_entity(), window)
+            stack_element(
+                &mut self.stack,
+                proj,
+                theme,
+                StackShows::Map,
+                cx.weak_entity(),
+                window,
+            )
         };
         let territory_el = div()
             .relative()
@@ -1648,14 +1622,43 @@ impl ShellWindow {
 
     /// A release of the mouse button over the Stack: the end of a drag,
     /// or a click that selects the file under it.
+    /// The zoom keys. `by` is how much nearer the picture comes; `None`
+    /// is "Fit". The Stack is the picture of every tab, but for the Map
+    /// laid flat.
+    fn zoom_picture(&mut self, by: Option<f32>, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let glides = !platform::reduce_motion_enabled();
+        if proj.active_tab == ActiveTab::Map && self.map_flat {
+            match by {
+                Some(by) if by > 0.0 => proj.camera.zoom_in(),
+                Some(_) => proj.camera.zoom_out(),
+                None => proj.camera.reset_fit(),
+            }
+        } else {
+            match by {
+                Some(by) => self.stack.zoom_by(by, glides),
+                // On a tab that sends the camera to its files, "Fit"
+                // goes back to them.
+                None => self.stack.look_again(glides),
+            }
+        }
+        cx.notify();
+    }
+
+    /// A click on the Stack. What it does depends on the tab: it selects
+    /// a file on the Map, answers on the Quiz, and opens what changed in a
+    /// file on Changes.
     fn stack_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        match self.stack.release(position) {
-            StackClick::Drag => {}
-            StackClick::Folder => cx.notify(),
-            StackClick::Block(id) => {
-                let Some(proj) = self.project.as_mut() else {
-                    return;
-                };
+        let click = self.stack.release(position);
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        match (proj.active_tab, click) {
+            (_, StackClick::Drag) => {}
+            (_, StackClick::Folder) => cx.notify(),
+            (ActiveTab::Map, StackClick::Block(id)) => {
                 let before = proj.selected_file_id.clone();
                 proj.select_file(&id);
                 proj.notice_message = None;
@@ -1665,33 +1668,81 @@ impl ShellWindow {
                 self.refresh_cached_proof();
                 cx.notify();
             }
-            StackClick::Empty => {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.clear_selection();
-                }
+            (ActiveTab::Map, StackClick::Empty) => {
+                proj.clear_selection();
                 self.cached_proof = None;
                 self.expanded_neighbors = None;
                 cx.notify();
             }
+            (ActiveTab::Quiz, StackClick::Block(id)) => {
+                let scene = self.stack.scene_for(&proj.root, &proj.index);
+                let choice = quiz_choice_blocks(&proj.quiz, &proj.index, &scene)
+                    .into_iter()
+                    .find(|(_, block)| *block == id);
+                if let Some((number, _)) = choice {
+                    if proj.quiz.answer_choice(&proj.index, number) {
+                        cx.notify();
+                    }
+                }
+            }
+            (ActiveTab::Changes, StackClick::Block(id)) => {
+                let scene = self.stack.scene_for(&proj.root, &proj.index);
+                let file = proj.changes.impact.as_ref().and_then(|impact| {
+                    impact
+                        .changed
+                        .iter()
+                        .filter(|file| ChangeKind::of(file.status) != ChangeKind::Deleted)
+                        .find(|file| scene.block_id_of(&file.path).as_deref() == Some(&id))
+                        .map(|file| file.path.clone())
+                });
+                if let Some(path) = file {
+                    if proj.changes.selected_file.as_deref() != Some(path.as_str()) {
+                        self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+                    }
+                    proj.changes.selected_file = Some(path);
+                    proj.changes.copied_notice = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
         }
     }
 
-    fn render_story_workspace(&self, theme: &ThemeTokens) -> AnyElement {
-        if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
-            return workspace(
-                theme,
-                canvas.clone(),
-                Some(sheet.clone().into_any_element()),
-            );
-        }
-        div().flex_1().bg(rgb(theme.canvas_bg)).into_any_element()
+    fn render_story_workspace(
+        &mut self,
+        theme: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (Some(story), Some(sheet), Some(proj)) =
+            (&self.story_state, &self.story_sheet, &self.project)
+        else {
+            return div().flex_1().into_any_element();
+        };
+        // The files of the stop the Story is at. A stop about whole parts
+        // names no files of its own: then its key files stand for it.
+        let stop = story.read(cx).current_stop();
+        let near = !stop.highlighted_files.is_empty();
+        let files: Vec<String> = if near {
+            stop.highlighted_files.clone()
+        } else {
+            stop.key_files.iter().map(|file| file.id.clone()).collect()
+        };
+        let picture = stack_element(
+            &mut self.stack,
+            proj,
+            theme,
+            StackShows::Story { files, near },
+            cx.weak_entity(),
+            window,
+        );
+        workspace(theme, picture, Some(sheet.clone().into_any_element()))
     }
 
     fn render_quiz_workspace(
         &mut self,
         theme: &ThemeTokens,
-        window_width: f32,
-        visual_camera: CameraState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_quiz_ready();
@@ -1699,131 +1750,13 @@ impl ShellWindow {
             return div().into_any_element();
         };
 
-        let quiz_view_id = proj.quiz.active_view_id(&proj.index, &proj.active_view_id);
-        let overlay =
-            (!proj.quiz.questions.is_empty() && !proj.quiz.finished).then(|| QuizCanvasOverlay {
-                subject_id: proj.quiz.subject_id.clone(),
-                choice_ids: proj.quiz.choice_ids.clone(),
-                correct_id: proj.quiz.correct_id.clone(),
-                wrong_id: proj.quiz.wrong_id.clone(),
-            });
-
-        let weak_card = cx.weak_entity();
-        let weak_mode = cx.weak_entity();
-        let weak_zi = cx.weak_entity();
-        let weak_zo = cx.weak_entity();
-        let weak_fit = cx.weak_entity();
-        let weak_pan = cx.weak_entity();
-        let weak_wheel_zoom = cx.weak_entity();
-        let weak_drag_start = cx.weak_entity();
-        let weak_drag_move = cx.weak_entity();
-        let weak_drag_end = cx.weak_entity();
-
-        let territory_callbacks = TerritoryCallbacks {
-            on_click_card: Rc::new(move |card, _window, cx| {
-                let _ = weak_card.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        if proj.quiz.answer_by_file_id(&proj.index, &card.id) {
-                            cx.notify();
-                        }
-                    }
-                });
-            }),
-            on_hover_card: Rc::new(|_, _, _| {}),
-            on_clear_selection: Rc::new(|_window, _cx| {}),
-            on_select_neighbor_part: Rc::new(|_view_id, _window, _cx| {}),
-            on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
-                let _ = weak_mode.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.set_label_mode(mode);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_zoom_in: Rc::new(move |_window, cx| {
-                let _ = weak_zi.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_in();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_zoom_out: Rc::new(move |_window, cx| {
-                let _ = weak_zo.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_out();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_fit_camera: Rc::new(move |_window, cx| {
-                let _ = weak_fit.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.reset_fit();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_pan_delta: Rc::new(move |dx, dy, _window, cx| {
-                let _ = weak_pan.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.pan_by(dx, dy);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_wheel_zoom: Rc::new(move |step, _window, cx| {
-                let _ = weak_wheel_zoom.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.set_zoom(proj.camera.zoom + step);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_drag_start: Rc::new(move |pos, _window, cx| {
-                let _ = weak_drag_start.update(cx, |this, _| {
-                    this.drag_last_pos = Some(pos);
-                    this.drag_moved = false;
-                });
-            }),
-            on_drag_move: Rc::new(move |pos, _window, cx| {
-                let _ = weak_drag_move.update(cx, |this, cx| {
-                    if let Some(prev) = this.drag_last_pos {
-                        let dx = f32::from(pos.x - prev.x);
-                        let dy = f32::from(pos.y - prev.y);
-                        if dx.abs() + dy.abs() > 2.0 {
-                            this.drag_moved = true;
-                            if let Some(proj) = this.project.as_mut() {
-                                proj.camera.pan_by(dx, dy);
-                            }
-                            this.drag_last_pos = Some(pos);
-                            cx.notify();
-                        }
-                    }
-                });
-            }),
-            on_drag_end: Rc::new(move |_window, cx| {
-                let _ = weak_drag_end.update(cx, |this, _| {
-                    this.drag_last_pos = None;
-                });
-            }),
-        };
-
-        let territory_el = render_territory_canvas(
-            TerritoryCanvasProps {
-                index: &proj.index,
-                overview: &proj.overview,
-                active_view_id: &quiz_view_id,
-                selected_file_id: None,
-                hovered_card_id: None,
-                hovered_target_id: None,
-                label_mode: proj.label_mode,
-                camera: visual_camera,
-                theme,
-                window_width,
-                quiz_overlay: overlay.as_ref(),
-            },
-            territory_callbacks,
+        let picture = stack_element(
+            &mut self.stack,
+            proj,
+            theme,
+            StackShows::Quiz,
+            cx.weak_entity(),
+            window,
         );
 
         let weak_pick = cx.weak_entity();
@@ -1887,13 +1820,13 @@ impl ShellWindow {
             },
         );
 
-        workspace(theme, territory_el, Some(quiz_sheet_el))
+        workspace(theme, picture, Some(quiz_sheet_el))
     }
 
     fn render_changes_workspace(
         &mut self,
         theme: &ThemeTokens,
-        window_width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self
@@ -1916,12 +1849,21 @@ impl ShellWindow {
         let weak_commit = cx.weak_entity();
         let weak_back = cx.weak_entity();
 
-        let changes_main = render_changes_canvas(
+        let picture = stack_element(
+            &mut self.stack,
+            proj,
+            theme,
+            StackShows::Changes,
+            cx.weak_entity(),
+            window,
+        );
+
+        // The panel: the list of all changes, until one file is opened.
+        let changes_list = render_changes_panel(
             ChangesCanvasProps {
                 index: &proj.index,
                 state: &proj.changes,
                 theme,
-                window_width,
             },
             ChangesActions {
                 on_select_changed_file: Rc::new(move |path, _window, cx| {
@@ -1984,10 +1926,10 @@ impl ShellWindow {
                 .changes
                 .selected_file
                 .as_deref()
-                .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))
-                .or_else(|| impact.changed.first())?;
+                .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))?;
 
             let weak_copy = cx.weak_entity();
+            let weak_list = cx.weak_entity();
             let weak_map = cx.weak_entity();
             let weak_open = cx.weak_entity();
 
@@ -2021,6 +1963,15 @@ impl ShellWindow {
                             this.open_project_file(&rel_path, line, cx);
                         });
                     }),
+                    on_back: Rc::new(move |_window, cx| {
+                        let _ = weak_list.update(cx, |this, cx| {
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.changes.selected_file = None;
+                                proj.changes.copied_notice = None;
+                            }
+                            cx.notify();
+                        });
+                    }),
                 },
             ))
         });
@@ -2038,7 +1989,7 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        workspace(theme, changes_main, diff_sheet_animated)
+        workspace(theme, picture, diff_sheet_animated.or(Some(changes_list)))
     }
 }
 
@@ -2179,11 +2130,9 @@ impl Render for ShellWindow {
                 ActiveTab::Map => {
                     self.render_map_workspace(&theme, window_width, visual_camera, window, cx)
                 }
-                ActiveTab::Story => self.render_story_workspace(&theme),
-                ActiveTab::Quiz => {
-                    self.render_quiz_workspace(&theme, window_width, visual_camera, cx)
-                }
-                ActiveTab::Changes => self.render_changes_workspace(&theme, window_width, cx),
+                ActiveTab::Story => self.render_story_workspace(&theme, window, cx),
+                ActiveTab::Quiz => self.render_quiz_workspace(&theme, window, cx),
+                ActiveTab::Changes => self.render_changes_workspace(&theme, window, cx),
             };
             div()
                 .flex_1()
@@ -2270,68 +2219,13 @@ impl Render for ShellWindow {
                     }
                 }))
                 .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                    let on_story = this
-                        .project
-                        .as_ref()
-                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                    if on_story {
-                        if let Some(story) = &this.story_state {
-                            story.update(cx, |s, cx| {
-                                s.zoom_by(0.15);
-                                cx.notify();
-                            });
-                        }
-                    } else if let Some(proj) = this.project.as_mut() {
-                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack.zoom_by(0.15, !platform::reduce_motion_enabled());
-                        } else {
-                            proj.camera.zoom_in();
-                        }
-                        cx.notify();
-                    }
+                    this.zoom_picture(Some(0.15), cx);
                 }))
                 .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                    let on_story = this
-                        .project
-                        .as_ref()
-                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                    if on_story {
-                        if let Some(story) = &this.story_state {
-                            story.update(cx, |s, cx| {
-                                s.zoom_by(-0.15);
-                                cx.notify();
-                            });
-                        }
-                    } else if let Some(proj) = this.project.as_mut() {
-                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack
-                                .zoom_by(-0.15, !platform::reduce_motion_enabled());
-                        } else {
-                            proj.camera.zoom_out();
-                        }
-                        cx.notify();
-                    }
+                    this.zoom_picture(Some(-0.15), cx);
                 }))
                 .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
-                    let on_story = this
-                        .project
-                        .as_ref()
-                        .is_some_and(|p| p.active_tab == ActiveTab::Story);
-                    if on_story {
-                        if let Some(story) = &this.story_state {
-                            story.update(cx, |s, cx| {
-                                s.fit_canvas();
-                                cx.notify();
-                            });
-                        }
-                    } else if let Some(proj) = this.project.as_mut() {
-                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
-                            this.stack.fit(!platform::reduce_motion_enabled());
-                        } else {
-                            proj.camera.reset_fit();
-                        }
-                        cx.notify();
-                    }
+                    this.zoom_picture(None, cx);
                 }))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                     if let Some(first) = paths.paths().first() {
@@ -2633,34 +2527,64 @@ impl Render for ShellWindow {
 
 /// The Stack of the Map tab, with the selected file and its connections
 /// marked, and the mouse wired to turn, move, zoom and select.
-fn stack_map_element(
-    stack: &mut StackState,
-    proj: &ProjectState,
-    theme: &ThemeTokens,
-    weak: gpui::WeakEntity<ShellWindow>,
-    window: &mut Window,
-) -> AnyElement {
-    let reduce_motion = platform::reduce_motion_enabled();
-    let scene = stack.scene_for(&proj.root, &proj.index);
-    if stack.keeps_moving(reduce_motion) {
-        let handle = weak.clone();
-        window.on_next_frame(move |_, cx| {
-            let _ = handle.update(cx, |_, cx| cx.notify());
-        });
-    }
+/// What the Stack marks on a tab.
+enum StackShows {
+    /// The selected file and the files it is connected with.
+    Map,
+    /// The files of the stop the Story is at. `near`: they are the stop's
+    /// own files, so the camera goes to them and the way to them is lit.
+    Story { files: Vec<String>, near: bool },
+    /// The file asked about and the choices, with their letters.
+    Quiz,
+    /// The files that were edited, are new, or might be affected.
+    Changes,
+}
 
+/// The block that shows the file or the function with this id, or the
+/// file with this path.
+fn block_of(scene: &StackScene, index: &GraphIndex, id: &str) -> Option<String> {
+    let path = index
+        .node_index(id)
+        .and_then(|node| index.file_of(node))
+        .and_then(|file| index.nodes()[file].path.clone());
+    scene.block_id_of(path.as_deref().unwrap_or(id))
+}
+
+/// The number of each choice of the question asked now, with its block.
+/// Two choices in one folder block: only the first one is kept.
+fn quiz_choice_blocks(
+    quiz: &QuizSessionSlot,
+    index: &GraphIndex,
+    scene: &StackScene,
+) -> Vec<(usize, String)> {
+    let Some(question) = quiz.current_question().filter(|_| !quiz.finished) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (number, choice) in question.choices.iter().enumerate() {
+        let block = choice
+            .file
+            .as_deref()
+            .and_then(|file| block_of(scene, index, file))
+            .or_else(|| block_of(scene, index, &choice.id));
+        if let Some(block) = block.filter(|block| found.iter().all(|(_, other)| other != block)) {
+            found.push((number, block));
+        }
+    }
+    found
+}
+
+/// Map: the selected file, and the same lists as the panel's "Used by"
+/// and "Uses", as blocks.
+fn map_marks(proj: &ProjectState, scene: &StackScene) -> StackMarks {
     // A selected function or class marks the block of its file, and a
     // file inside a folder block marks that folder.
-    let selected_file = proj.selected_file_id.as_deref().and_then(|id| {
-        let file = proj.index.file_of(proj.index.node_index(id)?)?;
-        proj.index.nodes()[file].path.clone()
-    });
-    let selected = selected_file
+    let selected = proj
+        .selected_file_id
         .as_deref()
-        .and_then(|path| scene.block_id_of(path));
+        .and_then(|id| block_of(scene, &proj.index, id));
     let mut marks = StackMarks {
         selected: selected.clone(),
-        hovered: stack.hovered.clone(),
         ..StackMarks::default()
     };
     let detail = proj
@@ -2669,7 +2593,6 @@ fn stack_map_element(
         .filter(|_| selected.is_some())
         .and_then(|id| proj.index.node_detail(id));
     if let Some(detail) = detail {
-        // The same lists as the panel's "Used by" and "Uses", as blocks.
         let blocks = |neighbors: &[und_core::view::Neighbor]| {
             let mut ids: Vec<String> = neighbors
                 .iter()
@@ -2684,6 +2607,186 @@ fn stack_map_element(
         marks.used_by = blocks(&detail.used_by);
         marks.uses = blocks(&detail.uses);
     }
+    marks
+}
+
+/// Quiz: the file asked about, and the choices with the letters A to D.
+/// After an answer the right choice is green and a wrong pick is red.
+fn quiz_marks(quiz: &QuizSessionSlot, index: &GraphIndex, scene: &StackScene) -> StackMarks {
+    let mut flags: Vec<StackFlag> = Vec::new();
+    if quiz.finished {
+        return StackMarks::default();
+    }
+    let block = |id: &Option<String>| id.as_deref().and_then(|id| block_of(scene, index, id));
+    if let Some(asked) = block(&quiz.subject_id) {
+        flags.push(StackFlag {
+            block: asked,
+            sign: FlagSign::Asked,
+        });
+    }
+    let (right, wrong) = (block(&quiz.correct_id), block(&quiz.wrong_id));
+    for (number, choice) in quiz_choice_blocks(quiz, index, scene) {
+        if flags.iter().any(|flag| flag.block == choice) {
+            continue;
+        }
+        let letter = char::from(b'A' + number.min(25) as u8);
+        let sign = if right.as_ref() == Some(&choice) {
+            FlagSign::Right(letter)
+        } else if wrong.as_ref() == Some(&choice) {
+            FlagSign::Wrong(letter)
+        } else {
+            FlagSign::Choice(letter)
+        };
+        flags.push(StackFlag {
+            block: choice,
+            sign,
+        });
+    }
+    StackMarks {
+        flags,
+        ..StackMarks::default()
+    }
+}
+
+/// Changes: the same files as the panel's list, from the same facts. The
+/// opened file comes first, so that its name is shown for sure. A deleted
+/// file has no block.
+fn changes_marks(
+    impact: &und_core::impact::Impact,
+    opened: Option<&str>,
+    scene: &StackScene,
+) -> StackMarks {
+    let mut flags: Vec<StackFlag> = Vec::new();
+    let mut add = |path: &str, sign: FlagSign| {
+        if let Some(block) = scene.block_id_of(path) {
+            if flags.iter().all(|flag| flag.block != block) {
+                flags.push(StackFlag { block, sign });
+            }
+        }
+    };
+    let sign_of = |file: &und_core::impact::ChangedFile| match ChangeKind::of(file.status) {
+        ChangeKind::Edited => Some(FlagSign::Edited),
+        ChangeKind::New => Some(FlagSign::New),
+        ChangeKind::Deleted => None,
+    };
+    let first = impact
+        .changed
+        .iter()
+        .filter(|file| opened == Some(file.path.as_str()));
+    for file in first.chain(impact.changed.iter()) {
+        if let Some(sign) = sign_of(file) {
+            add(&file.path, sign);
+        }
+    }
+    for file in &impact.affected {
+        if !und_core::lang::is_test_path(&file.path) {
+            add(&file.path, FlagSign::Affected);
+        }
+    }
+    StackMarks {
+        flags,
+        ..StackMarks::default()
+    }
+}
+
+/// How many files of a Story stop get their way from the start lit.
+const STORY_WAYS: usize = 3;
+
+/// Story: the files of the stop and, when they are the stop's own, the
+/// way the program takes from its start to each of them.
+fn story_marks(
+    proj: &ProjectState,
+    files: &[String],
+    near: bool,
+    scene: &StackScene,
+) -> StackMarks {
+    let mut flags: Vec<StackFlag> = Vec::new();
+    for file in files {
+        if let Some(block) = block_of(scene, &proj.index, file) {
+            if flags.iter().all(|flag| flag.block != block) {
+                flags.push(StackFlag {
+                    block,
+                    sign: FlagSign::Stop,
+                });
+            }
+        }
+    }
+    let mut way: Vec<(String, String)> = Vec::new();
+    for file in files.iter().take(if near { STORY_WAYS } else { 0 }) {
+        let Some(route) = proj.index.route(file, &proj.active_view_id) else {
+            continue;
+        };
+        let mut blocks: Vec<String> = route
+            .steps
+            .iter()
+            .filter_map(|step| block_of(scene, &proj.index, &step.id))
+            .collect();
+        blocks.dedup();
+        for pair in blocks.windows(2) {
+            let step = (pair[0].clone(), pair[1].clone());
+            if !way.contains(&step) {
+                way.push(step);
+            }
+        }
+    }
+    StackMarks {
+        flags,
+        way,
+        ..StackMarks::default()
+    }
+}
+
+/// The Stack of a tab: the same building on every tab, with the marks of
+/// that tab. Its clicks arrive in `ShellWindow::stack_released`.
+fn stack_element(
+    stack: &mut StackState,
+    proj: &ProjectState,
+    theme: &ThemeTokens,
+    shows: StackShows,
+    weak: gpui::WeakEntity<ShellWindow>,
+    window: &mut Window,
+) -> AnyElement {
+    let reduce_motion = platform::reduce_motion_enabled();
+    let scene = stack.scene_for(&proj.root, &proj.index);
+    let (mut marks, click_hint) = match &shows {
+        StackShows::Map => (map_marks(proj, &scene), "Click a block to select"),
+        StackShows::Story { files, near } => (story_marks(proj, files, *near, &scene), ""),
+        StackShows::Quiz => (
+            quiz_marks(&proj.quiz, &proj.index, &scene),
+            // Once answered, a click on a block does nothing more.
+            if proj.quiz.answered_id.is_some() || proj.quiz.finished {
+                ""
+            } else {
+                "Click a block to answer"
+            },
+        ),
+        StackShows::Changes => (
+            proj.changes
+                .impact
+                .as_ref()
+                .map(|impact| changes_marks(impact, proj.changes.selected_file.as_deref(), &scene))
+                .unwrap_or_default(),
+            "Click a block to see what changed in it",
+        ),
+    };
+    marks.hovered = stack.hovered.clone();
+
+    // The Story goes to the files of its stop and the Quiz to the files
+    // of its question. The other tabs show the whole building.
+    let goes_near = match &shows {
+        StackShows::Story { near, .. } => *near,
+        StackShows::Quiz => true,
+        StackShows::Map | StackShows::Changes => false,
+    };
+    let near: Vec<String> = marks.flags.iter().map(|flag| flag.block.clone()).collect();
+    stack.look_at((goes_near && !near.is_empty()).then_some(near));
+    stack.settle_look(!reduce_motion);
+    if stack.keeps_moving(reduce_motion) {
+        let handle = weak.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = handle.update(cx, |_, cx| cx.notify());
+        });
+    }
 
     let on_back = weak.clone();
     let (on_press, on_move, on_release, on_scroll) =
@@ -2697,6 +2800,7 @@ fn stack_map_element(
         frame: stack.frame.clone(),
         log: stack.log.clone(),
         labels: true,
+        click_hint,
         actions: StackActions {
             on_back: Rc::new(move |_window, cx| {
                 let _ = on_back.update(cx, |this, cx| {
@@ -2885,6 +2989,153 @@ pub fn open_shell_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use und_core::extract::extract;
+    use und_core::impact::{AffectedFile, ChangeStatus, ChangedFile, Impact};
+    use und_core::lang::{classify, FileClass};
+    use und_core::rehearse::{Choice, Question};
+    use und_core::resolve::{build_graph, ProjectFile};
+
+    /// A project of five files, and its building with one block a file.
+    fn sample() -> (GraphIndex, StackScene) {
+        let sources = [
+            ("ui/src/main.tsx", "import { App } from './App';\nApp();\n"),
+            (
+                "ui/src/App.tsx",
+                "import { Quiz } from './Quiz';\nexport function App() { return <Quiz />; }\n",
+            ),
+            (
+                "ui/src/Quiz.tsx",
+                "import { load } from './api';\nexport function Quiz() { load(); return null; }\n",
+            ),
+            ("ui/src/api.ts", "export function load() { return 1; }\n"),
+            ("ui/src/cache.ts", "export function keep() { return 2; }\n"),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(src.lines().count() as u32),
+                }
+            })
+            .collect();
+        let graph = build_graph(Path::new("/tmp/sample-und-marks"), &files).graph;
+        let index = GraphIndex::new(graph);
+        let scene = build_stack(&index, None, 400);
+        (index, scene)
+    }
+
+    fn signs(marks: &StackMarks) -> Vec<(&str, FlagSign)> {
+        marks
+            .flags
+            .iter()
+            .map(|flag| (flag.block.as_str(), flag.sign))
+            .collect()
+    }
+
+    fn changed(path: &str, status: ChangeStatus) -> ChangedFile {
+        ChangedFile {
+            path: path.to_string(),
+            status,
+            layer: None,
+            in_map: status != ChangeStatus::Deleted,
+            symbols: Vec::new(),
+            whole_file: true,
+            added_lines: 1,
+            deleted_lines: 0,
+            diff_hunks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn changes_mark_the_files_of_the_list_and_no_others() {
+        let (_, scene) = sample();
+        let affected = |path: &str| AffectedFile {
+            path: path.to_string(),
+            layer: None,
+            symbols: Vec::new(),
+            uses: Vec::new(),
+            imports: vec!["ui/src/api.ts".to_string()],
+        };
+        let impact = Impact {
+            since: "HEAD".to_string(),
+            changed: vec![
+                changed("ui/src/api.ts", ChangeStatus::Modified),
+                changed("ui/src/cache.ts", ChangeStatus::Added),
+                // A deleted file has no block.
+                changed("ui/src/old.ts", ChangeStatus::Deleted),
+            ],
+            // A test is listed under "Tests to run", not as affected.
+            affected: vec![affected("ui/src/Quiz.tsx"), affected("ui/src/api.test.ts")],
+            tests: vec!["ui/src/api.test.ts".to_string()],
+        };
+        assert_eq!(
+            signs(&changes_marks(&impact, None, &scene)),
+            [
+                ("ui/src/api.ts", FlagSign::Edited),
+                ("ui/src/cache.ts", FlagSign::New),
+                ("ui/src/Quiz.tsx", FlagSign::Affected),
+            ]
+        );
+        // The opened file comes first, so that its name is shown for sure.
+        let opened = changes_marks(&impact, Some("ui/src/cache.ts"), &scene);
+        assert_eq!(signs(&opened)[0], ("ui/src/cache.ts", FlagSign::New));
+        assert_eq!(opened.flags.len(), 3);
+    }
+
+    #[test]
+    fn the_quiz_marks_the_asked_file_and_the_choices_with_letters() {
+        let (index, scene) = sample();
+        let choice = |path: &str| Choice {
+            label: path.to_string(),
+            id: path.to_string(),
+            file: Some(path.to_string()),
+        };
+        let question = Question {
+            kind: "imports",
+            prompt: "Which file does Quiz use?".to_string(),
+            choices: vec![
+                choice("ui/src/main.tsx"),
+                choice("ui/src/api.ts"),
+                choice("ui/src/cache.ts"),
+                choice("ui/src/App.tsx"),
+            ],
+            answer: 1,
+            explanation: String::new(),
+            node: "ui/src/Quiz.tsx".to_string(),
+            view: String::new(),
+        };
+        let mut quiz = QuizSessionSlot::default();
+        quiz.load_questions(&index, 1, vec![question]);
+        assert_eq!(
+            signs(&quiz_marks(&quiz, &index, &scene)),
+            [
+                ("ui/src/Quiz.tsx", FlagSign::Asked),
+                ("ui/src/main.tsx", FlagSign::Choice('A')),
+                ("ui/src/api.ts", FlagSign::Choice('B')),
+                ("ui/src/cache.ts", FlagSign::Choice('C')),
+                ("ui/src/App.tsx", FlagSign::Choice('D')),
+            ]
+        );
+        // The block of a choice is the choice a click on it gives.
+        assert_eq!(
+            quiz_choice_blocks(&quiz, &index, &scene)[2],
+            (2, "ui/src/cache.ts".to_string())
+        );
+
+        // A wrong answer: the pick is red and the right choice green.
+        assert!(quiz.answer_choice(&index, 3));
+        let after = quiz_marks(&quiz, &index, &scene);
+        assert_eq!(signs(&after)[2], ("ui/src/api.ts", FlagSign::Right('B')));
+        assert_eq!(signs(&after)[4], ("ui/src/App.tsx", FlagSign::Wrong('D')));
+    }
 
     #[test]
     fn says_when_a_project_was_opened_in_plain_words() {
