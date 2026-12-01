@@ -32,7 +32,9 @@ fn main() {
         )
         .expect("could not write the placeholder page");
     }
-    let dist = dist.canonicalize().expect("could not find the web UI folder");
+    let dist = dist
+        .canonicalize()
+        .expect("could not find the web UI folder");
     // `src/lib.rs` reads this name to find the folder to pack.
     println!("cargo:rustc-env=UND_UI_DIST={}", dist.display());
     println!("cargo:rerun-if-changed=ui-dist");
