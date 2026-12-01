@@ -261,6 +261,42 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// Only the paths of the files that differ from the last commit, new
+/// files included. Empty without git or before the first commit.
+///
+/// `changes_since` also reads every changed line, with six runs of git.
+/// This needs two, for a caller that runs on every prompt of an agent.
+pub fn changed_paths(root: &Path) -> Vec<String> {
+    let Ok(names) = git(
+        root,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--relative",
+            "--no-ext-diff",
+            "HEAD",
+            "--",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = parse_name_status(&names)
+        .into_iter()
+        .map(|change| change.path)
+        .collect();
+    if let Ok(untracked) = git(root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+        paths.extend(untracked.split('\0').map(str::to_string));
+    }
+    // Our own data folder is not part of the project.
+    let ours = format!("{}/", crate::store::DATA_DIR);
+    paths.retain(|path| !path.is_empty() && !path.starts_with(&ours));
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Build an added-file hunk preview for an untracked text file.
 fn untracked_diff(root: &Path, path: &str) -> (u32, Vec<DiffHunk>) {
     const PREVIEW_LIMIT: usize = 200;
@@ -964,5 +1000,46 @@ mod tests {
         ] {
             assert!(!note.contains(banned), "banned glyph {banned:?} in note");
         }
+    }
+
+    #[test]
+    fn changed_paths_names_the_same_files_as_changes_since() {
+        let root = std::env::temp_dir().join(format!("und-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+        // Not a git project: nothing counts as changed.
+        assert!(changed_paths(&root).is_empty());
+
+        let run = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=und", "-c", "user.email=und@example.com"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git is installed");
+            assert!(done.status.success(), "git {args:?}");
+        };
+        std::fs::write(root.join("src/kept.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/edited.ts"), "export const b = 1;\n").unwrap();
+        run(&["init", "-q"]);
+        // Before the first commit: nothing either.
+        assert!(changed_paths(&root).is_empty());
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "start"]);
+        assert!(changed_paths(&root).is_empty());
+
+        std::fs::write(root.join("src/edited.ts"), "export const b = 2;\n").unwrap();
+        std::fs::write(root.join("src/new.ts"), "export const c = 3;\n").unwrap();
+        std::fs::create_dir_all(root.join(crate::store::DATA_DIR)).unwrap();
+        std::fs::write(root.join(crate::store::DATA_DIR).join("pins.json"), "{}").unwrap();
+        assert_eq!(changed_paths(&root), ["src/edited.ts", "src/new.ts"]);
+        let full: Vec<String> = changes_since(&root, "HEAD")
+            .unwrap()
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        assert_eq!(changed_paths(&root), full);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
