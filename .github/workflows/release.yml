@@ -131,9 +131,9 @@ jobs:
           # `macos-latest`, like the other Mac jobs here: a runner with a
           # fixed macOS version is retired by GitHub after a while, and
           # then the job is cancelled without a build (issue #107).
-          - { os: macos-latest, formats: dmg, binaries_dir: "../../target/universal-apple-darwin/release", target_args: "--target universal-apple-darwin" }
-          - { os: ubuntu-latest, formats: "deb,appimage", binaries_dir: "../../target/release", target_args: "" }
-          - { os: windows-latest, formats: wix, binaries_dir: "../../target/release", target_args: "" }
+          - { os: macos-latest, formats: dmg, target_args: "--target universal-apple-darwin" }
+          - { os: ubuntu-latest, formats: "deb,appimage", target_args: "" }
+          - { os: windows-latest, formats: wix, target_args: "" }
     steps:
       - uses: actions/checkout@v4
       - name: Install GPUI system libraries (Linux)
@@ -188,12 +188,15 @@ jobs:
         run: |
           cargo build --release -p und-app-gpui --target aarch64-apple-darwin
           cargo build --release -p und-app-gpui --target x86_64-apple-darwin
-          mkdir -p target/universal-apple-darwin/release
+          # The joined program goes to target/release: that is the folder
+          # Packager.toml names, and the packaging tool takes the folder
+          # from that file only, never from the command line.
+          mkdir -p target/release
           lipo -create \
             target/aarch64-apple-darwin/release/und-gpui \
             target/x86_64-apple-darwin/release/und-gpui \
-            -output target/universal-apple-darwin/release/und-gpui
-          file target/universal-apple-darwin/release/und-gpui
+            -output target/release/und-gpui
+          file target/release/und-gpui
       - name: Build GPUI binary (Linux and Windows)
         if: runner.os != 'macOS'
         run: cargo build --release -p und-app-gpui
@@ -226,7 +229,9 @@ jobs:
       - name: Package GPUI installers
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         working-directory: crates/app-gpui
-        run: cargo packager --release --formats ${{ matrix.formats }} ${{ matrix.target_args }} --binaries-dir ${{ matrix.binaries_dir }} --out-dir ../../target/gpui-bundle
+        # `--config` is needed: without it the tool skips a settings file
+        # it cannot read and only says that it found none.
+        run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} ${{ matrix.target_args }} --out-dir ../../target/gpui-bundle
       - name: Notarize the disk image (macOS)
         if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
         run: |
