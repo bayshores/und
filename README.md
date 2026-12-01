@@ -2,11 +2,19 @@
 
 # und
 
+**An exact map of your codebase, read from the code, so you can explain your own project.**
+
+[![CI](https://github.com/bayshores/und/actions/workflows/ci.yml/badge.svg)](https://github.com/bayshores/und/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange)](https://www.rust-lang.org/)
+
 und draws an exact map of a codebase, read from the code itself, so you can explain your own project. A code parser finds every file, function and link, so none of them is made up. AI is optional and only adds words, like file descriptions and group names.
 
 It is for people who build with AI coding agents and later find they cannot say how their project works.
 
 ![The map of this project's UI code, with one file selected](docs/screenshot.png)
+
+**Quick start:** build und from the source code (steps in [Build it](#build-it)), then run `und serve my-project`. Ready-made downloads come with the first release.
 
 ## What it does
 
@@ -63,23 +71,27 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
+| `und pack "fix the login redirect" --path my-project` | Lists the files and functions that matter for that task, most relevant first, each with the reason |
+| `und trail show last --path my-project` | Lists what a coding agent read, searched and edited in its newest session |
+| `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
 und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
 
 ## Desktop app
 
-The same map in its own window, built with [Tauri](https://tauri.app/).
+The same map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It has four tabs: Map, Story, Quiz and Changes.
 
-1. Build the map page first (step 2 of "Build it"). The app packs in the page as it is when the app is built, so after a change to `ui/`, build the page and then the app again.
-2. Build the app:
+1. On Linux, install the window libraries first:
    ```sh
-   cargo install tauri-cli
-   cd crates/app && cargo tauri build --bundles app
+   sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
+   ```
+   macOS and Windows need nothing extra.
+2. Build and open the app, with the path of your project at the end:
+   ```sh
+   cargo run --release -p und-app-gpui -- my-project
    ```
 
-The app is written to `target/release/bundle/macos/und.app`. That command is for a Mac. On Linux and Windows, leave out `--bundles app`: the app is then written to `target/release/bundle/`.
-
-On a Mac, a plain `cargo tauri build` also packs the app into a `.dmg` installer. That step opens Finder to arrange the installer's window and sometimes fails. You do not need the `.dmg` to run the app; the releases make it.
+The first build takes several minutes. The program is then at `target/release/und-gpui` (`und-gpui.exe` on Windows). Without a project path, the app opens on a Welcome screen where you pick a folder.
 
 ## Claude Code plugin
 
@@ -87,19 +99,64 @@ The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. 
 
 The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
 
-## How the code is laid out
+## Use it from a coding agent
+
+`und mcp` lets a coding agent ask the map questions directly, through MCP (the Model Context Protocol): where something is defined, what calls it, what a file imports, and what a change affects. Every answer is read from the code, with file and line.
+
+At the start of a task an agent knows no names yet. For that there is `pack`: the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list. You can run it yourself:
+
+```sh
+und pack "fix the login redirect" --path my-project
+```
+
+- **Claude Code with the plugin:** nothing to do. The plugin starts `und mcp` by itself.
+- **Claude Code without the plugin:** run this once inside your project:
+  ```sh
+  claude mcp add --transport stdio und -- und mcp
+  ```
+- **Other agents** (Cursor, Codex, and others that read an MCP settings file): add a server named `und` with the command `und` and the arguments `mcp --path /path/to/your/project`.
+
+`und` must be on your `PATH` for these commands, or use the full path of the program you built.
+
+An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
+
+## See what your agent did
+
+A coding agent reads, searches and edits many files while you do something else. und can keep a record of that, the trail, so you can see afterwards where the agent was.
+
+- **Claude Code with the plugin:** nothing to do. The plugin records each file the agent reads, each search and each edit.
+- **Any agent that uses `und mcp`:** each question the agent asks the map is recorded.
+
+```sh
+und trail show --path my-project        # the sessions, newest first
+und trail show last --path my-project   # the newest session, event by event
+```
+
+What is recorded: the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search. What is never recorded: what is inside a file, and the text of your prompts.
+
+The trail is the file `.und/trail.db` inside your project. It never leaves your computer, and git ignores the `.und` folder. Nothing is recorded for a project that has no `.und` folder, so und does not appear in projects you never used it on. To delete the trail, run `und trail clear --path my-project` or delete the file.
+
+
 
 | Folder | What is in it |
 |---|---|
 | `crates/core` | Scanning, linking, the database, the map layout, tours, questions |
 | `crates/cli` | The `und` program |
 | `crates/server` | The small web server that shows the map |
-| `crates/app` | The desktop app |
+| `crates/app-gpui` | The desktop app |
+| `crates/app` | The old desktop app, to be removed ([#40](https://github.com/bayshores/und/issues/40)) |
 | `ui` | The map page (Preact and TypeScript) |
 | `plugin` | The Claude Code plugin |
 | `fixtures` | Tiny sample projects used by the tests |
 
 Run the tests with `cargo test`.
+
+## Get help or take part
+
+- Found a bug or want a feature: [open an issue](https://github.com/bayshores/und/issues).
+- Questions and ideas: [Discussions](https://github.com/bayshores/und/discussions).
+- Want to help: read [CONTRIBUTING.md](CONTRIBUTING.md) and look at the issues labeled [good first issue](https://github.com/bayshores/und/labels/good%20first%20issue).
+- Found a security problem: see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 
 ## Credits and license
 

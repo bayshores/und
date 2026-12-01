@@ -110,6 +110,12 @@ pub struct StackFrame {
     top: f32,
     scale: f32,
     projection: StackProjection,
+    /// The scale at zoom 1, and how far the building's middle is from the
+    /// middle of the picture at zoom 1. `look_at` works from these.
+    fit_scale: f32,
+    shift: (f32, f32),
+    /// Width and height of the room the building is drawn in.
+    room: (f32, f32),
 }
 
 /// What a release of the mouse button was.
@@ -139,9 +145,17 @@ pub struct StackState {
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
     /// The id of the block under the mouse.
     pub hovered: Option<String>,
+    /// The id of the block the keyboard is at, when the keys move a
+    /// cursor and not the selection: in the outline list, and in a
+    /// building of folders.
+    pub cursor: Option<String>,
     pub frame: Rc<Cell<Option<StackFrame>>>,
     started: Instant,
     pub log: Option<Rc<RefCell<FrameLog>>>,
+    /// The blocks a tab asked the camera to show, and whether the camera
+    /// still has to go there.
+    looks_at: Option<Vec<String>>,
+    look_pending: bool,
 }
 
 impl StackState {
@@ -157,10 +171,53 @@ impl StackState {
             glide: None,
             drag: None,
             hovered: None,
+            cursor: None,
             frame: Rc::new(Cell::new(None)),
             started: Instant::now(),
             log,
+            looks_at: None,
+            look_pending: false,
         }
+    }
+
+    /// Asks the camera to show these blocks: the files of a Story stop, or
+    /// of a Quiz question. `None` asks for the whole building. Asking for
+    /// the same blocks again does nothing, so the camera stays where the
+    /// user moved it by hand.
+    pub fn look_at(&mut self, blocks: Option<Vec<String>>) {
+        if self.looks_at != blocks {
+            self.looks_at = blocks;
+            self.look_pending = true;
+        }
+    }
+
+    /// "Fit": back to the blocks `look_at` asked for, or to the whole
+    /// building when it asked for none.
+    pub fn look_again(&mut self, glides: bool) {
+        if self.looks_at.is_some() {
+            self.look_pending = true;
+        } else {
+            self.fit(glides);
+        }
+    }
+
+    /// Sends the camera where `look_at` asked. It needs one painted picture
+    /// to measure with, so the first call after a new project waits.
+    pub fn settle_look(&mut self, glides: bool) {
+        if !self.look_pending {
+            return;
+        }
+        let Some(blocks) = self.looks_at.clone() else {
+            self.look_pending = false;
+            self.fit(glides);
+            return;
+        };
+        let (Some(frame), Some((_, scene))) = (self.frame.get(), self.scene.as_ref()) else {
+            return;
+        };
+        let target = look_target(scene, &frame, &blocks, self.resting_camera());
+        self.look_pending = false;
+        self.move_camera(target, glides);
     }
 
     /// The building of the open project, or of the folder that was opened
@@ -232,6 +289,7 @@ impl StackState {
     pub fn close_folder(&mut self) {
         if self.opened.pop().is_some() {
             self.scene = None;
+            self.cursor = None;
         }
     }
 
@@ -242,7 +300,10 @@ impl StackState {
 
     /// `true` when the picture must be drawn again right away.
     pub fn keeps_moving(&self, reduce_motion: bool) -> bool {
-        self.settings.frame_log || (self.settings.spin && !reduce_motion) || self.glide_running()
+        self.settings.frame_log
+            || (self.settings.spin && !reduce_motion)
+            || self.glide_running()
+            || self.look_pending
     }
 
     /// Starts a camera move from where the camera is now to `target`.
@@ -329,7 +390,7 @@ impl StackState {
     pub fn release(&mut self, position: Point<Pixels>) -> StackClick {
         match self.drag.take() {
             Some((_, _, false)) => match self.block_under(position) {
-                Some(id) => self.clicked(id),
+                Some(id) => self.pick(id),
                 None => StackClick::Empty,
             },
             _ => StackClick::Drag,
@@ -337,7 +398,10 @@ impl StackState {
     }
 
     /// A click on a block: a folder block opens, a file is selected.
-    fn clicked(&mut self, id: String) -> StackClick {
+    /// What a click on a block does, and the Enter key on it: a folder
+    /// block opens, a file block is given back to be selected.
+    pub fn pick(&mut self, id: String) -> StackClick {
+        self.cursor = None;
         let folder_levels = self
             .scene
             .as_ref()
@@ -351,6 +415,14 @@ impl StackState {
             }
             None => StackClick::Block(id),
         }
+    }
+
+    /// Turns the building, for the keyboard: by a quarter, the camera
+    /// comes to the next of the four corner views.
+    pub fn turn_by(&mut self, degrees: f32, glides: bool) {
+        let mut camera = self.resting_camera();
+        camera.turn += degrees;
+        self.move_camera(camera, glides);
     }
 
     /// The scroll wheel moves the picture. It follows the hand: no glide.
@@ -372,6 +444,64 @@ impl StackState {
     /// Back to the whole building, seen from where it first was.
     pub fn fit(&mut self, glides: bool) {
         self.move_camera(StackCamera::default(), glides);
+    }
+}
+
+/// The camera that shows `blocks` in the middle of the picture, as near
+/// as they fit, seen from the side `now` looks from. Without any of the
+/// blocks in the building: the whole building.
+fn look_target(
+    scene: &StackScene,
+    frame: &StackFrame,
+    blocks: &[String],
+    now: StackCamera,
+) -> StackCamera {
+    // Where each block's roof is at zoom 1, counted from the middle of
+    // the picture.
+    let (middle_x, middle_z) = (scene.width / 2.0, scene.depth / 2.0);
+    let places: Vec<(f32, f32)> = blocks
+        .iter()
+        .filter_map(|id| scene.find(id))
+        .map(|(floor, block)| {
+            let base_y = scene.floors[floor].base_y;
+            let block = &scene.floors[floor].blocks[block];
+            let (flat_x, flat_y) = frame.projection.project(
+                block.x + block.width / 2.0 - middle_x,
+                base_y + block.height,
+                block.z + block.depth / 2.0 - middle_z,
+            );
+            (
+                frame.shift.0 + flat_x * frame.fit_scale,
+                frame.shift.1 + flat_y * frame.fit_scale,
+            )
+        })
+        .collect();
+    let whole = StackCamera {
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        ..now
+    };
+    if places.is_empty() {
+        return whole;
+    }
+    let low = |pick: fn(&(f32, f32)) -> f32| places.iter().map(pick).fold(f32::MAX, f32::min);
+    let high = |pick: fn(&(f32, f32)) -> f32| places.iter().map(pick).fold(f32::MIN, f32::max);
+    let (x0, x1) = (low(|place| place.0), high(|place| place.0));
+    let (y0, y1) = (low(|place| place.1), high(|place| place.1));
+    // Room around the blocks for their name tags and their neighbors.
+    const AROUND: f32 = 420.0;
+    // Not nearer than this: the floors around the blocks stay in the
+    // picture, so that it is still seen where in the building they are.
+    const NEAREST: f32 = 1.5;
+    let zoom = (frame.room.0 / (x1 - x0 + AROUND))
+        .min(frame.room.1 / (y1 - y0 + AROUND))
+        .clamp(1.0, NEAREST);
+    StackCamera {
+        zoom,
+        pan_x: -(x0 + x1) / 2.0 * zoom,
+        pan_y: -(y0 + y1) / 2.0 * zoom,
+        ..now
     }
 }
 
@@ -481,6 +611,9 @@ struct StackColors {
     text: u32,
     text_quiet: u32,
     tag: u32,
+    /// Green: a right answer, a new file. Red: a wrong answer.
+    right: u32,
+    wrong: u32,
 }
 
 impl StackColors {
@@ -506,6 +639,8 @@ impl StackColors {
             text: theme.text_primary,
             text_quiet: theme.text_secondary,
             tag: theme.surface_elevated,
+            right: theme.accent_success,
+            wrong: theme.accent_danger,
             ..colors
         };
         if light {
@@ -563,6 +698,8 @@ impl StackColors {
             text: 0,
             text_quiet: 0,
             tag: 0,
+            right: 0,
+            wrong: 0,
         }
     }
 }
@@ -585,6 +722,47 @@ pub struct StackMarks {
     /// The files the selected file uses.
     pub uses: Vec<String>,
     pub hovered: Option<String>,
+    /// Signs a tab puts on blocks: quiz letters, changes, a story stop.
+    pub flags: Vec<StackFlag>,
+    /// Story: the steps the program takes to the files of a stop. A beam
+    /// is drawn from the first block of each pair to the second.
+    pub way: Vec<(String, String)>,
+}
+
+/// A sign on one block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackFlag {
+    pub block: String,
+    pub sign: FlagSign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FlagSign {
+    /// Quiz: the file the question is about.
+    Asked,
+    /// Quiz: a choice, with its letter.
+    Choice(char),
+    /// Quiz: the right answer, after an answer was given.
+    Right(char),
+    /// Quiz: the wrong answer that was given.
+    Wrong(char),
+    /// Changes: a file that was edited.
+    Edited,
+    /// Changes: a file that is new.
+    New,
+    /// Changes: a file that was not touched but uses something that changed.
+    Affected,
+    /// Story: a file of the stop you are at.
+    Stop,
+}
+
+impl FlagSign {
+    fn letter(self) -> Option<char> {
+        match self {
+            Self::Choice(letter) | Self::Right(letter) | Self::Wrong(letter) => Some(letter),
+            _ => None,
+        }
+    }
 }
 
 /// How a block is drawn.
@@ -595,6 +773,7 @@ enum Mark {
     Selected,
     UsedBy,
     Uses,
+    Flag(FlagSign),
 }
 
 impl StackMarks {
@@ -602,6 +781,8 @@ impl StackMarks {
         let has = |ids: &[String]| ids.iter().any(|other| other == id);
         if self.selected.as_deref() == Some(id) {
             Mark::Selected
+        } else if let Some(flag) = self.flags.iter().find(|flag| flag.block == id) {
+            Mark::Flag(flag.sign)
         } else if has(&self.used_by) {
             Mark::UsedBy
         } else if has(&self.uses) {
@@ -650,6 +831,8 @@ pub struct StackCanvasProps<'a> {
     /// `false` on the Welcome screen, where the building is a picture and
     /// not a tool: no names of floors and bands, no hints, no "Back".
     pub labels: bool,
+    /// What a click on a block does on this tab, said in the hint line.
+    pub click_hint: &'static str,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
@@ -663,6 +846,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         log,
         actions,
         labels,
+        click_hint,
     } = props;
     let StackActions {
         on_press,
@@ -675,10 +859,12 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     let mut hints = vec![
         "Drag to turn".to_string(),
         "Scroll to move".to_string(),
-        "Click a block to select".to_string(),
+        click_hint.to_string(),
     ];
+    hints.retain(|hint| !hint.is_empty());
     if scene.grouped {
-        hints[2] = "Click a folder to open".to_string();
+        hints.truncate(2);
+        hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
         hints.push(format!(
             "{} files, shown as {} folders",
             scene.files,
@@ -874,6 +1060,9 @@ fn paint_stack(
         top,
         scale,
         projection,
+        fit_scale,
+        shift: (offset_x - width / 2.0, offset_y - height / 2.0),
+        room: (width, height),
     }));
     let (middle_x, middle_z) = (scene.width / 2.0, scene.depth / 2.0);
     let at = |x: f32, y: f32, z: f32| -> Point<Pixels> {
@@ -881,10 +1070,16 @@ fn paint_stack(
         point(px(left + flat_x * scale), px(top + flat_y * scale))
     };
 
-    let focused = marks.selected.is_some();
+    let focused = marks.selected.is_some() || !marks.flags.is_empty();
+    let asked = marks
+        .flags
+        .iter()
+        .find(|flag| flag.sign == FlagSign::Asked)
+        .map(|flag| flag.block.as_str());
     let lit_floor = marks
         .selected
         .as_deref()
+        .or(asked)
         .and_then(|id| scene.find(id))
         .map(|(floor, _)| floor);
     let mut shapes = 0;
@@ -1031,11 +1226,18 @@ fn paint_stack(
                 Mark::Selected => (colors.selected_top, rgb(colors.uses), 1.8),
                 Mark::UsedBy => (colors.tops[number], rgb(colors.used_by), 1.8),
                 Mark::Uses => (colors.tops[number], rgb(colors.uses), 1.8),
+                Mark::Flag(sign) => {
+                    let (tint, share, width) = sign_look(sign, colors);
+                    (mix(colors.tops[number], tint, share), rgb(tint), width)
+                }
             };
             fill_quad(window, roof, rgb(top_color));
             let mut outline = Outline::new(edge_width);
             outline.ring(&roof);
             shapes += 3 + outline.paint(window, edge_color);
+            if let Mark::Flag(sign) = mark {
+                shapes += paint_roof_sign(window, sign, &roof, colors);
+            }
             faces += 3;
         }
     }
@@ -1050,48 +1252,45 @@ fn paint_stack(
             block.z + block.depth / 2.0,
         ))
     };
-    if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
-        // Many beams: thinner, and each crosses at its own height, so that
-        // they do not lie on each other.
-        let many = marks.used_by.len() + marks.uses.len() > 8;
-        let mut drawn = 0usize;
-        let mut beam = |other: &str, color: u32, toward_selected: bool| {
-            let Some(other) = roof_of(other) else {
-                return;
-            };
-            let (from, to) = if toward_selected {
-                (other, selected)
-            } else {
-                (selected, other)
-            };
-            // Up from one roof, across above both, down onto the other.
-            let lift = from.1.max(to.1) + 22.0 + (drawn % 6) as f32 * 5.0;
-            drawn += 1;
-            let way = [
-                at(from.0, from.1, from.2),
-                at(from.0, lift, from.2),
-                at(to.0, lift, from.2),
-                at(to.0, lift, to.2),
-                at(to.0, to.1, to.2),
-            ];
-            let strokes: &[(f32, u32)] = if many {
-                &[(1.5, 0xD0)]
-            } else {
-                &[(6.0, 0x30), (2.0, 0xFF)]
-            };
-            for &(width, alpha) in strokes {
-                let mut line = Outline::new(width);
-                for pair in way.windows(2) {
-                    line.line(pair[0], pair[1]);
-                }
-                shapes += line.paint(window, rgba((color << 8) | alpha));
-            }
+    // Many beams: thinner, and each crosses at its own height, so that
+    // they do not lie on each other.
+    let many = marks.used_by.len() + marks.uses.len() + marks.way.len() > 8;
+    let mut drawn = 0usize;
+    let mut beam = |from: (f32, f32, f32), to: (f32, f32, f32), color: u32| {
+        // Up from one roof, across above both, down onto the other.
+        let lift = from.1.max(to.1) + 22.0 + (drawn % 6) as f32 * 5.0;
+        drawn += 1;
+        let way = [
+            at(from.0, from.1, from.2),
+            at(from.0, lift, from.2),
+            at(to.0, lift, from.2),
+            at(to.0, lift, to.2),
+            at(to.0, to.1, to.2),
+        ];
+        let strokes: &[(f32, u32)] = if many {
+            &[(1.5, 0xD0)]
+        } else {
+            &[(6.0, 0x30), (2.0, 0xFF)]
         };
-        for id in &marks.used_by {
-            beam(id, colors.used_by, true);
+        for &(width, alpha) in strokes {
+            let mut line = Outline::new(width);
+            for pair in way.windows(2) {
+                line.line(pair[0], pair[1]);
+            }
+            shapes += line.paint(window, rgba((color << 8) | alpha));
         }
-        for id in &marks.uses {
-            beam(id, colors.uses, false);
+    };
+    if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
+        for other in marks.used_by.iter().filter_map(|id| roof_of(id)) {
+            beam(other, selected, colors.used_by);
+        }
+        for other in marks.uses.iter().filter_map(|id| roof_of(id)) {
+            beam(selected, other, colors.uses);
+        }
+    }
+    for (from, to) in &marks.way {
+        if let (Some(from), Some(to)) = (roof_of(from), roof_of(to)) {
+            beam(from, to, colors.uses);
         }
     }
 
@@ -1127,30 +1326,45 @@ fn paint_stack(
     // Name tags, the most wanted first: the selected file, the file under
     // the mouse, then the connected files. A tag that would cover another
     // one moves up, and is left out when there is still no room.
-    let mut wanted: Vec<(&str, u32)> = Vec::new();
+    let mut wanted: Vec<(&str, u32, Option<char>)> = Vec::new();
     if let Some(id) = marks.selected.as_deref() {
-        wanted.push((id, colors.uses));
+        wanted.push((id, colors.uses, None));
     }
+    // A file that might be affected gets no name: there can be many.
+    let flagged = marks
+        .flags
+        .iter()
+        .filter(|flag| flag.sign != FlagSign::Affected)
+        .map(|flag| {
+            let (tint, _, _) = sign_look(flag.sign, colors);
+            (flag.block.as_str(), tint, flag.sign.letter())
+        });
+    wanted.extend(flagged.take(MOST_TAGS));
     if let Some(id) = marks.hovered.as_deref() {
-        wanted.push((id, colors.text_quiet));
+        wanted.push((id, colors.text_quiet, None));
     }
     let connected = marks
         .used_by
         .iter()
-        .map(|id| (id.as_str(), colors.used_by))
-        .chain(marks.uses.iter().map(|id| (id.as_str(), colors.uses)));
+        .map(|id| (id.as_str(), colors.used_by, None))
+        .chain(marks.uses.iter().map(|id| (id.as_str(), colors.uses, None)));
     wanted.extend(connected.take(MOST_TAGS));
     let mut tags: Vec<Tag> = Vec::new();
-    for (number, &(id, edge)) in wanted.iter().enumerate() {
-        if wanted[..number].iter().any(|(other, _)| *other == id) {
+    for (number, &(id, edge, letter)) in wanted.iter().enumerate() {
+        if wanted[..number].iter().any(|(other, _, _)| *other == id) {
             continue;
         }
         let (Some((floor, block)), Some(roof)) = (scene.find(id), roof_of(id)) else {
             continue;
         };
         let block = &scene.floors[floor].blocks[block];
+        // A quiz choice is named with its letter in front.
+        let name = match letter {
+            Some(letter) => format!("{letter}   {}", block.plain_label),
+            None => block.plain_label.clone(),
+        };
         let mut tag = Tag::new(
-            &block.plain_label,
+            &name,
             &block.file_label,
             at(roof.0, roof.1, roof.2),
             edge,
@@ -1176,6 +1390,61 @@ fn paint_stack(
         tag.paint(colors, window, cx);
     }
     (shapes, faces)
+}
+
+/// What a sign draws on the roof besides its color, so that the signs of
+/// the Changes tab are told apart without color: slanted lines on an
+/// edited file, a plus on a new one, a ring on one that might be
+/// affected. Returns how many shapes that was.
+fn paint_roof_sign(
+    window: &mut Window,
+    sign: FlagSign,
+    roof: &[Point<Pixels>; 4],
+    colors: &StackColors,
+) -> usize {
+    // A place on the roof: `u` runs along its first edge, `v` away from it.
+    let on = |u: f32, v: f32| {
+        let between = |from: Point<Pixels>, to: Point<Pixels>, t: f32| {
+            point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+        };
+        between(
+            between(roof[0], roof[1], u),
+            between(roof[3], roof[2], u),
+            v,
+        )
+    };
+    let mut lines = Outline::new(1.4);
+    match sign {
+        FlagSign::Edited => {
+            lines.line(on(0.5, 0.0), on(0.0, 0.5));
+            lines.line(on(1.0, 0.0), on(0.0, 1.0));
+            lines.line(on(1.0, 0.5), on(0.5, 1.0));
+        }
+        FlagSign::New => {
+            lines.line(on(0.5, 0.22), on(0.5, 0.78));
+            lines.line(on(0.22, 0.5), on(0.78, 0.5));
+        }
+        FlagSign::Affected => {
+            lines.ring(&[on(0.3, 0.3), on(0.7, 0.3), on(0.7, 0.7), on(0.3, 0.7)]);
+        }
+        _ => return 0,
+    }
+    let (tint, _, _) = sign_look(sign, colors);
+    lines.paint(window, rgba((tint << 8) | 0xE6))
+}
+
+/// How a sign looks on a block: its color, how much of that color the
+/// roof takes, and how wide the roof's edge is.
+fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
+    match sign {
+        FlagSign::Asked | FlagSign::Stop => (colors.uses, 0.55, 1.8),
+        FlagSign::Choice(_) => (colors.text, 0.2, 1.8),
+        FlagSign::Right(_) => (colors.right, 0.5, 2.2),
+        FlagSign::Wrong(_) => (colors.wrong, 0.5, 2.2),
+        FlagSign::Edited => (colors.used_by, 0.45, 1.8),
+        FlagSign::New => (colors.right, 0.45, 1.8),
+        FlagSign::Affected => (colors.text_quiet, 0.12, 1.6),
+    }
 }
 
 /// The name of each floor at its left, with a square of the floor's tint.
@@ -1511,6 +1780,9 @@ mod tests {
             top: 400.0,
             scale: 2.0,
             projection: StackProjection::new(stack.camera.turn, stack.camera.tilt),
+            fit_scale: 2.0,
+            shift: (0.0, 0.0),
+            room: (1200.0, 900.0),
         }));
         stack
     }
@@ -1527,6 +1799,77 @@ mod tests {
             block.z + block.depth / 2.0 - scene.depth / 2.0,
         );
         at(500.0 + 2.0 * x, 400.0 + 2.0 * y)
+    }
+
+    #[test]
+    fn a_key_turns_the_building_by_a_quarter_and_back() {
+        let mut stack = painted(stress_scene(240));
+        let before = stack.camera;
+        stack.turn_by(90.0, false);
+        assert_eq!(stack.camera.turn, before.turn + 90.0);
+        assert_eq!(stack.camera.tilt, before.tilt);
+        assert_eq!(stack.camera.zoom, before.zoom);
+        stack.turn_by(-90.0, false);
+        assert_eq!(stack.camera, before);
+    }
+
+    #[test]
+    fn the_keyboard_cursor_ends_when_its_block_is_picked() {
+        let mut stack = painted(stress_scene(240));
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[0]
+            .id
+            .clone();
+        stack.cursor = Some(id.clone());
+        assert!(matches!(stack.pick(id.clone()), StackClick::Block(picked) if picked == id));
+        assert_eq!(stack.cursor, None);
+    }
+
+    #[test]
+    fn the_camera_goes_to_the_blocks_a_tab_asks_for() {
+        let mut stack = painted(stress_scene(240));
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[3]
+            .id
+            .clone();
+        let roof = roof_in_window(&stack, 0, 3);
+        let from_middle = (f32::from(roof.x) - 500.0, f32::from(roof.y) - 400.0);
+
+        stack.look_at(Some(vec![id.clone()]));
+        stack.settle_look(false);
+        let camera = stack.camera;
+        assert_eq!(camera.zoom, 1.5, "one block: as near as the camera goes");
+        // The block's roof is now in the middle of the picture.
+        assert!((from_middle.0 * camera.zoom + camera.pan_x).abs() < 0.01);
+        assert!((from_middle.1 * camera.zoom + camera.pan_y).abs() < 0.01);
+
+        // Asked for the same block again: the camera stays where the
+        // user moved it.
+        stack.pan_by(50.0, 0.0);
+        let moved = stack.camera;
+        stack.look_at(Some(vec![id]));
+        stack.settle_look(false);
+        assert_eq!(stack.camera, moved);
+
+        // Nothing asked for: the whole building again.
+        stack.look_at(None);
+        stack.settle_look(false);
+        assert_eq!(stack.camera, StackCamera::default());
+    }
+
+    #[test]
+    fn a_sign_on_a_block_wins_over_a_connection() {
+        let marks = StackMarks {
+            selected: Some("a".into()),
+            uses: vec!["b".into(), "c".into()],
+            flags: vec![StackFlag {
+                block: "b".into(),
+                sign: FlagSign::Choice('A'),
+            }],
+            ..StackMarks::default()
+        };
+        assert!(marks.of("a") == Mark::Selected);
+        assert!(marks.of("b") == Mark::Flag(FlagSign::Choice('A')));
+        assert!(marks.of("c") == Mark::Uses);
+        assert!(marks.of("d") == Mark::Plain);
     }
 
     #[test]

@@ -300,6 +300,79 @@ impl ThemesPopover {
             .into_any_element()
     }
 
+    /// "Motion": Full or Less. Less is also what the computer's own
+    /// "Reduce motion" setting gives, and then the switch cannot undo it.
+    fn render_motion_switch(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let by_system = crate::platform::system_reduce_motion();
+        let less = by_system || cx.global::<ThemeStore>().settings.less_motion;
+        let buttons = [("Full", false), ("Less", true)]
+            .into_iter()
+            .map(|(label, wants_less)| {
+                let selected = less == wants_less;
+                div()
+                    .id(SharedString::from(format!("motion-{label}")))
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected {
+                        rgb(theme.text_primary)
+                    } else {
+                        rgb(theme.text_muted)
+                    })
+                    .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
+                    .when(!selected, |el| {
+                        el.hover(|s| s.text_color(rgb(theme.text_secondary)))
+                    })
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.update_global::<ThemeStore, _>(|store, _| {
+                            store.set_less_motion(wants_less);
+                        });
+                        cx.refresh_windows();
+                        cx.notify();
+                    }))
+                    .child(label)
+            });
+        div()
+            .px(px(18.0))
+            .h(px(48.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(if by_system {
+                        "Motion (your computer asks for less)"
+                    } else {
+                        "Motion"
+                    }),
+            )
+            .child(
+                div()
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(buttons),
+            )
+            .into_any_element()
+    }
+
     /// The tile at the end of the last row that opens a theme file.
     fn render_import_tile(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -501,6 +574,7 @@ impl Render for ThemesPopover {
                     })
                     .child(msg.clone())
             }))
+            .child(self.render_motion_switch(&theme, cx))
             .child(
                 div()
                     .px(px(18.0))
