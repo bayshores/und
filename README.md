@@ -72,6 +72,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
 | `und pack "fix the login redirect" --path my-project` | Lists the files and functions that matter for that task, most relevant first, each with the reason |
+| `und trail show last --path my-project` | Lists what a coding agent read, searched and edited in its newest session |
 | `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
 und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
@@ -118,6 +119,22 @@ und pack "fix the login redirect" --path my-project
 `und` must be on your `PATH` for these commands, or use the full path of the program you built.
 
 An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
+
+## See what your agent did
+
+A coding agent reads, searches and edits many files while you do something else. und can keep a record of that, the trail, so you can see afterwards where the agent was.
+
+- **Claude Code with the plugin:** nothing to do. The plugin records each file the agent reads, each search and each edit.
+- **Any agent that uses `und mcp`:** each question the agent asks the map is recorded.
+
+```sh
+und trail show --path my-project        # the sessions, newest first
+und trail show last --path my-project   # the newest session, event by event
+```
+
+What is recorded: the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search. What is never recorded: what is inside a file, and the text of your prompts.
+
+The trail is the file `.und/trail.db` inside your project. It never leaves your computer, and git ignores the `.und` folder. Nothing is recorded for a project that has no `.und` folder, so und does not appear in projects you never used it on. To delete the trail, run `und trail clear --path my-project` or delete the file.
 
 
 
