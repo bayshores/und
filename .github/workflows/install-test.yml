@@ -1,0 +1,68 @@
+# Tries the two install scripts (scripts/install.sh and
+# scripts/install.ps1) on a fresh Linux and a fresh Windows computer: each
+# installs the newest release, and `und --version` must then answer.
+#
+# It runs only when one of the scripts or this file changes, when a
+# release is published, or when started by hand. It compiles nothing and
+# takes under a minute.
+name: Install scripts
+
+on:
+  push:
+    branches: [main]
+    paths: ["scripts/install.sh", "scripts/install.ps1", ".github/workflows/install-test.yml"]
+  pull_request:
+    paths: ["scripts/install.sh", "scripts/install.ps1", ".github/workflows/install-test.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push stops the older run.
+concurrency:
+  group: install-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unix:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - name: Install und as a person would
+        run: sh scripts/install.sh
+      - name: Start it once
+        run: |
+          "$HOME/.local/bin/und" --version
+          mkdir sample && echo "def hello(): pass" > sample/app.py
+          "$HOME/.local/bin/und" scan sample
+  windows:
+    name: install.ps1 (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      # Windows PowerShell 5.1 is what a person has without installing
+      # anything, so the script is tried in it, not in the newer `pwsh`.
+      - name: Install und as a person would
+        shell: powershell
+        run: Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+      - name: Start it once
+        shell: powershell
+        run: |
+          $program = Join-Path $env:LOCALAPPDATA "Programs\und\und.exe"
+          & $program --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          if ($userPath -notlike "*Programs\und*") { Write-Error "The folder was not added to the PATH"; exit 1 }

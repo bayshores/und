@@ -121,16 +121,27 @@ Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 - **Windows:** open the `.msi` file. It is not signed yet, so Windows shows "Windows protected your PC". Choose "More info", then "Run anyway".
 - **Linux:** install the `.deb` file with `sudo apt install ./und-gpui_0.1.0_amd64.deb`. Or make the `.AppImage` file runnable with `chmod +x und-gpui_0.1.0_x86_64.AppImage` and start it.
 
-**Command-line program**, on a Mac or on Linux (put the name of your file in place of `und-aarch64-apple-darwin`):
+**Command-line program.** One command downloads `und` for your computer, checks it against the release's checksum, and installs it for your user account. It asks for no password.
+
+On a Mac or on Linux, in a terminal:
 
 ```sh
-cd ~/Downloads
-chmod +x und-aarch64-apple-darwin
-mv und-aarch64-apple-darwin und
-./und serve my-project
+curl -fsSL https://raw.githubusercontent.com/bayshores/und/main/scripts/install.sh | sh
 ```
 
-On Windows, rename the file to `und.exe` and run `.\und.exe serve my-project` in the folder it is in.
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bayshores/und/main/scripts/install.ps1 | iex
+```
+
+Then try it, with the path of your project in place of `my-project`:
+
+```sh
+und serve my-project
+```
+
+The command puts `und` in `~/.local/bin` (on Windows: `%LOCALAPPDATA%\Programs\und`). If your terminal does not find `und` afterward, the command's last lines say what to do. You can also download a file from the table by hand: make it runnable with `chmod +x`, and on Windows rename it to `und.exe`.
 
 ## Build it
 
