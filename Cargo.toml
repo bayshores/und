@@ -15,6 +15,12 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/bayshores/und"
 homepage = "https://github.com/bayshores/und"
 
+# The crates of this workspace that others depend on. The version must
+# match `workspace.package.version`: change both together.
+[workspace.dependencies]
+und-core = { path = "crates/core", version = "0.1.0" }
+und-server = { path = "crates/server", version = "0.1.0" }
+
 [profile.release]
 lto = "thin"
 strip = true
