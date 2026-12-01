@@ -51,4 +51,4 @@ depends = [
 ]
 
 [wix]
-language = "en-US"
+languages = ["en-US"]
