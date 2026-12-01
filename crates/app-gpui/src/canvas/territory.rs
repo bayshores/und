@@ -19,8 +19,8 @@ use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
 
 use crate::assets::{
-    icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, ICON_CSS, ICON_GNUBASH, ICON_HTML5,
-    ICON_PYTHON, ICON_REACT, ICON_RUST, ICON_TYPESCRIPT, ICON_VITE,
+    icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY, ICON_CSS, ICON_GNUBASH, ICON_GO,
+    ICON_HTML5, ICON_JAVASCRIPT, ICON_PYTHON, ICON_REACT, ICON_RUST, ICON_TYPESCRIPT, ICON_VITE,
 };
 use crate::state::{CameraState, LabelMode};
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -80,14 +80,16 @@ pub struct TerritoryCanvasProps<'a> {
     pub quiz_overlay: Option<&'a QuizCanvasOverlay>,
 }
 
-/// Maps `TerritoryCard::icon_kind` or file path to an official bundled Simple Icons SVG.
+/// Maps `TerritoryCard::icon_kind` or file path to a bundled icon.
 pub fn icon_for_card(icon_kind: &str, file_label: &str) -> Option<&'static str> {
     if let Some(by_file) = icon_path_for_file(file_label) {
         return Some(by_file);
     }
     match icon_kind.to_ascii_lowercase().as_str() {
         "react" | "tsx" | "jsx" => Some(ICON_REACT),
-        "typescript" | "javascript" | "ts" | "js" => Some(ICON_TYPESCRIPT),
+        "typescript" | "ts" => Some(ICON_TYPESCRIPT),
+        "javascript" | "js" => Some(ICON_JAVASCRIPT),
+        "go" => Some(ICON_GO),
         "html" | "html5" => Some(ICON_HTML5),
         "css" | "scss" => Some(ICON_CSS),
         "rust" | "rs" => Some(ICON_RUST),
@@ -98,13 +100,13 @@ pub fn icon_for_card(icon_kind: &str, file_label: &str) -> Option<&'static str> 
     }
 }
 
-/// Resolves a harmonious `ThemeTokens` color for an official Simple Icon path.
+/// Resolves a harmonious `ThemeTokens` color for a bundled icon path.
 pub fn icon_tint(icon_path: &str, theme: &ThemeTokens) -> u32 {
     match icon_path {
         ICON_REACT | ICON_TYPESCRIPT => theme.accent_outgoing,
-        ICON_RUST | ICON_HTML5 => theme.accent_incoming,
+        ICON_RUST | ICON_HTML5 | ICON_JAVASCRIPT => theme.accent_incoming,
         ICON_CSS | ICON_VITE => theme.syntax_keyword,
-        ICON_PYTHON => theme.syntax_type,
+        ICON_PYTHON | ICON_GO => theme.syntax_type,
         ICON_GNUBASH => theme.accent_success,
         _ => theme.text_secondary,
     }
@@ -1789,7 +1791,13 @@ fn sample_icon_for_part(index: &GraphIndex, part: &OverviewPart) -> Option<&'sta
     let is_primary_code_icon = |icon: &str| {
         matches!(
             icon,
-            ICON_REACT | ICON_TYPESCRIPT | ICON_RUST | ICON_PYTHON | ICON_GNUBASH
+            ICON_REACT
+                | ICON_TYPESCRIPT
+                | ICON_JAVASCRIPT
+                | ICON_GO
+                | ICON_RUST
+                | ICON_PYTHON
+                | ICON_GNUBASH
         )
     };
     if let Some(view) = index.view(&part.id) {
