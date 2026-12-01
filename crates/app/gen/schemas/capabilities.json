@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"What the welcome window may ask the app to do. The windows that show a project get nothing: they load their page from the local map server and need no access to the app.","local":true,"windows":["welcome"],"permissions":["core:default"]}}
