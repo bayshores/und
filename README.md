@@ -163,6 +163,8 @@ At the start of a task an agent knows no names yet. For that there is `pack`: th
 und pack "fix the login redirect" --path my-project
 ```
 
+**What it saves, measured.** We ran 12 lookup tasks on two projects (135 and 1,605 code files) with and without und, 72 agent runs in all. Every answer was right in every setup. With und's tools the agent used about the same number of tokens on average (21,996 against 21,464) and slightly fewer tool calls. und cost 2,500 to 3,000 extra tokens on a task that one search answers, and halved the tokens on the task that needed many searches. So und does not make simple lookups cheaper; it helps when a question takes several steps through the code. [The full results and their limits](docs/measure-pack-against-search.md).
+
 **Tell the agent where to start.** You often know better than any ranking where the work begins. Pin that file or folder, and `und pack` lists it first, with the reason "you pinned it", and moves up what it links to.
 
 ```sh

@@ -7,9 +7,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
+    paths-ignore: ["**.md", "docs/**", "bench/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
+    paths-ignore: ["**.md", "docs/**", "bench/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
 
 permissions:
   contents: read
