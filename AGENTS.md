@@ -5,6 +5,19 @@ Several people work on und, and each of them may use a coding agent
 all of them, people and agents alike. `CLAUDE.md` loads this file, so
 Claude Code reads it too.
 
+## The landing page lives in its own repo
+
+The website for und (the landing page, issue #66) is in a separate,
+private repo: `bayshores/und-site`. The local copy sits next to this
+one, in a folder named `und-site`.
+
+- Website work happens there, app work happens here. Do not add a
+  landing page or website files to this repo.
+- Track website work in this repo's issues (#66), where everyone looks.
+- If you change something the page describes (what und does, install
+  commands, download file names, versions, screenshots), say that the
+  page may need the same change.
+
 ## Plan and track all work in GitHub issues
 
 The GitHub issues of this repo are the one shared list of what is
