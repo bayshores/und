@@ -297,7 +297,9 @@ jobs:
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
           mount=$(mktemp -d)
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          # The disk image shows the license and asks for a "Y" before it
+          # opens, so one is typed for it.
+          yes | PAGER=cat hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount" > /dev/null
           app=$(find "$mount" -maxdepth 1 -name "*.app" | head -n 1)
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=2 "$app"
@@ -310,7 +312,9 @@ jobs:
         run: |
           deb=$(find target/gpui-bundle -name "*.deb" | head -n 1)
           sudo apt-get install -y --no-install-recommends "./$deb"
-          program=$(dpkg -L und-gpui | grep -E '/bin/und-gpui$')
+          package=$(dpkg-deb --field "$deb" Package)
+          program=$(dpkg -L "$package" | grep -E '/bin/und-gpui$')
+          echo "Installed: $program"
           ! ldd "$program" | grep "not found"
       - name: Install the package once (Windows)
         if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
