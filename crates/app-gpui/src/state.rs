@@ -606,6 +606,10 @@ pub struct RepoPreference {
     pub last_selected_file_id: Option<String>,
     #[serde(default)]
     pub label_mode: LabelMode,
+    /// The folder blocks that were open on the Stack, the outer one
+    /// first. Empty at the top of the project.
+    #[serde(default)]
+    pub last_stack_folders: Vec<String>,
 }
 
 impl Default for RepoPreference {
@@ -615,6 +619,7 @@ impl Default for RepoPreference {
             last_view_id: None,
             last_selected_file_id: None,
             label_mode: LabelMode::PlainEnglish,
+            last_stack_folders: Vec::new(),
         }
     }
 }
@@ -703,6 +708,9 @@ pub struct ProjectState {
     pub history: Vec<String>,
     pub history_index: usize,
     pub selected_file_id: Option<String>,
+    /// The folder blocks that are open on the Stack, the outer one first.
+    /// The Stack owns the open folders; this copy is what gets saved.
+    pub stack_folders: Vec<String>,
     pub hovered_proof_target_id: Option<String>,
     pub label_mode: LabelMode,
     pub camera: CameraState,
@@ -748,6 +756,12 @@ impl ProjectState {
             .as_ref()
             .map(|p| p.label_mode)
             .unwrap_or(LabelMode::PlainEnglish);
+        // Whether these folders still exist is checked by the Stack
+        // (`StackState::reopen`), which knows how the building is cut.
+        let stack_folders = saved
+            .as_ref()
+            .map(|p| p.last_stack_folders.clone())
+            .unwrap_or_default();
 
         let mut active_tab = if is_first_visit {
             ActiveTab::Story
@@ -781,6 +795,7 @@ impl ProjectState {
                 last_view_id: Some(active_view_id.clone()),
                 last_selected_file_id: selected_file_id.clone(),
                 label_mode,
+                last_stack_folders: stack_folders.clone(),
             },
         );
         let _ = prefs_store.save();
@@ -798,6 +813,7 @@ impl ProjectState {
             history: vec![active_view_id],
             history_index: 0,
             selected_file_id,
+            stack_folders,
             hovered_proof_target_id: None,
             label_mode,
             camera: CameraState::default(),
@@ -812,19 +828,32 @@ impl ProjectState {
         }
     }
 
-    /// Saves the current view, selection, and label mode to `repos.json`.
+    /// What is saved about this project for the next time it is opened.
+    fn preference(&self) -> RepoPreference {
+        RepoPreference {
+            visited: true,
+            last_view_id: Some(self.active_view_id.clone()),
+            last_selected_file_id: self.selected_file_id.clone(),
+            label_mode: self.label_mode,
+            last_stack_folders: self.stack_folders.clone(),
+        }
+    }
+
+    /// Saves the current view, selection, label mode and the open Stack
+    /// folders to `repos.json`.
     pub fn persist_preference(&self) {
         let mut store = RepoPreferencesStore::load();
-        store.upsert(
-            &self.root,
-            RepoPreference {
-                visited: true,
-                last_view_id: Some(self.active_view_id.clone()),
-                last_selected_file_id: self.selected_file_id.clone(),
-                label_mode: self.label_mode,
-            },
-        );
+        store.upsert(&self.root, self.preference());
         let _ = store.save();
+    }
+
+    /// Remembers which folders are open on the Stack, the outer one
+    /// first. Saved only when they changed.
+    pub fn set_stack_folders(&mut self, folders: Vec<String>) {
+        if self.stack_folders != folders {
+            self.stack_folders = folders;
+            self.persist_preference();
+        }
     }
 
     pub fn set_tab(&mut self, tab: ActiveTab) {
@@ -1150,11 +1179,58 @@ mod tests {
                 last_view_id: Some("layer:web".to_string()),
                 last_selected_file_id: Some("ui/src/App.tsx".to_string()),
                 label_mode: LabelMode::FileNames,
+                last_stack_folders: vec!["ui/".to_string(), "ui/src/".to_string()],
             },
         );
         store.save_to(&file).expect("save repo preferences");
         let loaded = RepoPreferencesStore::load_from(&file).expect("load repo preferences");
         assert_eq!(loaded, store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_open_stack_folders_are_saved_and_read_with_the_project() {
+        let index = sample_index();
+        let root = PathBuf::from("/tmp/sample-und-stack-folders");
+        let folders = vec!["ui/".to_string(), "ui/src/".to_string()];
+        let mut store = RepoPreferencesStore::default();
+        store.upsert(
+            &root,
+            RepoPreference {
+                last_stack_folders: folders.clone(),
+                ..RepoPreference::default()
+            },
+        );
+        let state = ProjectState::new(
+            root.clone(),
+            "sample".to_string(),
+            Arc::clone(&index),
+            index.overview(),
+            4,
+            3,
+            10,
+            &mut store,
+            &LaunchOverrides::default(),
+        );
+        assert_eq!(state.stack_folders, folders);
+        assert_eq!(state.preference().last_stack_folders, folders);
+        // Opening the project wrote its record again: the folders are kept.
+        assert_eq!(store.get(&root).unwrap().last_stack_folders, folders);
+    }
+
+    #[test]
+    fn a_record_saved_before_the_stack_folders_existed_still_loads() {
+        let dir = std::env::temp_dir().join(format!("und-old-prefs-{}", std::process::id()));
+        let file = dir.join("repos.json");
+        fs::create_dir_all(&dir).expect("temp folder");
+        fs::write(
+            &file,
+            r#"{"repos":{"/tmp/old-app":{"visited":true,"last_view_id":null}}}"#,
+        )
+        .expect("write old record");
+        let loaded = RepoPreferencesStore::load_from(&file).expect("load old record");
+        let record = loaded.get(Path::new("/tmp/old-app")).expect("the record");
+        assert!(record.last_stack_folders.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

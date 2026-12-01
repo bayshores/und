@@ -636,7 +636,11 @@ impl ShellWindow {
                         view.visual_camera = state.camera;
                         view.last_target_camera = state.camera;
                         view.camera_tween = None;
+                        // Back into the folder that was open on the Stack.
+                        // One that is gone is forgotten here.
+                        view.stack.reopen(&state.index, &state.stack_folders);
                         view.project = Some(state);
+                        view.remember_stack_folders();
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
                             view.ensure_quiz_ready();
@@ -1458,7 +1462,10 @@ impl ShellWindow {
                 self.cached_proof = None;
                 self.expanded_neighbors = None;
             }
-            ActiveTab::Map => self.stack.close_folder(),
+            ActiveTab::Map => {
+                self.stack.close_folder();
+                proj.set_stack_folders(self.stack.opened_folders());
+            }
             ActiveTab::Changes => {
                 proj.changes.selected_file = None;
                 proj.changes.copied_notice = None;
@@ -1585,7 +1592,19 @@ impl ShellWindow {
         self.list_keys = false;
         match self.stack.pick(id) {
             StackClick::Block(id) => self.select_on_map(&id, cx),
-            _ => cx.notify(),
+            _ => {
+                self.remember_stack_folders();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Saves which folders are open on the Stack, so that the project
+    /// opens in the same folder next time. Called after a folder was
+    /// opened or closed.
+    fn remember_stack_folders(&mut self) {
+        if let Some(proj) = self.project.as_mut() {
+            proj.set_stack_folders(self.stack.opened_folders());
         }
     }
 
@@ -2136,10 +2155,12 @@ impl ShellWindow {
                         on_scroll: Rc::new(|_, _, _, _, _| {}),
                         on_back: Rc::new(|_, _| {}),
                         on_look_back: Rc::new(|_, _| {}),
+                        on_legend: Rc::new(|_, _| {}),
                     },
                     labels: false,
                     click_hint: "",
                     look_back: None,
+                    legend_open: false,
                 });
                 div()
                     .flex_1()
@@ -2651,7 +2672,10 @@ impl ShellWindow {
         let in_catch_up = proj.active_tab == ActiveTab::Map && self.catch_up.is_some();
         match (proj.active_tab, click) {
             (_, StackClick::Drag) => {}
-            (_, StackClick::Folder) => cx.notify(),
+            (_, StackClick::Folder) => {
+                proj.set_stack_folders(self.stack.opened_folders());
+                cx.notify();
+            }
             // In the catch-up a click answers the question that is asked,
             // and does nothing at a stop.
             (_, StackClick::Block(id)) if in_catch_up => {
@@ -3651,7 +3675,30 @@ fn map_marks(proj: &ProjectState, scene: &StackScene) -> StackMarks {
         marks.used_by = blocks(&detail.used_by);
         marks.uses = blocks(&detail.uses);
     }
+    marks.pointed = pointed_block(
+        scene,
+        &proj.index,
+        proj.hovered_proof_target_id.as_deref(),
+        selected.as_deref(),
+    );
     marks
+}
+
+/// The block to mark while the pointer is on a line of code that uses
+/// another file: the block of that file (`target`, as the code panel
+/// reports it), or its folder where a block is a folder. `None` when the
+/// pointer is on no such line, when the file has no block, or when it is
+/// in the selected block itself. The Flat map lights the same link from
+/// the same `target`.
+fn pointed_block(
+    scene: &StackScene,
+    index: &GraphIndex,
+    target: Option<&str>,
+    selected: Option<&str>,
+) -> Option<String> {
+    // Without a selected file there is no code panel to point in.
+    let selected = selected?;
+    block_of(scene, index, target?).filter(|block| block != selected)
 }
 
 /// Quiz: the file asked about, and the choices with the letters A to D.
@@ -3960,7 +4007,8 @@ fn stack_element(
         });
     }
 
-    let (on_back, on_look_back) = (weak.clone(), weak.clone());
+    let (on_back, on_look_back, on_legend) = (weak.clone(), weak.clone(), weak.clone());
+    let legend_open = stack.legend_open(f32::from(window.viewport_size().width));
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -3974,6 +4022,7 @@ fn stack_element(
         labels: true,
         click_hint,
         look_back,
+        legend_open,
         actions: StackActions {
             on_look_back: Rc::new(move |_window, cx| {
                 let _ = on_look_back.update(cx, |this, cx| {
@@ -3981,9 +4030,16 @@ fn stack_element(
                     cx.notify();
                 });
             }),
+            on_legend: Rc::new(move |_window, cx| {
+                let _ = on_legend.update(cx, |this, cx| {
+                    this.stack.legend = Some(!legend_open);
+                    cx.notify();
+                });
+            }),
             on_back: Rc::new(move |_window, cx| {
                 let _ = on_back.update(cx, |this, cx| {
                     this.stack.close_folder();
+                    this.remember_stack_folders();
                     cx.notify();
                 });
             }),
@@ -4281,6 +4337,34 @@ mod tests {
             deleted_lines: 0,
             diff_hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_line_of_code_marks_the_block_of_the_file_it_leads_to() {
+        let (index, scene) = sample();
+        let selected = Some("ui/src/Quiz.tsx");
+        // The pointer is on `import { load } from './api'`.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/api.ts"), selected).as_deref(),
+            Some("ui/src/api.ts")
+        );
+        // It left the line: the mark goes away.
+        assert_eq!(pointed_block(&scene, &index, None, selected), None);
+        // A file that has no block on the Stack gets no mark.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/gone.ts"), selected),
+            None
+        );
+        // A line that leads into the selected block itself: nothing to light.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/Quiz.tsx"), selected),
+            None
+        );
+        // No selected file: no code panel, so nothing can be pointed at.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/api.ts"), None),
+            None
+        );
     }
 
     #[test]
