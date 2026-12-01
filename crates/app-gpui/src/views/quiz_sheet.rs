@@ -1,4 +1,4 @@
-//! Docked 440px right-hand Click-on-Map Quiz sheet matching `M89pYu.png`.
+//! The Quiz panel: one question, its four choices, and the proof in the code.
 //!
 //! Pairs with `TerritoryCanvas` in Quiz mode so beginners can answer by
 //! clicking one of the 4 highlighted files directly on the map, clicking
@@ -27,6 +27,7 @@ use crate::canvas::territory::{icon_for_card, icon_tint};
 use crate::state::{resolve_node_file_id, QuizQuestionOutcome, QuizSessionSlot};
 use crate::syntax::{highlight_source, HighlightedDocument, HighlightedLine};
 use crate::theme::{ThemeMode, ThemeTokens};
+use crate::views::frame::{actions_row, main_pill, quiet_pill};
 
 pub type QuizUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type QuizChoiceAction = Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>;
@@ -59,7 +60,7 @@ pub struct QuizCodeProof {
     pub glosses_by_line: BTreeMap<u32, LineGloss>,
 }
 
-/// Renders the docked 440px right-hand Quiz sheet.
+/// Renders the Quiz panel. `frame::workspace` gives it its width and frame.
 pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -> AnyElement {
     let theme = props.theme;
 
@@ -138,156 +139,45 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     let on_open_map = Rc::clone(&actions.on_open_in_map);
 
     let footer = if answered {
-        div()
-            .flex_shrink_0()
-            .px(px(22.0))
-            .py(px(16.0))
-            .bg(rgb(theme.surface_sheet))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
+        actions_row()
             .child(
-                div()
-                    .id("quiz-next-question-btn")
-                    .w_full()
-                    .h(px(40.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(theme.primary_cta_bg))
-                    .border_1()
-                    .border_color(rgba(theme.border_strong))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.primary_cta_text))
-                    .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx))
-                    .child(if is_last {
+                main_pill(
+                    "quiz-next-question-btn",
+                    if is_last {
                         "See results"
                     } else {
                         "Next question"
-                    }),
+                    },
+                    theme,
+                )
+                .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx)),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("quiz-open-map-btn")
-                            .flex_1()
-                            .h(px(34.0))
-                            .rounded(px(9.0))
-                            .bg(rgb(theme.surface_primary))
-                            .border_1()
-                            .border_color(rgba(theme.border_subtle))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_primary))
-                            .hover(|s| {
-                                s.bg(rgb(theme.surface_elevated))
-                                    .border_color(rgba(theme.border_strong))
-                            })
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                on_open_map(open_target.clone(), window, cx);
-                            })
-                            .child("Open in Map"),
-                    )
-                    .child(
-                        div()
-                            .id("quiz-new-round-btn")
-                            .flex_1()
-                            .h(px(34.0))
-                            .rounded(px(9.0))
-                            .bg(rgb(theme.surface_primary))
-                            .border_1()
-                            .border_color(rgba(theme.border_subtle))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_primary))
-                            .hover(|s| {
-                                s.bg(rgb(theme.surface_elevated))
-                                    .border_color(rgba(theme.border_strong))
-                            })
-                            .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx))
-                            .child("New 5 questions"),
-                    ),
+                quiet_pill("quiz-open-map-btn", "Open in Map", theme).on_click(
+                    move |_: &ClickEvent, window, cx| {
+                        on_open_map(open_target.clone(), window, cx);
+                    },
+                ),
+            )
+            .child(
+                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
     } else {
-        div()
-            .flex_shrink_0()
-            .px(px(22.0))
-            .py(px(16.0))
-            .bg(rgb(theme.surface_sheet))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
+        actions_row()
             .child(
-                div()
-                    .id("quiz-skip-btn")
-                    .flex_1()
-                    .h(px(36.0))
-                    .rounded(px(9.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text_primary))
-                    .hover(|s| {
-                        s.bg(rgb(theme.surface_elevated))
-                            .border_color(rgba(theme.border_strong))
-                    })
-                    .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx))
-                    .child("Skip"),
+                quiet_pill("quiz-skip-btn", "Skip", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
             )
             .child(
-                div()
-                    .id("quiz-new-round-btn")
-                    .flex_1()
-                    .h(px(36.0))
-                    .rounded(px(9.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme.text_primary))
-                    .hover(|s| {
-                        s.bg(rgb(theme.surface_elevated))
-                            .border_color(rgba(theme.border_strong))
-                    })
-                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx))
-                    .child("New 5 questions"),
+                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
-    };
+    }
+    .flex_shrink_0()
+    .px(px(22.0))
+    .pt(px(10.0))
+    .pb(px(16.0));
 
     let q_idx = props.quiz.question_index;
     let answered_flag = usize::from(answered);
@@ -313,12 +203,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
 
     div()
         .id("docked-quiz-sheet")
-        .w(px(440.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(theme.surface_sheet))
-        .border_l_1()
-        .border_color(rgba(theme.border_subtle))
+        .size_full()
         .flex()
         .flex_col()
         .child(
@@ -484,18 +369,12 @@ fn render_choices_body(
         })
         .collect::<Vec<_>>();
 
+    // What to do is said once, over the picture.
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.5))
-                .text_color(rgb(theme.text_secondary))
-                .child("Click a highlighted file on the map, or choose below."),
-        )
-        .child(div().flex().flex_col().gap(px(8.0)).children(rows))
+        .gap(px(8.0))
+        .children(rows)
         .into_any_element()
 }
 
@@ -797,12 +676,7 @@ fn render_summary_quiz_sheet(
 
     div()
         .id("docked-quiz-summary-sheet")
-        .w(px(440.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(theme.surface_sheet))
-        .border_l_1()
-        .border_color(rgba(theme.border_subtle))
+        .size_full()
         .flex()
         .flex_col()
         .child(
@@ -927,12 +801,7 @@ fn render_summary_quiz_sheet(
 fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyElement {
     div()
         .id("docked-quiz-empty-sheet")
-        .w(px(440.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(theme.surface_sheet))
-        .border_l_1()
-        .border_color(rgba(theme.border_subtle))
+        .size_full()
         .px(px(24.0))
         .py(px(28.0))
         .flex()
@@ -1160,24 +1029,6 @@ pub fn display_role_for_file(index: &GraphIndex, file_id: &str) -> String {
     file_id.rsplit('/').next().unwrap_or(file_id).to_string()
 }
 
-/// Formats the titlebar subtitle while on the Quiz tab (`Quiz: ui/src (3 of 5)`).
-pub fn quiz_titlebar_subtitle(quiz: &QuizSessionSlot, folder_display: &str) -> String {
-    if quiz.total_questions == 0 {
-        format!("Quiz: {folder_display}")
-    } else if quiz.finished {
-        format!(
-            "Quiz: {folder_display} ({} of {} right)",
-            quiz.score, quiz.total_questions
-        )
-    } else {
-        format!(
-            "Quiz: {folder_display} ({} of {})",
-            quiz.question_index + 1,
-            quiz.total_questions
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1206,26 +1057,5 @@ mod tests {
         let cleaned = clean_prompt_text("Which of these files does `ui/src/App.tsx` import?");
         assert_eq!(cleaned, "Which of these files does ui/src/App.tsx import?");
         assert!(!cleaned.contains('`'));
-    }
-
-    #[test]
-    fn titlebar_subtitle_tracks_progress_and_completion() {
-        let mut slot = QuizSessionSlot {
-            total_questions: 5,
-            question_index: 2,
-            score: 2,
-            finished: false,
-            ..QuizSessionSlot::default()
-        };
-        assert_eq!(
-            quiz_titlebar_subtitle(&slot, "ui/src"),
-            "Quiz: ui/src (3 of 5)"
-        );
-        slot.finished = true;
-        slot.score = 4;
-        assert_eq!(
-            quiz_titlebar_subtitle(&slot, "ui/src"),
-            "Quiz: ui/src (4 of 5 right)"
-        );
     }
 }

@@ -1,12 +1,11 @@
-//! Right-docked 440px 6-stop guided Story sheet matching the approved
-//! Dark Static Noir board (`A3Yph.png`).
+//! The Story panel: the six stops of the guided story, with the stop you
+//! are at told in full.
 //!
-//! Displays the active step counter (`Step N of 6`), clickable step pills `1`..`6`,
-//! a prominent Step 1 `Jump to Map` skip button, plain-English step explanation,
-//! Issue #2 zoom-away `Back to Step N` recovery banner, unified 6-stop chapter
-//! navigator, clickable anchored key files, Step 6 3-bullet "Explain it in 30
-//! seconds" pitch with clipboard `Copy summary` feedback, and clean `Previous` /
-//! `Next` footer controls.
+//! Shows `Step N of 6`, the `Jump to Map` button that leaves the story, the
+//! list of stops (a click goes to that stop), the `Back to Step N` banner
+//! after the picture was moved away, the key files of the stop, the three
+//! lines of "Explain it in 30 seconds" with `Copy summary` at the last stop,
+//! and `Next stop` / `Back` at the bottom.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -24,11 +23,12 @@ pub use crate::canvas::overview::{
     FileOpenCallback, StoryCamera, StoryKeyFile, StoryState, StoryStop, StorySummary,
 };
 use crate::theme::{ThemeStore, ThemeTokens};
+use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
 
 /// Callback invoked when the user clicks `Jump to Map`, `Exit story`, or `Explore the Map`.
 pub type JumpToMapCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
-/// Right-docked 440px 6-stop Story guide panel.
+/// The Story panel. `frame::workspace` gives it its width and frame.
 pub struct StorySheet {
     story: Entity<StoryState>,
     on_jump_to_map: Option<JumpToMapCallback>,
@@ -118,55 +118,6 @@ impl StorySheet {
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)));
         }
 
-        // Clean clickable step pills 1..6 (no leading zeroes).
-        let step_pills: Vec<AnyElement> = (0..total)
-            .map(|idx| {
-                let active = idx == state.current_step;
-                let pill_id = SharedString::from(format!("story-step-pill-{}", idx + 1));
-                let mut pill = div()
-                    .id(pill_id)
-                    .flex_1()
-                    .h(px(26.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(if active {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.story.update(cx, |s, cx| {
-                            s.go_to_step(idx);
-                            cx.notify();
-                        });
-                    }))
-                    .child(format!("{}", idx + 1));
-
-                if active {
-                    pill = pill
-                        .bg(rgba(theme.control_active_bg))
-                        .border_color(rgba(theme.border_strong))
-                        .text_color(rgb(theme.text_primary));
-                } else {
-                    pill = pill
-                        .bg(rgba(theme.control_bg))
-                        .border_color(rgba(theme.border_subtle))
-                        .text_color(rgb(theme.text_secondary))
-                        .hover(|s| {
-                            s.bg(rgba(theme.control_hover_bg))
-                                .text_color(rgb(theme.text_primary))
-                        });
-                }
-                pill.into_any_element()
-            })
-            .collect();
-
         div()
             .flex_shrink_0()
             .flex()
@@ -187,13 +138,6 @@ impl StorySheet {
                             .child(format!("Step {step_num} of {total}")),
                     )
                     .child(jump_btn),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(step_pills),
             )
             .into_any_element()
     }
@@ -362,7 +306,6 @@ impl StorySheet {
                     .py(px(6.0))
                     .cursor_pointer()
                     .flex()
-                    .items_center()
                     .gap(px(10.0))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
@@ -372,22 +315,16 @@ impl StorySheet {
                     }));
 
                 if is_active {
-                    row = row
-                        .bg(rgb(theme.surface_elevated))
-                        .border_1()
-                        .border_color(rgba(theme.border_strong));
+                    row = row.bg(rgba(theme.control_active_bg));
                 } else {
-                    row = row
-                        .border_1()
-                        .border_color(rgba(0x0000_0000))
-                        .hover(|s| s.bg(rgba(theme.control_hover_bg)));
+                    row = row.hover(|s| s.bg(rgba(theme.control_hover_bg)));
                 }
 
                 row.child(
                     // Crisp left glacier-blue rail on the active stop only.
                     div()
                         .w(px(3.0))
-                        .h(px(26.0))
+                        .min_h(px(26.0))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(if is_active {
@@ -421,46 +358,38 @@ impl StorySheet {
                                 })
                                 .child(stop.title.clone()),
                         )
-                        .child(
+                        // The stop you are at is told in full. The others
+                        // say in a few words what they are about.
+                        .child(if is_active {
+                            div()
+                                .w_full()
+                                .pb(px(2.0))
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .line_height(px(19.5))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(stop.explanation.clone())
+                        } else {
                             div()
                                 .w_full()
                                 .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_muted))
-                                .child(stop.short_subtitle.clone()),
-                        ),
+                                .child(stop.short_subtitle.clone())
+                        }),
                 )
                 .into_any_element()
             })
             .collect();
 
+        // No heading and no box: the panel is the frame.
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.text_primary))
-                    .child("Story stops"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(14.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .p(px(5.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .children(rows),
-            )
+            .gap(px(2.0))
+            .children(rows)
             .into_any_element()
     }
 
@@ -562,115 +491,48 @@ impl StorySheet {
     ) -> AnyElement {
         let is_first = state.current_step == 0;
         let is_last = state.current_step + 1 >= state.total_steps();
-        let on_jump_primary = self.on_jump_to_map.clone();
-        let on_jump_exit = self.on_jump_to_map.clone();
+        let on_jump = self.on_jump_to_map.clone();
 
-        let primary_label = if is_last {
-            "Explore the Map"
-        } else {
-            "Next stop"
-        };
-
-        let primary_btn = div()
-            .id("story-next-btn")
-            .w_full()
-            .h(px(40.0))
-            .rounded(px(11.0))
-            .bg(rgb(theme.primary_cta_bg))
-            .border_1()
-            .border_color(rgba(theme.border_strong))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(13.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme.primary_cta_text))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if is_last {
-                    if let Some(cb) = &on_jump_primary {
-                        cb(window, cx);
-                    }
-                } else {
-                    this.story.update(cx, |s, cx| {
-                        s.next_step();
-                        cx.notify();
-                    });
+        let next = main_pill(
+            "story-next-btn",
+            if is_last {
+                "Explore the Map"
+            } else {
+                "Next stop"
+            },
+            theme,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if is_last {
+                if let Some(cb) = &on_jump {
+                    cb(window, cx);
                 }
-            }))
-            .child(primary_label);
+            } else {
+                this.story.update(cx, |s, cx| {
+                    s.next_step();
+                    cx.notify();
+                });
+            }
+        }));
 
-        let mut prev_btn = div()
-            .id("story-prev-btn")
-            .flex_1()
-            .h(px(38.0))
-            .rounded(px(11.0))
-            .bg(rgba(theme.control_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child("Previous");
-
-        if is_first {
-            prev_btn = prev_btn.text_color(rgb(theme.text_muted));
+        // Leaving the story is "Jump to Map", at the top of the panel.
+        let back = if is_first {
+            idle_pill("story-prev-btn", "Back", theme)
         } else {
-            prev_btn = prev_btn
-                .cursor_pointer()
-                .text_color(rgb(theme.text_primary))
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            quiet_pill("story-prev-btn", "Back", theme).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
                     this.story.update(cx, |s, cx| {
                         s.prev_step();
                         cx.notify();
                     });
-                }));
-        }
+                },
+            ))
+        };
 
-        let exit_btn = div()
-            .id("story-exit-btn")
-            .flex_1()
-            .h(px(38.0))
-            .rounded(px(11.0))
-            .bg(rgba(theme.control_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme.text_primary))
-            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                if let Some(cb) = &on_jump_exit {
-                    cb(window, cx);
-                }
-            }))
-            .child("Exit story");
-
-        div()
+        actions_row()
             .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(primary_btn)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(prev_btn)
-                    .child(exit_btn),
-            )
+            .child(next)
+            .child(back)
             .into_any_element()
     }
 }
@@ -694,7 +556,9 @@ impl Render for StorySheet {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(
+            // The list tells the stop you are at. Only the last stop has
+            // no list, so it gets its title and text here.
+            .children(is_step_six.then(|| {
                 div()
                     .flex()
                     .flex_col()
@@ -715,8 +579,8 @@ impl Render for StorySheet {
                             .line_height(px(19.5))
                             .text_color(rgb(theme.text_secondary))
                             .child(stop.explanation),
-                    ),
-            )
+                    )
+            }))
             .children(recovery_banner)
             .children(summary_card)
             .children(chapter_list)
@@ -729,12 +593,7 @@ impl Render for StorySheet {
 
         div()
             .id("story-sheet-panel")
-            .w(px(440.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(theme.surface_sheet))
-            .border_l_1()
-            .border_color(rgba(theme.border_subtle))
+            .size_full()
             .px(px(22.0))
             .py(px(18.0))
             .flex()
