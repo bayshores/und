@@ -29,6 +29,9 @@ use und_core::view::GraphIndex;
 
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::canvas::territory::{
+    legend_bar, legend_capsule, legend_entry, USED_BY_WORDS, USES_WORDS,
+};
 use crate::theme::{ThemeMode, ThemeTokens};
 
 /// A frame must take no longer than this to show 60 pictures a second.
@@ -41,6 +44,9 @@ const SPIN_SPEED: f32 = 30.0;
 const CLICK_SLACK: f32 = 3.0;
 /// At most this many name tags of connected files, so they stay readable.
 const MOST_TAGS: usize = 14;
+/// In a window at least this wide the legend starts open. In a narrower
+/// one it starts as its small button, so that it covers no blocks.
+const LEGEND_OPEN_WIDTH: f32 = 1100.0;
 
 /// What the environment asks for when measuring.
 #[derive(Debug, Clone)]
@@ -158,6 +164,9 @@ pub struct StackState {
     look_pending: bool,
     /// The user moved the camera by hand after it went to those blocks.
     strayed: bool,
+    /// Whether the person opened or closed the legend. `None` until they
+    /// do: then the width of the window decides (`legend_open`).
+    pub legend: Option<bool>,
 }
 
 impl StackState {
@@ -180,7 +189,15 @@ impl StackState {
             looks_at: None,
             look_pending: false,
             strayed: false,
+            legend: None,
         }
+    }
+
+    /// `true` when the legend shows its list, `false` when it is only its
+    /// button. What the person chose stays; before that a wide window
+    /// shows the list and a narrow one keeps the room for the blocks.
+    pub fn legend_open(&self, window_width: f32) -> bool {
+        self.legend.unwrap_or(window_width >= LEGEND_OPEN_WIDTH)
     }
 
     /// Asks the camera to show these blocks: the files of a Story stop, or
@@ -303,6 +320,29 @@ impl StackState {
     /// The name of the opened folder, for the "back" button.
     pub fn opened_folder(&self) -> Option<&str> {
         self.opened.last().map(|(folder, _)| folder.as_str())
+    }
+
+    /// The folder blocks that are open, the outer one first. This is what
+    /// is saved, so that the project opens in the same folder next time.
+    pub fn opened_folders(&self) -> Vec<String> {
+        self.opened
+            .iter()
+            .map(|(folder, _)| folder.clone())
+            .collect()
+    }
+
+    /// A project was opened: the Stack goes into the folders that were
+    /// open when it was closed (`folders`, the outer one first). When one
+    /// of them is gone, or the project is no longer shown as folders, it
+    /// starts at the top of the project.
+    pub fn reopen(&mut self, index: &GraphIndex, folders: &[String]) {
+        self.opened = if self.settings.stress_faces.is_some() {
+            Vec::new()
+        } else {
+            folder_chain(index, folders, self.settings.max_blocks)
+        };
+        self.scene = None;
+        self.cursor = None;
     }
 
     /// The project was read again: the building is built anew from it
@@ -475,6 +515,29 @@ impl StackState {
     pub fn fit(&mut self, glides: bool) {
         self.move_camera(StackCamera::default(), glides);
     }
+}
+
+/// Checks saved folders against the project as it is now. Gives each
+/// folder with the `folder_levels` of the building it is a block of, as
+/// `StackState::opened` keeps them. Empty when any of them can no longer
+/// be opened: a folder that was deleted or renamed, or a project that
+/// got small enough to show every file as its own block.
+fn folder_chain(index: &GraphIndex, folders: &[String], most: usize) -> Vec<(String, usize)> {
+    let mut chain: Vec<(String, usize)> = Vec::new();
+    if folders.is_empty() {
+        return chain;
+    }
+    let mut scene = build_stack(index, None, most);
+    for folder in folders {
+        if let Some((outer, levels)) = chain.last() {
+            scene = build_stack_folder(index, outer, *levels, most);
+        }
+        if !scene.grouped || scene.find(folder).is_none() {
+            return Vec::new();
+        }
+        chain.push((folder.clone(), scene.folder_levels));
+    }
+    chain
 }
 
 /// The camera that shows `blocks` in the middle of the picture, as near
@@ -751,6 +814,9 @@ pub struct StackMarks {
     pub used_by: Vec<String>,
     /// The files the selected file uses.
     pub uses: Vec<String>,
+    /// The block of the file that the line of code under the pointer
+    /// leads to, in the code panel. Never the selected block.
+    pub pointed: Option<String>,
     pub hovered: Option<String>,
     /// Signs a tab puts on blocks: quiz letters, changes, a story stop.
     pub flags: Vec<StackFlag>,
@@ -835,6 +901,93 @@ impl FlagSign {
             _ => None,
         }
     }
+
+    /// The name of the sign in the legend, and its place there. `None`
+    /// for a sign that the picture names by itself: a quiz choice shows
+    /// its letter, and a sign of the agent, a pin and "Changed since you
+    /// understood it" say their words on the name tag of the block. The
+    /// Changes tab lists its files under the same three names.
+    fn legend_words(self) -> Option<(u8, &'static str)> {
+        match self {
+            Self::Asked => Some((0, "The question is about this")),
+            Self::Right(_) => Some((1, "Right answer")),
+            Self::Wrong(_) => Some((2, "Wrong answer")),
+            Self::Stop => Some((3, "Part of this stop")),
+            Self::Edited => Some((4, "Edited")),
+            Self::New => Some((5, "New")),
+            Self::Affected => Some((6, "Might be affected")),
+            // A known file gets no name tag: there can be many.
+            Self::Known => self.words().map(|words| (7, words)),
+            Self::Choice(_)
+            | Self::AgentRead
+            | Self::AgentSearched
+            | Self::AgentEdited
+            | Self::EditedNow
+            | Self::Pinned
+            | Self::KnownChanged => None,
+        }
+    }
+}
+
+/// What a legend entry shows beside its words: a small copy of the mark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LegendSample {
+    /// A beam from a file that uses the selected one.
+    UsedByLine,
+    /// A beam to a file the selected one uses, or a step of the way.
+    UsesLine,
+    /// The roof of the selected block.
+    SelectedRoof,
+    /// The roof of a block with this sign, with the shape the sign draws.
+    SignRoof(FlagSign),
+}
+
+/// One row of the legend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegendEntry {
+    pub sample: LegendSample,
+    pub words: &'static str,
+}
+
+/// The legend of the picture drawn with these marks: one entry for each
+/// color or mark that is on it now and has no words of its own there.
+/// Empty when nothing is marked: then there is nothing to explain. (The
+/// colors of the floors are named beside the floors.)
+pub fn legend_entries(marks: &StackMarks) -> Vec<LegendEntry> {
+    let mut entries: Vec<LegendEntry> = Vec::new();
+    let mut add = |sample: LegendSample, words: &'static str| {
+        if entries.iter().all(|entry| entry.words != words) {
+            entries.push(LegendEntry { sample, words });
+        }
+    };
+    if marks.selected.is_some() {
+        add(LegendSample::SelectedRoof, "Selected");
+        if !marks.used_by.is_empty() {
+            add(LegendSample::UsedByLine, USED_BY_WORDS);
+        }
+        if !marks.uses.is_empty() {
+            add(LegendSample::UsesLine, USES_WORDS);
+        }
+    }
+    if !marks.way.is_empty() {
+        add(LegendSample::UsesLine, "Way from the start");
+    }
+    // The signs in one fixed order, whatever block comes first.
+    let mut signs: Vec<(u8, &'static str, FlagSign)> = marks
+        .flags
+        .iter()
+        // A block shows one mark: the selected one shows no sign.
+        .filter(|flag| marks.selected.as_deref() != Some(flag.block.as_str()))
+        .filter_map(|flag| {
+            let (place, words) = flag.sign.legend_words()?;
+            Some((place, words, flag.sign))
+        })
+        .collect();
+    signs.sort_by_key(|(place, _, _)| *place);
+    for (_, words, sign) in signs {
+        add(LegendSample::SignRoof(sign), words);
+    }
+    entries
 }
 
 /// How a block is drawn.
@@ -843,10 +996,17 @@ enum Mark {
     Plain,
     Hovered,
     Selected,
+    /// The line of code under the pointer leads to this block.
+    Pointed,
     UsedBy,
     Uses,
     Flag(FlagSign),
 }
+
+/// What the name tag of the block says behind its name, while the pointer
+/// is on a line of code that leads to it. With the corners drawn on its
+/// roof, this tells the mark apart without its color.
+pub const POINTED_WORDS: &str = "This line uses it";
 
 impl StackMarks {
     /// How much of the sign of this block is left to see, from 0 to 1.
@@ -861,6 +1021,10 @@ impl StackMarks {
         let has = |ids: &[String]| ids.iter().any(|other| other == id);
         if self.selected.as_deref() == Some(id) {
             Mark::Selected
+        } else if self.pointed.as_deref() == Some(id) {
+            // What the person points at right now wins over a sign that
+            // was already there. It is gone when the pointer leaves.
+            Mark::Pointed
         } else if let Some(flag) = self.flags.iter().find(|flag| flag.block == id) {
             Mark::Flag(flag.sign)
         } else if has(&self.used_by) {
@@ -897,6 +1061,8 @@ pub struct StackActions {
     pub on_back: BackAction,
     /// Sends the camera back to what the tab's panel talks about.
     pub on_look_back: BackAction,
+    /// Opens the legend, or closes it to its button.
+    pub on_legend: BackAction,
 }
 
 pub struct StackCanvasProps<'a> {
@@ -919,6 +1085,8 @@ pub struct StackCanvasProps<'a> {
     /// panel talks about ("Back to this stop"). `None` while the picture
     /// still shows it, and on a tab that sends the camera nowhere.
     pub look_back: Option<&'static str>,
+    /// `true` when the legend shows its list (`StackState::legend_open`).
+    pub legend_open: bool,
 }
 
 pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
@@ -934,6 +1102,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         labels,
         click_hint,
         look_back,
+        legend_open,
     } = props;
     let StackActions {
         on_press,
@@ -942,8 +1111,10 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         on_scroll,
         on_back,
         on_look_back,
+        on_legend,
     } = actions;
     let colors = StackColors::of(theme);
+    let legend = legend_entries(&marks);
     let mut hints = vec![
         "Drag to turn".to_string(),
         "Scroll to move".to_string(),
@@ -1021,6 +1192,15 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     .children(hints),
             )
         })
+        .when(labels && !legend.is_empty(), |el| {
+            el.child(render_legend(
+                &legend,
+                legend_open,
+                colors,
+                theme,
+                on_legend,
+            ))
+        })
         .when_some(look_back.filter(|_| labels), |el, words| {
             el.child(
                 div()
@@ -1087,6 +1267,114 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             )
         })
         .into_any_element()
+}
+
+/// The legend of the Stack, at the bottom left above the hints: a button
+/// "Colors and marks", and above it, when open, one row for each entry.
+/// It lies over the picture and takes no room from it, and a click on
+/// the button closes the list. The rows and the button look like the
+/// legend of the Flat map (`legend_capsule`, `legend_entry`).
+fn render_legend(
+    entries: &[LegendEntry],
+    open: bool,
+    colors: StackColors,
+    theme: &ThemeTokens,
+    on_toggle: BackAction,
+) -> AnyElement {
+    let rows =
+        open.then(|| {
+            div()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(14.0))
+                .bg(rgb(theme.surface_primary))
+                .border_1()
+                .border_color(rgba(theme.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .children(entries.iter().map(|entry| {
+                    legend_entry(theme, legend_sample(entry.sample, colors), entry.words)
+                }))
+        });
+    div()
+        .absolute()
+        .left(px(20.0))
+        .bottom(px(42.0))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        // A press here is not a press on the building.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(rows)
+        .child(
+            legend_capsule(theme)
+                .id("stack-legend")
+                .gap(px(10.0))
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(window, cx);
+                })
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_secondary))
+                        .child("Colors and marks"),
+                )
+                .child(div().text_color(rgb(theme.text_muted)).child(if open {
+                    "Hide"
+                } else {
+                    "Show"
+                })),
+        )
+        .into_any_element()
+}
+
+/// The small copy of a mark at the front of a legend row.
+fn legend_sample(sample: LegendSample, colors: StackColors) -> AnyElement {
+    match sample {
+        LegendSample::UsedByLine => legend_bar(colors.used_by).into_any_element(),
+        LegendSample::UsesLine => legend_bar(colors.uses).into_any_element(),
+        LegendSample::SelectedRoof | LegendSample::SignRoof(_) => canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| paint_legend_roof(window, bounds, sample, &colors),
+        )
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .into_any_element(),
+    }
+}
+
+/// Paints a roof seen from straight above, marked as the building marks
+/// it: the same colors, the same edge, and the same shape on it.
+fn paint_legend_roof(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    sample: LegendSample,
+    colors: &StackColors,
+) {
+    let (fill_color, edge, sign) = match sample {
+        LegendSample::SelectedRoof => (colors.selected_top, colors.uses, None),
+        LegendSample::SignRoof(sign) => {
+            let (tint, share, _) = sign_look(sign, colors);
+            (mix(colors.tops[0], tint, share), tint, Some(sign))
+        }
+        LegendSample::UsedByLine | LegendSample::UsesLine => return,
+    };
+    let (low, high) = (bounds.origin, bounds.bottom_right());
+    let roof = [low, point(high.x, low.y), high, point(low.x, high.y)];
+    fill_quad(window, roof, rgb(fill_color));
+    let mut outline = Outline::new(1.4);
+    outline.ring(&roof);
+    outline.paint(window, rgb(edge));
+    if let Some(sign) = sign {
+        paint_roof_sign(window, sign, &roof, colors, 1.0);
+    }
 }
 
 /// The 3D / Flat switch at the top right of the map.
@@ -1343,6 +1631,11 @@ fn paint_stack(
                     1.4,
                 ),
                 Mark::Selected => (colors.selected_top, rgb(colors.uses), 1.8),
+                Mark::Pointed => (
+                    mix(colors.tops[number], colors.uses, 0.45),
+                    rgb(colors.uses),
+                    2.6,
+                ),
                 Mark::UsedBy => (colors.tops[number], rgb(colors.used_by), 1.8),
                 Mark::Uses => (colors.tops[number], rgb(colors.uses), 1.8),
                 Mark::Flag(sign) => {
@@ -1363,6 +1656,9 @@ fn paint_stack(
                 let left = marks.strength_of(&block.id);
                 shapes += paint_roof_sign(window, sign, &roof, colors, left);
             }
+            if mark == Mark::Pointed {
+                shapes += paint_pointed_sign(window, &roof, colors);
+            }
             faces += 3;
         }
     }
@@ -1381,7 +1677,9 @@ fn paint_stack(
     // they do not lie on each other.
     let many = marks.used_by.len() + marks.uses.len() + marks.way.len() > 8;
     let mut drawn = 0usize;
-    let mut beam = |from: (f32, f32, f32), to: (f32, f32, f32), color: u32| {
+    // `lit` is the beam of the line of code under the pointer: it is
+    // drawn wide, also among many thin ones.
+    let mut beam = |from: (f32, f32, f32), to: (f32, f32, f32), color: u32, lit: bool| {
         // Up from one roof, across above both, down onto the other.
         let lift = from.1.max(to.1) + 22.0 + (drawn % 6) as f32 * 5.0;
         drawn += 1;
@@ -1392,7 +1690,9 @@ fn paint_stack(
             at(to.0, lift, to.2),
             at(to.0, to.1, to.2),
         ];
-        let strokes: &[(f32, u32)] = if many {
+        let strokes: &[(f32, u32)] = if lit {
+            &[(9.0, 0x44), (3.0, 0xFF)]
+        } else if many {
             &[(1.5, 0xD0)]
         } else {
             &[(6.0, 0x30), (2.0, 0xFF)]
@@ -1406,16 +1706,22 @@ fn paint_stack(
         }
     };
     if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
+        let pointed = marks.pointed.as_deref();
         for other in marks.used_by.iter().filter_map(|id| roof_of(id)) {
-            beam(other, selected, colors.used_by);
+            beam(other, selected, colors.used_by, false);
         }
-        for other in marks.uses.iter().filter_map(|id| roof_of(id)) {
-            beam(selected, other, colors.uses);
+        let others = marks.uses.iter().filter(|id| Some(id.as_str()) != pointed);
+        for other in others.filter_map(|id| roof_of(id)) {
+            beam(selected, other, colors.uses, false);
+        }
+        // Last, so that it lies over the other beams.
+        if let Some(other) = pointed.and_then(roof_of) {
+            beam(selected, other, colors.uses, true);
         }
     }
     for (from, to) in &marks.way {
         if let (Some(from), Some(to)) = (roof_of(from), roof_of(to)) {
-            beam(from, to, colors.uses);
+            beam(from, to, colors.uses, false);
         }
     }
 
@@ -1453,6 +1759,10 @@ fn paint_stack(
     // one moves up, and is left out when there is still no room.
     let mut wanted: Vec<(&str, u32, Option<char>)> = Vec::new();
     if let Some(id) = marks.selected.as_deref() {
+        wanted.push((id, colors.uses, None));
+    }
+    // The file the line under the pointer leads to is named for sure.
+    if let Some(id) = marks.pointed.as_deref() {
         wanted.push((id, colors.uses, None));
     }
     // A file that might be affected gets no name: there can be many.
@@ -1493,6 +1803,9 @@ fn paint_stack(
             .map(|flag| flag.sign);
         let words = sign.and_then(FlagSign::words);
         let name = match (letter, words) {
+            _ if marks.pointed.as_deref() == Some(id) => {
+                format!("{}: {POINTED_WORDS}", block.plain_label)
+            }
             (Some(letter), _) => format!("{letter}   {}", block.plain_label),
             (None, Some(words)) if sign.is_some_and(FlagSign::keeps_name) => {
                 format!("{}: {words}", block.plain_label)
@@ -1529,6 +1842,51 @@ fn paint_stack(
     (shapes, faces)
 }
 
+/// A place on a roof: `u` runs along its first edge, `v` away from it,
+/// both from 0 to 1.
+fn on_roof(roof: &[Point<Pixels>; 4], u: f32, v: f32) -> Point<Pixels> {
+    let between = |from: Point<Pixels>, to: Point<Pixels>, t: f32| {
+        point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+    };
+    between(
+        between(roof[0], roof[1], u),
+        between(roof[3], roof[2], u),
+        v,
+    )
+}
+
+/// The lines of the mark on the roof of the block that the line of code
+/// under the pointer leads to: the four corners of a frame, like the
+/// frame a camera puts around what it looks at. Each line is given by
+/// its two ends as places on the roof (see `on_roof`). No other sign
+/// uses open corners, so the mark is told apart without its color.
+fn pointed_sign_lines() -> Vec<[(f32, f32); 2]> {
+    const NEAR: f32 = 0.16;
+    const FAR: f32 = 0.84;
+    const ARM: f32 = 0.22;
+    let mut lines = Vec::new();
+    for (u, v) in [(NEAR, NEAR), (FAR, NEAR), (FAR, FAR), (NEAR, FAR)] {
+        // Each arm runs from the corner toward the middle of the roof.
+        let toward = |from: f32| if from < 0.5 { from + ARM } else { from - ARM };
+        lines.push([(u, v), (toward(u), v)]);
+        lines.push([(u, v), (u, toward(v))]);
+    }
+    lines
+}
+
+/// Paints `pointed_sign_lines` on a roof. Returns how many shapes that was.
+fn paint_pointed_sign(
+    window: &mut Window,
+    roof: &[Point<Pixels>; 4],
+    colors: &StackColors,
+) -> usize {
+    let mut lines = Outline::new(1.8);
+    for [from, to] in pointed_sign_lines() {
+        lines.line(on_roof(roof, from.0, from.1), on_roof(roof, to.0, to.1));
+    }
+    lines.paint(window, rgb(colors.uses))
+}
+
 /// What a sign draws on the roof besides its color, so that the signs of
 /// the Changes tab are told apart without color: slanted lines on an
 /// edited file, a plus on a new one, a ring on one that might be
@@ -1540,17 +1898,7 @@ fn paint_roof_sign(
     colors: &StackColors,
     left: f32,
 ) -> usize {
-    // A place on the roof: `u` runs along its first edge, `v` away from it.
-    let on = |u: f32, v: f32| {
-        let between = |from: Point<Pixels>, to: Point<Pixels>, t: f32| {
-            point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
-        };
-        between(
-            between(roof[0], roof[1], u),
-            between(roof[3], roof[2], u),
-            v,
-        )
-    };
+    let on = |u: f32, v: f32| on_roof(roof, u, v);
     let mut lines = Outline::new(1.4);
     match sign {
         FlagSign::Edited => {
@@ -2119,6 +2467,212 @@ mod tests {
     }
 
     #[test]
+    fn the_block_a_line_of_code_leads_to_gets_its_own_mark() {
+        let marks = StackMarks {
+            selected: Some("a".to_string()),
+            uses: vec!["b".to_string(), "c".to_string()],
+            pointed: Some("b".to_string()),
+            flags: vec![StackFlag {
+                block: "b".to_string(),
+                sign: FlagSign::Pinned,
+            }],
+            ..StackMarks::default()
+        };
+        assert!(marks.of("a") == Mark::Selected);
+        // It wins over the pin and over the plain "uses" mark.
+        assert!(marks.of("b") == Mark::Pointed);
+        assert!(marks.of("c") == Mark::Uses);
+
+        // The pointer left the line: the block is as it was before.
+        let left = StackMarks {
+            pointed: None,
+            ..marks
+        };
+        assert!(left.of("b") == Mark::Flag(FlagSign::Pinned));
+    }
+
+    #[test]
+    fn the_mark_of_a_pointed_block_is_a_shape_and_words_not_only_a_color() {
+        assert!(!POINTED_WORDS.is_empty());
+        let lines = pointed_sign_lines();
+        assert_eq!(lines.len(), 8, "two arms at each of the four corners");
+        for [from, to] in lines {
+            for place in [from.0, from.1, to.0, to.1] {
+                assert!((0.0..=1.0).contains(&place), "on the roof");
+            }
+            assert!(from != to);
+        }
+        // No sign of a tab or of the agent says the same words.
+        let signs = [
+            FlagSign::AgentRead,
+            FlagSign::AgentSearched,
+            FlagSign::AgentEdited,
+            FlagSign::EditedNow,
+            FlagSign::Pinned,
+            FlagSign::Known,
+            FlagSign::KnownChanged,
+        ];
+        assert!(signs.iter().all(|sign| sign.words() != Some(POINTED_WORDS)));
+    }
+
+    fn flag(block: &str, sign: FlagSign) -> StackFlag {
+        StackFlag {
+            block: block.to_string(),
+            sign,
+        }
+    }
+
+    fn legend_words(marks: &StackMarks) -> Vec<&'static str> {
+        legend_entries(marks)
+            .iter()
+            .map(|entry| entry.words)
+            .collect()
+    }
+
+    #[test]
+    fn the_legend_names_the_marks_that_are_on_the_picture() {
+        // Nothing is marked: nothing to explain.
+        assert!(legend_entries(&StackMarks::default()).is_empty());
+
+        // Map: a selected file with files on both sides, and a known one.
+        let map = StackMarks {
+            selected: Some("a".to_string()),
+            used_by: vec!["b".to_string()],
+            uses: vec!["c".to_string()],
+            flags: vec![flag("d", FlagSign::Known)],
+            ..StackMarks::default()
+        };
+        assert_eq!(
+            legend_entries(&map),
+            [
+                LegendEntry {
+                    sample: LegendSample::SelectedRoof,
+                    words: "Selected",
+                },
+                LegendEntry {
+                    sample: LegendSample::UsedByLine,
+                    words: "Used by",
+                },
+                LegendEntry {
+                    sample: LegendSample::UsesLine,
+                    words: "Uses",
+                },
+                LegendEntry {
+                    sample: LegendSample::SignRoof(FlagSign::Known),
+                    words: "You know this",
+                },
+            ]
+        );
+        // A selected file that nothing uses: no line of that kind is
+        // drawn, so the legend does not name one.
+        let alone = StackMarks {
+            selected: Some("a".to_string()),
+            uses: vec!["c".to_string()],
+            ..StackMarks::default()
+        };
+        assert_eq!(legend_words(&alone), ["Selected", "Uses"]);
+
+        // Story: the files of the stop and the way to them.
+        let story = StackMarks {
+            flags: vec![flag("a", FlagSign::Stop)],
+            way: vec![("s".to_string(), "a".to_string())],
+            ..StackMarks::default()
+        };
+        assert_eq!(
+            legend_words(&story),
+            ["Way from the start", "Part of this stop"]
+        );
+    }
+
+    #[test]
+    fn the_legend_has_each_sign_once_and_in_one_order() {
+        // Changes: many files of each kind, in the order of the list.
+        let changes = StackMarks {
+            flags: vec![
+                flag("a", FlagSign::Affected),
+                flag("b", FlagSign::New),
+                flag("c", FlagSign::Edited),
+                flag("d", FlagSign::Edited),
+                flag("e", FlagSign::Affected),
+            ],
+            ..StackMarks::default()
+        };
+        assert_eq!(
+            legend_words(&changes),
+            ["Edited", "New", "Might be affected"]
+        );
+
+        // Quiz, after an answer. The choices show their letters.
+        let quiz = StackMarks {
+            flags: vec![
+                flag("a", FlagSign::Asked),
+                flag("b", FlagSign::Wrong('A')),
+                flag("c", FlagSign::Right('B')),
+                flag("d", FlagSign::Choice('C')),
+            ],
+            ..StackMarks::default()
+        };
+        assert_eq!(
+            legend_words(&quiz),
+            ["The question is about this", "Right answer", "Wrong answer"]
+        );
+    }
+
+    #[test]
+    fn the_legend_does_not_repeat_what_a_name_tag_already_says() {
+        // These signs put their words on the name tag of their block.
+        let worded = [
+            FlagSign::AgentRead,
+            FlagSign::AgentSearched,
+            FlagSign::AgentEdited,
+            FlagSign::EditedNow,
+            FlagSign::Pinned,
+            FlagSign::KnownChanged,
+        ];
+        let marks = StackMarks {
+            flags: worded.iter().map(|sign| flag("a", *sign)).collect(),
+            ..StackMarks::default()
+        };
+        assert!(legend_entries(&marks).is_empty());
+        // The sign of the selected block is not drawn: it is not named.
+        let hidden = StackMarks {
+            selected: Some("a".to_string()),
+            flags: vec![flag("a", FlagSign::Known)],
+            ..StackMarks::default()
+        };
+        assert_eq!(legend_words(&hidden), ["Selected"]);
+        // Every entry has words: no mark is explained by a color alone.
+        let all = [
+            FlagSign::Asked,
+            FlagSign::Right('A'),
+            FlagSign::Wrong('B'),
+            FlagSign::Stop,
+            FlagSign::Edited,
+            FlagSign::New,
+            FlagSign::Affected,
+            FlagSign::Known,
+        ];
+        let marks = StackMarks {
+            flags: all.iter().map(|sign| flag("a", *sign)).collect(),
+            ..StackMarks::default()
+        };
+        let entries = legend_entries(&marks);
+        assert_eq!(entries.len(), all.len());
+        assert!(entries.iter().all(|entry| !entry.words.is_empty()));
+    }
+
+    #[test]
+    fn the_legend_starts_open_in_a_wide_window_and_stays_as_the_person_left_it() {
+        let mut stack = state();
+        assert!(stack.legend_open(1400.0));
+        assert!(!stack.legend_open(900.0), "it would cover blocks");
+        stack.legend = Some(true);
+        assert!(stack.legend_open(900.0));
+        stack.legend = Some(false);
+        assert!(!stack.legend_open(1400.0));
+    }
+
+    #[test]
     fn a_sign_on_a_block_wins_over_a_connection() {
         let marks = StackMarks {
             selected: Some("a".into()),
@@ -2172,6 +2726,100 @@ mod tests {
         assert!(stack.scene.is_none(), "the next frame builds the folder");
         stack.close_folder();
         assert_eq!(stack.opened_folder(), None);
+    }
+
+    /// Five files in three folders. With `max_blocks` 3 the building
+    /// shows one block per folder: `src/`, `src/ui/` and `src/data/`.
+    fn folders_index() -> GraphIndex {
+        use und_core::extract::extract;
+        use und_core::lang::{classify, FileClass};
+        use und_core::resolve::{build_graph, ProjectFile};
+        let sources = [
+            ("src/main.ts", "import { a } from './ui/a';\nimport { c } from './data/c';\nexport function start() { a(); c(); }\n"),
+            ("src/ui/a.ts", "import { b } from './b';\nexport function a() { b(); }\n"),
+            ("src/ui/b.ts", "export function b() { return 1; }\n"),
+            ("src/data/c.ts", "import { d } from './d';\nexport function c() { d(); }\n"),
+            ("src/data/d.ts", "export function d() { return 1; }\n"),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, grammar) => Some(extract(grammar, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(src.lines().count() as u32),
+                }
+            })
+            .collect();
+        let graph = build_graph(std::path::Path::new("/none"), &files).graph;
+        GraphIndex::new(graph)
+    }
+
+    #[test]
+    fn a_project_opens_in_the_folder_that_was_open_before() {
+        let index = folders_index();
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        let root = PathBuf::from("/project");
+        assert!(stack.scene_for(&root, &index).grouped);
+        assert!(matches!(
+            stack.pick("src/ui/".to_string()),
+            StackClick::Folder
+        ));
+        let saved = stack.opened_folders();
+        assert_eq!(saved, ["src/ui/"]);
+
+        // The app is closed and opened: a new Stack gets what was saved.
+        let mut next = state();
+        next.settings.max_blocks = 3;
+        next.reopen(&index, &saved);
+        assert_eq!(next.opened_folder(), Some("src/ui/"));
+        let scene = next.scene_for(&root, &index);
+        assert!(!scene.grouped, "the files of the folder, not folders");
+        assert_eq!(scene.files, 2);
+        assert!(scene.find("src/ui/a.ts").is_some());
+    }
+
+    #[test]
+    fn a_saved_folder_that_is_gone_opens_the_top_of_the_project() {
+        let index = folders_index();
+        let root = PathBuf::from("/project");
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        // Deleted or renamed since the last visit.
+        stack.reopen(&index, &["src/old/".to_string()]);
+        assert_eq!(stack.opened_folder(), None);
+        assert!(stack.opened_folders().is_empty());
+        assert_eq!(stack.scene_for(&root, &index).files, 5);
+
+        // An inner folder is gone: the top again, not half of the way.
+        stack.reopen(&index, &["src/ui/".to_string(), "src/ui/old/".to_string()]);
+        assert_eq!(stack.opened_folder(), None);
+
+        // The project is small enough now to show each file as a block.
+        let mut small = state();
+        small.reopen(&index, &["src/ui/".to_string()]);
+        assert_eq!(small.opened_folder(), None);
+        assert!(!small.scene_for(&root, &index).grouped);
+    }
+
+    #[test]
+    fn opening_another_project_leaves_the_folder_of_the_one_before() {
+        let index = folders_index();
+        let mut stack = state();
+        stack.settings.max_blocks = 3;
+        stack.reopen(&index, &["src/ui/".to_string()]);
+        stack.scene_for(&PathBuf::from("/project"), &index);
+        // The other project was at its top when it was closed.
+        stack.reopen(&index, &[]);
+        assert_eq!(stack.opened_folder(), None);
+        assert!(stack.scene_for(&PathBuf::from("/other"), &index).grouped);
     }
 
     #[test]
