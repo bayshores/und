@@ -1,6 +1,7 @@
 //! Interactive spatial canvases rendered with GPUI vector primitives.
 
 pub mod overview;
+pub mod stack;
 pub mod territory;
 
 #[allow(unused_imports)]
