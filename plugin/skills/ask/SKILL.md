@@ -8,6 +8,9 @@ argument-hint: <your question>
 
 Look facts up. Do not load whole files to find them.
 
+If the und tools are there (`pack`, `about`, `find_definition`, `callers`, `callees`, `imports`, `importers`, `changes` from the und MCP server), use them: they rescan by themselves and answer in one step. Otherwise use the commands below; they give the same answers.
+
+- `und pack "<the task or question in plain words>"` when you know no names yet: it lists the files and functions that matter, most relevant first, with the reason for each.
 - `und query about <name>` is the main tool: what the thing is, its description, what it uses and what uses it. `<name>` is a function, class or file name (`add`, `Cart`, `src/math.ts`) or a full id (`src/math.ts#add`).
 - `und query def|callers|callees|imports|importers <name>` answers one narrow question.
 - `und tour` gives the order in which to explain the whole project.

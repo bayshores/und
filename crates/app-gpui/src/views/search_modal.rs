@@ -336,7 +336,11 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
         .with_animation(
             "search-caret-blink",
             Animation::new(Duration::from_millis(1100)).repeat(),
-            |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.0 }),
+            // With less motion asked for, the caret does not blink.
+            |el, t| {
+                let steady = crate::platform::reduce_motion_enabled();
+                el.opacity(if steady || t < 0.55 { 1.0 } else { 0.0 })
+            },
         );
     let query_display = if props.query.is_empty() {
         div()

@@ -33,6 +33,7 @@ use crate::views::frame::{actions_row, main_pill, quiet_pill};
 use crate::views::quiz_sheet::{dedent_highlighted_line, truncate_gloss};
 
 pub type DiffStringAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
+pub type DiffUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type DiffOpenEditorAction = Rc<dyn Fn(String, u32, &mut Window, &mut gpui::App)>;
 
 /// Callbacks emitted by the docked Diff Proof sheet.
@@ -40,6 +41,8 @@ pub struct DiffSheetActions {
     pub on_copy_claude_note: DiffStringAction,
     pub on_show_on_map: DiffStringAction,
     pub on_open_in_editor: DiffOpenEditorAction,
+    /// Back to the list of all changes.
+    pub on_back: DiffUnitAction,
 }
 
 /// Inputs required to render one frame of the docked Diff Proof sheet.
@@ -155,6 +158,20 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                 .flex()
                 .flex_col()
                 .gap(px(15.0))
+                .child({
+                    let on_back = actions.on_back.clone();
+                    div()
+                        .id("diff-sheet-back-btn")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_muted))
+                        .hover(|s| s.text_color(rgb(theme.text_primary)))
+                        .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
+                        .child("All changes")
+                })
                 // 1. Header with icon, role, path, and +N -M counts
                 .child(
                     div()

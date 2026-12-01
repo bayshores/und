@@ -464,8 +464,12 @@ mod tests {
 
     #[test]
     fn the_offline_page_loads_nothing_and_keeps_project_text_inside_its_data() {
-        // The web UI is built by a separate step. Without it there is no page to make.
-        if Assets::get("index.html").is_none() {
+        // The web UI is built by a separate step. Without it, build.rs packs a
+        // placeholder page instead, and there is no real page to check.
+        let built = Assets::get("index.html").is_some_and(|page| {
+            !String::from_utf8_lossy(&page.data).contains("has not been built yet")
+        });
+        if !built {
             return;
         }
         let page = export_html(r#"{"name":"</script><script>alert(1)</script>"}"#, "a<b>").unwrap();

@@ -6,11 +6,17 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use und_core::enrich::{self, Plan};
-use und_core::impact::{changes_since, head_commit, ChangeStatus, Impact, Symbol};
-use und_core::model::Node;
+use und_core::impact::head_commit;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
+
+mod agents_note;
+mod answers;
+mod mcp;
+mod trail;
+
+use answers::{impact_of, impact_text, query_text, QueryKind};
 use und_server::{ServeOptions, Server};
 
 #[derive(Parser)]
@@ -161,6 +167,56 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Let a coding agent ask the map questions, as an MCP server.
+    /// The agent starts this command and talks to it through standard
+    /// input and output. See the README for how to set it up.
+    Mcp {
+        /// The project folder. Defaults to the folder in the environment
+        /// variable CLAUDE_PROJECT_DIR, which Claude Code sets, and else to
+        /// the current folder.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Show a short note that tells coding agents about the map, for the
+    /// project's AGENTS.md or CLAUDE.md. Writes it only with --write.
+    AgentsNote {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Add the note to the file. Without this, nothing is changed.
+        #[arg(long)]
+        write: bool,
+    },
+    /// List the files and functions that matter for a task, most
+    /// relevant first, each with the reason it is listed. Made for a
+    /// coding agent that starts a task and knows no names yet.
+    Pack {
+        /// The task in plain words, in quotes: "fix the login redirect".
+        task: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Use this database file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// About how long the answer may be, in tokens (the pieces of
+        /// text an AI model counts in; one is about 4 letters).
+        #[arg(long, default_value_t = mcp::PACK_TOKENS)]
+        tokens: usize,
+        /// Print the result as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The record of what a coding agent read, searched and edited in
+    /// the project. It is kept in <path>/.und/trail.db and never leaves
+    /// your computer.
+    Trail {
+        #[command(subcommand)]
+        command: TrailCommand,
+    },
     /// Ask the graph a question.
     Query {
         /// What to ask.
@@ -176,6 +232,41 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum TrailCommand {
+    /// List the recorded sessions, or show one session event by event.
+    Show {
+        /// The start of a session's name, or `last` for the newest one.
+        /// Without it, the sessions are listed.
+        session: Option<String>,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Print the result as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store one event. An agent's hook starts this and gives the event
+    /// as JSON on standard input; you do not run it yourself. It never
+    /// fails, so it can never stop the agent.
+    Record {
+        /// The project folder. Defaults to the folder in the environment
+        /// variable CLAUDE_PROJECT_DIR, and else to the folder the event
+        /// names.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// The name of the agent that sends the event.
+        #[arg(long, default_value = "agent")]
+        agent: String,
+    },
+    /// Delete everything that was recorded for this project.
+    Clear {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum ExportFormat {
     /// One web page with the whole map inside. Opens in any browser,
@@ -188,23 +279,6 @@ enum ExportFormat {
     Mermaid,
     /// The knowledge-graph.json format of Understand-Anything.
     UaJson,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum QueryKind {
-    /// Where is this defined?
-    Def,
-    /// Who calls this?
-    Callers,
-    /// What does this call?
-    Callees,
-    /// Which files does this file import?
-    Imports,
-    /// Which files import this file?
-    Importers,
-    /// Everything known about it in one answer: what it is, its
-    /// description, what it uses and what uses it.
-    About,
 }
 
 fn main() -> ExitCode {
@@ -223,6 +297,21 @@ fn main() -> ExitCode {
             path,
             db,
         } => run_query(what, &name, path, db),
+        Command::Pack {
+            task,
+            path,
+            db,
+            tokens,
+            json,
+        } => run_pack(&task, &path, db, tokens, json),
+        Command::Trail { command } => run_trail(command),
+        Command::Mcp { path, db } => {
+            let path = path
+                .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
+        }
+        Command::AgentsNote { path, write } => run_agents_note(&path, write),
         Command::Diff {
             path,
             since,
@@ -423,27 +512,96 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
         );
     }
     let store = Store::open(&db_path)?;
-    let nodes = store.find_nodes(name)?;
-    if nodes.is_empty() {
-        bail!("nothing in the graph is called `{name}`");
-    }
+    print!("{}", query_text(what, &store, name)?);
+    Ok(())
+}
 
-    if matches!(what, QueryKind::About) {
-        return print_about(&store, &nodes);
+fn run_pack(
+    task: &str,
+    path: &std::path::Path,
+    db: Option<PathBuf>,
+    tokens: usize,
+    as_json: bool,
+) -> Result<()> {
+    let root = mcp::project_root(path)?;
+    let pack = answers::pack_of(&root, task, db.as_deref())?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&pack)?);
+    } else {
+        print!("{}", answers::pack_text(&pack, tokens));
     }
-    for node in &nodes {
-        match what {
-            QueryKind::Def => println!("{}", describe(node)),
-            QueryKind::Callers => print_edges(&store.edges_into(&node.id, "calls")?, node, true),
-            QueryKind::Callees => print_edges(&store.edges_out_of(&node.id, "calls")?, node, false),
-            QueryKind::Imports => {
-                print_edges(&store.edges_out_of(&node.id, "imports")?, node, false)
+    Ok(())
+}
+
+fn run_trail(command: TrailCommand) -> Result<()> {
+    match command {
+        TrailCommand::Record { path, agent } => {
+            // A hook must never stop the agent: say why on standard
+            // error, and still end well.
+            if let Err(err) = trail::record_from_stdin(path, &agent) {
+                eprintln!("und trail record: {err:#}");
             }
-            QueryKind::Importers => {
-                print_edges(&store.edges_into(&node.id, "imports")?, node, true)
-            }
-            QueryKind::About => {}
+            Ok(())
         }
+        TrailCommand::Show {
+            session,
+            path,
+            json,
+        } => {
+            let root = mcp::project_root(&path)?;
+            let sessions = match trail::open(&root)? {
+                Some(trail) => trail.sessions()?,
+                None => Vec::new(),
+            };
+            let Some(wanted) = session else {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                } else {
+                    print!("{}", trail::sessions_text(&sessions));
+                }
+                return Ok(());
+            };
+            let session = trail::find_session(&sessions, &wanted)?;
+            let events = match trail::open(&root)? {
+                Some(trail) => trail.events(&session.session)?,
+                None => Vec::new(),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else {
+                print!("{}", trail::events_text(session, &events));
+            }
+            Ok(())
+        }
+        TrailCommand::Clear { path } => {
+            let root = mcp::project_root(&path)?;
+            let deleted = match trail::open(&root)? {
+                Some(trail) => trail.clear()?,
+                None => 0,
+            };
+            println!("Deleted {deleted} recorded events.");
+            Ok(())
+        }
+    }
+}
+
+fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
+    let file = agents_note::target(path);
+    let shown = file.display();
+    if agents_note::has_note(&file) {
+        println!("{shown} already has the note about und's map. Nothing to do.");
+        return Ok(());
+    }
+    if !write {
+        println!("This note would be added to the end of {shown}:\n");
+        print!("{}", agents_note::note());
+        println!("\nTo add it, run the same command with --write.");
+        return Ok(());
+    }
+    match agents_note::write(&file)? {
+        agents_note::Outcome::Created => println!("Made {shown} with the note about und's map."),
+        agents_note::Outcome::Added => println!("Added the note about und's map to {shown}."),
+        agents_note::Outcome::AlreadyThere => println!("{shown} already has the note."),
     }
     Ok(())
 }
@@ -452,21 +610,11 @@ fn run_diff(path: PathBuf, since: &str, db: Option<PathBuf>, as_json: bool) -> R
     let root = path
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
-    // Ask git first: without a commit to compare with there is nothing to do.
-    let changes = changes_since(&root, since)?;
-    // Scan so that the graph matches the files as they are right now.
-    let report = scan(&ScanOptions {
-        root,
-        db_path: db,
-        force: false,
-    })?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
-    let impact = index.impact(since, &changes);
-
+    let impact = impact_of(&root, since, db.as_deref())?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&impact)?);
     } else {
-        print_impact(&impact);
+        print!("{}", impact_text(&impact));
     }
     Ok(())
 }
@@ -891,171 +1039,4 @@ fn run_export(
         }
     }
     Ok(())
-}
-
-/// One answer with everything the graph knows about `name`. Made for an
-/// AI that answers questions: it reads this instead of the code.
-fn print_about(store: &Store, nodes: &[Node]) -> Result<()> {
-    const SHOWN: usize = 5;
-    const LINKS: usize = 15;
-    let index = GraphIndex::new(store.load_graph()?);
-    for node in nodes.iter().take(SHOWN) {
-        let Some(detail) = index.node_detail(&node.id) else {
-            continue;
-        };
-        println!("{}", describe(&detail.node));
-        if let Some(layer) = detail.layer {
-            println!("  part: {layer}");
-        }
-        if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
-            println!("  description: {text}");
-        }
-        // A function or class: say what its file is for, too.
-        if let Some(file) = detail
-            .node
-            .path
-            .as_ref()
-            .filter(|path| **path != detail.node.id)
-        {
-            let about_file = index
-                .node_detail(file)
-                .and_then(|d| d.node.doc.or(d.node.summary));
-            if let Some(text) = about_file {
-                println!("  its file: {text}");
-            }
-        }
-        for (title, links) in [("uses", &detail.uses), ("used by", &detail.used_by)] {
-            println!("  {title} ({}):", links.len());
-            for link in links.iter().take(LINKS) {
-                let guess = if link.confidence == "inferred" {
-                    ", likely"
-                } else {
-                    ""
-                };
-                println!("    {}  [{}{guess}]", link.id, link.edge_kind);
-            }
-            if links.len() > LINKS {
-                println!("    and {} more", links.len() - LINKS);
-            }
-        }
-        println!();
-    }
-    if nodes.len() > SHOWN {
-        println!(
-            "{} more things have this name. Use a full id to pick one.",
-            nodes.len() - SHOWN
-        );
-    }
-    Ok(())
-}
-
-/// `a, b, c and 4 more`
-fn names(symbols: &[Symbol]) -> String {
-    const SHOWN: usize = 6;
-    let mut text = symbols
-        .iter()
-        .take(SHOWN)
-        .map(|s| s.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if symbols.len() > SHOWN {
-        text.push_str(&format!(" and {} more", symbols.len() - SHOWN));
-    }
-    text
-}
-
-fn files(n: usize) -> String {
-    format!("{n} {}", if n == 1 { "file" } else { "files" })
-}
-
-fn print_impact(impact: &Impact) {
-    if impact.changed.is_empty() {
-        println!("Nothing differs from {}.", impact.since);
-        return;
-    }
-    println!(
-        "Compared with {}: {} changed, {} other {} what changed.",
-        impact.since,
-        files(impact.changed.len()),
-        impact.affected.len(),
-        if impact.affected.len() == 1 {
-            "file uses"
-        } else {
-            "files use"
-        }
-    );
-
-    println!("\nChanged files");
-    for file in &impact.changed {
-        let status = match file.status {
-            ChangeStatus::Added => "new",
-            ChangeStatus::Modified => "edited",
-            ChangeStatus::Deleted => "deleted",
-            ChangeStatus::Renamed => "renamed",
-        };
-        let off_map = !file.in_map && file.status != ChangeStatus::Deleted;
-        println!(
-            "  {status:<8} {}{}",
-            file.path,
-            if off_map { "  (not on the map)" } else { "" }
-        );
-        if file.status != ChangeStatus::Added && !file.symbols.is_empty() {
-            println!("             changed: {}", names(&file.symbols));
-        }
-    }
-
-    if !impact.affected.is_empty() {
-        println!("\nFiles that use what changed");
-        for file in &impact.affected {
-            println!("  {}", file.path);
-            if !file.uses.is_empty() {
-                let who = if file.symbols.is_empty() {
-                    "it".to_string()
-                } else {
-                    names(&file.symbols)
-                };
-                let verb = if file.symbols.len() > 1 {
-                    "use"
-                } else {
-                    "uses"
-                };
-                println!("      {who} {verb} {}", names(&file.uses));
-            } else if !file.imports.is_empty() {
-                println!("      imports {}", file.imports.join(", "));
-            }
-        }
-    }
-
-    if !impact.tests.is_empty() {
-        println!("\nTests to run");
-        for test in &impact.tests {
-            println!("  {test}");
-        }
-    }
-}
-
-/// `function  src/math.ts:1-3  src/math.ts#add  function add(a, b)`
-fn describe(node: &Node) -> String {
-    let kind = node.subkind.as_deref().unwrap_or(node.kind.as_str());
-    let location = match (&node.path, node.start_line, node.end_line) {
-        (Some(path), Some(start), Some(end)) => format!("{path}:{start}-{end}"),
-        (Some(path), _, _) => path.clone(),
-        _ => node.id.clone(),
-    };
-    let signature = node.signature.as_deref().unwrap_or("");
-    format!("{kind:<10} {location:<40} {}  {signature}", node.id)
-}
-
-fn print_edges(edges: &[und_core::store::EdgeRow], node: &Node, incoming: bool) {
-    println!(
-        "{} ({} {}):",
-        node.id,
-        edges.len(),
-        if incoming { "incoming" } else { "outgoing" }
-    );
-    for edge in edges {
-        let other = if incoming { &edge.src } else { &edge.dst };
-        let line = edge.line.map(|l| format!(" line {l}")).unwrap_or_default();
-        println!("  {other}  [{}{line}]", edge.confidence);
-    }
 }

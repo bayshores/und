@@ -2,14 +2,14 @@
 # tests the Rust code on macOS, Linux and Windows.
 name: CI
 
-# A change to text files only (the README, docs, the license) cannot break
-# the build, so it does not start a run.
+# A change to text files only (the README, docs, the license), or to the
+# visitor log job, cannot break the build, so it does not start a run.
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
 
 permissions:
   contents: read
