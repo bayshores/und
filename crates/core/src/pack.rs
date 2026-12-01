@@ -15,6 +15,10 @@
 //!    counts more.
 //! 4. Keep the best files, and say for each why it is there.
 //!
+//! A person can pin files ("Start here", see `pins.rs`). A pinned file
+//! starts with the score of the best match, whatever the words of the
+//! task are, so it is listed first and what it links to moves up.
+//!
 //! The same task on the same files always gives the same answer.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::model::{Confidence, EdgeKind, NodeKind};
+use crate::pins::in_pinned_folder;
 use crate::view::GraphIndex;
 
 /// How much a word in a name counts, compared with a word in a path or
@@ -57,6 +62,10 @@ const TEST_WEIGHT: f64 = 0.5;
 /// more: the work is likely going on there.
 const CHANGED_WEIGHT: f64 = 1.5;
 
+/// A file the person pinned starts with this many times the score of
+/// the best match, so it comes first whatever the words of the task are.
+const PIN_WEIGHT: f64 = 2.0;
+
 /// A file below this share of the best file's score is left out.
 const CUTOFF: f64 = 0.1;
 
@@ -86,11 +95,17 @@ const STOP_WORDS: &[&str] = &[
 pub struct PackOptions {
     /// The most files an answer lists.
     pub max_files: usize,
+    /// The files and folders the person pinned as starting points, as
+    /// the map writes them. A folder ends with `/`.
+    pub pinned: Vec<String>,
 }
 
 impl Default for PackOptions {
     fn default() -> PackOptions {
-        PackOptions { max_files: 12 }
+        PackOptions {
+            max_files: 12,
+            pinned: Vec::new(),
+        }
     }
 }
 
@@ -229,7 +244,7 @@ impl GraphIndex {
             files: Vec::new(),
             left_out: 0,
         };
-        if asked.is_empty() {
+        if asked.is_empty() && options.pinned.is_empty() {
             return pack;
         }
 
@@ -314,11 +329,35 @@ impl GraphIndex {
             }
             start[n] = score;
         }
-        let matching: Vec<bool> = start.iter().map(|&score| score > 0.0).collect();
+        // A pinned file starts with the score of the best match on top
+        // of its own. The files of a pinned folder share one such score.
+        let mut pin_share = vec![0.0f64; files.len()];
+        let mut pin_reason: Vec<Option<String>> = vec![None; files.len()];
+        let pins: BTreeSet<&str> = options.pinned.iter().map(String::as_str).collect();
+        for pin in pins {
+            if pin.ends_with('/') {
+                let members: Vec<usize> = (0..files.len())
+                    .filter(|&n| in_pinned_folder(&self.nodes[files[n]].id, pin))
+                    .collect();
+                for &n in &members {
+                    pin_share[n] += 1.0 / members.len() as f64;
+                    pin_reason[n].get_or_insert(format!("you pinned its folder {pin}"));
+                }
+            } else if let Some(n) = files.iter().position(|&file| self.nodes[file].id == pin) {
+                pin_share[n] += 1.0;
+                pin_reason[n] = Some("you pinned it".to_string());
+            }
+        }
+        let pinned_file = |n: usize| pin_share[n] >= 1.0;
         let best = start.iter().copied().fold(0.0f64, f64::max);
-        if best <= 0.0 {
+        if best <= 0.0 && pin_share.iter().all(|&share| share <= 0.0) {
             return pack;
         }
+        let one_pin = if best > 0.0 { best } else { 1.0 };
+        for n in 0..files.len() {
+            start[n] += PIN_WEIGHT * one_pin * pin_share[n];
+        }
+        let matching: Vec<bool> = start.iter().map(|&score| score > 0.0).collect();
         let changed: BTreeSet<&str> = changed.iter().map(String::as_str).collect();
         let is_changed: Vec<bool> = files
             .iter()
@@ -371,7 +410,8 @@ impl GraphIndex {
             score = next;
         }
         for (n, &file) in files.iter().enumerate() {
-            if self.is_test(file) && !about_tests {
+            // A test the person pinned is wanted as much as any file.
+            if self.is_test(file) && !about_tests && !pinned_file(n) {
                 score[n] *= TEST_WEIGHT;
             }
         }
@@ -387,14 +427,18 @@ impl GraphIndex {
         let top = order.first().map_or(0.0, |&n| score[n]);
         let entry_of: BTreeMap<usize, &Entry> = entries.iter().map(|e| (e.node, e)).collect();
         for n in order {
-            if score[n] < CUTOFF * top {
-                break;
-            }
-            if !matching[n] && score[n] < LINKED_CUTOFF * top {
-                continue;
+            // A file the person pinned is always listed.
+            if !pinned_file(n) {
+                if score[n] < CUTOFF * top {
+                    continue;
+                }
+                if !matching[n] && score[n] < LINKED_CUTOFF * top {
+                    continue;
+                }
             }
             let file = files[n];
             let mut reasons = Vec::new();
+            reasons.extend(pin_reason[n].clone());
             if let Some(entry) = entry_of.get(&file) {
                 let named = written(&asked, &entry.in_name);
                 if !named.is_empty() {
@@ -437,10 +481,10 @@ impl GraphIndex {
                     .take(NAMES_SHOWN)
                     .map(|&(other, likely)| {
                         let path = &self.nodes[files[other]].id;
-                        if likely {
-                            format!("{path} (likely)")
-                        } else {
-                            path.clone()
+                        match (likely, pinned_file(other)) {
+                            (true, _) => format!("{path} (likely)"),
+                            (false, true) => format!("{path} (pinned)"),
+                            (false, false) => path.clone(),
                         }
                     })
                     .collect();
@@ -730,7 +774,10 @@ mod tests {
 
     #[test]
     fn the_answer_is_cut_at_max_files_and_counts_the_rest() {
-        let options = PackOptions { max_files: 1 };
+        let options = PackOptions {
+            max_files: 1,
+            ..PackOptions::default()
+        };
         let pack = shop().pack("login redirect", &[], &options);
         assert_eq!(paths(&pack), ["src/auth/login.ts"]);
         assert_eq!(pack.left_out, 2);
@@ -760,5 +807,56 @@ mod tests {
         ]);
         let pack = index.pack("cart total", &[], &PackOptions::default());
         assert_eq!(paths(&pack), ["src/cart.ts", "src/cart.test.ts"]);
+    }
+
+    fn pinned(paths: &[&str]) -> PackOptions {
+        PackOptions {
+            pinned: paths.iter().map(|path| path.to_string()).collect(),
+            ..PackOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_pinned_file_comes_first_whatever_the_task_says() {
+        let pack = shop().pack("login redirect", &[], &pinned(&["src/cart/total.ts"]));
+        assert_eq!(paths(&pack)[0], "src/cart/total.ts", "{pack:#?}");
+        assert_eq!(pack.files[0].reasons, ["you pinned it"]);
+        // The file the task names is still there, right after.
+        assert_eq!(paths(&pack)[1], "src/auth/login.ts", "{pack:#?}");
+        // A pin of a file that is not on the map changes nothing.
+        let plain = shop().pack("login redirect", &[], &PackOptions::default());
+        let lost = shop().pack("login redirect", &[], &pinned(&["src/gone.ts"]));
+        assert_eq!(paths(&lost), paths(&plain));
+    }
+
+    #[test]
+    fn what_a_pinned_file_links_to_moves_up() {
+        let plain = shop().pack("cart total", &[], &PackOptions::default());
+        assert!(!paths(&plain).contains(&"src/auth/login.ts"), "{plain:#?}");
+        let pack = shop().pack("cart total", &[], &pinned(&["src/pages/account.ts"]));
+        let login = pack
+            .files
+            .iter()
+            .find(|file| file.path == "src/auth/login.ts")
+            .expect("the file the pinned page uses is listed");
+        assert!(
+            login
+                .reasons
+                .iter()
+                .any(|reason| reason == "used by src/pages/account.ts (pinned)"),
+            "{login:#?}"
+        );
+    }
+
+    #[test]
+    fn pins_alone_give_a_list_and_a_pinned_folder_names_itself() {
+        let pack = shop().pack("", &[], &pinned(&["src/auth/"]));
+        assert_eq!(paths(&pack)[0], "src/auth/login.ts", "{pack:#?}");
+        assert_eq!(pack.files[0].reasons[0], "you pinned its folder src/auth/");
+        // No pins and no words: nothing.
+        assert!(shop()
+            .pack("", &[], &PackOptions::default())
+            .files
+            .is_empty());
     }
 }

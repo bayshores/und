@@ -28,6 +28,8 @@ pub struct OutlineSheetProps<'a> {
     /// The last steps of a coding agent that works in the project now,
     /// newest first. Empty when no agent does.
     pub agent: &'a [AgentRow],
+    /// The blocks the person pinned as starting points for their agent.
+    pub pinned: &'a [String],
     pub theme: &'a ThemeTokens,
 }
 
@@ -110,6 +112,7 @@ pub fn render_outline_sheet(
         cursor,
         scroll,
         agent,
+        pinned,
         theme,
     } = props;
 
@@ -167,6 +170,17 @@ pub fn render_outline_sheet(
                             .text_color(rgb(theme.text_primary))
                             .child(block.plain_label.clone()),
                     )
+                    // A pinned block says so here too: the list is the
+                    // second way to everything the map shows.
+                    .children(pinned.contains(&block.id).then(|| {
+                        div()
+                            .flex_shrink_0()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
+                            .child("Start here")
+                    }))
                     .child(
                         div()
                             .flex_shrink_0()

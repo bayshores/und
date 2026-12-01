@@ -770,6 +770,8 @@ pub enum FlagSign {
     AgentSearched,
     /// A coding agent changed this file a moment ago.
     AgentEdited,
+    /// The person pinned this file as a starting point for their agent.
+    Pinned,
 }
 
 impl FlagSign {
@@ -780,6 +782,7 @@ impl FlagSign {
             Self::AgentRead => Some("Agent read this"),
             Self::AgentSearched => Some("Agent searched here"),
             Self::AgentEdited => Some("Agent edited this"),
+            Self::Pinned => Some("Start here"),
             _ => None,
         }
     }
@@ -1505,6 +1508,10 @@ fn paint_roof_sign(
                 on(0.44, 0.56),
             ]);
         }
+        // A diamond, like the head of a map pin seen from above.
+        FlagSign::Pinned => {
+            lines.ring(&[on(0.5, 0.18), on(0.82, 0.5), on(0.5, 0.82), on(0.18, 0.5)]);
+        }
         _ => return 0,
     }
     let (tint, _, _) = sign_look(sign, colors);
@@ -1525,6 +1532,7 @@ fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
         FlagSign::AgentRead => (colors.uses, 0.4, 2.2),
         FlagSign::AgentSearched => (colors.text, 0.25, 2.2),
         FlagSign::AgentEdited => (colors.used_by, 0.55, 2.4),
+        FlagSign::Pinned => (colors.text, 0.12, 1.8),
     }
 }
 
@@ -1900,6 +1908,8 @@ mod tests {
         );
         // The signs of the tabs keep the name of the file on their tag.
         assert_eq!(FlagSign::Edited.words(), None);
+        // A pin says what it is for, and no more than that.
+        assert_eq!(FlagSign::Pinned.words(), Some("Start here"));
 
         let marks = StackMarks {
             flags: vec![StackFlag {
