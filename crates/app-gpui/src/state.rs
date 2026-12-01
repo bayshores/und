@@ -466,13 +466,6 @@ impl ChangesStateSlot {
     }
 }
 
-/// Extensible slot preserving Story tour progress and zoom recovery state.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct StoryStateSlot {
-    pub step_index: usize,
-    pub camera_drifted: bool,
-}
-
 /// Saved per-repository state remembered between app launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoPreference {
@@ -588,8 +581,6 @@ pub struct ProjectState {
     pub search_selected_idx: usize,
     pub quiz: QuizSessionSlot,
     pub changes: ChangesStateSlot,
-    #[allow(dead_code)]
-    pub story: StoryStateSlot,
     pub notice_message: Option<String>,
     #[allow(dead_code)]
     pub is_first_visit: bool,
@@ -683,7 +674,6 @@ impl ProjectState {
             search_selected_idx: 0,
             quiz: QuizSessionSlot::default(),
             changes: ChangesStateSlot::default(),
-            story: StoryStateSlot::default(),
             notice_message: None,
             is_first_visit,
         }

@@ -6,6 +6,6 @@ pub mod territory;
 
 #[allow(unused_imports)]
 pub use overview::{
-    ActiveCorridor, OverviewLink, OverviewPartCard, OverviewPreviewFile, StoryKeyFile, StoryState,
-    StoryStop, StorySummary, STORY_STOP_COUNT,
+    OverviewLink, OverviewPartCard, OverviewPreviewFile, StoryKeyFile, StoryState, StoryStop,
+    StorySummary, STORY_STOP_COUNT,
 };
