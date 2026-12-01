@@ -173,6 +173,25 @@ impl Store {
         Ok(())
     }
 
+    /// One short text that stands for the files of the last scan: it
+    /// changes when a file was added, removed or edited, and only then.
+    /// A viewer compares it to know whether the map has to be drawn again.
+    pub fn files_print(&self) -> Result<String> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, hash FROM files ORDER BY path")?;
+        let mut rows = statement.query([])?;
+        let mut hasher = blake3::Hasher::new();
+        while let Some(row) = rows.next()? {
+            let (path, hash): (String, String) = (row.get(0)?, row.get(1)?);
+            hasher.update(path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(hash.as_bytes());
+            hasher.update(&[0]);
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
     /// Every cached file: path -> (hash, facts).
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
         let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
@@ -564,6 +583,42 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_print_of_the_files_changes_with_a_file_and_only_then() {
+        let db = std::env::temp_dir().join(format!("und-store-print-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let mut store = Store::open(&db).unwrap();
+        let graph = Graph::default();
+        fn file<'a>(path: &'a str, hash: &'a str) -> FileToSave<'a> {
+            FileToSave {
+                path,
+                hash,
+                lang: "typescript",
+                facts_json: "{}".to_string(),
+            }
+        }
+        store
+            .save_scan(&[file("a.ts", "1"), file("b.ts", "2")], &[], &graph)
+            .unwrap();
+        let first = store.files_print().unwrap();
+        // A scan that found nothing new: the same print.
+        store.save_scan(&[], &[], &graph).unwrap();
+        assert_eq!(store.files_print().unwrap(), first);
+        // An edited file, then a removed one: a new print each time.
+        store.save_scan(&[file("a.ts", "3")], &[], &graph).unwrap();
+        let edited = store.files_print().unwrap();
+        assert_ne!(edited, first);
+        store.save_scan(&[], &["b.ts".to_string()], &graph).unwrap();
+        assert_ne!(store.files_print().unwrap(), edited);
+
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 
     #[test]
     fn persists_node_loc_and_renders_edges_and_migrates_legacy_db() {

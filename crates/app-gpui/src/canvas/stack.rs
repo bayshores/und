@@ -285,6 +285,12 @@ impl StackState {
         self.opened.last().map(|(folder, _)| folder.as_str())
     }
 
+    /// The project was read again: the building is built anew from it
+    /// at the next picture. The opened folder stays open.
+    pub fn forget_scene(&mut self) {
+        self.scene = None;
+    }
+
     /// Leaves the opened folder: back to the building it is a block of.
     pub fn close_folder(&mut self) {
         if self.opened.pop().is_some() {
@@ -724,6 +730,10 @@ pub struct StackMarks {
     pub hovered: Option<String>,
     /// Signs a tab puts on blocks: quiz letters, changes, a story stop.
     pub flags: Vec<StackFlag>,
+    /// A sign that is going away: its block and how much of the sign is
+    /// left, from 1 (all of it) to 0. A block not named here shows its
+    /// sign in full.
+    pub fading: Vec<(String, f32)>,
     /// Story: the steps the program takes to the files of a stop. A beam
     /// is drawn from the first block of each pair to the second.
     pub way: Vec<(String, String)>,
@@ -754,9 +764,26 @@ pub enum FlagSign {
     Affected,
     /// Story: a file of the stop you are at.
     Stop,
+    /// A coding agent read this file a moment ago.
+    AgentRead,
+    /// A coding agent searched in this folder or file a moment ago.
+    AgentSearched,
+    /// A coding agent changed this file a moment ago.
+    AgentEdited,
 }
 
 impl FlagSign {
+    /// What the name tag of the block says instead of the file's name,
+    /// so that the sign is told apart without its color or shape.
+    pub fn words(self) -> Option<&'static str> {
+        match self {
+            Self::AgentRead => Some("Agent read this"),
+            Self::AgentSearched => Some("Agent searched here"),
+            Self::AgentEdited => Some("Agent edited this"),
+            _ => None,
+        }
+    }
+
     fn letter(self) -> Option<char> {
         match self {
             Self::Choice(letter) | Self::Right(letter) | Self::Wrong(letter) => Some(letter),
@@ -777,6 +804,14 @@ enum Mark {
 }
 
 impl StackMarks {
+    /// How much of the sign of this block is left to see, from 0 to 1.
+    fn strength_of(&self, id: &str) -> f32 {
+        self.fading
+            .iter()
+            .find(|(block, _)| block == id)
+            .map_or(1.0, |(_, left)| left.clamp(0.0, 1.0))
+    }
+
     fn of(&self, id: &str) -> Mark {
         let has = |ids: &[String]| ids.iter().any(|other| other == id);
         if self.selected.as_deref() == Some(id) {
@@ -1070,7 +1105,11 @@ fn paint_stack(
         point(px(left + flat_x * scale), px(top + flat_y * scale))
     };
 
-    let focused = marks.selected.is_some() || !marks.flags.is_empty();
+    // A sign of the agent does not dim the rest of the building: it
+    // says what happens beside the work of the person, it is not what
+    // they look at.
+    let focused =
+        marks.selected.is_some() || marks.flags.iter().any(|flag| flag.sign.words().is_none());
     let asked = marks
         .flags
         .iter()
@@ -1228,7 +1267,12 @@ fn paint_stack(
                 Mark::Uses => (colors.tops[number], rgb(colors.uses), 1.8),
                 Mark::Flag(sign) => {
                     let (tint, share, width) = sign_look(sign, colors);
-                    (mix(colors.tops[number], tint, share), rgb(tint), width)
+                    let left = marks.strength_of(&block.id);
+                    (
+                        mix(colors.tops[number], tint, share * left),
+                        rgba((tint << 8) | (255.0 * left) as u32),
+                        width,
+                    )
                 }
             };
             fill_quad(window, roof, rgb(top_color));
@@ -1236,7 +1280,8 @@ fn paint_stack(
             outline.ring(&roof);
             shapes += 3 + outline.paint(window, edge_color);
             if let Mark::Flag(sign) = mark {
-                shapes += paint_roof_sign(window, sign, &roof, colors);
+                let left = marks.strength_of(&block.id);
+                shapes += paint_roof_sign(window, sign, &roof, colors, left);
             }
             faces += 3;
         }
@@ -1359,9 +1404,16 @@ fn paint_stack(
         };
         let block = &scene.floors[floor].blocks[block];
         // A quiz choice is named with its letter in front.
-        let name = match letter {
-            Some(letter) => format!("{letter}   {}", block.plain_label),
-            None => block.plain_label.clone(),
+        // A sign of the agent says in words what the agent did.
+        let words = marks
+            .flags
+            .iter()
+            .find(|flag| flag.block == id)
+            .and_then(|flag| flag.sign.words());
+        let name = match (letter, words) {
+            (Some(letter), _) => format!("{letter}   {}", block.plain_label),
+            (None, Some(words)) => words.to_string(),
+            (None, None) => block.plain_label.clone(),
         };
         let mut tag = Tag::new(
             &name,
@@ -1401,6 +1453,7 @@ fn paint_roof_sign(
     sign: FlagSign,
     roof: &[Point<Pixels>; 4],
     colors: &StackColors,
+    left: f32,
 ) -> usize {
     // A place on the roof: `u` runs along its first edge, `v` away from it.
     let on = |u: f32, v: f32| {
@@ -1427,10 +1480,35 @@ fn paint_roof_sign(
         FlagSign::Affected => {
             lines.ring(&[on(0.3, 0.3), on(0.7, 0.3), on(0.7, 0.7), on(0.3, 0.7)]);
         }
+        // Two lines, like lines of text being read.
+        FlagSign::AgentRead => {
+            lines.line(on(0.25, 0.38), on(0.75, 0.38));
+            lines.line(on(0.25, 0.62), on(0.75, 0.62));
+        }
+        // A small ring with a handle: a magnifying glass.
+        FlagSign::AgentSearched => {
+            lines.ring(&[
+                on(0.22, 0.22),
+                on(0.58, 0.22),
+                on(0.58, 0.58),
+                on(0.22, 0.58),
+            ]);
+            lines.line(on(0.58, 0.58), on(0.82, 0.82));
+        }
+        // A ring with a dot in it: work is going on here.
+        FlagSign::AgentEdited => {
+            lines.ring(&[on(0.2, 0.2), on(0.8, 0.2), on(0.8, 0.8), on(0.2, 0.8)]);
+            lines.ring(&[
+                on(0.44, 0.44),
+                on(0.56, 0.44),
+                on(0.56, 0.56),
+                on(0.44, 0.56),
+            ]);
+        }
         _ => return 0,
     }
     let (tint, _, _) = sign_look(sign, colors);
-    lines.paint(window, rgba((tint << 8) | 0xE6))
+    lines.paint(window, rgba((tint << 8) | (230.0 * left) as u32))
 }
 
 /// How a sign looks on a block: its color, how much of that color the
@@ -1444,6 +1522,9 @@ fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
         FlagSign::Edited => (colors.used_by, 0.45, 1.8),
         FlagSign::New => (colors.right, 0.45, 1.8),
         FlagSign::Affected => (colors.text_quiet, 0.12, 1.6),
+        FlagSign::AgentRead => (colors.uses, 0.4, 2.2),
+        FlagSign::AgentSearched => (colors.text, 0.25, 2.2),
+        FlagSign::AgentEdited => (colors.used_by, 0.55, 2.4),
     }
 }
 
@@ -1799,6 +1880,38 @@ mod tests {
             block.z + block.depth / 2.0 - scene.depth / 2.0,
         );
         at(500.0 + 2.0 * x, 400.0 + 2.0 * y)
+    }
+
+    #[test]
+    fn each_sign_of_the_agent_has_its_own_words_and_a_fading_sign_is_weaker() {
+        let signs = [
+            FlagSign::AgentRead,
+            FlagSign::AgentSearched,
+            FlagSign::AgentEdited,
+        ];
+        let words: Vec<&str> = signs.iter().filter_map(|sign| sign.words()).collect();
+        assert_eq!(
+            words,
+            [
+                "Agent read this",
+                "Agent searched here",
+                "Agent edited this"
+            ]
+        );
+        // The signs of the tabs keep the name of the file on their tag.
+        assert_eq!(FlagSign::Edited.words(), None);
+
+        let marks = StackMarks {
+            flags: vec![StackFlag {
+                block: "a".to_string(),
+                sign: FlagSign::AgentRead,
+            }],
+            fading: vec![("a".to_string(), 0.25)],
+            ..StackMarks::default()
+        };
+        assert!(marks.of("a") == Mark::Flag(FlagSign::AgentRead));
+        assert_eq!(marks.strength_of("a"), 0.25);
+        assert_eq!(marks.strength_of("b"), 1.0);
     }
 
     #[test]
