@@ -120,9 +120,46 @@ pub struct StackScene {
     /// How many of them no start leads to. In a library that is most of
     /// them, and then the bands of steps say little.
     pub no_start: usize,
+    /// In the building of the whole project: how many files of the
+    /// project are not in it, because they are tests, documents or
+    /// settings. `files` and `left_out` together are every file that was
+    /// read. 0 in the building of one part or one folder.
+    pub left_out: usize,
 }
 
 impl StackScene {
+    /// What the Map's panel says above its list: "21 files", or "950
+    /// files in 38 folders" when a block is a folder.
+    pub fn files_title(&self) -> String {
+        let files = match self.files {
+            1 => "1 file".to_string(),
+            count => format!("{} files", with_commas(count)),
+        };
+        if self.grouped {
+            format!("{files} in {} folders", with_commas(self.block_count()))
+        } else {
+            files
+        }
+    }
+
+    /// "The other 78 of the 177 files read are tests, documents and
+    /// settings", when the building of the whole project leaves files
+    /// out. The second number is the one `Overview::files_line` starts
+    /// with, so the Map and the Story name it with the same words.
+    pub fn left_out_note(&self) -> Option<String> {
+        let all = with_commas(self.files + self.left_out);
+        match self.left_out {
+            0 => None,
+            1 => Some(format!(
+                "The other one of the {all} files read is a test, a document or a settings file"
+            )),
+            more => Some(format!(
+                "The other {} of the {all} files read are tests, documents and settings",
+                with_commas(more)
+            )),
+        }
+    }
+
     /// "No start leads to 847 of the 1,122 files", when that holds for
     /// at least half of them: the person should know that the bands of
     /// steps cover the smaller part of this project.
@@ -180,7 +217,7 @@ struct Row {
 }
 
 /// 1122 as "1,122".
-fn with_commas(number: usize) -> String {
+pub(crate) fn with_commas(number: usize) -> String {
     let digits = number.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {
@@ -196,7 +233,16 @@ fn with_commas(number: usize) -> String {
 /// parts. Tests, documents and settings are left out. With more than
 /// `max_blocks` files, a block is a folder.
 pub fn build_stack(index: &GraphIndex, part_id: Option<&str>, max_blocks: usize) -> StackScene {
-    build(index, part_id, None, max_blocks)
+    let mut scene = build(index, part_id, None, max_blocks);
+    if part_id.is_none() {
+        scene.left_out = index
+            .parts()
+            .iter()
+            .filter(|part| part.kind >= PartKind::Tests)
+            .map(|part| index.files_in_layer(part).len())
+            .sum();
+    }
+    scene
 }
 
 /// The building of one folder block of a bigger building: the files that
@@ -554,6 +600,7 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
         folder_levels: folder_levels.unwrap_or(0),
         files,
         no_start,
+        left_out: 0,
     }
 }
 
@@ -1019,6 +1066,30 @@ mod tests {
         let folders = build_stack(&index, None, 3);
         assert!(folders.grouped);
         assert_eq!(folders.no_start, scene.no_start);
+    }
+
+    #[test]
+    fn the_panel_title_says_how_many_files_and_how_many_are_left_out() {
+        let mut scene = stress_scene(30);
+        assert_eq!(scene.files_title(), "10 files");
+        assert_eq!(scene.left_out_note(), None);
+        // The building of the whole project: every file that was read is
+        // named, and what the others are.
+        (scene.files, scene.left_out) = (99, 78);
+        assert_eq!(scene.files_title(), "99 files");
+        assert_eq!(
+            scene.left_out_note().as_deref(),
+            Some("The other 78 of the 177 files read are tests, documents and settings")
+        );
+        (scene.files, scene.left_out) = (1_122, 1);
+        assert_eq!(
+            scene.left_out_note().as_deref(),
+            Some("The other one of the 1,123 files read is a test, a document or a settings file")
+        );
+        scene.grouped = true;
+        assert_eq!(scene.files_title(), "1,122 files in 10 folders");
+        (scene.files, scene.grouped) = (1, false);
+        assert_eq!(scene.files_title(), "1 file");
     }
 
     #[test]

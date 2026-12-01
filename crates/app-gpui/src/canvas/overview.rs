@@ -7,42 +7,19 @@ use std::rc::Rc;
 use gpui::Window;
 use und_core::model::{EdgeKind, NodeKind};
 use und_core::overview::{Overview, OverviewPart};
-use und_core::parts::PartKind;
 use und_core::plain::{humanize_words, plain_role_for_file};
 use und_core::view::{GraphIndex, ROOT_VIEW};
 
-use crate::assets::{
-    icon_path_for_file, ICON_CSS, ICON_GNUBASH, ICON_HTML5, ICON_PYTHON, ICON_REACT, ICON_RUST,
-    ICON_TYPESCRIPT, ICON_VITE,
-};
+use crate::assets::icon_path_for_file;
 
 #[allow(dead_code)]
 pub const STORY_STOP_COUNT: usize = 6;
 
-const WORLD_CARD_W: f32 = 260.0;
-const WORLD_CARD_H: f32 = 266.0;
-const WORLD_CARD_BOTTOM_H: f32 = 250.0;
-const WORLD_GAP_X: f32 = 42.0;
-const WORLD_GAP_Y: f32 = 62.0;
-
 /// Callback invoked when the user clicks a file in the Story panel.
 pub type FileOpenCallback = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
 
-/// Visual language tint for a part card's official Simple Icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartIconKind {
-    Rust,
-    React,
-    TypeScript,
-    Python,
-    Html,
-    Css,
-    Bash,
-    Vite,
-    Neutral,
-}
-
-/// One key file preview row rendered inside an Overview part card.
+/// One of the files a part is best known by. The stops take their key
+/// files from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewPreviewFile {
     pub file_id: String,
@@ -52,27 +29,15 @@ pub struct OverviewPreviewFile {
     pub is_entry: bool,
 }
 
-/// A real project part laid out in deterministic world space on the Overview canvas.
+/// One of the parts the Story tells of: its name and its best known files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverviewPartCard {
     pub id: String,
     pub name: String,
-    pub folder: String,
-    pub description: String,
-    pub files: usize,
-    pub code_files: usize,
-    pub other_files: usize,
-    pub program: bool,
-    pub icon_path: Option<&'static str>,
-    pub icon_kind: PartIconKind,
     pub preview_files: Vec<OverviewPreviewFile>,
-    pub world_cx: f32,
-    pub world_cy: f32,
-    pub world_w: f32,
-    pub world_h: f32,
 }
 
-/// Aggregated connection between two displayed Overview part cards.
+/// Aggregated connection between two parts the Story tells of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewLink {
     pub src_part_id: String,
@@ -80,14 +45,6 @@ pub struct OverviewLink {
     pub edge_count: usize,
     pub label: String,
     pub has_request: bool,
-}
-
-/// Highlighted corridor drawn with a luminous bus and anchored pill on the active stop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveCorridor {
-    pub src_part_id: String,
-    pub dst_part_id: String,
-    pub label: String,
 }
 
 /// A clickable file anchored to a Story stop.
@@ -107,9 +64,7 @@ pub struct StoryStop {
     pub title: String,
     pub short_subtitle: String,
     pub explanation: String,
-    pub highlighted_parts: Vec<String>,
     pub highlighted_files: Vec<String>,
-    pub active_corridor: Option<ActiveCorridor>,
     pub key_files: Vec<StoryKeyFile>,
 }
 
@@ -136,8 +91,8 @@ pub struct StoryState {
 }
 
 impl StoryState {
-    /// Builds the 4-part Overview layout and 6-stop Story narrative from real
-    /// `und_core` graph, overview, and tour data.
+    /// Builds the 6-stop Story narrative from real `und_core` graph,
+    /// overview, and tour data.
     pub fn from_project(
         project_name: &str,
         index: &GraphIndex,
@@ -165,18 +120,16 @@ impl StoryState {
         // Gather real inter-part edges from the root view.
         let root_links = collect_root_links(index, elapsed_ms);
 
-        // Pick up to 4 primary parts for the Overview canvas, ensuring the strongest
-        // connected pair is included and placed in adjacent hub/target slots.
+        // Pick up to 4 primary parts for the Story, ensuring the strongest
+        // connected pair is included. Their order is the order the Story
+        // names them in.
         let selected_overview_parts = select_overview_parts(&overview.parts, &root_links);
         let ordered_parts = arrange_part_slots(selected_overview_parts, &root_links);
         let part_titles = clean_distinct_part_titles(&ordered_parts);
 
         let mut part_cards: Vec<OverviewPartCard> = Vec::with_capacity(ordered_parts.len());
-        let slot_positions = compute_slot_positions(ordered_parts.len());
 
-        for ((part, clean_name), (cx, cy, w, h)) in
-            ordered_parts.iter().zip(part_titles).zip(slot_positions)
-        {
+        for (part, clean_name) in ordered_parts.iter().zip(part_titles) {
             let file_indices = part_files.get(&part.id).cloned().unwrap_or_default();
             let preview_files = build_preview_files(
                 index,
@@ -185,31 +138,11 @@ impl StoryState {
                 &incoming_counts,
                 &outgoing_counts,
             );
-            let (icon_path, icon_kind) =
-                detect_part_icon(index, &part.id, &file_indices, &preview_files);
-            let folder = if part.folder.is_empty() {
-                "project root".to_string()
-            } else {
-                part.folder.trim_end_matches('/').to_string()
-            };
-            let description = sanitize_plain_text(&part.line);
 
             part_cards.push(OverviewPartCard {
                 id: part.id.clone(),
                 name: clean_name,
-                folder,
-                description,
-                files: part.files,
-                code_files: part.code_files,
-                other_files: part.other_files,
-                program: part.program,
-                icon_path,
-                icon_kind,
                 preview_files,
-                world_cx: cx,
-                world_cy: cy,
-                world_w: w,
-                world_h: h,
             });
         }
 
@@ -437,9 +370,9 @@ fn select_overview_parts<'a>(
     selected
 }
 
-/// Orders selected parts so the most-connected hub sits in slot 1 (top-center)
-/// and its primary partner sits in slot 2 (top-right), matching the visual
-/// rhythm of the approved 4-part Overview canvas.
+/// Orders the selected parts: the part with the most links comes second
+/// and the part it is linked with the most comes third. The Story names
+/// the parts in this order.
 fn arrange_part_slots<'a>(
     mut selected: Vec<&'a OverviewPart>,
     links: &[OverviewLink],
@@ -479,41 +412,16 @@ fn arrange_part_slots<'a>(
 
     let mut ordered: Vec<&OverviewPart> = Vec::with_capacity(4);
     if !selected.is_empty() {
-        ordered.push(selected.remove(0)); // Slot 0: top-left
+        ordered.push(selected.remove(0));
     }
     if let Some(h) = hub {
-        ordered.push(h); // Slot 1: top-center hub
+        ordered.push(h); // The part with the most links
     }
     if let Some(p) = partner {
-        ordered.push(p); // Slot 2: top-right partner
+        ordered.push(p); // The part it is linked with the most
     }
-    ordered.extend(selected); // Slot 3: bottom-center
+    ordered.extend(selected);
     ordered
-}
-
-fn compute_slot_positions(count: usize) -> Vec<(f32, f32, f32, f32)> {
-    let dx = WORLD_CARD_W + WORLD_GAP_X;
-    let top_y = -(WORLD_CARD_H * 0.5 + WORLD_GAP_Y * 0.5) + 18.0;
-    let bottom_y = WORLD_CARD_BOTTOM_H * 0.5 + WORLD_GAP_Y * 0.5 + 18.0;
-    match count {
-        0 => Vec::new(),
-        1 => vec![(0.0, 0.0, WORLD_CARD_W + 48.0, WORLD_CARD_H + 16.0)],
-        2 => vec![
-            (-dx * 0.55, 0.0, WORLD_CARD_W + 20.0, WORLD_CARD_H),
-            (dx * 0.55, 0.0, WORLD_CARD_W + 20.0, WORLD_CARD_H),
-        ],
-        3 => vec![
-            (-dx * 0.55, top_y, WORLD_CARD_W + 12.0, WORLD_CARD_H),
-            (dx * 0.55, top_y, WORLD_CARD_W + 12.0, WORLD_CARD_H),
-            (0.0, bottom_y, WORLD_CARD_W + 12.0, WORLD_CARD_BOTTOM_H),
-        ],
-        _ => vec![
-            (-dx, top_y, WORLD_CARD_W, WORLD_CARD_H),
-            (0.0, top_y, WORLD_CARD_W, WORLD_CARD_H),
-            (dx, top_y, WORLD_CARD_W, WORLD_CARD_H),
-            (0.0, bottom_y, WORLD_CARD_W, WORLD_CARD_BOTTOM_H),
-        ],
-    }
 }
 
 /// Removes parenthetical disambiguators from part names (since the real folder is
@@ -642,62 +550,6 @@ fn build_preview_files(
     out
 }
 
-fn detect_part_icon(
-    index: &GraphIndex,
-    part_id: &str,
-    file_indices: &[usize],
-    preview_files: &[OverviewPreviewFile],
-) -> (Option<&'static str>, PartIconKind) {
-    let slug = part_id.strip_prefix("layer:").unwrap_or(part_id);
-    if let Some(part) = index.parts().iter().find(|p| p.id == slug) {
-        if let Some(made) = part.made_with {
-            let lower = made.to_ascii_lowercase();
-            if lower.contains("react") {
-                return (Some(ICON_REACT), PartIconKind::React);
-            }
-            if lower.contains("vite") {
-                return (Some(ICON_VITE), PartIconKind::Vite);
-            }
-            if lower.contains("fastapi") || lower.contains("flask") || lower.contains("django") {
-                return (Some(ICON_PYTHON), PartIconKind::Python);
-            }
-            if lower.contains("gpui") || lower.contains("tauri") || lower.contains("clap") {
-                return (Some(ICON_RUST), PartIconKind::Rust);
-            }
-        }
-        if matches!(part.kind, PartKind::Scripts) {
-            return (Some(ICON_GNUBASH), PartIconKind::Bash);
-        }
-    }
-
-    let mut icon_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for &idx in file_indices {
-        let node = &index.nodes()[idx];
-        let path = node.path.as_deref().unwrap_or(&node.id);
-        if let Some(icon) = icon_path_for_file(path) {
-            *icon_counts.entry(icon).or_insert(0) += 1;
-        }
-    }
-    let dominant = icon_counts
-        .into_iter()
-        .max_by_key(|&(_, count)| count)
-        .map(|(icon, _)| icon)
-        .or_else(|| preview_files.iter().find_map(|f| f.icon_path));
-
-    let kind = match dominant {
-        Some(ICON_RUST) => PartIconKind::Rust,
-        Some(ICON_REACT) => PartIconKind::React,
-        Some(ICON_TYPESCRIPT) => PartIconKind::TypeScript,
-        Some(ICON_PYTHON) => PartIconKind::Python,
-        Some(ICON_HTML5) => PartIconKind::Html,
-        Some(ICON_CSS) => PartIconKind::Css,
-        Some(ICON_GNUBASH) => PartIconKind::Bash,
-        Some(ICON_VITE) => PartIconKind::Vite,
-        _ => PartIconKind::Neutral,
-    };
-    (dominant, kind)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_six_stops(
     project_name: &str,
@@ -710,7 +562,6 @@ fn build_six_stops(
     incoming: &[usize],
     elapsed_ms: u128,
 ) -> Vec<StoryStop> {
-    let all_part_ids: Vec<String> = parts.iter().map(|p| p.id.clone()).collect();
     let part_names_list: String = parts
         .iter()
         .map(|p| p.name.as_str())
@@ -730,9 +581,7 @@ fn build_six_stops(
         title: "What this project is".to_string(),
         short_subtitle: "Plain overview before any map".to_string(),
         explanation: concise_two_sentences(&step1_text),
-        highlighted_parts: all_part_ids.clone(),
         highlighted_files: Vec::new(),
-        active_corridor: None,
         key_files: step1_files,
     };
 
@@ -744,12 +593,7 @@ fn build_six_stops(
     };
     let step2_text = find_page("parts")
         .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| {
-            format!(
-                "{project_name} is organized into {part_names_list}, keeping {} code files cleanly separated.",
-                overview.code_files
-            )
-        });
+        .unwrap_or_else(|| format!("{project_name} is organized into {part_names_list}."));
     let stop2 = StoryStop {
         index: 1,
         title: parts_heading,
@@ -758,10 +602,16 @@ fn build_six_stops(
         } else {
             part_names_list.clone()
         },
-        explanation: concise_two_sentences(&step2_text),
-        highlighted_parts: all_part_ids.clone(),
+        // The Map's panel says how many of these files it shows. Both
+        // take the words for the numbers from `und_core`.
+        explanation: format!(
+            "{} In all, {}.",
+            concise_two_sentences(&step2_text),
+            overview.files_line()
+        )
+        .trim_start()
+        .to_string(),
         highlighted_files: Vec::new(),
-        active_corridor: None,
         key_files: collect_part_lead_files(parts, 3),
     };
 
@@ -782,43 +632,32 @@ fn build_six_stops(
                 .map(|f| f.file_id.clone())
         })
         .collect();
-    let start_part_ids: Vec<String> = parts
-        .iter()
-        .filter(|p| p.preview_files.iter().any(|f| f.is_entry))
-        .map(|p| p.id.clone())
-        .collect();
-    let stop3_parts = if start_part_ids.is_empty() {
-        all_part_ids.clone()
-    } else {
-        start_part_ids
-    };
     let stop3 = StoryStop {
         index: 2,
         title: "Where each part starts".to_string(),
         short_subtitle: "First files that run when it starts".to_string(),
         explanation: concise_two_sentences(&step3_text),
-        highlighted_parts: stop3_parts,
         highlighted_files: start_file_ids,
-        active_corridor: None,
         key_files: start_files,
     };
 
-    // Stop 4: How the main parts talk to each other (with anchored corridor pill!).
+    // Stop 4: How the main parts talk to each other.
     let primary_link = links.first();
-    let (step4_title, step4_sub, step4_text, step4_corridor, step4_parts, step4_files, step4_keys) =
-        if let Some(link) = primary_link {
-            let src_card = parts.iter().find(|p| p.id == link.src_part_id);
-            let dst_card = parts.iter().find(|p| p.id == link.dst_part_id);
-            let src_name = src_card.map(|p| p.name.as_str()).unwrap_or("App");
-            let dst_name = dst_card.map(|p| p.name.as_str()).unwrap_or("Core");
+    let (step4_title, step4_sub, step4_text, step4_files, step4_keys) = if let Some(link) =
+        primary_link
+    {
+        let src_card = parts.iter().find(|p| p.id == link.src_part_id);
+        let dst_card = parts.iter().find(|p| p.id == link.dst_part_id);
+        let src_name = src_card.map(|p| p.name.as_str()).unwrap_or("App");
+        let dst_name = dst_card.map(|p| p.name.as_str()).unwrap_or("Core");
 
-            let title = format!("How {src_name} talks to {dst_name}");
-            let sub = format!("{src_name} {}", link.label);
-            let flow_step = tour
-                .steps
-                .iter()
-                .find(|s| s.page.is_none() && s.title.starts_with("From the "));
-            let explanation = flow_step
+        let title = format!("How {src_name} talks to {dst_name}");
+        let sub = format!("{src_name} {}", link.label);
+        let flow_step = tour
+            .steps
+            .iter()
+            .find(|s| s.page.is_none() && s.title.starts_with("From the "));
+        let explanation = flow_step
                 .map(|s| concise_two_sentences(&sanitize_plain_text(&s.text)))
                 .unwrap_or_else(|| {
                     if elapsed_ms > 0 {
@@ -834,41 +673,28 @@ fn build_six_stops(
                     }
                 });
 
-            let mut hi_files = Vec::new();
-            let mut key_files = Vec::new();
-            for card in [src_card, dst_card].into_iter().flatten() {
-                for f in card.preview_files.iter().take(2) {
-                    hi_files.push(f.file_id.clone());
-                    if key_files.len() < 3 {
-                        key_files.push(StoryKeyFile {
-                            id: f.file_id.clone(),
-                            plain_role: f.plain_role.clone(),
-                            file_name: f.file_name.clone(),
-                            part_name: card.name.clone(),
-                            icon_path: f.icon_path,
-                        });
-                    }
+        let mut hi_files = Vec::new();
+        let mut key_files = Vec::new();
+        for card in [src_card, dst_card].into_iter().flatten() {
+            for f in card.preview_files.iter().take(2) {
+                hi_files.push(f.file_id.clone());
+                if key_files.len() < 3 {
+                    key_files.push(StoryKeyFile {
+                        id: f.file_id.clone(),
+                        plain_role: f.plain_role.clone(),
+                        file_name: f.file_name.clone(),
+                        part_name: card.name.clone(),
+                        icon_path: f.icon_path,
+                    });
                 }
             }
+        }
 
-            (
-                title,
-                sub,
-                explanation,
-                Some(ActiveCorridor {
-                    src_part_id: link.src_part_id.clone(),
-                    dst_part_id: link.dst_part_id.clone(),
-                    label: link.label.clone(),
-                }),
-                vec![link.src_part_id.clone(), link.dst_part_id.clone()],
-                hi_files,
-                key_files,
-            )
-        } else {
-            let first_part = parts.first().map(|p| p.id.clone()).into_iter().collect();
-            let title = "What happens when it runs".to_string();
-            let sub = "How files work together when the program runs".to_string();
-            let text = tour
+        (title, sub, explanation, hi_files, key_files)
+    } else {
+        let title = "What happens when it runs".to_string();
+        let sub = "How files work together when the program runs".to_string();
+        let text = tour
                 .steps
                 .iter()
                 .find(|s| s.page.is_none())
@@ -878,40 +704,27 @@ fn build_six_stops(
                         "{project_name} runs from its starting files and calls into shared helpers as you use it."
                     )
                 });
-            (
-                title,
-                sub,
-                text,
-                None,
-                first_part,
-                Vec::new(),
-                collect_entry_key_files(index, overview, 3),
-            )
-        };
+        (
+            title,
+            sub,
+            text,
+            Vec::new(),
+            collect_entry_key_files(index, overview, 3),
+        )
+    };
 
     let stop4 = StoryStop {
         index: 3,
         title: step4_title,
         short_subtitle: step4_sub,
         explanation: step4_text,
-        highlighted_parts: step4_parts,
         highlighted_files: step4_files,
-        active_corridor: step4_corridor,
         key_files: step4_keys,
     };
 
     // Stop 5: What most code relies on.
     let hub_files = collect_most_relied_files(index, entry_set, incoming, parts, 3);
     let hub_file_ids: Vec<String> = hub_files.iter().map(|f| f.id.clone()).collect();
-    let mut hub_part_ids: Vec<String> = hub_files
-        .iter()
-        .filter_map(|f| part_id_for_node(index, &f.id))
-        .collect();
-    hub_part_ids.sort();
-    hub_part_ids.dedup();
-    if hub_part_ids.is_empty() {
-        hub_part_ids = all_part_ids.clone();
-    }
     let relied_tour_step = tour
         .steps
         .iter()
@@ -935,9 +748,7 @@ fn build_six_stops(
         title: "What most code relies on".to_string(),
         short_subtitle: "Shared pieces used across the project".to_string(),
         explanation: step5_text,
-        highlighted_parts: hub_part_ids,
         highlighted_files: hub_file_ids,
-        active_corridor: None,
         key_files: hub_files,
     };
 
@@ -949,9 +760,7 @@ fn build_six_stops(
         explanation: format!(
             "Here is {project_name} in plain English. Copy this summary anytime you need to explain how the project fits together."
         ),
-        highlighted_parts: all_part_ids,
         highlighted_files: Vec::new(),
-        active_corridor: None,
         key_files: Vec::new(),
     };
 
@@ -1010,9 +819,12 @@ fn build_30s_summary(
 
     let bullet1 = sentences.first().cloned().unwrap_or_else(|| {
         format!(
-            "{project_name} contains {} code files across {} parts.",
-            overview.code_files,
-            parts.len().max(1)
+            "{project_name} has {} in {}.",
+            overview.files_line(),
+            match parts.len() {
+                0 | 1 => "1 part".to_string(),
+                more => format!("{more} parts"),
+            }
         )
     });
 
@@ -1309,6 +1121,21 @@ mod tests {
             assert!(!stop.title.contains("->"));
             assert!(!stop.title.contains("<-"));
         }
+    }
+
+    #[test]
+    fn the_stop_about_the_parts_counts_the_code_and_the_other_files() {
+        let state = sample_story_state();
+        let parts = &state.stops[1].explanation;
+        // The sample has 5 files of code, 2 settings files and a README.
+        // The rest is named once, at the end of what the stop says.
+        assert!(
+            parts.ends_with(
+                " In all, 8 files: 5 code files, 3 other files (documents and settings)."
+            ),
+            "{parts}"
+        );
+        assert_eq!(parts.matches("code files").count(), 1, "{parts}");
     }
 
     #[test]

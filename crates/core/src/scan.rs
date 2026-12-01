@@ -39,7 +39,10 @@ pub struct FileSummary {
 pub struct ScanReport {
     /// Every file in the graph, including documents and config files.
     pub files_total: usize,
-    /// Source files in a supported language.
+    /// Every code file of the map: the ones whose structure was read, a
+    /// code file that could not be read, and code in a language whose
+    /// structure is not read yet (like shell, HTML or CSS). The same count
+    /// as `Overview::code_files`. `files` lists only the ones that were read.
     pub code_files: usize,
     /// Source files that were new or changed, so we read them again.
     pub reparsed: usize,
@@ -239,9 +242,13 @@ pub fn scan_with_progress(
     store.save_scan(&to_save, &removed, &graph)?;
 
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();
+    let code_files = project_files
+        .iter()
+        .filter(|f| matches!(f.class, FileClass::Code(..) | FileClass::OtherCode(_)))
+        .count();
     Ok(ScanReport {
         files_total: project_files.len(),
-        code_files: summaries.len(),
+        code_files,
         reparsed,
         unchanged: summaries.len() - reparsed,
         removed: removed.len(),

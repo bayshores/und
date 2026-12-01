@@ -116,7 +116,6 @@ pub struct ThemeTokens {
     pub surface_primary: u32,
     pub surface_sheet: u32,
     pub surface_elevated: u32,
-    pub surface_tray: u32,
     pub surface_code: u32,
     pub popover_bg: u32,
 
@@ -184,7 +183,6 @@ impl ThemeTokens {
             surface_primary: 0xFFFFFF,
             surface_sheet: 0xFAFBFD,
             surface_elevated: 0xEEF2F7,
-            surface_tray: 0xEAEEF5,
             surface_code: 0xF4F6FA,
             popover_bg: 0xFAFBFD,
             control_bg: 0xE7ECF4D8,
@@ -232,7 +230,6 @@ impl ThemeTokens {
             surface_primary: 0xFFFBF0,
             surface_sheet: 0xFAF3DF,
             surface_elevated: 0xEFE4C6,
-            surface_tray: 0xEBE0C1,
             surface_code: 0xF4EBD3,
             popover_bg: 0xFAF4E2,
             control_bg: 0xE9DCBAD8,
@@ -280,7 +277,6 @@ impl ThemeTokens {
             surface_primary: 0xFFFFFF,
             surface_sheet: 0xFCFBF8,
             surface_elevated: 0xF4F1EA,
-            surface_tray: 0xF0EDE6,
             surface_code: 0xF5F3EC,
             popover_bg: 0xFAF8F4,
             control_bg: 0xE9E5DDD4,
@@ -328,7 +324,6 @@ impl ThemeTokens {
             surface_primary: 0x1D1916,
             surface_sheet: 0x1F1B17,
             surface_elevated: 0x29231E,
-            surface_tray: 0x191512,
             surface_code: 0x14110E,
             popover_bg: 0x211D19,
             control_bg: 0x171411CC,
@@ -376,7 +371,6 @@ impl ThemeTokens {
             surface_primary: 0x13131A,
             surface_sheet: 0x14141C,
             surface_elevated: 0x1A1B24,
-            surface_tray: 0x0E0F15,
             surface_code: 0x0C0C12,
             popover_bg: 0x15161F,
             control_bg: 0x0E0E14CC,
@@ -424,7 +418,6 @@ impl ThemeTokens {
             surface_primary: 0x1A1629,
             surface_sheet: 0x1D182D,
             surface_elevated: 0x262038,
-            surface_tray: 0x141120,
             surface_code: 0x120F1D,
             popover_bg: 0x1F1A30,
             control_bg: 0x141020CC,
@@ -511,7 +504,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|dir| dir.join("und").join("settings.json"))
+        crate::config::folder().map(|dir| dir.join("settings.json"))
     }
 
     pub fn load() -> Self {
@@ -692,13 +685,24 @@ mod tests {
 
         let linen = ThemeTokens::coastal_linen();
         assert_eq!(linen.popover_bg, 0xFAF8F4);
-        assert_eq!(linen.surface_tray, 0xF0EDE6);
         assert_eq!(linen.surface_sheet, 0xFCFBF8);
         assert_eq!(linen.surface_code, 0xF5F3EC);
         assert_eq!(linen.text_primary, 0x14171F);
         assert_eq!(linen.accent_incoming, 0xC27803);
         assert_eq!(linen.accent_outgoing, 0x2563EB);
         assert_eq!(linen.swatch_bg, 0xF3F0E9);
+    }
+
+    #[test]
+    fn a_theme_saved_with_a_color_that_is_no_longer_used_still_loads() {
+        // Imported themes are kept in the settings file. One that an
+        // older version saved still names the `surface_tray` color.
+        let theme = ThemeTokens::static_noir();
+        let mut saved = serde_json::to_value(&theme).unwrap();
+        assert!(saved.get("surface_tray").is_none());
+        saved["surface_tray"] = serde_json::json!(0x0E0F15);
+        let loaded: ThemeTokens = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, theme);
     }
 
     #[test]

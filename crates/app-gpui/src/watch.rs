@@ -203,15 +203,22 @@ mod tests {
         // A build writes its own files: that wakes nobody.
         std::fs::write(root.join("target/debug/out.rs"), "fn main() { }\n").unwrap();
         std::fs::write(root.join("src/cart/add.ts"), "export const a = 2;\n").unwrap();
-        woken
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("the save was heard of");
         // One save can be told of in several messages (emptied, written,
-        // closed), and they need not all be here yet.
-        let saves = watch.saved.take();
-        assert!(saves
+        // closed), and the first one may only be about a folder the test
+        // made. So wait, up to a time limit, until the saved file itself
+        // is told of.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut saves = Vec::new();
+        while !saves
             .iter()
-            .any(|save| save.path == "src/cart/add.ts" && !save.gone));
+            .any(|save: &Save| save.path == "src/cart/add.ts" && !save.gone)
+        {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            woken
+                .recv_timeout(left)
+                .expect("the saved file was heard of within 20 seconds");
+            saves.extend(watch.saved.take());
+        }
         // The system may also tell of the folders that were just made.
         // What a build writes is never among it.
         assert!(saves.iter().all(|save| save.path.starts_with("src")));
