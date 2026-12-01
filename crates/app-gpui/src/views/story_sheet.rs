@@ -20,7 +20,7 @@ use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
 use crate::assets::FONT_UI_FAMILY;
 #[allow(unused_imports)]
 pub use crate::canvas::overview::{
-    FileOpenCallback, StoryCamera, StoryKeyFile, StoryState, StoryStop, StorySummary,
+    FileOpenCallback, StoryKeyFile, StoryState, StoryStop, StorySummary,
 };
 use crate::theme::{ThemeStore, ThemeTokens};
 use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
@@ -32,6 +32,8 @@ pub type JumpToMapCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub struct StorySheet {
     story: Entity<StoryState>,
     on_jump_to_map: Option<JumpToMapCallback>,
+    /// "Take the quiz", the main button of the last stop.
+    on_take_quiz: Option<JumpToMapCallback>,
     on_open_file: Option<FileOpenCallback>,
     _story_sub: Subscription,
 }
@@ -40,6 +42,7 @@ impl StorySheet {
     pub fn new(
         story: Entity<StoryState>,
         on_jump_to_map: Option<JumpToMapCallback>,
+        on_take_quiz: Option<JumpToMapCallback>,
         on_open_file: Option<FileOpenCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -47,6 +50,7 @@ impl StorySheet {
         Self {
             story,
             on_jump_to_map,
+            on_take_quiz,
             on_open_file,
             _story_sub: story_sub,
         }
@@ -138,64 +142,6 @@ impl StorySheet {
                             .child(format!("Step {step_num} of {total}")),
                     )
                     .child(jump_btn),
-            )
-            .into_any_element()
-    }
-
-    fn render_recovery_banner(
-        &self,
-        step_num: usize,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .id("story-sheet-recovery-banner")
-            .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_elevated))
-            .border_1()
-            .border_color(rgba(theme.border_strong))
-            .px(px(12.0))
-            .py(px(7.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child("Map moved from this stop"),
-            )
-            .child(
-                div()
-                    .id("story-sheet-back-to-step-btn")
-                    .flex_shrink_0()
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_strong))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.text_primary))
-                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.story.update(cx, |s, cx| {
-                            s.recenter_on_current_stop();
-                            cx.notify();
-                        });
-                    }))
-                    .child(format!("Back to Step {step_num}")),
             )
             .into_any_element()
     }
@@ -492,11 +438,13 @@ impl StorySheet {
         let is_first = state.current_step == 0;
         let is_last = state.current_step + 1 >= state.total_steps();
         let on_jump = self.on_jump_to_map.clone();
+        let on_quiz = self.on_take_quiz.clone();
 
+        // The last stop leads on: to the quiz first, to the Map second.
         let next = main_pill(
             "story-next-btn",
             if is_last {
-                "Explore the Map"
+                "Take the quiz"
             } else {
                 "Next stop"
             },
@@ -504,7 +452,7 @@ impl StorySheet {
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             if is_last {
-                if let Some(cb) = &on_jump {
+                if let Some(cb) = &on_quiz {
                     cb(window, cx);
                 }
             } else {
@@ -514,6 +462,15 @@ impl StorySheet {
                 });
             }
         }));
+        let explore = is_last.then(|| {
+            quiet_pill("story-explore-map-btn", "Explore the Map", theme).on_click(
+                move |_: &ClickEvent, window, cx| {
+                    if let Some(cb) = &on_jump {
+                        cb(window, cx);
+                    }
+                },
+            )
+        });
 
         // Leaving the story is "Jump to Map", at the top of the panel.
         let back = if is_first {
@@ -532,6 +489,7 @@ impl StorySheet {
         actions_row()
             .flex_shrink_0()
             .child(next)
+            .children(explore)
             .child(back)
             .into_any_element()
     }
@@ -544,9 +502,6 @@ impl Render for StorySheet {
         let stop = state.current_stop().clone();
         let is_step_six = state.current_step + 1 == state.total_steps();
 
-        let recovery_banner = state
-            .zoomed_away
-            .then(|| self.render_recovery_banner(state.step_number(), &theme, cx));
         let summary_card = is_step_six.then(|| self.render_step_six_summary(&state, &theme, cx));
         let chapter_list = (!is_step_six).then(|| self.render_chapter_list(&state, &theme, cx));
         let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
@@ -581,7 +536,6 @@ impl Render for StorySheet {
                             .child(stop.explanation),
                     )
             }))
-            .children(recovery_banner)
             .children(summary_card)
             .children(chapter_list)
             .children(key_files_section)
