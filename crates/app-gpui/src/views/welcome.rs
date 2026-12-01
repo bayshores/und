@@ -26,6 +26,7 @@ use crate::anim::{
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::canvas::overview::{OverviewCanvas, StoryState};
+use crate::canvas::stack::{render_stack_canvas, StackCanvasProps, StackSettings, StackSpike};
 use crate::canvas::territory::{
     render_territory_canvas, QuizCanvasOverlay, TerritoryCallbacks, TerritoryCanvasProps,
     RESPONSIVE_STACK_WIDTH,
@@ -113,6 +114,8 @@ pub struct ShellWindow {
     root_focus: FocusHandle,
     search_focus: FocusHandle,
     launch_overrides: LaunchOverrides,
+    /// The test build of the Stack (issue #43). Set by `UND_SCENE=stack`.
+    stack_spike: Option<StackSpike>,
     _appearance_sub: Subscription,
 }
 
@@ -171,6 +174,7 @@ impl ShellWindow {
             root_focus,
             search_focus,
             launch_overrides,
+            stack_spike: StackSettings::from_env().map(StackSpike::new),
             _appearance_sub: appearance_sub,
         };
 
@@ -1470,6 +1474,64 @@ impl ShellWindow {
             .into_any_element()
     }
 
+    /// The Map tab of the test build: the building alone, turned by
+    /// dragging. See `canvas/stack.rs`.
+    fn render_stack_spike(
+        &mut self,
+        theme: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (Some(proj), Some(spike)) = (&self.project, self.stack_spike.as_mut()) else {
+            return div().into_any_element();
+        };
+        let reduce_motion = platform::reduce_motion_enabled();
+        let scene = spike.scene_for(&proj.root, &proj.index);
+        if spike.keeps_moving(reduce_motion) {
+            let handle = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = handle.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let weak_start = cx.weak_entity();
+        let weak_move = cx.weak_entity();
+        let weak_end = cx.weak_entity();
+        render_stack_canvas(StackCanvasProps {
+            scene,
+            turn: spike.turn_now(reduce_motion),
+            tilt: spike.tilt,
+            theme,
+            log: spike.log.clone(),
+            on_drag_start: Rc::new(move |position, _window, cx| {
+                let _ = weak_start.update(cx, |this, _| {
+                    if let Some(spike) = this.stack_spike.as_mut() {
+                        spike.drag_from = Some(position);
+                    }
+                });
+            }),
+            on_drag_move: Rc::new(move |position, _window, cx| {
+                let _ = weak_move.update(cx, |this, cx| {
+                    let Some(spike) = this.stack_spike.as_mut() else {
+                        return;
+                    };
+                    if let Some(from) = spike.drag_from.replace(position) {
+                        spike.turn += f32::from(position.x - from.x) * 0.4;
+                        spike.tilt =
+                            (spike.tilt + f32::from(position.y - from.y) * 0.25).clamp(8.0, 80.0);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_end: Rc::new(move |_window, cx| {
+                let _ = weak_end.update(cx, |this, _| {
+                    if let Some(spike) = this.stack_spike.as_mut() {
+                        spike.drag_from = None;
+                    }
+                });
+            }),
+        })
+    }
+
     fn render_story_workspace(&self, theme: &ThemeTokens) -> AnyElement {
         if let (Some(canvas), Some(sheet)) = (&self.story_canvas, &self.story_sheet) {
             return div()
@@ -2013,6 +2075,9 @@ impl Render for ShellWindow {
             self.render_welcome(&theme, &recent_projects, cx)
         } else {
             let workspace = match active_tab {
+                ActiveTab::Map if self.stack_spike.is_some() => {
+                    self.render_stack_spike(&theme, window, cx)
+                }
                 ActiveTab::Map => {
                     self.render_map_workspace(&theme, window_width, visual_camera, cx)
                 }

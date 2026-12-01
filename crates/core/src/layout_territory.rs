@@ -516,7 +516,7 @@ impl SaturatingSubF32 for f32 {
 }
 
 /// Count file-level incoming and outgoing `EdgeKind::Renders` links.
-fn render_degrees(index: &GraphIndex) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+pub(crate) fn render_degrees(index: &GraphIndex) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
     let mut in_deg: HashMap<usize, usize> = HashMap::new();
     let mut out_deg: HashMap<usize, usize> = HashMap::new();
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -617,6 +617,37 @@ fn classify_shelf(
         vnode.used_by,
         vnode.uses,
         graph_idx,
+        in_renders,
+        out_renders,
+    )
+}
+
+/// The shelf (the job group) of one file of the graph. `starts` says
+/// whether the program starts in it.
+pub(crate) fn shelf_of_file(
+    index: &GraphIndex,
+    file: usize,
+    starts: bool,
+    in_renders: &HashMap<usize, usize>,
+    out_renders: &HashMap<usize, usize>,
+) -> ShelfKind {
+    let node = &index.nodes()[file];
+    let file_label = node
+        .path
+        .as_deref()
+        .and_then(|path| path.rsplit('/').next())
+        .unwrap_or(&node.name);
+    classify_file_shelf(
+        index,
+        &node.id,
+        node.path.as_deref(),
+        file_label,
+        node.kind.as_str(),
+        node.subkind.as_deref(),
+        starts,
+        index.in_edges.get(file).map_or(0, Vec::len),
+        index.out_edges.get(file).map_or(0, Vec::len),
+        Some(file),
         in_renders,
         out_renders,
     )
