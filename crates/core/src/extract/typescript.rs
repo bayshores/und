@@ -255,9 +255,47 @@ fn export_statement(node: Node, bytes: &[u8], facts: &mut FileFacts) {
                     local: text(value, bytes).to_string(),
                     exported: "default".to_string(),
                 });
+            } else if let Some(local) = wrapped_component(value, bytes) {
+                facts.exports.push(ExportName {
+                    local: local.to_string(),
+                    exported: "default".to_string(),
+                });
             }
         }
     }
+}
+
+/// The component that a default export hands on wrapped in a call:
+/// `Name` in `connect(a, b)(Name)`, in `memo(Name)` and in
+/// `withRouter(connect(a)(Name))`.
+///
+/// Only a call with one argument counts, and only a name that starts
+/// with a capital letter: by the rules of JSX, that is a component.
+/// `createStore(reducer)` and `debounce(save)` are left alone.
+fn wrapped_component<'a>(mut value: Node, bytes: &'a [u8]) -> Option<&'a str> {
+    for _ in 0..4 {
+        if value.kind() != "call_expression" {
+            return None;
+        }
+        let arguments = value.child_by_field_name("arguments")?;
+        if arguments.named_child_count() != 1 {
+            return None;
+        }
+        let argument = arguments.named_child(0)?;
+        match argument.kind() {
+            "identifier" => {
+                let name = text(argument, bytes);
+                return name
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase)
+                    .then_some(name);
+            }
+            "call_expression" => value = argument,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn first_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
