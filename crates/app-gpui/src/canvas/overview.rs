@@ -235,8 +235,8 @@ impl StoryState {
 
         for ((part, clean_name), (cx, cy, w, h)) in ordered_parts
             .iter()
-            .zip(part_titles.into_iter())
-            .zip(slot_positions.into_iter())
+            .zip(part_titles)
+            .zip(slot_positions)
         {
             let file_indices = part_files.get(&part.id).cloned().unwrap_or_default();
             let preview_files = build_preview_files(
