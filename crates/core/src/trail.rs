@@ -208,6 +208,14 @@ impl Trail {
         self.select("WHERE id > ?1 ORDER BY id", params![id])
     }
 
+    /// The newest `limit` events of every session, oldest first. A
+    /// viewer starts with these, then asks `events_after`.
+    pub fn recent(&self, limit: usize) -> Result<Vec<TrailEvent>> {
+        let mut events = self.select("ORDER BY id DESC LIMIT ?1", params![limit as i64])?;
+        events.reverse();
+        Ok(events)
+    }
+
     /// Delete every event.
     pub fn clear(&self) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM events", [])?)
@@ -521,6 +529,9 @@ mod tests {
 
         // A viewer that saw event 2 gets the two after it.
         assert_eq!(trail.events_after(2).unwrap().len(), 2);
+        // A viewer that starts gets the newest ones, oldest first.
+        let newest: Vec<i64> = trail.recent(3).unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(newest, [2, 3, 4]);
         assert_eq!(trail.clear().unwrap(), 4);
         assert!(trail.sessions().unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();

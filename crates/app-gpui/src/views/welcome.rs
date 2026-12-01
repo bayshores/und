@@ -19,8 +19,9 @@ use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
-use und_core::{scan_with_progress, ScanOptions, ScanProgress};
+use und_core::{scan, scan_with_progress, ScanOptions, ScanProgress};
 
+use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
     ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_TRANSITION_MS,
     SHEET_TRANSITION_MS,
@@ -80,6 +81,21 @@ struct ScannedBundle {
     node_count: usize,
     edge_count: usize,
     elapsed_ms: u128,
+    /// Stands for the files as they were scanned (`Store::files_print`).
+    files_print: String,
+}
+
+/// The project read again while it is open.
+enum MapReload {
+    /// No file differs: the picture stays.
+    Same,
+    Changed {
+        index: Arc<GraphIndex>,
+        overview: Overview,
+        node_count: usize,
+        edge_count: usize,
+        files_print: String,
+    },
 }
 
 /// Root GPUI view hosting the cross-platform titlebar, Welcome flow, Map tab
@@ -127,6 +143,16 @@ pub struct ShellWindow {
     /// not step from block to block in the building.
     list_keys: bool,
     outline_scroll: ScrollHandle,
+    /// What a coding agent does in the project right now.
+    agent: AgentTrail,
+    /// Counts the projects opened, so that the watch of an earlier
+    /// project stops.
+    agent_watch_gen: u64,
+    /// The map's file as it was when the map was last read, and what
+    /// stands for the files in it. See `reload_map`.
+    map_stamp: Option<u128>,
+    map_print: String,
+    map_reloading: bool,
     /// `UND_KEYS=down,down,enter`: keys pressed once after the project
     /// opened, to test the keyboard without a hand on it.
     test_keys: Option<String>,
@@ -197,6 +223,11 @@ impl ShellWindow {
             map_flat: false,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
+            agent: AgentTrail::default(),
+            agent_watch_gen: 0,
+            map_stamp: None,
+            map_print: String::new(),
+            map_reloading: false,
             test_keys: std::env::var("UND_KEYS").ok(),
             welcome_stack: WelcomeStack::new(),
             welcome_selected: None,
@@ -465,6 +496,7 @@ impl ShellWindow {
             })?;
             let store = Store::open(&report.db_path)?;
             let graph = store.load_graph()?;
+            let files_print = store.files_print()?;
             let index = Arc::new(GraphIndex::new(graph));
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
@@ -476,6 +508,7 @@ impl ShellWindow {
                 node_count: report.nodes,
                 edge_count: report.edges,
                 elapsed_ms: report.elapsed.as_millis(),
+                files_print,
             })
         });
 
@@ -522,6 +555,9 @@ impl ShellWindow {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
+                        view.map_stamp = agent::map_stamp(&bundle.root);
+                        view.map_print = bundle.files_print.clone();
+                        view.map_reloading = false;
                         let mut prefs = RepoPreferencesStore::load();
                         let overrides = std::mem::take(&mut view.launch_overrides);
                         let state = ProjectState::new(
@@ -552,10 +588,198 @@ impl ShellWindow {
                         } else if initial_tab == ActiveTab::Changes {
                             view.refresh_changes(None, cx);
                         }
+                        view.watch_agent(cx);
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Could not read project: {err}"));
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Looks twice a second for what a coding agent did, for as long as
+    /// this project is open. A new step marks its block and joins the
+    /// list. The same look notices when the map's file was written by
+    /// someone else (`und mcp` scans before it answers).
+    ///
+    /// A look only asks the file system when the trail's file and the
+    /// map's file were last written, on a background thread. The window
+    /// itself is woken when one of them changed, or at the moment a
+    /// mark is due to go away. While no agent works it does nothing.
+    fn watch_agent(&mut self, cx: &mut Context<Self>) {
+        /// The window is also asked now and then whether the project is
+        /// still open, so that the looks stop after it was closed.
+        const STILL_OPEN_MS: i64 = 10_000;
+
+        self.agent = AgentTrail::default();
+        self.agent_watch_gen = self.agent_watch_gen.wrapping_add(1);
+        let watch = self.agent_watch_gen;
+        let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
+            return;
+        };
+        let mut seen_map = self.map_stamp;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut seen_trail = None;
+            let mut after = 0;
+            let mut wake_at = None;
+            let mut first_look = true;
+            loop {
+                let look = {
+                    let (root, executor) = (root.clone(), executor.clone());
+                    cx.background_executor().spawn(async move {
+                        loop {
+                            if !first_look {
+                                executor
+                                    .timer(Duration::from_millis(agent::ASK_EVERY_MS))
+                                    .await;
+                            }
+                            let trail_stamp = agent::trail_stamp(&root);
+                            let map_stamp = agent::map_stamp(&root);
+                            let new_events = first_look || trail_stamp != seen_trail;
+                            first_look = false;
+                            let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
+                            if new_events || map_stamp != seen_map || due {
+                                let events = new_events.then(|| agent::ask_trail(&root, after));
+                                return (events, trail_stamp, map_stamp);
+                            }
+                        }
+                    })
+                };
+                let (events, trail_stamp, map_stamp) = look.await;
+                seen_trail = trail_stamp;
+                first_look = false;
+                let next = this.update(cx, |view, cx| {
+                    if view.agent_watch_gen != watch || view.project.is_none() {
+                        return None;
+                    }
+                    let now = agent::now_ms();
+                    let fades = !platform::reduce_motion_enabled();
+                    if let Some(events) = events {
+                        view.agent.take(events, now);
+                    }
+                    let edited = view.agent.rescan_due(now);
+                    if edited || (map_stamp.is_some() && map_stamp != view.map_stamp) {
+                        view.reload_map(edited, cx);
+                    }
+                    if view.agent.changed(now, fades) {
+                        cx.notify();
+                    }
+                    let still_open = now + STILL_OPEN_MS;
+                    let wake_at = view
+                        .agent
+                        .next_change(now, fades)
+                        .map_or(still_open, |at| at.min(still_open));
+                    Some((view.agent.last_id, wake_at, view.map_stamp))
+                });
+                let Ok(Some((last_id, at, map))) = next else {
+                    break;
+                };
+                (after, wake_at, seen_map) = (last_id, Some(at), map);
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the project again while it is open, so that a file the
+    /// agent made gets a block and an edited file its new size and
+    /// links. With `scan_first` the files are scanned (only changed
+    /// files are read); without it only the map's file is loaded, for a
+    /// scan somebody else just did. The picture is built anew only when
+    /// a file really differs.
+    fn reload_map(&mut self, scan_first: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
+            return;
+        };
+        if self.map_reloading {
+            // One at a time. An edit asks again a moment later; a map
+            // written by someone else is seen again at the next look.
+            if scan_first {
+                self.agent.rescan_soon(agent::now_ms());
+            }
+            return;
+        }
+        self.map_reloading = true;
+        let known_print = self.map_print.clone();
+        let bg_root = root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let read = || -> anyhow::Result<MapReload> {
+                let db_path = if scan_first {
+                    scan(&ScanOptions {
+                        root: bg_root.clone(),
+                        db_path: None,
+                        force: false,
+                    })?
+                    .db_path
+                } else {
+                    Store::default_path(&bg_root)
+                };
+                let store = Store::open(&db_path)?;
+                let files_print = store.files_print()?;
+                if files_print == known_print {
+                    return Ok(MapReload::Same);
+                }
+                let graph = store.load_graph()?;
+                let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
+                let index = Arc::new(GraphIndex::new(graph));
+                Ok(MapReload::Changed {
+                    overview: index.overview(),
+                    index,
+                    node_count,
+                    edge_count,
+                    files_print,
+                })
+            };
+            let reload = read();
+            (reload, agent::map_stamp(&bg_root))
+        });
+        cx.spawn(async move |this, cx| {
+            let (reload, stamp) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.map_reloading = false;
+                if view.project.as_ref().is_none_or(|proj| proj.root != root) {
+                    return;
+                }
+                // Also for a map that could not be read: it is read again
+                // when its file changes, not at every look.
+                view.map_stamp = stamp;
+                let Ok(MapReload::Changed {
+                    index,
+                    overview,
+                    node_count,
+                    edge_count,
+                    files_print,
+                }) = reload
+                else {
+                    return;
+                };
+                view.map_print = files_print;
+                if let Some(proj) = view.project.as_mut() {
+                    // A selected file that is gone is selected no more.
+                    let gone = proj
+                        .selected_file_id
+                        .as_deref()
+                        .is_some_and(|id| index.node_index(id).is_none());
+                    if gone {
+                        proj.selected_file_id = None;
+                    }
+                    proj.index = index;
+                    proj.overview = overview;
+                    proj.node_count = node_count;
+                    proj.edge_count = edge_count;
+                }
+                view.stack.forget_scene();
+                view.cached_proof = None;
+                view.refresh_cached_proof();
+                let on_changes = view
+                    .project
+                    .as_ref()
+                    .is_some_and(|proj| proj.active_tab == ActiveTab::Changes);
+                if on_changes {
+                    view.refresh_changes(None, cx);
                 }
                 cx.notify();
             });
@@ -1745,6 +1969,9 @@ impl ShellWindow {
                 proj,
                 theme,
                 StackShows::Map,
+                &self
+                    .agent
+                    .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
                 cx.weak_entity(),
                 window,
             )
@@ -1871,6 +2098,7 @@ impl ShellWindow {
                     scene: &scene,
                     cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
                     scroll: &self.outline_scroll,
+                    agent: &self.agent.rows(agent::now_ms()),
                     theme,
                 },
                 Rc::new(move |id, _window, cx| {
@@ -1985,6 +2213,7 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Story { files, near },
+            &[],
             cx.weak_entity(),
             window,
         );
@@ -2007,6 +2236,7 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Quiz,
+            &[],
             cx.weak_entity(),
             window,
         );
@@ -2106,6 +2336,9 @@ impl ShellWindow {
             proj,
             theme,
             StackShows::Changes,
+            &self
+                .agent
+                .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
             cx.weak_entity(),
             window,
         );
@@ -2949,6 +3182,37 @@ fn changes_marks(
     }
 }
 
+/// The blocks of the files a coding agent just read, searched or
+/// edited, each with the sign of the newest thing done to it, and how
+/// much is left of each sign that is going away. Two files in one
+/// folder block: the newer step is kept. A file without a block (not on
+/// the map, or deleted) gets no sign.
+fn agent_flags(
+    agent_did: &[AgentMark],
+    scene: &StackScene,
+) -> (Vec<StackFlag>, Vec<(String, f32)>) {
+    let mut flags: Vec<StackFlag> = Vec::new();
+    let mut fading = Vec::new();
+    for mark in agent_did {
+        let Some(block) = scene.block_id_of(&mark.path) else {
+            continue;
+        };
+        if flags.iter().any(|flag| flag.block == block) {
+            continue;
+        }
+        let sign = match mark.did {
+            AgentDid::Read => FlagSign::AgentRead,
+            AgentDid::Searched => FlagSign::AgentSearched,
+            AgentDid::Edited => FlagSign::AgentEdited,
+        };
+        if mark.left < 1.0 {
+            fading.push((block.clone(), mark.left));
+        }
+        flags.push(StackFlag { block, sign });
+    }
+    (flags, fading)
+}
+
 /// How many files of a Story stop get their way from the start lit.
 const STORY_WAYS: usize = 3;
 
@@ -3003,6 +3267,7 @@ fn stack_element(
     proj: &ProjectState,
     theme: &ThemeTokens,
     shows: StackShows,
+    agent_did: &[AgentMark],
     weak: gpui::WeakEntity<ShellWindow>,
     window: &mut Window,
 ) -> AnyElement {
@@ -3035,6 +3300,11 @@ fn stack_element(
             "Click a block to see what changed in it",
         ),
     };
+    // What the agent just did comes first: a block has one sign, and
+    // the newest fact about it is the one to show.
+    let (agent_signs, fading) = agent_flags(agent_did, &scene);
+    marks.flags.splice(0..0, agent_signs);
+    marks.fading = fading;
     marks.hovered = stack.cursor.clone().or_else(|| stack.hovered.clone());
 
     // The Story goes to the files of its stop and the Quiz to the files
@@ -3047,7 +3317,9 @@ fn stack_element(
     let near: Vec<String> = marks.flags.iter().map(|flag| flag.block.clone()).collect();
     stack.look_at((goes_near && !near.is_empty()).then_some(near));
     stack.settle_look(!reduce_motion);
-    if stack.keeps_moving(reduce_motion) {
+    // A sign of the agent that gets weaker is drawn again and again.
+    let sign_fades = agent_did.iter().any(|mark| mark.fading);
+    if stack.keeps_moving(reduce_motion) || sign_fades {
         let handle = weak.clone();
         window.on_next_frame(move |_, cx| {
             let _ = handle.update(cx, |_, cx| cx.notify());
@@ -3318,6 +3590,34 @@ mod tests {
             deleted_lines: 0,
             diff_hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_agent_marks_the_block_of_each_file_with_what_it_did_last() {
+        let (_, scene) = sample();
+        let block = scene.floors.iter().flat_map(|floor| &floor.blocks).next();
+        let path = block.expect("the sample has a block").id.clone();
+        let mark = |path: &str, did: AgentDid, left: f32| AgentMark {
+            path: path.to_string(),
+            did,
+            left,
+            fading: left < 1.0,
+        };
+        let (flags, fading) = agent_flags(
+            &[
+                mark(&path, AgentDid::Edited, 0.5),
+                // An older step in the same file, and a file not on the map.
+                mark(&path, AgentDid::Read, 1.0),
+                mark("no/such/file.ts", AgentDid::Searched, 1.0),
+            ],
+            &scene,
+        );
+        let signs: Vec<(&str, FlagSign)> = flags
+            .iter()
+            .map(|flag| (flag.block.as_str(), flag.sign))
+            .collect();
+        assert_eq!(signs, [(path.as_str(), FlagSign::AgentEdited)]);
+        assert_eq!(fading, [(path.clone(), 0.5)]);
     }
 
     #[test]
