@@ -486,6 +486,7 @@ impl ShellWindow {
                             summary: bundle.overview.summary.clone(),
                             file_count: bundle.overview.files,
                             code_file_count: bundle.overview.code_files,
+                            opened_at: Some(unix_now()),
                         };
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);

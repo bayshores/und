@@ -29,6 +29,7 @@ actions!(
     [
         Quit,
         OpenNewWindow,
+        OpenFolder,
         OpenSearch,
         CloseOverlay,
         ZoomIn,
@@ -106,6 +107,7 @@ fn register_menus(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-q", Quit, None),
         KeyBinding::new("secondary-n", OpenNewWindow, None),
+        KeyBinding::new("secondary-o", OpenFolder, None),
         KeyBinding::new("secondary-k", OpenSearch, None),
         KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("secondary-=", ZoomIn, None),
@@ -127,7 +129,10 @@ fn register_menus(cx: &mut App) {
         },
         Menu {
             name: "File".into(),
-            items: vec![MenuItem::action("New Window", OpenNewWindow)],
+            items: vec![
+                MenuItem::action("New Window", OpenNewWindow),
+                MenuItem::action("Open Folder...", OpenFolder),
+            ],
         },
         Menu {
             name: "View".into(),
