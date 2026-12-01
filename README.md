@@ -1,53 +1,109 @@
-<img src="docs/logo.svg" alt="" width="96" />
+<div align="center">
 
-# und
+<img src="docs/social-preview.png" alt="und: an exact map of your codebase, read from the code" width="100%" />
 
-**An exact map of your codebase, read from the code, so you can explain your own project.**
+<h1>
+  <img src="docs/logo.svg" alt="" width="44" align="center" />&nbsp;und
+</h1>
 
-[![CI](https://github.com/bayshores/und/actions/workflows/ci.yml/badge.svg)](https://github.com/bayshores/und/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange)](https://www.rust-lang.org/)
+<p><b>An exact map of your codebase, read from the code, so you can explain your own project.</b></p>
 
-und draws an exact map of a codebase, read from the code itself, so you can explain your own project. A code parser finds every file, function and link, so none of them is made up. AI is optional and only adds words, like file descriptions and group names.
+<p>
+  <a href="https://github.com/bayshores/und/actions/workflows/ci.yml"><img src="https://github.com/bayshores/und/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-1f2328?labelColor=0a0b0e" alt="License: AGPL-3.0" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-1f2328?labelColor=0a0b0e&logo=rust" alt="Built with Rust" /></a>
+  <img src="https://img.shields.io/badge/first%20scan-0.07%20s-1f2328?labelColor=0a0b0e" alt="First scan: 0.07 seconds" />
+  <img src="https://img.shields.io/badge/AI%20tokens%20to%20map-0-1f2328?labelColor=0a0b0e" alt="AI tokens to map: 0" />
+</p>
 
-It is for people who build with AI coding agents and later find they cannot say how their project works.
+<p>
+  <a href="#build-it"><b>Build it</b></a>
+  &nbsp;·&nbsp;
+  <a href="#use-it"><b>Commands</b></a>
+  &nbsp;·&nbsp;
+  <a href="#desktop-app"><b>Desktop app</b></a>
+  &nbsp;·&nbsp;
+  <a href="#use-it-from-a-coding-agent"><b>For coding agents</b></a>
+  &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md"><b>Contribute</b></a>
+</p>
 
-![The map of this project's UI code, with one file selected](docs/screenshot.png)
+<br />
 
-**Quick start:** build und from the source code (steps in [Build it](#build-it)), then run `und serve my-project`. Ready-made downloads come with the first release.
+<img src="docs/app-map.png" alt="The und desktop app showing this repository as the Stack: four floors of blocks, one block per file, with the file list on the right" width="100%" />
+
+<sub>und's own code, shown as the Stack. Each block is a file. Each floor is the job the files on it do.</sub>
+
+</div>
+
+<br />
+
+## Why und
+
+You build with AI coding agents. The project works. Then someone asks how it works, and you cannot say.
+
+und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)) and finds every file, function and link. Nothing on the map is made up. AI is optional and only adds words, like file descriptions and group names.
 
 ## What it does
 
-- **Map.** Shows the project as its parts (each program, like a web app and its server, then its tests, settings and documents), then folders, then files, then functions. An arrow from A to B means A uses B. Search finds any file, function or class.
-- **Tour.** Tells the project as a story, one step at a time. The first steps are whole pages, before any map: what the project is, its parts, and where each program starts. Then it goes on on the map: what happens when someone uses it, what most of the code relies on and how it is checked. It ends with the whole project in one paragraph you can say out loud. A project opens on the first step the first time, and on the map after that.
-- **Rehearse.** Asks you questions about your own project, such as "which of these does `Store.open` call?". Every answer is a link the scan found in the code, never a guess.
-- **Changes.** Lists what changed since a commit, what else uses the changed code, and which tests to run.
+<table>
+  <tr>
+    <td width="40%" valign="top">
+      <h3>🗺️ Map</h3>
+      <p>Your project as a building, the Stack. Floors are a file's job (start and shell, screens, shared pieces, data and helpers). Blocks are files. Click a block to see what uses it, what it uses, and the code that proves each link. Search finds any file, function or class.</p>
+    </td>
+    <td width="60%"><img src="docs/app-file.png" alt="The Map tab with rehearse.rs selected: lines on the Stack join it to the files it uses and the files that use it" /></td>
+  </tr>
+  <tr>
+    <td width="40%" valign="top">
+      <h3>📖 Story</h3>
+      <p>A guided tour, one stop at a time: what the project is, its parts, where each part starts, what most code relies on. It ends with one paragraph you can say out loud.</p>
+    </td>
+    <td width="60%"><img src="docs/app-story.png" alt="The Story tab on its first stop" /></td>
+  </tr>
+  <tr>
+    <td width="40%" valign="top">
+      <h3>🎯 Quiz</h3>
+      <p>Questions about your own project, such as "which of these files uses this function?". Every answer is a link the scan found in the code, never a guess.</p>
+    </td>
+    <td width="60%"><img src="docs/app-quiz.png" alt="The Quiz tab with four answers marked on the Stack" /></td>
+  </tr>
+  <tr>
+    <td width="40%" valign="top">
+      <h3>🔀 Changes</h3>
+      <p>What changed since a commit, what else uses the changed code, and which tests to run.</p>
+    </td>
+    <td width="60%" valign="top">
+      <pre><code>und diff my-project --since HEAD~1</code></pre>
+    </td>
+  </tr>
+</table>
 
-## How it differs from Understand-Anything
+## Fast, small, exact
 
-und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code itself with [tree-sitter](https://tree-sitter.github.io/), which is a code parser, and uses AI only for optional extras such as file descriptions.
+und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code itself.
 
 Measured on this repository (103 files) on an Apple Silicon Mac:
 
 | | und |
 |---|---|
-| First scan | 0.07 seconds, 0 AI tokens |
-| Scan after no changes | 0.02 seconds |
-| Program size | 11.3 MB, one file, nothing else to install |
-| JavaScript in the map page | 47 KB |
+| First scan | **0.07 seconds**, 0 AI tokens |
+| Scan after no changes | **0.02 seconds** |
+| Program size | **11.3 MB**, one file, nothing else to install |
+| JavaScript in the browser map | **47 KB** |
 
-Languages: TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
+**Languages:** TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
 
 ## Build it
 
-There is no download yet, so you build it from the source code. You need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
+There is no download yet, so you build und from the source code. You need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
 
 1. Download this repository and go into its folder:
    ```sh
    git clone https://github.com/bayshores/und.git
    cd und
    ```
-2. Build the map page:
+2. Build the browser map page:
    ```sh
    cd ui && pnpm install && pnpm build && cd ..
    ```
@@ -56,7 +112,11 @@ There is no download yet, so you build it from the source code. You need [Rust](
    cargo build --release
    ```
 
-The program is now at `target/release/und` (`und.exe` on Windows).
+The program is now at `target/release/und` (`und.exe` on Windows). Try it:
+
+```sh
+target/release/und serve my-project
+```
 
 ## Use it
 
@@ -79,13 +139,12 @@ und saves its data in a folder named `.und` inside your project. You can delete 
 
 ## Desktop app
 
-The same map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It has four tabs: Map, Story, Quiz and Changes.
+The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It has four tabs: Map, Story, Quiz and Changes.
 
-1. On Linux, install the window libraries first:
+1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
    sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
    ```
-   macOS and Windows need nothing extra.
 2. Build and open the app, with the path of your project at the end:
    ```sh
    cargo run --release -p und-app-gpui -- my-project
@@ -93,32 +152,31 @@ The same map in its own window, written in Rust with [GPUI](https://www.gpui.rs/
 
 The first build takes several minutes. The program is then at `target/release/und-gpui` (`und-gpui.exe` on Windows). Without a project path, the app opens on a Welcome screen where you pick a folder.
 
-## Claude Code plugin
-
-The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
-
-The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
-
 ## Use it from a coding agent
 
 `und mcp` lets a coding agent ask the map questions directly, through MCP (the Model Context Protocol): where something is defined, what calls it, what a file imports, and what a change affects. Every answer is read from the code, with file and line.
 
-At the start of a task an agent knows no names yet. For that there is `pack`: the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list. You can run it yourself:
+At the start of a task an agent knows no names yet. For that there is `pack`: the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list.
 
 ```sh
 und pack "fix the login redirect" --path my-project
 ```
 
-- **Claude Code with the plugin:** nothing to do. The plugin starts `und mcp` by itself.
-- **Claude Code without the plugin:** run this once inside your project:
-  ```sh
-  claude mcp add --transport stdio und -- und mcp
-  ```
-- **Other agents** (Cursor, Codex, and others that read an MCP settings file): add a server named `und` with the command `und` and the arguments `mcp --path /path/to/your/project`.
+| Agent | What to do |
+|---|---|
+| Claude Code with the plugin | Nothing. The plugin starts `und mcp` by itself. |
+| Claude Code without the plugin | Run `claude mcp add --transport stdio und -- und mcp` once inside your project. |
+| Cursor, Codex and other agents with an MCP settings file | Add a server named `und` with the command `und` and the arguments `mcp --path /path/to/your/project`. |
 
 `und` must be on your `PATH` for these commands, or use the full path of the program you built.
 
 An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
+
+### Claude Code plugin
+
+The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
+
+The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
 
 ## See what your agent did
 
@@ -132,20 +190,22 @@ und trail show --path my-project        # the sessions, newest first
 und trail show last --path my-project   # the newest session, event by event
 ```
 
-What is recorded: the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search. What is never recorded: what is inside a file, and the text of your prompts.
+> [!NOTE]
+> **Recorded:** the time, the kind of event (read, search, edit, question to the map, prompt sent, session started or ended), the path of the file, and the words of a search.<br />
+> **Never recorded:** what is inside a file, and the text of your prompts.
 
 The trail is the file `.und/trail.db` inside your project. It never leaves your computer, and git ignores the `.und` folder. Nothing is recorded for a project that has no `.und` folder, so und does not appear in projects you never used it on. To delete the trail, run `und trail clear --path my-project` or delete the file.
 
-
+## How the code is laid out
 
 | Folder | What is in it |
 |---|---|
 | `crates/core` | Scanning, linking, the database, the map layout, tours, questions |
 | `crates/cli` | The `und` program |
-| `crates/server` | The small web server that shows the map |
+| `crates/server` | The small web server that shows the map in a browser |
 | `crates/app-gpui` | The desktop app |
 | `crates/app` | The old desktop app, to be removed ([#40](https://github.com/bayshores/und/issues/40)) |
-| `ui` | The map page (Preact and TypeScript) |
+| `ui` | The browser map page (Preact and TypeScript) |
 | `plugin` | The Claude Code plugin |
 | `fixtures` | Tiny sample projects used by the tests |
 
