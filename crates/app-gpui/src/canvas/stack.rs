@@ -462,6 +462,13 @@ struct StackColors {
     side_x: (u32, u32),
     side_z: (u32, u32),
     edge: u32,
+    /// The same three for a block that steps back, because another file
+    /// is selected and this one has nothing to do with it.
+    quiet_side_x: (u32, u32),
+    quiet_side_z: (u32, u32),
+    quiet_edge: u32,
+    /// What is behind the building.
+    ground: u32,
     /// The top of a block, one tint per floor, and the pure tint beside
     /// the floor's name.
     tops: [u32; 4],
@@ -485,7 +492,12 @@ impl StackColors {
             (0x3A3D4E, [0xB5A2F0, 0xE79BB6, 0x6FCFC0, 0x9AA6BF], 0.30)
         };
         let tops = hues.map(|hue| mix(top, hue, share));
+        let ground = theme.canvas_bg;
+        let back = |(from, to): (u32, u32)| (mix(from, ground, 0.6), mix(to, ground, 0.6));
         let shared = |colors: Self| Self {
+            quiet_side_x: back(colors.side_x),
+            quiet_side_z: back(colors.side_z),
+            ground,
             tops,
             hues,
             selected_top: mix(top, theme.accent_outgoing, 0.55),
@@ -508,6 +520,7 @@ impl StackColors {
                 side_x: (0xDAD5CA, 0xC8C2B5),
                 side_z: (0xE9E5DC, 0xD9D4C8),
                 edge: 0x14171F3D,
+                quiet_edge: 0x14171F1F,
                 ..Self::blank()
             })
         } else {
@@ -521,6 +534,7 @@ impl StackColors {
                 side_x: (0x21222D, 0x15161D),
                 side_z: (0x2C2E3C, 0x1C1D27),
                 edge: 0xFFFFFF42,
+                quiet_edge: 0xFFFFFF1C,
                 ..Self::blank()
             })
         }
@@ -537,6 +551,10 @@ impl StackColors {
             side_x: (0, 0),
             side_z: (0, 0),
             edge: 0,
+            quiet_side_x: (0, 0),
+            quiet_side_z: (0, 0),
+            quiet_edge: 0,
+            ground: 0,
             tops: [0; 4],
             hues: [0; 4],
             selected_top: 0,
@@ -650,13 +668,19 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         on_back,
     } = actions;
     let colors = StackColors::of(theme);
-    let note = scene.grouped.then(|| {
-        format!(
+    let mut hints = vec![
+        "Drag to turn".to_string(),
+        "Scroll to move".to_string(),
+        "Click a block to select".to_string(),
+    ];
+    if scene.grouped {
+        hints[2] = "Click a folder to open".to_string();
+        hints.push(format!(
             "{} files, shown as {} folders",
             scene.files,
             scene.block_count()
-        )
-    });
+        ));
+    }
 
     div()
         .relative()
@@ -703,18 +727,18 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
             .absolute()
             .inset_0(),
         )
-        .when_some(note, |el, note| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(20.0))
-                    .bottom(px(16.0))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme.text_muted))
-                    .child(note),
-            )
-        })
+        .child(
+            div()
+                .absolute()
+                .left(px(20.0))
+                .bottom(px(16.0))
+                .flex()
+                .gap(px(18.0))
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_muted))
+                .children(hints),
+        )
         .when_some(folder, |el, folder| {
             let name = folder.trim_end_matches('/');
             let name = if name.is_empty() { "Top folder" } else { name };
@@ -848,6 +872,12 @@ fn paint_stack(
         point(px(left + flat_x * scale), px(top + flat_y * scale))
     };
 
+    let focused = marks.selected.is_some();
+    let lit_floor = marks
+        .selected
+        .as_deref()
+        .and_then(|id| scene.find(id))
+        .map(|(floor, _)| floor);
     let mut shapes = 0;
     let mut faces = 0;
     let depth = scene.depth;
@@ -930,9 +960,14 @@ fn paint_stack(
 
         let side_x_color = gradient(colors.side_x);
         let side_z_color = gradient(colors.side_z);
+        let quiet_side_x_color = gradient(colors.quiet_side_x);
+        let quiet_side_z_color = gradient(colors.quiet_side_z);
         for block_number in floor.paint_order(&projection) {
             let block = &floor.blocks[block_number];
             let mark = marks.of(&block.id);
+            // With a file selected, the blocks it has nothing to do with
+            // step back, so that the selection is seen through them.
+            let quiet = focused && mark == Mark::Plain;
             let (bx0, bx1) = (block.x, block.x + block.width);
             let (bz0, bz1) = (block.z, block.z + block.depth);
             let (y0, y1) = (y, y + block.height);
@@ -946,7 +981,11 @@ fn paint_stack(
                     at(bx, y1, bz1),
                     at(bx, y1, bz0),
                 ],
-                side_x_color,
+                if quiet {
+                    quiet_side_x_color
+                } else {
+                    side_x_color
+                },
             );
             fill_quad(
                 window,
@@ -956,7 +995,11 @@ fn paint_stack(
                     at(bx1, y1, bz),
                     at(bx0, y1, bz),
                 ],
-                side_z_color,
+                if quiet {
+                    quiet_side_z_color
+                } else {
+                    side_z_color
+                },
             );
             let roof = [
                 at(bx0, y1, bz0),
@@ -965,6 +1008,11 @@ fn paint_stack(
                 at(bx0, y1, bz1),
             ];
             let (top_color, edge_color, edge_width) = match mark {
+                Mark::Plain if quiet => (
+                    mix(colors.tops[number], colors.ground, 0.62),
+                    rgba(colors.quiet_edge),
+                    1.0,
+                ),
                 Mark::Plain => (colors.tops[number], rgba(colors.edge), 1.0),
                 Mark::Hovered => (
                     mix(colors.tops[number], colors.text, 0.18),
@@ -1054,7 +1102,15 @@ fn paint_stack(
         shapes += uprights.paint(window, rgba(colors.band));
     }
 
-    paint_floor_names(scene, &at, colors, f32::from(bounds.origin.x), window, cx);
+    paint_floor_names(
+        scene,
+        &at,
+        colors,
+        lit_floor,
+        f32::from(bounds.origin.x),
+        window,
+        cx,
+    );
     paint_band_names(scene, &at, side_z, colors, window, cx);
 
     // Name tags, the most wanted first: the selected file, the file under
@@ -1100,7 +1156,11 @@ fn paint_stack(
             tags.push(tag);
         }
     }
-    // The most wanted tag last, so that its line lies over the others.
+    // All lines first, so that no line crosses a name. The most wanted
+    // tag last, so that it lies over the others.
+    for tag in tags.iter().rev() {
+        tag.paint_stem(window);
+    }
     for tag in tags.into_iter().rev() {
         tag.paint(colors, window, cx);
     }
@@ -1112,11 +1172,14 @@ fn paint_floor_names(
     scene: &StackScene,
     at: &impl Fn(f32, f32, f32) -> Point<Pixels>,
     colors: &StackColors,
+    lit_floor: Option<usize>,
     canvas_left: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
     for (number, floor) in scene.floors.iter().enumerate() {
+        // The floor of the selected file is named in the stronger color.
+        let lit = lit_floor == Some(number);
         if floor.blocks.is_empty() {
             continue;
         }
@@ -1136,7 +1199,7 @@ fn paint_floor_names(
         let name = shape(
             floor.title,
             12.0,
-            colors.text_quiet,
+            if lit { colors.text } else { colors.text_quiet },
             FontWeight::MEDIUM,
             false,
             window,
@@ -1162,7 +1225,11 @@ fn paint_floor_names(
         );
         let mut leader = Outline::new(1.0);
         leader.line(point(px(right + 21.0), px(middle)), corner);
-        leader.paint(window, rgba(colors.band_line));
+        if lit {
+            leader.paint(window, rgb(colors.uses));
+        } else {
+            leader.paint(window, rgba(colors.band_line));
+        }
     }
 }
 
@@ -1258,7 +1325,8 @@ impl Tag {
             && other.top < self.top + Self::HEIGHT + 2.0
     }
 
-    fn paint(self, colors: &StackColors, window: &mut Window, cx: &mut App) {
+    /// The thin line from the block up to the tag, and a dot on the block.
+    fn paint_stem(&self, window: &mut Window) {
         let mut stem = Outline::new(1.0);
         stem.line(
             self.anchor,
@@ -1275,6 +1343,9 @@ impl Tag {
             )
             .corner_radii(px(2.5)),
         );
+    }
+
+    fn paint(self, colors: &StackColors, window: &mut Window, cx: &mut App) {
         window.paint_quad(
             fill(
                 Bounds {
@@ -1417,6 +1488,73 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Point<Pixels> {
         point(px(x), px(y))
+    }
+
+    /// A state that has painted `scene` once: 2 window pixels for each
+    /// unit, the middle of the building at (500, 400).
+    fn painted(scene: StackScene) -> StackState {
+        let mut stack = state();
+        stack.scene = Some((PathBuf::from("/project"), Rc::new(scene)));
+        stack.frame.set(Some(StackFrame {
+            left: 500.0,
+            top: 400.0,
+            scale: 2.0,
+            projection: StackProjection::new(stack.camera.turn, stack.camera.tilt),
+        }));
+        stack
+    }
+
+    /// Where the middle of a block's roof is in the window of `painted`.
+    fn roof_in_window(stack: &StackState, floor: usize, block: usize) -> Point<Pixels> {
+        let scene = &stack.scene.as_ref().unwrap().1;
+        let on_floor = &scene.floors[floor];
+        let block = &on_floor.blocks[block];
+        let projection = StackProjection::new(stack.camera.turn, stack.camera.tilt);
+        let (x, y) = projection.project(
+            block.x + block.width / 2.0 - scene.width / 2.0,
+            on_floor.base_y + block.height,
+            block.z + block.depth / 2.0 - scene.depth / 2.0,
+        );
+        at(500.0 + 2.0 * x, 400.0 + 2.0 * y)
+    }
+
+    #[test]
+    fn the_mouse_over_a_roof_finds_that_block() {
+        let mut stack = painted(stress_scene(240));
+        // The top floor: nothing is drawn over it.
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[3]
+            .id
+            .clone();
+        let place = roof_in_window(&stack, 0, 3);
+        assert_eq!(stack.block_under(place), Some(id.clone()));
+
+        assert!(stack.pointer_moved(place, false), "the picture changes");
+        assert_eq!(stack.hovered, Some(id.clone()));
+        assert!(!stack.pointer_moved(place, false), "the same block again");
+        // Far outside the building.
+        assert!(stack.pointer_moved(at(-9000.0, -9000.0), false));
+        assert_eq!(stack.hovered, None);
+
+        stack.press(place);
+        assert!(matches!(stack.release(place), StackClick::Block(clicked) if clicked == id));
+    }
+
+    #[test]
+    fn a_click_on_a_folder_block_opens_it_and_back_closes_it() {
+        let mut scene = stress_scene(240);
+        scene.grouped = true;
+        scene.folder_levels = 2;
+        let mut stack = painted(scene);
+        let id = stack.scene.as_ref().unwrap().1.floors[0].blocks[0]
+            .id
+            .clone();
+        let place = roof_in_window(&stack, 0, 0);
+        stack.press(place);
+        assert!(matches!(stack.release(place), StackClick::Folder));
+        assert_eq!(stack.opened_folder(), Some(id.as_str()));
+        assert!(stack.scene.is_none(), "the next frame builds the folder");
+        stack.close_folder();
+        assert_eq!(stack.opened_folder(), None);
     }
 
     #[test]
