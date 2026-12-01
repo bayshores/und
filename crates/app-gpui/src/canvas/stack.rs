@@ -277,7 +277,8 @@ impl StackState {
                 })
                 .collect();
             eprintln!(
-                "stack scene: {} files as {} blocks{}, built in {:.1} ms. Blocks per band: {}",
+                "stack scene: {} files as {} blocks{}, built in {:.1} ms. Blocks per band: {}. \
+                 No start leads to {} of the files ({:.0}%)",
                 scene.files,
                 scene.block_count(),
                 if scene.grouped {
@@ -287,6 +288,8 @@ impl StackState {
                 },
                 started.elapsed().as_secs_f64() * 1000.0,
                 bands.join(", "),
+                scene.no_start,
+                100.0 * scene.no_start as f32 / scene.files.max(1) as f32,
             );
         }
         self.scene = Some((root.to_path_buf(), scene.clone()));
@@ -950,11 +953,12 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     if scene.grouped {
         hints.truncate(2);
         hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
-        hints.push(format!(
-            "{} files, shown as {} folders",
-            scene.files,
-            scene.block_count()
-        ));
+        // A library, or a framework that loads its code by name: the
+        // bands of steps cover the smaller part of it. The person is
+        // told so, here and below.
+        hints.push(scene.folders_note());
+    } else {
+        hints.extend(scene.no_start_note());
     }
 
     div()
