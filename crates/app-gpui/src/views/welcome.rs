@@ -243,6 +243,7 @@ impl ShellWindow {
     }
 
     pub fn close_themes(&mut self, cx: &mut Context<Self>) {
+        eprintln!("DEBUGC {}", std::backtrace::Backtrace::force_capture());
         if !self.themes_open || self.themes_closing {
             return;
         }
@@ -1160,8 +1161,8 @@ impl ShellWindow {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .when(is_selected, |el| el.bg(rgb(theme.control_hover_bg)))
-                            .group_hover(group.clone(), |s| s.bg(rgb(theme.control_hover_bg)))
+                            .when(is_selected, |el| el.bg(rgba(theme.control_hover_bg)))
+                            .group_hover(group.clone(), |s| s.bg(rgba(theme.control_hover_bg)))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -1995,6 +1996,12 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        eprintln!(
+            "DEBUGR open={} closing={} active={}",
+            self.themes_open,
+            self.themes_closing,
+            window.is_window_active()
+        );
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
         let use_glass = store.use_glass;

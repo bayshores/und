@@ -6,12 +6,13 @@
 //! and jumps straight to the matched file on the Territory Map with Code Proof.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, svg, AnimationExt, AnyElement, BoxShadow, ClickEvent,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, hsla, point, px, rgb, rgba, svg, Animation, AnimationExt, AnyElement, BoxShadow,
+    ClickEvent, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::model::NodeKind;
 use und_core::plain::plain_role_for_file;
@@ -190,16 +191,35 @@ pub struct SearchModalProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
+/// A key drawn as a small rounded chip, such as "esc" or "↵".
+fn key_chip(label: &'static str, theme: &ThemeTokens) -> gpui::Div {
+    div()
+        .h(px(20.0))
+        .min_w(px(20.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(rgba(theme.border_strong))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text_muted))
+        .child(label)
+}
+
 /// Renders the centered `Find a file` overlay.
 pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActions) -> AnyElement {
     let theme = props.theme;
     let backdrop = match theme.mode {
-        ThemeMode::Dark => rgba(0x0000_0088),
-        ThemeMode::Light => rgba(0x1417_1F3A),
+        ThemeMode::Dark => rgba(0x0000_0099),
+        ThemeMode::Light => rgba(0x1417_1F40),
     };
     let shadow_color = match theme.mode {
-        ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.56),
-        ThemeMode::Light => hsla(0.6, 0.18, 0.08, 0.18),
+        ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.6),
+        ThemeMode::Light => hsla(0.6, 0.18, 0.08, 0.2),
     };
 
     let on_close_backdrop = Rc::clone(&actions.on_close);
@@ -207,16 +227,20 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
     let on_key = Rc::clone(&actions.on_key_down);
 
     let rows: Vec<AnyElement> = if props.matches.is_empty() {
+        let message = if props.query.is_empty() {
+            "This project has no files to find.".to_string()
+        } else {
+            format!("No file matches \u{201c}{}\u{201d}", props.query)
+        };
         vec![div()
-            .px(px(16.0))
-            .py(px(24.0))
+            .h(px(96.0))
             .flex()
             .items_center()
             .justify_center()
             .font_family(FONT_UI_FAMILY)
-            .text_size(px(13.0))
+            .text_size(px(13.5))
             .text_color(rgb(theme.text_muted))
-            .child("No matching files found.")
+            .child(message)
             .into_any_element()]
     } else {
         props
@@ -228,126 +252,121 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                 let file_id = item.file_id.clone();
                 let on_select = Rc::clone(&actions.on_select_file);
                 let icon = icon_path_for_file(&item.relative_path);
+                // Why this file matched when its name did not, or else the
+                // part of the project it is in.
+                let aside = item
+                    .subtitle
+                    .clone()
+                    .unwrap_or_else(|| item.part_name.clone());
 
                 div()
                     .id(SharedString::from(format!("search-result-{idx}")))
                     .w_full()
-                    .rounded(px(10.0))
+                    .h(px(40.0))
+                    .rounded(px(9.0))
                     .px(px(12.0))
-                    .py(px(9.0))
                     .cursor_pointer()
-                    .when(selected, |el| {
-                        el.bg(rgb(theme.surface_elevated))
-                            .border_1()
-                            .border_color(rgba(theme.border_strong))
-                    })
-                    .when(!selected, |el| {
-                        el.border_1()
-                            .border_color(rgba(0x0000_0000))
-                            .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                    })
+                    .when(selected, |el| el.bg(rgba(theme.control_hover_bg)))
+                    .when(!selected, |el| el.hover(|s| s.bg(rgba(theme.control_bg))))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_: &ClickEvent, window, cx| {
                         on_select(file_id.clone(), window, cx);
                     })
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap(px(10.0))
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
+                            .w(px(16.0))
+                            .flex_shrink_0()
                             .flex()
-                            .items_center()
-                            .gap(px(10.0))
+                            .justify_center()
                             .children(icon.map(|p| {
                                 svg()
                                     .path(p)
                                     .w(px(15.0))
                                     .h(px(15.0))
-                                    .flex_shrink_0()
                                     .text_color(rgb(icon_tint(p, theme)))
-                            }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme.text_primary))
-                                            .child(item.plain_role.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(FONT_MONO_FAMILY)
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(theme.text_muted))
-                                            .child(item.relative_path.clone()),
-                                    ),
-                            ),
+                            })),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme.text_secondary))
-                                    .child(item.part_name.clone()),
-                            )
-                            .children(item.subtitle.as_ref().map(|sub| {
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child(sub.clone())
-                            })),
+                            .max_w(px(240.0))
+                            .truncate()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_primary))
+                            .child(item.plain_role.clone()),
                     )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_muted))
+                            .child(item.relative_path.clone()),
+                    )
+                    .child(if selected {
+                        key_chip("\u{21b5}", theme).flex_shrink_0()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(150.0))
+                            .truncate()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(aside)
+                    })
                     .into_any_element()
             })
             .collect()
     };
 
+    let caret = div()
+        .w(px(2.0))
+        .h(px(20.0))
+        .ml(px(1.0))
+        .rounded(px(1.0))
+        .bg(rgb(theme.accent_primary))
+        .with_animation(
+            "search-caret-blink",
+            Animation::new(Duration::from_millis(1100)).repeat(),
+            |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.0 }),
+        );
     let query_display = if props.query.is_empty() {
         div()
+            .flex()
+            .items_center()
+            .min_w_0()
             .font_family(FONT_UI_FAMILY)
-            .text_size(px(14.5))
-            .text_color(rgb(theme.text_muted))
-            .child("Type a file name or plain-English role...")
+            .text_size(px(17.0))
+            .child(caret)
+            .child(
+                div()
+                    .ml(px(2.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child("Find a file by its name or by what it does"),
+            )
     } else {
         div()
             .flex()
             .items_center()
+            .min_w_0()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(17.0))
             .child(
                 div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(14.5))
+                    .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme.text_primary))
                     .child(props.query.to_string()),
             )
-            .child(
-                div()
-                    .w(px(1.5))
-                    .h(px(16.0))
-                    .ml(px(1.0))
-                    .bg(rgb(theme.accent_outgoing)),
-            )
+            .child(caret)
     };
 
     let open_gen = props.open_gen;
@@ -371,7 +390,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(84.0))
+        .pt(px(96.0))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             on_close_backdrop(window, cx);
         })
@@ -379,17 +398,17 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             div()
                 .id("search-modal-card")
                 .track_focus(props.focus_handle)
-                .w(px(560.0))
-                .max_h(px(460.0))
+                .w(px(600.0))
+                .max_h(px(480.0))
                 .rounded(px(16.0))
                 .bg(rgb(theme.popover_bg))
                 .border_1()
-                .border_color(rgba(theme.border_strong))
+                .border_color(rgba(theme.border_subtle))
                 .shadow(vec![BoxShadow {
                     color: shadow_color,
-                    offset: point(px(0.0), px(18.0)),
-                    blur_radius: px(40.0),
-                    spread_radius: px(0.0),
+                    offset: point(px(0.0), px(24.0)),
+                    blur_radius: px(56.0),
+                    spread_radius: px(-6.0),
                 }])
                 .overflow_hidden()
                 .flex()
@@ -398,45 +417,27 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                 .on_key_down(move |event, window, cx| {
                     on_key(event, window, cx);
                 })
-                // Search input bar
                 .child(
                     div()
                         .w_full()
-                        .px(px(16.0))
-                        .py(px(13.0))
+                        .h(px(56.0))
+                        .px(px(20.0))
                         .border_b_1()
                         .border_color(rgba(theme.border_subtle))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap(px(12.0))
                         .child(div().min_w_0().flex_1().child(query_display))
                         .child(
-                            div()
+                            key_chip("esc", theme)
                                 .id("search-modal-close-btn")
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(rgba(theme.control_bg))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
                                 .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_secondary))
                                 .hover(|s| s.text_color(rgb(theme.text_primary)))
-                                .active(|s| s.opacity(0.78))
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_close_btn(window, cx);
-                                })
-                                .child("Esc"),
+                                }),
                         ),
                 )
-                // Filtered results list
                 .child(
                     div()
                         .id("search-modal-results-scroll")
@@ -446,25 +447,8 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                         .p(px(8.0))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(1.0))
                         .children(rows),
-                )
-                // Calm keyboard hint footer
-                .child(
-                    div()
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .bg(rgb(theme.surface_tray))
-                        .border_t_1()
-                        .border_color(rgba(theme.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.text_muted))
-                        .child("Up and Down to move, Enter to open on Map")
-                        .child(format!("{} shown", props.matches.len())),
                 )
                 .with_animation(
                     card_anim_id,
