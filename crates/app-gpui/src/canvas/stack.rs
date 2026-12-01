@@ -735,7 +735,7 @@ impl StackColors {
 }
 
 /// `share` of the way from color `a` to color `b`.
-fn mix(a: u32, b: u32, share: f32) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, share: f32) -> u32 {
     let channel = |shift: u32| {
         let (from, to) = (((a >> shift) & 0xFF) as f32, ((b >> shift) & 0xFF) as f32);
         ((from * (1.0 - share) + to * share).round() as u32) << shift

@@ -1650,6 +1650,7 @@ impl ShellWindow {
     }
 
     /// Quiz: A to D (or 1 to 4) answer, Enter goes to the next question.
+    /// After a wrong first answer, Enter is "Try again".
     /// On the result at the end, Enter plays again.
     fn handle_quiz_key(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
@@ -1678,9 +1679,12 @@ impl ShellWindow {
             _ => None,
         };
         if let Some(choice_idx) = picked {
-            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+            if proj.quiz.pick_choice(&proj.index, choice_idx) {
                 cx.notify();
             }
+        } else if key == "enter" && proj.quiz.try_again() {
+            // After a wrong first pick, Enter is the main button too.
+            cx.notify();
         }
     }
 
@@ -2648,7 +2652,7 @@ impl ShellWindow {
                     .into_iter()
                     .find(|(_, block)| *block == id);
                 if let Some((number, _)) = choice {
-                    if proj.quiz.answer_choice(&proj.index, number) {
+                    if proj.quiz.pick_choice(&proj.index, number) {
                         cx.notify();
                     }
                 }
@@ -2730,6 +2734,8 @@ impl ShellWindow {
         );
 
         let weak_pick = cx.weak_entity();
+        let weak_try_again = cx.weak_entity();
+        let weak_show_answer = cx.weak_entity();
         let weak_next = cx.weak_entity();
         let weak_skip = cx.weak_entity();
         let weak_restart = cx.weak_entity();
@@ -2747,7 +2753,25 @@ impl ShellWindow {
                 on_pick_choice: Rc::new(move |choice_idx, _window, cx| {
                     let _ = weak_pick.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
-                            if proj.quiz.answer_choice(&proj.index, choice_idx) {
+                            if proj.quiz.pick_choice(&proj.index, choice_idx) {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_try_again: Rc::new(move |_window, cx| {
+                    let _ = weak_try_again.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.quiz.try_again() {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_show_answer: Rc::new(move |_window, cx| {
+                    let _ = weak_show_answer.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            if proj.quiz.show_answer(&proj.index) {
                                 cx.notify();
                             }
                         }
@@ -4353,8 +4377,15 @@ mod tests {
             (2, "ui/src/cache.ts".to_string())
         );
 
-        // A wrong answer: the pick is red and the right choice green.
-        assert!(quiz.answer_choice(&index, 3));
+        // A wrong first pick: the pick is red, and the right choice is not
+        // given away while a second try is open.
+        assert!(quiz.pick_choice(&index, 3));
+        let tried = quiz_marks(&quiz, &index, &scene);
+        assert_eq!(signs(&tried)[2], ("ui/src/api.ts", FlagSign::Choice('B')));
+        assert_eq!(signs(&tried)[4], ("ui/src/App.tsx", FlagSign::Wrong('D')));
+
+        // "Show the answer": the pick is red and the right choice green.
+        assert!(quiz.show_answer(&index));
         let after = quiz_marks(&quiz, &index, &scene);
         assert_eq!(signs(&after)[2], ("ui/src/api.ts", FlagSign::Right('B')));
         assert_eq!(signs(&after)[4], ("ui/src/App.tsx", FlagSign::Wrong('D')));

@@ -5,6 +5,9 @@
 //! choice buttons A through D in the sheet, or pressing keys 1-4 / A-D.
 //! Every answered question reveals a real syntax-highlighted `Proof in your
 //! code` block with aligned plain-English line glosses.
+//!
+//! A wrong first pick does not show the answer at once: the person chooses
+//! between "Try again" (the wrong choice is left out) and "Show the answer".
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,13 +21,14 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window,
 };
 use und_core::plain::{line_glosses, plain_role_for_file, LineGloss};
-use und_core::rehearse::Question;
+use und_core::rehearse::{Choice, Question};
 use und_core::view::GraphIndex;
 
 use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::canvas::stack::mix;
 use crate::canvas::territory::{icon_for_card, icon_tint};
-use crate::state::{resolve_node_file_id, QuizQuestionOutcome, QuizSessionSlot};
+use crate::state::{resolve_node_file_id, QuizQuestionOutcome, QuizSecondTry, QuizSessionSlot};
 use crate::syntax::{highlight_source, HighlightedDocument, HighlightedLine};
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
@@ -36,6 +40,10 @@ pub type QuizOpenFileAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
 /// Callbacks emitted by the docked Quiz sheet.
 pub struct QuizSheetActions {
     pub on_pick_choice: QuizChoiceAction,
+    /// "Try again" after a wrong first pick.
+    pub on_try_again: QuizUnitAction,
+    /// "Show the answer" after a wrong first pick.
+    pub on_show_answer: QuizUnitAction,
     pub on_next: QuizUnitAction,
     pub on_skip: QuizUnitAction,
     pub on_restart: QuizUnitAction,
@@ -78,6 +86,12 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
 
     let answered = props.quiz.is_current_answered();
     let is_correct = props.quiz.is_current_correct();
+    // A wrong first pick that is not settled yet, and what that pick was.
+    let second_try = props.quiz.second_try.filter(|_| !answered);
+    let wrong_role = second_try
+        .and_then(|second_try| question.choices.get(second_try.wrong_choice()))
+        .map(|choice| display_role_for_file(props.index, &choice_file_id(props.index, choice)))
+        .unwrap_or_default();
     let is_last = props.quiz.question_index + 1 >= props.quiz.total_questions;
 
     let right_choice = question.choices.get(question.answer);
@@ -117,22 +131,53 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     );
 
     let body_section: AnyElement = if answered {
-        render_answered_body(
+        render_feedback_body(
+            answer_headline(props.quiz.current_outcome(), &right_role),
             is_correct.unwrap_or(false),
-            &right_role,
             &explanation_clean,
             proof.as_ref(),
             theme,
         )
     } else {
-        render_choices_body(
-            props.index,
-            question,
-            theme,
-            Rc::clone(&actions.on_pick_choice),
-        )
+        match second_try {
+            Some(QuizSecondTry::Offered(_)) => render_feedback_body(
+                format!("Not quite. {wrong_role} is not the answer."),
+                false,
+                "You have one more try.",
+                None,
+                theme,
+            ),
+            Some(QuizSecondTry::Trying(wrong)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(format!("Second try. {wrong_role} is left out.")),
+                )
+                .child(render_choices_body_without(
+                    props.index,
+                    question,
+                    Some(wrong),
+                    theme,
+                    Rc::clone(&actions.on_pick_choice),
+                ))
+                .into_any_element(),
+            None => render_choices_body(
+                props.index,
+                question,
+                theme,
+                Rc::clone(&actions.on_pick_choice),
+            ),
+        }
     };
 
+    let on_try_again = Rc::clone(&actions.on_try_again);
+    let on_show_answer = Rc::clone(&actions.on_show_answer);
     let on_next = Rc::clone(&actions.on_next);
     let on_skip = Rc::clone(&actions.on_skip);
     let on_restart = Rc::clone(&actions.on_restart);
@@ -163,6 +208,22 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
+    } else if let Some(second_try) = second_try {
+        // After a wrong first pick, "Show the answer" takes the place of
+        // "Skip": both leave the question, and this one says what it does.
+        actions_row()
+            .children(matches!(second_try, QuizSecondTry::Offered(_)).then(|| {
+                main_pill("quiz-try-again-btn", "Try again", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_try_again(window, cx))
+            }))
+            .child(
+                quiet_pill("quiz-show-answer-btn", "Show the answer", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_show_answer(window, cx)),
+            )
+            .child(
+                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
+            )
     } else {
         actions_row()
             .child(
@@ -180,7 +241,14 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     .pb(px(16.0));
 
     let q_idx = props.quiz.question_index;
-    let answered_flag = usize::from(answered);
+    // The body comes in again at each step of a question: asked, wrong
+    // first pick, second try, answered.
+    let answered_flag = match second_try {
+        _ if answered => 3,
+        Some(QuizSecondTry::Trying(_)) => 2,
+        Some(QuizSecondTry::Offered(_)) => 1,
+        None => 0,
+    };
     let animated_body = div()
         .flex()
         .flex_col()
@@ -237,6 +305,7 @@ fn render_progress_header(
             let outcome = outcomes.get(idx).copied().flatten();
             let color = match outcome {
                 Some(QuizQuestionOutcome::Correct(_)) => rgb(theme.accent_success),
+                Some(QuizQuestionOutcome::SecondTry(_)) => rgb(second_try_color(theme)),
                 Some(QuizQuestionOutcome::Wrong(_)) => rgb(theme.accent_danger),
                 Some(QuizQuestionOutcome::Skipped) => rgb(theme.text_muted),
                 None if idx == question_index => rgb(theme.accent_outgoing),
@@ -267,6 +336,57 @@ fn render_progress_header(
         .into_any_element()
 }
 
+/// The file a choice stands for: its own file, or else the file that holds
+/// the function or class it names.
+fn choice_file_id(index: &GraphIndex, choice: &Choice) -> String {
+    choice
+        .file
+        .clone()
+        .or_else(|| resolve_node_file_id(index, &choice.id))
+        .unwrap_or_else(|| choice.id.clone())
+}
+
+/// The numbers of the choices that can be picked, in their order. A choice
+/// that was wrong at the first try is left out. The others keep their
+/// number, and so their letter: B stays B when A is gone.
+fn choices_shown(choice_count: usize, left_out: Option<usize>) -> Vec<usize> {
+    (0..choice_count)
+        .filter(|choice| Some(*choice) != left_out)
+        .collect()
+}
+
+/// The line over the explanation once a question is answered.
+fn answer_headline(outcome: Option<QuizQuestionOutcome>, right_role: &str) -> String {
+    match outcome {
+        Some(QuizQuestionOutcome::Correct(_)) => format!("Correct. {right_role} is right."),
+        Some(QuizQuestionOutcome::SecondTry(_)) => {
+            format!("Correct on the second try. {right_role} is right.")
+        }
+        _ => format!("Not quite. The right answer is {right_role}."),
+    }
+}
+
+/// The sentence on the end screen about answers that needed a second try.
+/// `None` when there were none.
+fn second_try_note(second_try_count: usize) -> Option<String> {
+    let counted = "The score counts only the answers that were right the first time.";
+    match second_try_count {
+        0 => None,
+        1 => Some(format!(
+            "1 more answer was right on the second try. {counted}"
+        )),
+        more => Some(format!(
+            "{more} more answers were right on the second try. {counted}"
+        )),
+    }
+}
+
+/// The color of an answer that was right on the second try: the green of a
+/// right answer, half faded into the panel behind it.
+fn second_try_color(theme: &ThemeTokens) -> u32 {
+    mix(theme.accent_success, theme.surface_primary, 0.5)
+}
+
 /// Renders the 4 clickable choices (A through D) before the user answers.
 pub(crate) fn render_choices_body(
     index: &GraphIndex,
@@ -274,19 +394,26 @@ pub(crate) fn render_choices_body(
     theme: &ThemeTokens,
     on_pick: QuizChoiceAction,
 ) -> AnyElement {
+    render_choices_body_without(index, question, None, theme, on_pick)
+}
+
+/// Renders the clickable choices without the choice `left_out`: the one
+/// that was wrong at the first try.
+fn render_choices_body_without(
+    index: &GraphIndex,
+    question: &Question,
+    left_out: Option<usize>,
+    theme: &ThemeTokens,
+    on_pick: QuizChoiceAction,
+) -> AnyElement {
     const LETTERS: [&str; 4] = ["A", "B", "C", "D"];
 
-    let rows = question
-        .choices
-        .iter()
-        .enumerate()
-        .map(|(idx, choice)| {
+    let rows = choices_shown(question.choices.len(), left_out)
+        .into_iter()
+        .map(|idx| {
+            let choice = &question.choices[idx];
             let letter = LETTERS.get(idx).copied().unwrap_or("?");
-            let file_id = choice
-                .file
-                .clone()
-                .or_else(|| resolve_node_file_id(index, &choice.id))
-                .unwrap_or_else(|| choice.id.clone());
+            let file_id = choice_file_id(index, choice);
             let role = display_role_for_file(index, &file_id);
             let icon = icon_for_card("file", &file_id);
             let subtitle = if choice.label != file_id && choice.label != role {
@@ -386,11 +513,29 @@ pub(crate) fn render_answered_body(
     proof: Option<&QuizCodeProof>,
     theme: &ThemeTokens,
 ) -> AnyElement {
-    let feedback_headline = if is_correct {
-        format!("Correct. {right_role} is right.")
+    let outcome = if is_correct {
+        QuizQuestionOutcome::Correct(0)
     } else {
-        format!("Not quite. The right answer is {right_role}.")
+        QuizQuestionOutcome::Wrong(0)
     };
+    render_feedback_body(
+        answer_headline(Some(outcome), right_role),
+        is_correct,
+        explanation,
+        proof,
+        theme,
+    )
+}
+
+/// Renders a card with a check mark or a cross, a headline and a line of
+/// text under it, and the code proof when there is one.
+fn render_feedback_body(
+    feedback_headline: String,
+    is_correct: bool,
+    explanation: &str,
+    proof: Option<&QuizCodeProof>,
+    theme: &ThemeTokens,
+) -> AnyElement {
     let mark_color = if is_correct {
         theme.accent_success
     } else {
@@ -614,6 +759,9 @@ fn render_summary_quiz_sheet(
                 Some(QuizQuestionOutcome::Correct(_)) => {
                     render_inline_mark(true, theme.accent_success)
                 }
+                Some(QuizQuestionOutcome::SecondTry(_)) => {
+                    render_inline_mark(true, second_try_color(theme))
+                }
                 Some(QuizQuestionOutcome::Wrong(_)) => {
                     render_inline_mark(false, theme.accent_danger)
                 }
@@ -722,7 +870,15 @@ fn render_summary_quiz_sheet(
                                 .line_height(px(19.0))
                                 .text_color(rgb(theme.text_secondary))
                                 .child(summary_note),
-                        ),
+                        )
+                        .children(second_try_note(quiz.second_try_count()).map(|note| {
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(note)
+                        })),
                 )
                 .child(
                     div()
@@ -1010,6 +1166,49 @@ mod tests {
             Some(9)
         );
         assert_eq!(extract_line_number("No line mentioned here."), None);
+    }
+
+    #[test]
+    fn try_again_leaves_out_the_wrong_choice_and_keeps_the_letters() {
+        // Before a pick: all four, A to D.
+        assert_eq!(choices_shown(4, None), vec![0, 1, 2, 3]);
+        // B was wrong: A, C and D are left, with their own letters.
+        assert_eq!(choices_shown(4, Some(1)), vec![0, 2, 3]);
+        assert_eq!(choices_shown(4, Some(0)), vec![1, 2, 3]);
+        assert_eq!(choices_shown(4, Some(3)), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn the_headline_says_when_an_answer_needed_a_second_try() {
+        assert_eq!(
+            answer_headline(Some(QuizQuestionOutcome::Correct(1)), "Data Loader"),
+            "Correct. Data Loader is right."
+        );
+        assert_eq!(
+            answer_headline(Some(QuizQuestionOutcome::SecondTry(1)), "Data Loader"),
+            "Correct on the second try. Data Loader is right."
+        );
+        assert_eq!(
+            answer_headline(Some(QuizQuestionOutcome::Wrong(2)), "Data Loader"),
+            "Not quite. The right answer is Data Loader."
+        );
+    }
+
+    #[test]
+    fn the_end_screen_says_how_many_answers_needed_a_second_try() {
+        assert_eq!(second_try_note(0), None);
+        assert_eq!(
+            second_try_note(1).as_deref(),
+            Some(
+                "1 more answer was right on the second try. The score counts only the answers that were right the first time."
+            )
+        );
+        assert_eq!(
+            second_try_note(3).as_deref(),
+            Some(
+                "3 more answers were right on the second try. The score counts only the answers that were right the first time."
+            )
+        );
     }
 
     #[test]
