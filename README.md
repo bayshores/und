@@ -190,6 +190,13 @@ An agent uses a tool it knows about. `und agents-note` shows a short note about 
 
 The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
 
+**Hand the list to the agent with each prompt (off by default).** An agent often does not call a tool it could call. With the plugin's setting "Add und's file list to each prompt" on, every prompt you send gets the `und pack` list for its words, and the agent sees it together with your prompt.
+
+- **What is added:** one line that says where the list comes from, then at most 12 files, each with the reason it is listed and the lines of the functions that match. It is about 1,500 tokens at most and never more than 10,000 characters. Your prompt itself is not changed.
+- **When nothing is added:** no word of the prompt matches a name, path or comment on the map, the prompt is a slash command, or und was never used on the project.
+- **What it costs:** the tokens of the list on each prompt that gets one, and about 0.2 seconds before the agent starts (measured on a project with 2,000 files).
+- **To turn it on or off:** run `/config` in Claude Code and change the row "Add und's file list to each prompt".
+
 The plugin's launcher downloads the `und` program from a release. No release exists yet, so for now set the environment variable `UND_BIN` to the path of the `und` you built.
 
 ## See what your agent did
