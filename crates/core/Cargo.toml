@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Scans a codebase and builds an exact graph of its files, functions and how they connect, read with tree-sitter."
 
 [dependencies]

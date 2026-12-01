@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The `und` command-line program."
+homepage.workspace = true
+description = "An exact map of your codebase, read from the code with tree-sitter, so you can explain your own project."
+readme = "../../README.md"
+keywords = ["codebase", "code-map", "tree-sitter", "visualization", "static-analysis"]
+categories = ["command-line-utilities", "development-tools", "visualization"]
 
 [[bin]]
 name = "und"
