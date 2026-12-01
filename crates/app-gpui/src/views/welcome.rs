@@ -26,7 +26,10 @@ use crate::anim::{
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::canvas::overview::{OverviewCanvas, StoryState};
-use crate::canvas::stack::{render_stack_canvas, StackCanvasProps, StackSettings, StackSpike};
+use crate::canvas::stack::{
+    render_stack_canvas, render_view_switch, StackActions, StackCanvasProps, StackClick,
+    StackMarks, StackSettings, StackState,
+};
 use crate::canvas::territory::{
     render_territory_canvas, QuizCanvasOverlay, TerritoryCallbacks, TerritoryCanvasProps,
     RESPONSIVE_STACK_WIDTH,
@@ -114,8 +117,10 @@ pub struct ShellWindow {
     root_focus: FocusHandle,
     search_focus: FocusHandle,
     launch_overrides: LaunchOverrides,
-    /// The test build of the Stack (issue #43). Set by `UND_SCENE=stack`.
-    stack_spike: Option<StackSpike>,
+    /// The Stack: the 3D picture of the Map tab.
+    stack: StackState,
+    /// `true` when the Map tab shows the flat shelves instead of the Stack.
+    map_flat: bool,
     _appearance_sub: Subscription,
 }
 
@@ -174,7 +179,8 @@ impl ShellWindow {
             root_focus,
             search_focus,
             launch_overrides,
-            stack_spike: StackSettings::from_env().map(StackSpike::new),
+            stack: StackState::new(StackSettings::from_env()),
+            map_flat: false,
             _appearance_sub: appearance_sub,
         };
 
@@ -1198,6 +1204,7 @@ impl ShellWindow {
         theme: &ThemeTokens,
         window_width: f32,
         visual_camera: CameraState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.refresh_cached_proof();
@@ -1335,22 +1342,45 @@ impl ShellWindow {
             }),
         };
 
-        let territory_el = render_territory_canvas(
-            TerritoryCanvasProps {
-                index: &proj.index,
-                overview: &proj.overview,
-                active_view_id: &proj.active_view_id,
-                selected_file_id: proj.selected_file_id.as_deref(),
-                hovered_card_id: self.hovered_card_id.as_deref(),
-                hovered_target_id: proj.hovered_proof_target_id.as_deref(),
-                label_mode: proj.label_mode,
-                camera: visual_camera,
-                theme,
-                window_width,
-                quiz_overlay: None,
-            },
-            territory_callbacks,
+        let weak_switch = cx.weak_entity();
+        let view_switch = render_view_switch(
+            self.map_flat,
+            theme,
+            Rc::new(move |flat, _window, cx| {
+                let _ = weak_switch.update(cx, |this, cx| {
+                    this.map_flat = flat;
+                    cx.notify();
+                });
+            }),
         );
+        let picture = if self.map_flat {
+            render_territory_canvas(
+                TerritoryCanvasProps {
+                    index: &proj.index,
+                    overview: &proj.overview,
+                    active_view_id: &proj.active_view_id,
+                    selected_file_id: proj.selected_file_id.as_deref(),
+                    hovered_card_id: self.hovered_card_id.as_deref(),
+                    hovered_target_id: proj.hovered_proof_target_id.as_deref(),
+                    label_mode: proj.label_mode,
+                    camera: visual_camera,
+                    theme,
+                    window_width,
+                    quiz_overlay: None,
+                },
+                territory_callbacks,
+            )
+        } else {
+            stack_map_element(&mut self.stack, proj, theme, cx.weak_entity(), window)
+        };
+        let territory_el = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(picture)
+            .child(view_switch);
 
         let code_sheet_el = proj
             .selected_file_id
@@ -1473,62 +1503,33 @@ impl ShellWindow {
             .into_any_element()
     }
 
-    /// The Map tab of the test build: the building alone, turned by
-    /// dragging. See `canvas/stack.rs`.
-    fn render_stack_spike(
-        &mut self,
-        theme: &ThemeTokens,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (Some(proj), Some(spike)) = (&self.project, self.stack_spike.as_mut()) else {
-            return div().into_any_element();
-        };
-        let reduce_motion = platform::reduce_motion_enabled();
-        let scene = spike.scene_for(&proj.root, &proj.index);
-        if spike.keeps_moving(reduce_motion) {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+    /// A release of the mouse button over the Stack: the end of a drag,
+    /// or a click that selects the file under it.
+    fn stack_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        match self.stack.release(position) {
+            StackClick::Drag => {}
+            StackClick::Block(id) => {
+                let Some(proj) = self.project.as_mut() else {
+                    return;
+                };
+                let before = proj.selected_file_id.clone();
+                proj.select_file(&id);
+                proj.notice_message = None;
+                if proj.selected_file_id != before {
+                    self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+                }
+                self.refresh_cached_proof();
+                cx.notify();
+            }
+            StackClick::Empty => {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.clear_selection();
+                }
+                self.cached_proof = None;
+                self.expanded_neighbors = None;
+                cx.notify();
+            }
         }
-        let weak_start = cx.weak_entity();
-        let weak_move = cx.weak_entity();
-        let weak_end = cx.weak_entity();
-        render_stack_canvas(StackCanvasProps {
-            scene,
-            turn: spike.turn_now(reduce_motion),
-            tilt: spike.tilt,
-            theme,
-            log: spike.log.clone(),
-            on_drag_start: Rc::new(move |position, _window, cx| {
-                let _ = weak_start.update(cx, |this, _| {
-                    if let Some(spike) = this.stack_spike.as_mut() {
-                        spike.drag_from = Some(position);
-                    }
-                });
-            }),
-            on_drag_move: Rc::new(move |position, _window, cx| {
-                let _ = weak_move.update(cx, |this, cx| {
-                    let Some(spike) = this.stack_spike.as_mut() else {
-                        return;
-                    };
-                    if let Some(from) = spike.drag_from.replace(position) {
-                        spike.turn += f32::from(position.x - from.x) * 0.4;
-                        spike.tilt =
-                            (spike.tilt + f32::from(position.y - from.y) * 0.25).clamp(8.0, 80.0);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_drag_end: Rc::new(move |_window, cx| {
-                let _ = weak_end.update(cx, |this, _| {
-                    if let Some(spike) = this.stack_spike.as_mut() {
-                        spike.drag_from = None;
-                    }
-                });
-            }),
-        })
     }
 
     fn render_story_workspace(&self, theme: &ThemeTokens) -> AnyElement {
@@ -2074,11 +2075,8 @@ impl Render for ShellWindow {
             self.render_welcome(&theme, &recent_projects, cx)
         } else {
             let workspace = match active_tab {
-                ActiveTab::Map if self.stack_spike.is_some() => {
-                    self.render_stack_spike(&theme, window, cx)
-                }
                 ActiveTab::Map => {
-                    self.render_map_workspace(&theme, window_width, visual_camera, cx)
+                    self.render_map_workspace(&theme, window_width, visual_camera, window, cx)
                 }
                 ActiveTab::Story => self.render_story_workspace(&theme),
                 ActiveTab::Quiz => {
@@ -2180,7 +2178,11 @@ impl Render for ShellWindow {
                             });
                         }
                     } else if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_in();
+                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
+                            this.stack.zoom_by(0.15);
+                        } else {
+                            proj.camera.zoom_in();
+                        }
                         cx.notify();
                     }
                 }))
@@ -2197,7 +2199,11 @@ impl Render for ShellWindow {
                             });
                         }
                     } else if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_out();
+                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
+                            this.stack.zoom_by(-0.15);
+                        } else {
+                            proj.camera.zoom_out();
+                        }
                         cx.notify();
                     }
                 }))
@@ -2214,7 +2220,11 @@ impl Render for ShellWindow {
                             });
                         }
                     } else if let Some(proj) = this.project.as_mut() {
-                        proj.camera.reset_fit();
+                        if proj.active_tab == ActiveTab::Map && !this.map_flat {
+                            this.stack.fit();
+                        } else {
+                            proj.camera.reset_fit();
+                        }
                         cx.notify();
                     }
                 }))
@@ -2514,6 +2524,93 @@ impl Render for ShellWindow {
 
         root
     }
+}
+
+/// The Stack of the Map tab, with the selected file and its connections
+/// marked, and the mouse wired to turn, move, zoom and select.
+fn stack_map_element(
+    stack: &mut StackState,
+    proj: &ProjectState,
+    theme: &ThemeTokens,
+    weak: gpui::WeakEntity<ShellWindow>,
+    window: &mut Window,
+) -> AnyElement {
+    let reduce_motion = platform::reduce_motion_enabled();
+    let scene = stack.scene_for(&proj.root, &proj.index);
+    if stack.keeps_moving(reduce_motion) {
+        let handle = weak.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = handle.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    // A selected function or class marks the block of its file.
+    let selected_file = proj.selected_file_id.as_deref().and_then(|id| {
+        let file = proj.index.file_of(proj.index.node_index(id)?)?;
+        Some(proj.index.nodes()[file].id.clone())
+    });
+    let selected = selected_file.as_deref();
+    let mut marks = StackMarks {
+        selected: selected_file.clone(),
+        hovered: stack.hovered.clone(),
+        ..StackMarks::default()
+    };
+    let detail = proj
+        .selected_file_id
+        .as_deref()
+        .and_then(|id| proj.index.node_detail(id));
+    if let Some(detail) = detail {
+        // The same lists as the panel's "Used by" and "Uses", as files.
+        let files = |neighbors: &[und_core::view::Neighbor]| {
+            let mut ids: Vec<String> = neighbors
+                .iter()
+                .filter(|neighbor| !neighbor.test)
+                .filter_map(|neighbor| neighbor.path.clone())
+                .filter(|path| Some(path.as_str()) != selected)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        marks.used_by = files(&detail.used_by);
+        marks.uses = files(&detail.uses);
+    }
+
+    let (on_press, on_move, on_release, on_scroll) =
+        (weak.clone(), weak.clone(), weak.clone(), weak);
+    render_stack_canvas(StackCanvasProps {
+        scene,
+        camera: stack.camera_now(reduce_motion),
+        theme,
+        marks,
+        frame: stack.frame.clone(),
+        log: stack.log.clone(),
+        actions: StackActions {
+            on_press: Rc::new(move |position, _window, cx| {
+                let _ = on_press.update(cx, |this, _| this.stack.press(position));
+            }),
+            on_move: Rc::new(move |position, pressed, _window, cx| {
+                let _ = on_move.update(cx, |this, cx| {
+                    if this.stack.pointer_moved(position, pressed) {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_release: Rc::new(move |position, _window, cx| {
+                let _ = on_release.update(cx, |this, cx| this.stack_released(position, cx));
+            }),
+            on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
+                let _ = on_scroll.update(cx, |this, cx| {
+                    if zooms {
+                        this.stack.zoom_by((dy * 0.0035).clamp(-0.18, 0.18));
+                    } else {
+                        this.stack.pan_by(dx, dy);
+                    }
+                    cx.notify();
+                });
+            }),
+        },
+    })
 }
 
 fn format_file_count(count: usize) -> String {
