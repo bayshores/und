@@ -9,12 +9,14 @@
 //! Standard output carries only protocol messages. Anything else, such as
 //! an error the agent cannot use, goes to standard error.
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use und_core::store::Store;
+use und_core::trail::{NewEvent, TrailKind};
 
 use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_text, rescan, QueryKind};
 
@@ -34,11 +36,23 @@ pub const PACK_TOKENS: usize = 1500;
 pub struct Server {
     root: PathBuf,
     db: Option<PathBuf>,
+    /// The name the agent gave when it connected, for the trail.
+    client: RefCell<String>,
+    /// This run of the server, as a session of the trail.
+    session: String,
 }
 
 impl Server {
     pub fn new(root: PathBuf, db: Option<PathBuf>) -> Server {
-        Server { root, db }
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        Server {
+            root,
+            db,
+            client: RefCell::new("agent".to_string()),
+            session: format!("mcp-{started}-{}", std::process::id()),
+        }
     }
 
     /// Reads messages until the agent closes standard input.
@@ -68,7 +82,12 @@ impl Server {
         let id = message.get("id")?.clone();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let reply = match message.get("method").and_then(Value::as_str) {
-            Some("initialize") => ok(id, initialize(&params)),
+            Some("initialize") => {
+                if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+                    *self.client.borrow_mut() = name.to_string();
+                }
+                ok(id, initialize(&params))
+            }
             Some("ping") => ok(id, json!({})),
             Some("tools/list") => ok(id, json!({ "tools": tools() })),
             Some("tools/call") => ok(id, self.call(&params)),
@@ -83,12 +102,33 @@ impl Server {
     fn call(&self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+        self.remember(name, &args);
         match self.answer(name, &args) {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
             Err(err) => json!({
                 "content": [{ "type": "text", "text": format!("{err:#}") }],
                 "isError": true,
             }),
+        }
+    }
+
+    /// Adds the question to the trail, so the person can see later what
+    /// the agent asked the map. A trail that cannot be written is no
+    /// reason to refuse the answer.
+    fn remember(&self, tool: &str, args: &Value) {
+        let about = ["name", "task", "since"]
+            .iter()
+            .find_map(|key| args.get(*key).and_then(Value::as_str))
+            .unwrap_or("");
+        let event = NewEvent {
+            session: self.session.clone(),
+            agent: self.client.borrow().clone(),
+            kind: TrailKind::Ask,
+            path: None,
+            detail: Some(format!("{tool} {about}").trim().to_string()),
+        };
+        if let Ok(Some(trail)) = crate::trail::open(&self.root) {
+            let _ = trail.record(&event);
         }
     }
 
@@ -359,6 +399,39 @@ mod tests {
         // No task is a tool error.
         assert_eq!(call(json!({}))["isError"], true);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_question_is_added_to_the_trail_with_the_agents_name() {
+        let root = std::env::temp_dir().join(format!("und-mcp-trail-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(root.join(".und")).unwrap();
+        std::fs::write(
+            root.join("math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        let root = project_root(&root).unwrap();
+        let server = Server::new(root.clone(), None);
+        server.handle(&request(
+            1,
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" } }),
+        ));
+        server.handle(&request(
+            2,
+            "tools/call",
+            json!({ "name": "find_definition", "arguments": { "name": "add" } }),
+        ));
+        let trail = crate::trail::open(&root).unwrap().unwrap();
+        let sessions = trail.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].agent, "claude-code");
+        let events = trail.events(&sessions[0].session).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, TrailKind::Ask);
+        assert_eq!(events[0].detail.as_deref(), Some("find_definition add"));
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

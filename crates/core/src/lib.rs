@@ -12,6 +12,7 @@
 //! `view` cuts the graph into small pictures, `layout` places their nodes.
 //! `impact` lists what changed since a commit and what uses it.
 //! `pack` lists the files that matter for a task given in plain words.
+//! `trail` records what a coding agent read, searched and edited.
 //! `enrich` is the only place AI comes in: it prepares short work lists
 //! for descriptions and stores the answers.
 
@@ -35,6 +36,7 @@ pub mod route;
 pub mod scan;
 pub mod store;
 pub mod tour;
+pub mod trail;
 pub mod view;
 pub mod walk;
 

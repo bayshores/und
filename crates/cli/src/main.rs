@@ -14,6 +14,7 @@ use und_core::{scan, ScanOptions, ScanReport};
 mod agents_note;
 mod answers;
 mod mcp;
+mod trail;
 
 use answers::{impact_of, impact_text, query_text, QueryKind};
 use und_server::{ServeOptions, Server};
@@ -209,6 +210,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The record of what a coding agent read, searched and edited in
+    /// the project. It is kept in <path>/.und/trail.db and never leaves
+    /// your computer.
+    Trail {
+        #[command(subcommand)]
+        command: TrailCommand,
+    },
     /// Ask the graph a question.
     Query {
         /// What to ask.
@@ -221,6 +229,41 @@ enum Command {
         /// Use this database file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrailCommand {
+    /// List the recorded sessions, or show one session event by event.
+    Show {
+        /// The start of a session's name, or `last` for the newest one.
+        /// Without it, the sessions are listed.
+        session: Option<String>,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Print the result as JSON, for other programs to read.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Store one event. An agent's hook starts this and gives the event
+    /// as JSON on standard input; you do not run it yourself. It never
+    /// fails, so it can never stop the agent.
+    Record {
+        /// The project folder. Defaults to the folder in the environment
+        /// variable CLAUDE_PROJECT_DIR, and else to the folder the event
+        /// names.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// The name of the agent that sends the event.
+        #[arg(long, default_value = "agent")]
+        agent: String,
+    },
+    /// Delete everything that was recorded for this project.
+    Clear {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -261,6 +304,7 @@ fn main() -> ExitCode {
             tokens,
             json,
         } => run_pack(&task, &path, db, tokens, json),
+        Command::Trail { command } => run_trail(command),
         Command::Mcp { path, db } => {
             let path = path
                 .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
@@ -487,6 +531,58 @@ fn run_pack(
         print!("{}", answers::pack_text(&pack, tokens));
     }
     Ok(())
+}
+
+fn run_trail(command: TrailCommand) -> Result<()> {
+    match command {
+        TrailCommand::Record { path, agent } => {
+            // A hook must never stop the agent: say why on standard
+            // error, and still end well.
+            if let Err(err) = trail::record_from_stdin(path, &agent) {
+                eprintln!("und trail record: {err:#}");
+            }
+            Ok(())
+        }
+        TrailCommand::Show {
+            session,
+            path,
+            json,
+        } => {
+            let root = mcp::project_root(&path)?;
+            let sessions = match trail::open(&root)? {
+                Some(trail) => trail.sessions()?,
+                None => Vec::new(),
+            };
+            let Some(wanted) = session else {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                } else {
+                    print!("{}", trail::sessions_text(&sessions));
+                }
+                return Ok(());
+            };
+            let session = trail::find_session(&sessions, &wanted)?;
+            let events = match trail::open(&root)? {
+                Some(trail) => trail.events(&session.session)?,
+                None => Vec::new(),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else {
+                print!("{}", trail::events_text(session, &events));
+            }
+            Ok(())
+        }
+        TrailCommand::Clear { path } => {
+            let root = mcp::project_root(&path)?;
+            let deleted = match trail::open(&root)? {
+                Some(trail) => trail.clear()?,
+                None => 0,
+            };
+            println!("Deleted {deleted} recorded events.");
+            Ok(())
+        }
+    }
 }
 
 fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
