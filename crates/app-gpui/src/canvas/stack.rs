@@ -797,6 +797,9 @@ pub struct StackMarks {
     pub used_by: Vec<String>,
     /// The files the selected file uses.
     pub uses: Vec<String>,
+    /// The block of the file that the line of code under the pointer
+    /// leads to, in the code panel. Never the selected block.
+    pub pointed: Option<String>,
     pub hovered: Option<String>,
     /// Signs a tab puts on blocks: quiz letters, changes, a story stop.
     pub flags: Vec<StackFlag>,
@@ -889,10 +892,17 @@ enum Mark {
     Plain,
     Hovered,
     Selected,
+    /// The line of code under the pointer leads to this block.
+    Pointed,
     UsedBy,
     Uses,
     Flag(FlagSign),
 }
+
+/// What the name tag of the block says behind its name, while the pointer
+/// is on a line of code that leads to it. With the corners drawn on its
+/// roof, this tells the mark apart without its color.
+pub const POINTED_WORDS: &str = "This line uses it";
 
 impl StackMarks {
     /// How much of the sign of this block is left to see, from 0 to 1.
@@ -907,6 +917,10 @@ impl StackMarks {
         let has = |ids: &[String]| ids.iter().any(|other| other == id);
         if self.selected.as_deref() == Some(id) {
             Mark::Selected
+        } else if self.pointed.as_deref() == Some(id) {
+            // What the person points at right now wins over a sign that
+            // was already there. It is gone when the pointer leaves.
+            Mark::Pointed
         } else if let Some(flag) = self.flags.iter().find(|flag| flag.block == id) {
             Mark::Flag(flag.sign)
         } else if has(&self.used_by) {
@@ -1389,6 +1403,11 @@ fn paint_stack(
                     1.4,
                 ),
                 Mark::Selected => (colors.selected_top, rgb(colors.uses), 1.8),
+                Mark::Pointed => (
+                    mix(colors.tops[number], colors.uses, 0.45),
+                    rgb(colors.uses),
+                    2.6,
+                ),
                 Mark::UsedBy => (colors.tops[number], rgb(colors.used_by), 1.8),
                 Mark::Uses => (colors.tops[number], rgb(colors.uses), 1.8),
                 Mark::Flag(sign) => {
@@ -1409,6 +1428,9 @@ fn paint_stack(
                 let left = marks.strength_of(&block.id);
                 shapes += paint_roof_sign(window, sign, &roof, colors, left);
             }
+            if mark == Mark::Pointed {
+                shapes += paint_pointed_sign(window, &roof, colors);
+            }
             faces += 3;
         }
     }
@@ -1427,7 +1449,9 @@ fn paint_stack(
     // they do not lie on each other.
     let many = marks.used_by.len() + marks.uses.len() + marks.way.len() > 8;
     let mut drawn = 0usize;
-    let mut beam = |from: (f32, f32, f32), to: (f32, f32, f32), color: u32| {
+    // `lit` is the beam of the line of code under the pointer: it is
+    // drawn wide, also among many thin ones.
+    let mut beam = |from: (f32, f32, f32), to: (f32, f32, f32), color: u32, lit: bool| {
         // Up from one roof, across above both, down onto the other.
         let lift = from.1.max(to.1) + 22.0 + (drawn % 6) as f32 * 5.0;
         drawn += 1;
@@ -1438,7 +1462,9 @@ fn paint_stack(
             at(to.0, lift, to.2),
             at(to.0, to.1, to.2),
         ];
-        let strokes: &[(f32, u32)] = if many {
+        let strokes: &[(f32, u32)] = if lit {
+            &[(9.0, 0x44), (3.0, 0xFF)]
+        } else if many {
             &[(1.5, 0xD0)]
         } else {
             &[(6.0, 0x30), (2.0, 0xFF)]
@@ -1452,16 +1478,22 @@ fn paint_stack(
         }
     };
     if let Some(selected) = marks.selected.as_deref().and_then(roof_of) {
+        let pointed = marks.pointed.as_deref();
         for other in marks.used_by.iter().filter_map(|id| roof_of(id)) {
-            beam(other, selected, colors.used_by);
+            beam(other, selected, colors.used_by, false);
         }
-        for other in marks.uses.iter().filter_map(|id| roof_of(id)) {
-            beam(selected, other, colors.uses);
+        let others = marks.uses.iter().filter(|id| Some(id.as_str()) != pointed);
+        for other in others.filter_map(|id| roof_of(id)) {
+            beam(selected, other, colors.uses, false);
+        }
+        // Last, so that it lies over the other beams.
+        if let Some(other) = pointed.and_then(roof_of) {
+            beam(selected, other, colors.uses, true);
         }
     }
     for (from, to) in &marks.way {
         if let (Some(from), Some(to)) = (roof_of(from), roof_of(to)) {
-            beam(from, to, colors.uses);
+            beam(from, to, colors.uses, false);
         }
     }
 
@@ -1499,6 +1531,10 @@ fn paint_stack(
     // one moves up, and is left out when there is still no room.
     let mut wanted: Vec<(&str, u32, Option<char>)> = Vec::new();
     if let Some(id) = marks.selected.as_deref() {
+        wanted.push((id, colors.uses, None));
+    }
+    // The file the line under the pointer leads to is named for sure.
+    if let Some(id) = marks.pointed.as_deref() {
         wanted.push((id, colors.uses, None));
     }
     // A file that might be affected gets no name: there can be many.
@@ -1539,6 +1575,9 @@ fn paint_stack(
             .map(|flag| flag.sign);
         let words = sign.and_then(FlagSign::words);
         let name = match (letter, words) {
+            _ if marks.pointed.as_deref() == Some(id) => {
+                format!("{}: {POINTED_WORDS}", block.plain_label)
+            }
             (Some(letter), _) => format!("{letter}   {}", block.plain_label),
             (None, Some(words)) if sign.is_some_and(FlagSign::keeps_name) => {
                 format!("{}: {words}", block.plain_label)
@@ -1575,6 +1614,51 @@ fn paint_stack(
     (shapes, faces)
 }
 
+/// A place on a roof: `u` runs along its first edge, `v` away from it,
+/// both from 0 to 1.
+fn on_roof(roof: &[Point<Pixels>; 4], u: f32, v: f32) -> Point<Pixels> {
+    let between = |from: Point<Pixels>, to: Point<Pixels>, t: f32| {
+        point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+    };
+    between(
+        between(roof[0], roof[1], u),
+        between(roof[3], roof[2], u),
+        v,
+    )
+}
+
+/// The lines of the mark on the roof of the block that the line of code
+/// under the pointer leads to: the four corners of a frame, like the
+/// frame a camera puts around what it looks at. Each line is given by
+/// its two ends as places on the roof (see `on_roof`). No other sign
+/// uses open corners, so the mark is told apart without its color.
+fn pointed_sign_lines() -> Vec<[(f32, f32); 2]> {
+    const NEAR: f32 = 0.16;
+    const FAR: f32 = 0.84;
+    const ARM: f32 = 0.22;
+    let mut lines = Vec::new();
+    for (u, v) in [(NEAR, NEAR), (FAR, NEAR), (FAR, FAR), (NEAR, FAR)] {
+        // Each arm runs from the corner toward the middle of the roof.
+        let toward = |from: f32| if from < 0.5 { from + ARM } else { from - ARM };
+        lines.push([(u, v), (toward(u), v)]);
+        lines.push([(u, v), (u, toward(v))]);
+    }
+    lines
+}
+
+/// Paints `pointed_sign_lines` on a roof. Returns how many shapes that was.
+fn paint_pointed_sign(
+    window: &mut Window,
+    roof: &[Point<Pixels>; 4],
+    colors: &StackColors,
+) -> usize {
+    let mut lines = Outline::new(1.8);
+    for [from, to] in pointed_sign_lines() {
+        lines.line(on_roof(roof, from.0, from.1), on_roof(roof, to.0, to.1));
+    }
+    lines.paint(window, rgb(colors.uses))
+}
+
 /// What a sign draws on the roof besides its color, so that the signs of
 /// the Changes tab are told apart without color: slanted lines on an
 /// edited file, a plus on a new one, a ring on one that might be
@@ -1586,17 +1670,7 @@ fn paint_roof_sign(
     colors: &StackColors,
     left: f32,
 ) -> usize {
-    // A place on the roof: `u` runs along its first edge, `v` away from it.
-    let on = |u: f32, v: f32| {
-        let between = |from: Point<Pixels>, to: Point<Pixels>, t: f32| {
-            point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
-        };
-        between(
-            between(roof[0], roof[1], u),
-            between(roof[3], roof[2], u),
-            v,
-        )
-    };
+    let on = |u: f32, v: f32| on_roof(roof, u, v);
     let mut lines = Outline::new(1.4);
     match sign {
         FlagSign::Edited => {
@@ -2162,6 +2236,55 @@ mod tests {
                 (at_blocks.zoom, at_blocks.pan_x, at_blocks.pan_y)
             );
         }
+    }
+
+    #[test]
+    fn the_block_a_line_of_code_leads_to_gets_its_own_mark() {
+        let marks = StackMarks {
+            selected: Some("a".to_string()),
+            uses: vec!["b".to_string(), "c".to_string()],
+            pointed: Some("b".to_string()),
+            flags: vec![StackFlag {
+                block: "b".to_string(),
+                sign: FlagSign::Pinned,
+            }],
+            ..StackMarks::default()
+        };
+        assert!(marks.of("a") == Mark::Selected);
+        // It wins over the pin and over the plain "uses" mark.
+        assert!(marks.of("b") == Mark::Pointed);
+        assert!(marks.of("c") == Mark::Uses);
+
+        // The pointer left the line: the block is as it was before.
+        let left = StackMarks {
+            pointed: None,
+            ..marks
+        };
+        assert!(left.of("b") == Mark::Flag(FlagSign::Pinned));
+    }
+
+    #[test]
+    fn the_mark_of_a_pointed_block_is_a_shape_and_words_not_only_a_color() {
+        assert!(!POINTED_WORDS.is_empty());
+        let lines = pointed_sign_lines();
+        assert_eq!(lines.len(), 8, "two arms at each of the four corners");
+        for [from, to] in lines {
+            for place in [from.0, from.1, to.0, to.1] {
+                assert!((0.0..=1.0).contains(&place), "on the roof");
+            }
+            assert!(from != to);
+        }
+        // No sign of a tab or of the agent says the same words.
+        let signs = [
+            FlagSign::AgentRead,
+            FlagSign::AgentSearched,
+            FlagSign::AgentEdited,
+            FlagSign::EditedNow,
+            FlagSign::Pinned,
+            FlagSign::Known,
+            FlagSign::KnownChanged,
+        ];
+        assert!(signs.iter().all(|sign| sign.words() != Some(POINTED_WORDS)));
     }
 
     #[test]

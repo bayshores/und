@@ -3622,7 +3622,30 @@ fn map_marks(proj: &ProjectState, scene: &StackScene) -> StackMarks {
         marks.used_by = blocks(&detail.used_by);
         marks.uses = blocks(&detail.uses);
     }
+    marks.pointed = pointed_block(
+        scene,
+        &proj.index,
+        proj.hovered_proof_target_id.as_deref(),
+        selected.as_deref(),
+    );
     marks
+}
+
+/// The block to mark while the pointer is on a line of code that uses
+/// another file: the block of that file (`target`, as the code panel
+/// reports it), or its folder where a block is a folder. `None` when the
+/// pointer is on no such line, when the file has no block, or when it is
+/// in the selected block itself. The Flat map lights the same link from
+/// the same `target`.
+fn pointed_block(
+    scene: &StackScene,
+    index: &GraphIndex,
+    target: Option<&str>,
+    selected: Option<&str>,
+) -> Option<String> {
+    // Without a selected file there is no code panel to point in.
+    let selected = selected?;
+    block_of(scene, index, target?).filter(|block| block != selected)
 }
 
 /// Quiz: the file asked about, and the choices with the letters A to D.
@@ -4203,6 +4226,34 @@ mod tests {
             deleted_lines: 0,
             diff_hunks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_line_of_code_marks_the_block_of_the_file_it_leads_to() {
+        let (index, scene) = sample();
+        let selected = Some("ui/src/Quiz.tsx");
+        // The pointer is on `import { load } from './api'`.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/api.ts"), selected).as_deref(),
+            Some("ui/src/api.ts")
+        );
+        // It left the line: the mark goes away.
+        assert_eq!(pointed_block(&scene, &index, None, selected), None);
+        // A file that has no block on the Stack gets no mark.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/gone.ts"), selected),
+            None
+        );
+        // A line that leads into the selected block itself: nothing to light.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/Quiz.tsx"), selected),
+            None
+        );
+        // No selected file: no code panel, so nothing can be pointed at.
+        assert_eq!(
+            pointed_block(&scene, &index, Some("ui/src/api.ts"), None),
+            None
+        );
     }
 
     #[test]
