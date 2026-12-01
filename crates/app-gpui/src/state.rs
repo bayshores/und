@@ -229,21 +229,6 @@ impl QuizSessionSlot {
         true
     }
 
-    /// Submits whichever choice corresponds to a clicked file card on the Territory Map.
-    pub fn answer_by_file_id(&mut self, index: &GraphIndex, file_id: &str) -> bool {
-        let Some(question) = self.current_question() else {
-            return false;
-        };
-        let matched = question
-            .choices
-            .iter()
-            .position(|choice| choice.file.as_deref() == Some(file_id) || choice.id == file_id);
-        match matched {
-            Some(idx) => self.answer_choice(index, idx),
-            None => false,
-        }
-    }
-
     /// Advances to the next question or finishes the round after the final question.
     pub fn next_question(&mut self, index: &GraphIndex) {
         if self.questions.is_empty() || self.finished {
@@ -266,23 +251,6 @@ impl QuizSessionSlot {
             self.outcomes[self.question_index] = Some(QuizQuestionOutcome::Skipped);
         }
         self.next_question(index);
-    }
-
-    /// Resolves the active Territory view ID containing the current question's subject.
-    pub fn active_view_id(&self, index: &GraphIndex, fallback_view: &str) -> String {
-        if let Some(question) = self.current_question() {
-            if !question.view.is_empty() && index.view(&question.view).is_some() {
-                return question.view.clone();
-            }
-            if let Some(subject_file) = resolve_node_file_id(index, &question.node) {
-                if let Some(home) = index.home_view(&subject_file) {
-                    if index.view(&home).is_some() {
-                        return home;
-                    }
-                }
-            }
-        }
-        fallback_view.to_string()
     }
 
     /// Recomputes `subject_id`, `choice_ids`, `answered_id`, `correct_id`, and `wrong_id`
@@ -470,16 +438,16 @@ impl Default for ChangesStateSlot {
 }
 
 impl ChangesStateSlot {
-    /// Picks the best default changed file when new impact data arrives:
-    /// prefers preserving the current selection, otherwise selects the first
-    /// changed file that has untouched affected callers, or else the first file.
+    /// Takes new facts about the changes. The file that was opened stays
+    /// opened if it is still changed.
     pub fn apply_impact(&mut self, impact: Impact, recent_commits: Vec<GitCommitOption>) {
         let keep_existing = self
             .selected_file
             .as_ref()
             .is_some_and(|sel| impact.changed.iter().any(|file| &file.path == sel));
         if !keep_existing {
-            self.selected_file = pick_initial_changed_file(&impact);
+            // The panel shows the list of all changes until one is picked.
+            self.selected_file = None;
         }
         self.since = impact.since.clone();
         self.impact = Some(impact);
@@ -496,26 +464,6 @@ impl ChangesStateSlot {
         self.loading = false;
         self.loaded = true;
     }
-}
-
-/// Chooses the most informative changed file to focus initially on the Changes tab.
-pub fn pick_initial_changed_file(impact: &Impact) -> Option<String> {
-    if impact.changed.is_empty() {
-        return None;
-    }
-    for file in &impact.changed {
-        let has_caller = impact.affected.iter().any(|aff| {
-            aff.imports.iter().any(|imp| imp == &file.path)
-                || aff
-                    .uses
-                    .iter()
-                    .any(|sym| file.symbols.iter().any(|s| s.id == sym.id))
-        });
-        if has_caller {
-            return Some(file.path.clone());
-        }
-    }
-    impact.changed.first().map(|f| f.path.clone())
 }
 
 /// Extensible slot preserving Story tour progress and zoom recovery state.
@@ -1159,13 +1107,13 @@ mod tests {
         let unique_choices: BTreeSet<&str> = quiz.choice_ids.iter().map(String::as_str).collect();
         assert_eq!(unique_choices.len(), quiz.choice_ids.len());
 
-        // Answer question 0 correctly by clicking its file card on the map.
+        // Answer question 0 correctly.
         let right_idx = quiz.current_question().unwrap().answer;
         let right_file = quiz.current_question().unwrap().choices[right_idx]
             .file
             .clone()
             .unwrap();
-        assert!(quiz.answer_by_file_id(&index, &right_file));
+        assert!(quiz.answer_choice(&index, right_idx));
         assert_eq!(quiz.score, 1);
         assert_eq!(quiz.is_current_correct(), Some(true));
         assert_eq!(quiz.correct_id.as_deref(), Some(right_file.as_str()));
@@ -1243,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_slot_prioritizes_file_with_untouched_callers() {
+    fn a_changed_file_is_opened_only_by_the_user_and_stays_open_while_changed() {
         use und_core::impact::{AffectedFile, ChangeStatus, ChangedFile, Symbol};
 
         let impact = Impact {
@@ -1288,10 +1236,22 @@ mod tests {
             tests: vec!["ui/src/api.test.ts".to_string()],
         };
 
+        // New facts open no file: the panel shows the list of all changes.
         let mut changes = ChangesStateSlot::default();
-        changes.apply_impact(impact, Vec::new());
-        assert_eq!(changes.selected_file.as_deref(), Some("ui/src/api.ts"));
+        changes.apply_impact(impact.clone(), Vec::new());
+        assert_eq!(changes.selected_file, None);
         assert!(changes.loaded);
         assert!(!changes.loading);
+
+        // A file the user opened stays open after a refresh.
+        changes.selected_file = Some("ui/src/api.ts".to_string());
+        changes.apply_impact(impact.clone(), Vec::new());
+        assert_eq!(changes.selected_file.as_deref(), Some("ui/src/api.ts"));
+
+        // It closes when it is no longer among the changes.
+        let mut without = impact;
+        without.changed.retain(|file| file.path != "ui/src/api.ts");
+        changes.apply_impact(without, Vec::new());
+        assert_eq!(changes.selected_file, None);
     }
 }
