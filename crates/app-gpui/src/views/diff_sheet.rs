@@ -1,4 +1,4 @@
-//! Docked 440px right-hand Diff Proof sheet matching `AeLRk.png`.
+//! The Changes panel: what changed in one file, shown in its code.
 //!
 //! Renders the selected `ChangedFile`'s plain-English summary, real unified
 //! diff hunks (`ChangedFile::diff_hunks`) with tree-sitter syntax highlighting
@@ -28,7 +28,8 @@ use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
 use crate::syntax::highlight_source;
 use crate::theme::{ThemeMode, ThemeTokens};
-use crate::views::changes::{affected_links_to_changed, file_role_label};
+use crate::views::changes::{affected_links_to_changed, file_role_label, path_line};
+use crate::views::frame::{actions_row, main_pill, quiet_pill};
 use crate::views::quiz_sheet::{dedent_highlighted_line, truncate_gloss};
 
 pub type DiffStringAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
@@ -51,11 +52,12 @@ pub struct DiffSheetProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
-/// Renders the docked 440px right-hand Diff Proof sheet.
+/// Renders the Changes panel. `frame::workspace` gives it its width and frame.
 pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -> AnyElement {
     let theme = props.theme;
     let file = props.selected;
     let role = file_role_label(props.index, &file.path);
+    let file_path_line = path_line(&role, &file.path);
     let icon = icon_for_card("file", &file.path);
 
     let linked_callers: Vec<&AffectedFile> = props
@@ -138,12 +140,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
 
     div()
         .id("docked-diff-proof-sheet")
-        .w(px(440.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(theme.surface_sheet))
-        .border_l_1()
-        .border_color(rgba(theme.border_subtle))
+        .size_full()
         .flex()
         .flex_col()
         .child(
@@ -219,14 +216,14 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                                         })),
                                 ),
                         )
-                        .child(
+                        .children(file_path_line.map(|line| {
                             div()
                                 .truncate()
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_muted))
-                                .child(file.path.clone()),
-                        ),
+                                .child(line)
+                        })),
                 )
                 // 2. Plain-English summary
                 .child(
@@ -270,18 +267,16 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                 // 4. Optional recommendation before committing
                 .children(recommendation_card),
         )
-        // Sticky bottom actions matching `AeLRk.png`
+        // The actions stay at the bottom while the rest scrolls.
         .child(
             div()
                 .flex_shrink_0()
                 .px(px(22.0))
-                .py(px(15.0))
-                .bg(rgb(theme.surface_sheet))
-                .border_t_1()
-                .border_color(rgba(theme.border_subtle))
+                .pt(px(10.0))
+                .pb(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(9.0))
+                .gap(px(8.0))
                 .children(props.copied_notice.map(|notice| {
                     div()
                         .font_family(FONT_UI_FAMILY)
@@ -291,77 +286,25 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .child(notice.to_string())
                 }))
                 .child(
-                    div()
-                        .id("diff-copy-claude-note-btn")
-                        .w_full()
-                        .h(px(40.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(theme.primary_cta_bg))
-                        .border_1()
-                        .border_color(rgba(theme.border_strong))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.primary_cta_text))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            on_copy(claude_note.clone(), window, cx);
-                        })
-                        .child("Copy note for Claude"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                    actions_row()
                         .child(
-                            div()
-                                .id("diff-show-on-map-btn")
-                                .flex_1()
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(rgb(theme.surface_elevated))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_primary))
-                                .hover(|s| s.border_color(rgba(theme.border_strong)))
+                            main_pill("diff-copy-claude-note-btn", "Copy note for Claude", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
-                                    on_map(map_path.clone(), window, cx);
-                                })
-                                .child("Show on Map"),
+                                    on_copy(claude_note.clone(), window, cx);
+                                }),
                         )
                         .child(
-                            div()
-                                .id("diff-open-in-editor-btn")
-                                .flex_1()
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(rgb(theme.surface_elevated))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_primary))
-                                .hover(|s| s.border_color(rgba(theme.border_strong)))
+                            quiet_pill("diff-show-on-map-btn", "Show on Map", theme).on_click(
+                                move |_: &ClickEvent, window, cx| {
+                                    on_map(map_path.clone(), window, cx);
+                                },
+                            ),
+                        )
+                        .child(
+                            quiet_pill("diff-open-in-editor-btn", "Open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_open(editor_path.clone(), first_line, window, cx);
-                                })
-                                .child("Open in editor"),
+                                }),
                         ),
                 ),
         )

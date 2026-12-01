@@ -1,5 +1,5 @@
-//! Docked 440px right-hand inline Code Proof sheet matching `wCzIU.png` and
-//! `EFPzU.png`.
+//! The Map panel: what the selected file is, which files use it, which
+//! files it uses, and the lines of its code that prove it.
 //!
 //! Shows the selected file's official Simple Icon, plain-English role, real
 //! relative path, line count, 1-sentence summary, reconciled clickable `Used by`
@@ -22,6 +22,8 @@ use und_core::plain::{
     line_glosses, plain_role_for_file, plain_summary_for_file, GlossKind, LineGloss,
 };
 use und_core::view::{GraphIndex, Neighbor, NodeDetail};
+
+use crate::views::frame::{actions_row, main_pill, quiet_pill};
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
@@ -141,7 +143,7 @@ pub struct CodeSheetActions {
     pub on_hover_target: SheetHoverAction,
 }
 
-/// All data needed to render the 440px docked inline Code Proof sheet.
+/// All data needed to render the Map panel.
 pub struct CodeSheetProps<'a> {
     pub index: &'a GraphIndex,
     pub active_view_id: &'a str,
@@ -153,7 +155,7 @@ pub struct CodeSheetProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
-/// Renders the docked 440px right-hand inline Code Proof sheet.
+/// Renders the Map panel. `frame::workspace` gives it its width and frame.
 pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -> AnyElement {
     let theme = props.theme;
     let node = &props.detail.node;
@@ -197,12 +199,7 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
 
     div()
         .id("docked-code-proof-sheet")
-        .w(px(440.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(rgb(theme.surface_sheet))
-        .border_l_1()
-        .border_color(rgba(theme.border_subtle))
+        .size_full()
         .flex()
         .flex_col()
         // Scrollable top + middle content
@@ -314,8 +311,8 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                         .text_color(rgb(theme.text_secondary))
                         .child(summary),
                 )
-                // 3. Reconciled Used by / Uses metric tiles + clickable neighbor rows
-                .child(render_neighbor_tiles(
+                // 3. The files that use it, and the files it uses
+                .child(render_neighbor_lists(
                     props.index,
                     &used_by_non_test,
                     &uses_non_test,
@@ -351,15 +348,13 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                     Rc::clone(&actions.on_hover_target),
                 )),
         )
-        // Sticky bottom direct action buttons
+        // The actions stay at the bottom while the rest scrolls.
         .child(
             div()
                 .flex_shrink_0()
                 .px(px(22.0))
-                .py(px(14.0))
-                .bg(rgb(theme.surface_sheet))
-                .border_t_1()
-                .border_color(rgba(theme.border_subtle))
+                .pt(px(10.0))
+                .pb(px(16.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -371,86 +366,37 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                         .child(msg.to_string())
                 }))
                 .child(
-                    div()
-                        .id("code-sheet-open-editor-btn")
-                        .w_full()
-                        .h(px(38.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(theme.primary_cta_bg))
-                        .border_1()
-                        .border_color(rgba(theme.border_strong))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.primary_cta_text))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            on_open(open_path.clone(), open_line, window, cx);
-                        })
-                        .child("Open in editor"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                    actions_row()
                         .child(
-                            div()
-                                .id("code-sheet-practice-quiz-btn")
-                                .flex_1()
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(rgb(theme.surface_elevated))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_primary))
-                                .hover(|s| s.border_color(rgba(theme.border_strong)))
+                            main_pill("code-sheet-open-editor-btn", "Open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
-                                    on_quiz(window, cx);
-                                })
-                                .child("Practice with Quiz"),
+                                    on_open(open_path.clone(), open_line, window, cx);
+                                }),
                         )
                         .child(
-                            div()
-                                .id("code-sheet-copy-summary-btn")
-                                .flex_1()
-                                .h(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(rgb(theme.surface_elevated))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.text_primary))
-                                .hover(|s| s.border_color(rgba(theme.border_strong)))
+                            quiet_pill("code-sheet-practice-quiz-btn", "Quiz me on this", theme)
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    on_quiz(window, cx);
+                                }),
+                        )
+                        .child(
+                            quiet_pill("code-sheet-copy-summary-btn", "Copy summary", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_copy(clipboard_summary.clone(), window, cx);
-                                })
-                                .child("Copy summary"),
+                                }),
                         ),
                 ),
         )
         .into_any_element()
 }
 
-/// Renders the side-by-side `Used by` and `Uses` metric tiles with left accent
-/// rails, plus clickable neighbor rows that jump directly to the target file.
-fn render_neighbor_tiles(
+/// How many files a list shows before its "Show all" row.
+const NEIGHBORS_SHOWN: usize = 5;
+
+/// The two lists of the panel: the files that use this one (gold, the
+/// color they have on the map) and the files it uses (blue). A row goes
+/// to that file.
+fn render_neighbor_lists(
     index: &GraphIndex,
     used_by: &[&Neighbor],
     uses: &[&Neighbor],
@@ -459,247 +405,159 @@ fn render_neighbor_tiles(
     on_toggle: SheetNeighborTabAction,
     on_jump: SheetStringAction,
 ) -> AnyElement {
-    let used_by_preview = summarize_neighbors(index, used_by);
-    let uses_preview = summarize_neighbors(index, uses);
-
-    let on_toggle_in = Rc::clone(&on_toggle);
-    let on_toggle_out = on_toggle;
-    let in_active = expanded == Some(NeighborListTab::UsedBy);
-    let out_active = expanded == Some(NeighborListTab::Uses);
-
-    let used_by_tile = div()
-        .id("code-sheet-used-by-tile")
-        .flex_1()
-        .min_w_0()
-        .rounded(px(11.0))
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(if in_active {
-            rgba(theme.border_strong)
-        } else {
-            rgba(theme.border_subtle)
-        })
-        .overflow_hidden()
-        .cursor_pointer()
-        .hover(|s| s.border_color(rgba(theme.border_strong)))
-        .on_click(move |_: &ClickEvent, window, cx| {
-            on_toggle_in(NeighborListTab::UsedBy, window, cx);
-        })
+    div()
         .flex()
-        .child(
-            div()
-                .w(px(3.0))
-                .flex_shrink_0()
-                .bg(rgb(theme.accent_incoming)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(11.0))
-                .py(px(9.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child("Used by"),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(used_by.len().to_string()),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child(used_by_preview),
-                ),
-        );
+        .flex_col()
+        .gap(px(14.0))
+        .child(neighbor_list(
+            index,
+            NeighborListTab::UsedBy,
+            used_by,
+            expanded,
+            theme,
+            Rc::clone(&on_toggle),
+            Rc::clone(&on_jump),
+        ))
+        .child(neighbor_list(
+            index,
+            NeighborListTab::Uses,
+            uses,
+            expanded,
+            theme,
+            on_toggle,
+            on_jump,
+        ))
+        .into_any_element()
+}
 
-    let uses_tile = div()
-        .id("code-sheet-uses-tile")
-        .flex_1()
-        .min_w_0()
-        .rounded(px(11.0))
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(if out_active {
-            rgba(theme.border_strong)
-        } else {
-            rgba(theme.border_subtle)
-        })
-        .overflow_hidden()
-        .cursor_pointer()
-        .hover(|s| s.border_color(rgba(theme.border_strong)))
-        .on_click(move |_: &ClickEvent, window, cx| {
-            on_toggle_out(NeighborListTab::Uses, window, cx);
-        })
-        .flex()
-        .child(
-            div()
-                .w(px(3.0))
-                .flex_shrink_0()
-                .bg(rgb(theme.accent_outgoing)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(11.0))
-                .py(px(9.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child("Uses"),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(uses.len().to_string()),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child(uses_preview),
-                ),
-        );
+fn neighbor_list(
+    index: &GraphIndex,
+    tab: NeighborListTab,
+    items: &[&Neighbor],
+    expanded: Option<NeighborListTab>,
+    theme: &ThemeTokens,
+    on_toggle: SheetNeighborTabAction,
+    on_jump: SheetStringAction,
+) -> AnyElement {
+    let (label, nothing, color, key) = match tab {
+        NeighborListTab::UsedBy => (
+            "Used by",
+            "No other file of this project uses it.",
+            theme.accent_incoming,
+            "used-by",
+        ),
+        NeighborListTab::Uses => (
+            "Uses",
+            "It uses no other file of this project.",
+            theme.accent_outgoing,
+            "uses",
+        ),
+    };
+    if items.is_empty() {
+        return div()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(12.5))
+            .text_color(rgb(theme.text_muted))
+            .child(nothing)
+            .into_any_element();
+    }
 
-    let expanded_list = expanded.and_then(|tab| {
-        let items = match tab {
-            NeighborListTab::UsedBy => used_by,
-            NeighborListTab::Uses => uses,
-        };
-        if items.is_empty() {
-            return None;
-        }
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(idx, neighbor)| {
-                let target_id = neighbor.id.clone();
-                let cb = Rc::clone(&on_jump);
-                let label = neighbor_display_role(index, neighbor);
-                let path_hint = neighbor.path.as_deref().unwrap_or(&neighbor.id);
-                let icon = icon_for_card(neighbor.kind, path_hint);
-
-                div()
-                    .id(SharedString::from(format!(
-                        "neighbor-jump-{idx}-{}",
-                        neighbor.id
-                    )))
-                    .w_full()
-                    .rounded(px(8.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        cb(target_id.clone(), window, cx);
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children(icon.map(|p| {
-                                svg()
-                                    .path(p)
-                                    .w(px(13.0))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(icon_tint(p, theme)))
-                            }))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(150.0))
-                            .truncate()
-                            .font_family(FONT_MONO_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(neighbor.name.clone()),
-                    )
+    let open = expanded == Some(tab);
+    let shown = neighbors_shown(items.len(), open);
+    let rows = items.iter().take(shown).enumerate().map(|(idx, neighbor)| {
+        let target_id = neighbor.id.clone();
+        let cb = Rc::clone(&on_jump);
+        div()
+            .id(SharedString::from(format!("neighbor-{key}-{idx}")))
+            .mx(px(-8.0))
+            .px(px(8.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                cb(target_id.clone(), window, cx);
             })
-            .collect::<Vec<_>>();
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_primary))
+                    .child(neighbor_display_role(index, neighbor)),
+            )
+            .child(
+                div()
+                    .max_w(px(170.0))
+                    .truncate()
+                    .font_family(FONT_MONO_FAMILY)
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_muted))
+                    .child(neighbor.name.clone()),
+            )
+    });
 
-        Some(
-            div()
-                .w_full()
-                .rounded(px(11.0))
-                .bg(rgb(theme.surface_primary))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .p(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .children(rows),
-        )
+    let more = (items.len() > NEIGHBORS_SHOWN).then(|| {
+        div()
+            .id(SharedString::from(format!("neighbor-{key}-more")))
+            .mx(px(-8.0))
+            .px(px(8.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .cursor_pointer()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(12.5))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                on_toggle(tab, window, cx);
+            })
+            .child(if open {
+                "Show fewer".to_string()
+            } else {
+                format!("Show all {}", items.len())
+            })
     });
 
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
         .child(
             div()
+                .pb(px(6.0))
                 .flex()
-                .gap(px(10.0))
-                .child(used_by_tile)
-                .child(uses_tile),
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(10.0)).h(px(2.0)).rounded_full().bg(rgb(color)))
+                .child(
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(label),
+                ),
         )
-        .children(expanded_list)
+        .children(rows)
+        .children(more)
         .into_any_element()
+}
+
+/// How many rows of a list of `total` files are on screen.
+fn neighbors_shown(total: usize, open: bool) -> usize {
+    if open {
+        total
+    } else {
+        total.min(NEIGHBORS_SHOWN)
+    }
 }
 
 /// Renders the clickable `From the start` breadcrumb trace.
@@ -763,32 +621,22 @@ fn render_from_start_trace(
         items.push(crumb.into_any_element());
     }
 
+    // One line, no box and no heading over it: the words lead into the way.
     div()
         .w_full()
-        .rounded(px(11.0))
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .px(px(12.0))
-        .py(px(10.0))
         .flex()
-        .flex_col()
+        .flex_wrap()
+        .items_center()
         .gap(px(5.0))
         .child(
             div()
+                .mr(px(4.0))
                 .font_family(FONT_UI_FAMILY)
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .text_color(rgb(theme.text_muted))
                 .child("From the start"),
         )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0))
-                .children(items),
-        )
+        .children(items)
         .into_any_element()
 }
 
@@ -1063,22 +911,6 @@ fn select_proof_window(proof: &CachedCodeProof, show_full_file: bool) -> (usize,
     (start, end)
 }
 
-fn summarize_neighbors(index: &GraphIndex, list: &[&Neighbor]) -> String {
-    match list {
-        [] => "None in project".to_string(),
-        [only] => neighbor_display_role(index, only),
-        [first, rest @ ..] => {
-            let role = neighbor_display_role(index, first);
-            let more = rest.len();
-            if more == 1 {
-                format!("{role} + 1 piece")
-            } else {
-                format!("{role} + {more} pieces")
-            }
-        }
-    }
-}
-
 fn neighbor_display_role(index: &GraphIndex, neighbor: &Neighbor) -> String {
     if let Some(idx) = index.node_index(&neighbor.id) {
         return plain_role_for_file(&index.nodes()[idx]);
@@ -1103,5 +935,17 @@ fn format_line_count(loc: u32) -> String {
         "1 line".to_string()
     } else {
         format!("{loc} lines")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_shows_five_files_until_it_is_opened() {
+        assert_eq!(neighbors_shown(3, false), 3);
+        assert_eq!(neighbors_shown(9, false), NEIGHBORS_SHOWN);
+        assert_eq!(neighbors_shown(9, true), 9);
     }
 }

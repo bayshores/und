@@ -1,5 +1,5 @@
 //! Live Find search modal triggered by `secondary-k` (`Cmd+K` / `Ctrl+K`) or
-//! the toolbar `Find file or screen` pill.
+//! the toolbar `Find a file` field.
 //!
 //! Filters files live by both filename/path and plain-English role, supports
 //! full keyboard navigation (`Up`, `Down`, `Enter`, `Escape`, `Backspace`),
@@ -190,7 +190,7 @@ pub struct SearchModalProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
-/// Renders the centered `Find file or screen` overlay modal.
+/// Renders the centered `Find a file` overlay.
 pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActions) -> AnyElement {
     let theme = props.theme;
     let backdrop = match theme.mode {
