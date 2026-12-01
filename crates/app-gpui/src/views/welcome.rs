@@ -24,7 +24,7 @@ use crate::anim::{
     ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_TRANSITION_MS,
     SHEET_TRANSITION_MS,
 };
-use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
+use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::{OverviewCanvas, StoryState};
 use crate::canvas::stack::{render_stack_canvas, StackCanvasProps, StackSettings, StackSpike};
 use crate::canvas::territory::{
@@ -54,8 +54,11 @@ use crate::views::story_sheet::StorySheet;
 use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::{
-    CloseOverlay, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory, ZoomFit, ZoomIn, ZoomOut,
+    CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory, ZoomFit, ZoomIn,
+    ZoomOut,
 };
+use gpui::prelude::FluentBuilder;
+use und_core::layout_stack::{build_stack, stress_scene, StackScene};
 
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
@@ -116,6 +119,12 @@ pub struct ShellWindow {
     launch_overrides: LaunchOverrides,
     /// The test build of the Stack (issue #43). Set by `UND_SCENE=stack`.
     stack_spike: Option<StackSpike>,
+    /// The building that turns on the Welcome screen.
+    welcome_stack: WelcomeStack,
+    /// The recent project picked with the arrow keys on the Welcome screen.
+    welcome_selected: Option<usize>,
+    /// A redraw of the turning Welcome building is already on its way.
+    welcome_tick_pending: bool,
     _appearance_sub: Subscription,
 }
 
@@ -175,8 +184,12 @@ impl ShellWindow {
             search_focus,
             launch_overrides,
             stack_spike: StackSettings::from_env().map(StackSpike::new),
+            welcome_stack: WelcomeStack::new(),
+            welcome_selected: None,
+            welcome_tick_pending: false,
             _appearance_sub: appearance_sub,
         };
+        this.load_welcome_stack(cx);
 
         if let Some(path) = initial_path {
             this.start_scan(path, cx);
@@ -633,6 +646,8 @@ impl ShellWindow {
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
+        self.welcome_selected = None;
+        self.load_welcome_stack(cx);
         cx.notify();
     }
 
@@ -877,6 +892,15 @@ impl ShellWindow {
         if self.themes_open {
             return;
         }
+        if self.project.is_none() {
+            let plain = !(event.keystroke.modifiers.platform
+                || event.keystroke.modifiers.control
+                || event.keystroke.modifiers.alt);
+            if plain {
+                self.handle_welcome_key(event.keystroke.key.as_str(), cx);
+            }
+            return;
+        }
         let Some(proj) = self.project.as_mut() else {
             return;
         };
@@ -913,284 +937,389 @@ impl ShellWindow {
         }
     }
 
+    /// Builds the picture of a building for the Welcome screen, off the main
+    /// thread: the last opened project's saved map if it has one, else a
+    /// small made-up building.
+    fn load_welcome_stack(&mut self, cx: &mut Context<Self>) {
+        let last_root = cx
+            .global::<ThemeStore>()
+            .settings
+            .recent_projects
+            .first()
+            .map(|p| p.path.clone());
+        if self.welcome_stack.scene.is_some() && self.welcome_stack.built_for == last_root {
+            return;
+        }
+        let root_for_task = last_root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let from_project = root_for_task.and_then(|root| {
+                let db = Store::default_path(&root);
+                if !db.exists() {
+                    return None;
+                }
+                let graph = Store::open(&db).ok()?.load_graph().ok()?;
+                let index = GraphIndex::new(graph);
+                let scene = build_stack(&index, None, WELCOME_STACK_MAX_BLOCKS);
+                (scene.block_count() >= 4).then_some(scene)
+            });
+            from_project.unwrap_or_else(|| stress_scene(WELCOME_SAMPLE_FACES))
+        });
+        cx.spawn(async move |this, cx| {
+            let scene = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.welcome_stack.scene = Some(Rc::new(scene));
+                view.welcome_stack.built_for = last_root;
+                view.welcome_stack.shown_gen = view.welcome_stack.shown_gen.wrapping_add(1);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Up, Down and Enter on the Welcome screen move through the recent
+    /// projects and open one. Returns `true` when the key was used.
+    fn handle_welcome_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.scanning.is_some() {
+            return false;
+        }
+        let recent: Vec<PathBuf> = cx
+            .global::<ThemeStore>()
+            .settings
+            .recent_projects
+            .iter()
+            .take(WELCOME_RECENT_ROWS)
+            .map(|p| p.path.clone())
+            .collect();
+        if recent.is_empty() {
+            return false;
+        }
+        let last = recent.len() - 1;
+        match key {
+            "down" => {
+                self.welcome_selected =
+                    Some(self.welcome_selected.map_or(0, |i| (i + 1).min(last)));
+            }
+            "up" => {
+                self.welcome_selected =
+                    Some(self.welcome_selected.map_or(last, |i| i.saturating_sub(1)));
+            }
+            "enter" => {
+                let Some(path) = self.welcome_selected.and_then(|i| recent.get(i).cloned()) else {
+                    return false;
+                };
+                self.start_scan(path, cx);
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     fn render_welcome(
-        &self,
+        &mut self,
         theme: &ThemeTokens,
         recent_projects: &[RecentProject],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_scanning = self.scanning.is_some();
+        let reduce_motion = platform::reduce_motion_enabled();
+        let window_width = f32::from(window.viewport_size().width);
+        let wide = window_width >= WELCOME_TWO_COLUMN_WIDTH;
+        let enter_ms = |step: u64| if reduce_motion { 1 } else { 380 + step * 90 };
+        let rise = move |el: gpui::Div, id: &str, step: u64| {
+            el.with_animation(
+                SharedString::from(format!("welcome-in-{id}")),
+                ease_out_anim(enter_ms(step)),
+                move |el, t| {
+                    let t = if reduce_motion { 1.0 } else { t };
+                    el.opacity(t).mt(px((1.0 - t) * 12.0))
+                },
+            )
+        };
 
-        let progress_block = self.scanning.as_ref().map(|scan| {
-            let pct = scan.fraction.clamp(0.04, 1.0);
-            div()
-                .w_full()
-                .rounded(px(12.0))
-                .bg(rgb(theme.surface_elevated))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .p(px(14.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(format!("Opening {}", scan.folder_name)),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(scan.stage_label.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(rgba(theme.border_subtle))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(pct))
-                                .rounded_full()
-                                .bg(rgb(theme.accent_outgoing)),
-                        ),
-                )
-        });
+        let wordmark = svg()
+            .path(UND_WORDMARK)
+            .w(px(111.0))
+            .h(px(60.0))
+            .text_color(rgb(theme.text_primary));
 
-        let error_block = self.error_message.as_ref().map(|msg| {
-            div()
-                .w_full()
-                .rounded(px(11.0))
-                .bg(rgb(theme.surface_elevated))
-                .border_1()
-                .border_color(rgb(theme.accent_danger))
-                .px(px(14.0))
-                .py(px(10.0))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.5))
-                .text_color(rgb(theme.accent_danger))
-                .child(msg.clone())
-        });
+        let tagline = div()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(19.0))
+            .line_height(px(27.0))
+            .text_color(rgb(theme.text_secondary))
+            .child("An exact map of your codebase, read from the code itself.");
 
-        let recent_section = (!recent_projects.is_empty()).then(|| {
-            let rows = recent_projects
-                .iter()
-                .enumerate()
-                .map(|(idx, proj)| {
-                    let path = proj.path.clone();
-                    let row_id = SharedString::from(format!("recent-project-{idx}"));
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘O"
+        } else {
+            "Ctrl O"
+        };
+        let open_label: SharedString = match &self.scanning {
+            Some(scan) => format!("Opening {}", scan.folder_name).into(),
+            None => "Open a folder".into(),
+        };
+        let hint: SharedString = match &self.scanning {
+            Some(scan) => scan.stage_label.clone().into(),
+            None => "or drop one on this window".into(),
+        };
+        let open_button = div()
+            .id("open-project-folder-btn")
+            .h(px(38.0))
+            .px(px(18.0))
+            .rounded_full()
+            .bg(rgb(theme.primary_cta_bg))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.28),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(18.0),
+                spread_radius: px(-6.0),
+            }])
+            .hover(|s| s.opacity(0.88))
+            .active(|s| s.opacity(0.76))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.prompt_open_folder(cx);
+            }))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.primary_cta_text))
+                    .child(open_label),
+            )
+            .when(self.scanning.is_none(), |el| {
+                el.child(
                     div()
-                        .id(row_id)
-                        .w_full()
-                        .rounded(px(11.0))
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.start_scan(path.clone(), cx);
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme.text_primary))
-                                        .child(proj.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(theme.text_muted))
-                                        .child(format_file_count(proj.file_count)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .text_color(rgb(theme.text_secondary))
-                                .child(proj.summary.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO_FAMILY)
-                                .text_size(px(11.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(abbreviate_path(&proj.path)),
-                        )
-                })
-                .collect::<Vec<_>>();
+                        .font_family(FONT_MONO_FAMILY)
+                        .text_size(px(11.5))
+                        .text_color(rgba((theme.primary_cta_text << 8) | 0x80))
+                        .child(shortcut),
+                )
+            });
 
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .px(px(4.0))
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text_muted))
-                        .child("Recent projects"),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(14.0))
-                        .bg(rgb(theme.surface_primary))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
-                        .p(px(6.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .children(rows),
-                )
-        });
+        let open_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(open_button)
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(hint),
+                    ),
+            )
+            .children(self.scanning.as_ref().map(|scan| {
+                div()
+                    .w_full()
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(rgba(theme.border_subtle))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(scan.fraction.clamp(0.04, 1.0)))
+                            .rounded_full()
+                            .bg(rgb(theme.accent_primary)),
+                    )
+            }))
+            .children(self.error_message.as_ref().map(|msg| {
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.accent_danger))
+                    .child(msg.clone())
+            }));
+
+        let now = unix_now();
+        let selected = self.welcome_selected;
+        let rows: Vec<AnyElement> = recent_projects
+            .iter()
+            .take(WELCOME_RECENT_ROWS)
+            .enumerate()
+            .map(|(idx, proj)| {
+                let path = proj.path.clone();
+                let group = SharedString::from(format!("recent-row-{idx}"));
+                let is_selected = selected == Some(idx);
+                div()
+                    .id(SharedString::from(format!("recent-project-{idx}")))
+                    .group(group.clone())
+                    .w_full()
+                    .h(px(40.0))
+                    .border_t_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.start_scan(path.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .ml(px(-10.0))
+                            .mr(px(-10.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .when(is_selected, |el| el.bg(rgb(theme.control_hover_bg)))
+                            .group_hover(group.clone(), |s| s.bg(rgb(theme.control_hover_bg)))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(proj.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_MONO_FAMILY)
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .group_hover(group.clone(), |s| {
+                                        s.text_color(rgb(theme.text_secondary))
+                                    })
+                                    .child(abbreviate_path(&proj.path)),
+                            )
+                            .children(proj.opened_at.map(|at| {
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(format_opened_ago(at, now))
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let recent_list = (!rows.is_empty())
+            .then(|| div().w_full().pt(px(10.0)).flex().flex_col().children(rows));
+
+        let left = div()
+            .w_full()
+            .max_w(px(440.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(28.0))
+            .child(rise(div().child(wordmark), "wordmark", 0))
+            .child(rise(div().child(tagline), "tagline", 1))
+            .child(rise(div().child(open_row), "open", 2))
+            .children(recent_list.map(|list| rise(list, "recent", 3)));
+
+        let building = (wide)
+            .then(|| self.welcome_stack.scene.clone())
+            .flatten()
+            .map(|scene| {
+                let turn = if reduce_motion {
+                    self.welcome_stack.turn
+                } else {
+                    self.welcome_stack.turn
+                        + self.welcome_stack.started.elapsed().as_secs_f32() * WELCOME_SPIN_SPEED
+                };
+                let tilt = self.welcome_stack.tilt;
+                if !reduce_motion && !self.welcome_tick_pending {
+                    // 30 pictures a second is smooth for a slow turn and
+                    // costs half of drawing every frame.
+                    self.welcome_tick_pending = true;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(33))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.welcome_tick_pending = false;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                let weak_start = cx.weak_entity();
+                let weak_move = cx.weak_entity();
+                let weak_end = cx.weak_entity();
+                let canvas = render_stack_canvas(StackCanvasProps {
+                    scene,
+                    turn,
+                    tilt,
+                    theme,
+                    log: None,
+                    on_drag_start: Rc::new(move |position, _window, cx| {
+                        let _ = weak_start.update(cx, |this, _| {
+                            this.welcome_stack.drag_from = Some(position);
+                        });
+                    }),
+                    on_drag_move: Rc::new(move |position, _window, cx| {
+                        let _ = weak_move.update(cx, |this, cx| {
+                            let stack = &mut this.welcome_stack;
+                            if let Some(from) = stack.drag_from.replace(position) {
+                                stack.turn += f32::from(position.x - from.x) * 0.4;
+                                stack.tilt = (stack.tilt + f32::from(position.y - from.y) * 0.25)
+                                    .clamp(12.0, 60.0);
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_drag_end: Rc::new(move |_window, cx| {
+                        let _ = weak_end.update(cx, |this, _| {
+                            this.welcome_stack.drag_from = None;
+                        });
+                    }),
+                    show_caption: false,
+                });
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .cursor_grab()
+                    .child(canvas)
+                    .with_animation(
+                        SharedString::from(format!(
+                            "welcome-stack-in-{}",
+                            self.welcome_stack.shown_gen
+                        )),
+                        ease_out_anim(if reduce_motion { 1 } else { 900 }),
+                        move |el, t| el.opacity(if reduce_motion { 1.0 } else { t }),
+                    )
+            });
 
         div()
+            .id("welcome-panel")
             .flex_1()
             .w_full()
+            .min_h_0()
+            .overflow_hidden()
             .rounded_t(px(14.0))
             .bg(rgb(theme.canvas_bg))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
-            .px(px(32.0))
-            .py(px(40.0))
             .flex()
-            .flex_col()
             .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(540.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(22.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .w(px(54.0))
-                                    .h(px(54.0))
-                                    .rounded(px(14.0))
-                                    .bg(rgb(theme.surface_primary))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_strong))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path(UND_MARK)
-                                            .w(px(26.0))
-                                            .h(px(30.0))
-                                            .text_color(rgb(theme.text_primary)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(24.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child("Understand your codebase"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.5))
-                                    .text_color(rgb(theme.text_secondary))
-                                    .child(
-                                        "Reads your files locally so every connection on the map is real.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(10.0))
-                            .w_full()
-                            .child(
-                                div()
-                                    .id("open-project-folder-btn")
-                                    .w(px(240.0))
-                                    .h(px(42.0))
-                                    .rounded(px(11.0))
-                                    .bg(rgb(theme.primary_cta_bg))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_strong))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme.primary_cta_text))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.prompt_open_folder(cx);
-                                    }))
-                                    .child(if is_scanning {
-                                        "Scanning project..."
-                                    } else {
-                                        "Open a project folder"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child("Or drop any project folder into this window"),
-                            ),
-                    )
-                    .children(progress_block)
-                    .children(error_block)
-                    .children(recent_section)
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme.text_muted))
-                            .child("The map is cached in .und inside the project folder."),
-                    ),
-            )
+            .when(wide, |el| el.pl(px(88.0)).pr(px(24.0)).gap(px(24.0)))
+            .when(!wide, |el| el.justify_center().px(px(32.0)))
+            .child(left)
+            .children(building)
             .into_any_element()
     }
 
@@ -1529,6 +1658,7 @@ impl ShellWindow {
                     }
                 });
             }),
+            show_caption: true,
         })
     }
 
@@ -2072,7 +2202,7 @@ impl Render for ShellWindow {
 
         let tab_gen = self.tab_change_gen;
         let body = if self.project.is_none() {
-            self.render_welcome(&theme, &recent_projects, cx)
+            self.render_welcome(&theme, &recent_projects, window, cx)
         } else {
             let workspace = match active_tab {
                 ActiveTab::Map if self.stack_spike.is_some() => {
@@ -2124,6 +2254,9 @@ impl Render for ShellWindow {
                 .flex_col()
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     this.handle_root_key_down(event, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
+                    this.prompt_open_folder(cx);
                 }))
                 .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                     this.open_search(window, cx);
@@ -2517,11 +2650,84 @@ impl Render for ShellWindow {
     }
 }
 
-fn format_file_count(count: usize) -> String {
-    if count == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{count} files")
+/// Below this window width the Welcome building hides and the text centers.
+const WELCOME_TWO_COLUMN_WIDTH: f32 = 900.0;
+/// At most this many recent projects are listed on the Welcome screen.
+const WELCOME_RECENT_ROWS: usize = 5;
+/// The Welcome building groups files by folder above this many blocks.
+const WELCOME_STACK_MAX_BLOCKS: usize = 400;
+/// Faces of the made-up building shown before any project was opened.
+const WELCOME_SAMPLE_FACES: usize = 150;
+/// How fast the Welcome building turns, in degrees a second.
+const WELCOME_SPIN_SPEED: f32 = 7.0;
+
+/// The building on the Welcome screen and how the user turned it.
+struct WelcomeStack {
+    scene: Option<Rc<StackScene>>,
+    /// The project the scene was built from, `None` for the made-up one.
+    built_for: Option<PathBuf>,
+    turn: f32,
+    tilt: f32,
+    drag_from: Option<Point<Pixels>>,
+    started: Instant,
+    /// Changes each time a new scene arrives, so it fades in again.
+    shown_gen: u64,
+}
+
+impl WelcomeStack {
+    fn new() -> Self {
+        Self {
+            scene: None,
+            built_for: None,
+            turn: 32.0,
+            tilt: 27.0,
+            drag_from: None,
+            started: Instant::now(),
+            shown_gen: 0,
+        }
+    }
+}
+
+/// Seconds since 1970 (UTC).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// When a project was opened, in plain words: "Just now", "5 minutes ago",
+/// "2 hours ago", "Yesterday", "3 days ago", or a date such as "Nov 21".
+fn format_opened_ago(opened_at: u64, now: u64) -> String {
+    let ago = now.saturating_sub(opened_at);
+    let plural = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
+    match ago {
+        0..=59 => "Just now".to_string(),
+        60..=3_599 => plural(ago / 60, "minute"),
+        3_600..=86_399 => plural(ago / 3_600, "hour"),
+        86_400..=172_799 => "Yesterday".to_string(),
+        172_800..=604_799 => format!("{} days ago", ago / 86_400),
+        _ => {
+            // Days since 1970 to a calendar date (Howard Hinnant's method).
+            let days = (opened_at / 86_400) as i64 + 719_468;
+            let era = days.div_euclid(146_097);
+            let doe = days - era * 146_097;
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let day = doy - (153 * mp + 2) / 5 + 1;
+            let month = if mp < 10 { mp + 3 } else { mp - 9 };
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!("{} {day}", MONTHS[(month - 1) as usize])
+        }
     }
 }
 
@@ -2598,6 +2804,18 @@ pub fn open_shell_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_when_a_project_was_opened_in_plain_words() {
+        let now = 1_764_500_000;
+        assert_eq!(format_opened_ago(now - 10, now), "Just now");
+        assert_eq!(format_opened_ago(now - 60, now), "1 minute ago");
+        assert_eq!(format_opened_ago(now - 2 * 3_600, now), "2 hours ago");
+        assert_eq!(format_opened_ago(now - 30 * 3_600, now), "Yesterday");
+        assert_eq!(format_opened_ago(now - 3 * 86_400, now), "3 days ago");
+        // 2025-11-21 12:00 UTC
+        assert_eq!(format_opened_ago(1_763_726_400, now), "Nov 21");
+    }
 
     #[test]
     fn formats_scan_progress_plainly_without_punctuation_clutter() {
