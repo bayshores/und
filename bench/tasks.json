@@ -1,0 +1,107 @@
+{
+  "projects": {
+    "und": {
+      "what": "und itself, a Rust workspace",
+      "url": "https://github.com/bayshores/und.git",
+      "commit": "3ab4e32f1c5c2b8d812a0d58d4af350d4d9ab331"
+    },
+    "nest": {
+      "what": "NestJS 11.1.0, a TypeScript framework",
+      "url": "https://github.com/nestjs/nest.git",
+      "commit": "112450bb0cbb847fbff5bec46a1c493587564305"
+    }
+  },
+  "tasks": [
+    {
+      "id": "und-callers",
+      "project": "und",
+      "kind": "what calls a function",
+      "prompt": "Which files call the function `pack_of`? Leave out the file that only defines it, and leave out tests.",
+      "expect": ["prompt.rs", "mcp.rs", "main.rs"]
+    },
+    {
+      "id": "und-impact",
+      "project": "und",
+      "kind": "what a change affects",
+      "prompt": "The function `Pins::load` will get a second parameter. Which files have a call to it that must change? Count tests too.",
+      "expect": ["welcome.rs", "crates/core/src/pins.rs", "crates/cli/src/pins.rs", "answers.rs"]
+    },
+    {
+      "id": "und-string",
+      "project": "und",
+      "kind": "where a string is",
+      "prompt": "Which file holds the error text \"is not on the map of this project\"?",
+      "expect": ["crates/cli/src/pins.rs"]
+    },
+    {
+      "id": "und-several-files",
+      "project": "und",
+      "kind": "a change across several files",
+      "prompt": "The enum `ChangeStatus` will get a new value, `Copied`. Which files outside of tests have code that names a value of this enum (`ChangeStatus::...`), so that they must be looked at?",
+      "expect": ["changes.rs", "diff_sheet.rs", "impact.rs", "answers.rs"],
+      "reject": ["state.rs", "welcome.rs"]
+    },
+    {
+      "id": "und-find",
+      "project": "und",
+      "kind": "find code from a description",
+      "prompt": "In the desktop app, a sign shows on a block when a coding agent reads or edits a file. Which constant sets how long that sign stays, and in which file is it?",
+      "expect": ["MARK_MS", "agent.rs"]
+    },
+    {
+      "id": "und-who-computes",
+      "project": "und",
+      "kind": "what calls a function",
+      "prompt": "The desktop app loads the map again only when the files really differ. Which method computes the value it compares, in which file is that method, and which file calls it?",
+      "expect": ["files_print", "store.rs", "welcome.rs"]
+    },
+    {
+      "id": "nest-callers",
+      "project": "nest",
+      "kind": "what calls a function",
+      "prompt": "Which files call the function `extendArrayMetadata`? Leave out the file that defines it.",
+      "expect": [
+        "exception-filters.decorator.ts",
+        "use-guards.decorator.ts",
+        "use-interceptors.decorator.ts",
+        "use-pipes.decorator.ts",
+        "header.decorator.ts"
+      ]
+    },
+    {
+      "id": "nest-callers-2",
+      "project": "nest",
+      "kind": "what calls a function",
+      "prompt": "Which files call the function `isRouteExcluded`? Leave out the file that defines it.",
+      "expect": ["route-info-path-extractor.ts", "route-path-factory.ts", "middleware/utils.ts"]
+    },
+    {
+      "id": "nest-impact",
+      "project": "nest",
+      "kind": "what a change affects",
+      "prompt": "A new abstract method will be added to the class `AbstractHttpAdapter`. Which classes extend it and must get the method? Count classes in tests too.",
+      "expect": ["ExpressAdapter", "FastifyAdapter", "NoopHttpAdapter"]
+    },
+    {
+      "id": "nest-string",
+      "project": "nest",
+      "kind": "where a string is",
+      "prompt": "Which file holds the error text \"is marked as a scoped provider\"?",
+      "expect": ["packages/core/errors/messages.ts"]
+    },
+    {
+      "id": "nest-several-files",
+      "project": "nest",
+      "kind": "a change across several files",
+      "prompt": "A new transport will be added to the enum `Transport` of the microservices package. Which files have a `switch` over the transport that needs a new `case`?",
+      "expect": ["client-proxy-factory.ts", "server-factory.ts"]
+    },
+    {
+      "id": "nest-find",
+      "project": "nest",
+      "kind": "find code from a description",
+      "prompt": "A TCP microservice listens on a port when no port is given. Which constant holds that port, and in which file is it defined?",
+      "expect": ["TCP_DEFAULT_PORT", "packages/microservices/constants.ts"]
+    }
+  ]
+}
