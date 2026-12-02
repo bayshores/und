@@ -93,6 +93,15 @@ impl SampleProject {
         project
     }
 
+    /// A web app with its own server, as on board A1
+    /// (`canvas::parts::sample`).
+    fn web_app_and_server(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        crate::canvas::parts::sample::write(&root);
+        Self { root }
+    }
+
     fn path(&self) -> &Path {
         &self.root
     }
@@ -512,4 +521,97 @@ fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppC
             "the full text moved at step {at}"
         );
     }
+}
+
+fn shows_parts(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
+    window.read_with(cx, |window, _| window.shows_parts())
+}
+
+/// A project with a web app and a server opens on the new picture; `B`
+/// goes to the building and back, Enter opens the code where it starts,
+/// and Q goes to the quiz.
+fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project =
+        SampleProject::web_app_and_server(if less_motion { "parts-less" } else { "parts" });
+    let (window, cx) = open_window(&project, less_motion, cx);
+    step(cx);
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert!(shows_parts(&window, cx), "the map opens on the picture");
+
+    // B: the building, and back. With motion the action runs when the
+    // key is down.
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the picture again", |window| {
+        window.shows_parts()
+    });
+
+    // The arrow keys do not walk the building's blocks behind it.
+    cx.simulate_keystrokes("right");
+    assert_eq!(selected(&window, cx), None);
+
+    // Enter opens the code where the web app starts. (In a test no
+    // editor is started: `platform::open_in_editor`.)
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter opens where it starts", |window| {
+        window
+            .project
+            .as_ref()
+            .unwrap()
+            .notice_message
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("opened src/main.tsx:3"))
+    });
+    assert!(shows_parts(&window, cx), "the picture stays");
+
+    // Q: the quiz.
+    cx.simulate_keystrokes("q");
+    wait_for(&window, cx, "Q opens the quiz", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Quiz
+    });
+
+    // The choice of the building is kept while the app runs.
+    cx.simulate_keystrokes("secondary-1");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    cx.simulate_keystrokes("secondary-2");
+    cx.simulate_keystrokes("secondary-1");
+    assert!(!shows_parts(&window, cx), "the building is remembered");
+}
+
+#[gpui::test]
+fn a_web_app_with_a_server_opens_on_the_parts_picture(cx: &mut TestAppContext) {
+    use_the_parts_picture(false, cx);
+}
+
+#[gpui::test]
+fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
+    use_the_parts_picture(true, cx);
+}
+
+#[gpui::test]
+fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("no-server");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // A first visit opens on the Story, as before.
+    assert_eq!(tab(&window, cx), ActiveTab::Story);
+    cx.simulate_keystrokes("secondary-1");
+    assert!(!shows_parts(&window, cx));
+    // B does nothing here.
+    cx.simulate_keystrokes("b");
+    step(cx);
+    assert!(!shows_parts(&window, cx));
+    // The arrow keys still walk the building.
+    cx.simulate_keystrokes("right");
+    assert!(selected(&window, cx).is_some());
 }

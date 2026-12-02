@@ -32,6 +32,7 @@ use crate::anim::{
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::StoryState;
+use crate::canvas::parts::{PartsPicture, PartsState};
 use crate::canvas::stack::{
     render_stack_canvas, render_view_switch, FlagSign, StackActions, StackCamera, StackCanvasProps,
     StackClick, StackFlag, StackMarks, StackSettings, StackState,
@@ -91,6 +92,8 @@ struct ScannedBundle {
     elapsed_ms: u128,
     /// Stands for the files as they were scanned (`Store::files_print`).
     files_print: String,
+    /// The new picture of the project, when it has a web app and a server.
+    parts: Option<PartsPicture>,
 }
 
 /// The project read again while it is open.
@@ -103,6 +106,7 @@ enum MapReload {
         node_count: usize,
         edge_count: usize,
         files_print: String,
+        parts: Option<Box<PartsPicture>>,
     },
 }
 
@@ -147,6 +151,9 @@ pub struct ShellWindow {
     stack: StackState,
     /// `true` when the Map tab shows the flat shelves instead of the Stack.
     map_flat: bool,
+    /// The new picture of a project with a web app and a server, which
+    /// the Map shows instead of the Stack when the project fits it.
+    parts: PartsState,
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
@@ -281,6 +288,7 @@ impl ShellWindow {
             launch_overrides,
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
+            parts: PartsState::new(),
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
@@ -307,6 +315,10 @@ impl ShellWindow {
             _appearance_sub: appearance_sub,
         };
         this.load_welcome_stack(cx);
+        // The picture's idle motion stops while the window is not the
+        // active one, and starts again when it is.
+        this.parts
+            .keep(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
 
         if let Some(path) = initial_path {
             this.start_scan(path, cx);
@@ -575,8 +587,11 @@ impl ShellWindow {
             let index = Arc::new(GraphIndex::new(graph));
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
+            let name = folder_display_name(&canonical_root);
+            let parts = PartsPicture::from_store(&index, &store, &name);
             Ok::<ScannedBundle, anyhow::Error>(ScannedBundle {
-                name: folder_display_name(&canonical_root),
+                name,
+                parts,
                 root: canonical_root,
                 index,
                 overview,
@@ -642,7 +657,13 @@ impl ShellWindow {
                         view.map_reloading = false;
                         let mut prefs = RepoPreferencesStore::load();
                         let overrides = std::mem::take(&mut view.launch_overrides);
-                        let state = ProjectState::new(
+                        // A project with a web app and a server opens on
+                        // its picture, on the Map tab, unless the launch
+                        // asked for another tab.
+                        let opens_on_parts = bundle.parts.is_some();
+                        let asked_tab = overrides.initial_tab.is_some();
+                        view.parts.open(&bundle.root, bundle.parts);
+                        let mut state = ProjectState::new(
                             bundle.root,
                             bundle.name,
                             bundle.index,
@@ -653,6 +674,9 @@ impl ShellWindow {
                             &mut prefs,
                             &overrides,
                         );
+                        if opens_on_parts && !asked_tab {
+                            state.set_tab(ActiveTab::Map);
+                        }
                         view.attach_story_views(&state, cx);
                         view.cached_proof = None;
                         view.expanded_neighbors = None;
@@ -881,7 +905,9 @@ impl ShellWindow {
                 let graph = store.load_graph()?;
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
+                let name = folder_display_name(&bg_root);
                 Ok(MapReload::Changed {
+                    parts: PartsPicture::from_store(&index, &store, &name).map(Box::new),
                     overview: index.overview(),
                     index,
                     node_count,
@@ -908,6 +934,7 @@ impl ShellWindow {
                     node_count,
                     edge_count,
                     files_print,
+                    parts,
                 }) = reload
                 else {
                     // The map is as it was, but a saved file that is
@@ -922,6 +949,7 @@ impl ShellWindow {
                     view.pins = pins;
                 }
                 view.map_print = files_print;
+                view.parts.read_again(&root, parts.map(|parts| *parts));
                 if let Some(proj) = view.project.as_mut() {
                     // A selected file that is gone is selected no more.
                     let gone = proj
@@ -1450,6 +1478,9 @@ impl ShellWindow {
         }
         let tab = proj.active_tab;
         let glides = !platform::reduce_motion_enabled();
+        if tab == ActiveTab::Map && self.parts_key(key, back, cx) {
+            return;
+        }
 
         // Keys of every tab.
         match key {
@@ -2244,6 +2275,8 @@ impl ShellWindow {
         if self.catch_up.is_some() {
             return self.render_catch_up_workspace(theme, window, cx);
         }
+        let parts = self.parts_element(theme, window, cx);
+        let shows_parts = parts.is_some();
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
@@ -2392,7 +2425,9 @@ impl ShellWindow {
                 });
             }),
         );
-        let picture = if self.map_flat {
+        let picture = if let Some(parts) = parts {
+            parts
+        } else if self.map_flat {
             render_territory_canvas(
                 TerritoryCanvasProps {
                     index: &proj.index,
@@ -2433,7 +2468,7 @@ impl ShellWindow {
             .min_w_0()
             .h_full()
             .child(picture)
-            .child(view_switch);
+            .children((!shows_parts).then_some(view_switch));
 
         let code_sheet_el = proj
             .selected_file_id
@@ -2547,6 +2582,10 @@ impl ShellWindow {
         });
 
         let panel = code_sheet_animated.or_else(|| {
+            // The new picture takes the whole tab, as on its board.
+            if shows_parts {
+                return None;
+            }
             let weak_pick = cx.weak_entity();
             let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
             let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
@@ -2673,9 +2712,17 @@ impl ShellWindow {
     /// A pinch on the trackpad. It zooms the picture under the pointer,
     /// as Cmd or Ctrl with scrolling does.
     fn pinched(&mut self, magnification: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let over_picture = self
-            .stack
-            .painted_at
+        let on_parts = self.shows_parts()
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        let painted_at = if on_parts {
+            &self.parts.painted_at
+        } else {
+            &self.stack.painted_at
+        };
+        let over_picture = painted_at
             .get()
             .is_some_and(|picture| picture.contains(&window.mouse_position()));
         let covered = self.themes_open
@@ -2687,7 +2734,9 @@ impl ShellWindow {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
-        if proj.active_tab == ActiveTab::Map && self.map_flat {
+        if on_parts {
+            self.parts.zoom_by(step, false);
+        } else if proj.active_tab == ActiveTab::Map && self.map_flat {
             proj.camera.zoom_by(step);
         } else {
             self.stack.zoom_by(step, false);
@@ -2699,6 +2748,9 @@ impl ShellWindow {
     /// is "Fit". The Stack is the picture of every tab, but for the Map
     /// laid flat.
     fn zoom_picture(&mut self, by: Option<f32>, cx: &mut Context<Self>) {
+        if self.zoom_parts(by, cx) {
+            return;
+        }
         let Some(proj) = self.project.as_mut() else {
             return;
         };
@@ -4348,6 +4400,8 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
     }
     Some(magnification.clamp(-0.18, 0.18))
 }
+
+mod parts_view;
 
 #[cfg(test)]
 mod window_tests;
