@@ -171,6 +171,8 @@ enum Command {
         /// With --answer: read the answer from this file.
         #[arg(long, requires = "answer")]
         file: Option<PathBuf>,
+        #[command(flatten)]
+        edits: Box<explain::Edits>,
         /// List the agents und knows, and which are on this computer.
         #[arg(long)]
         agents: bool,
@@ -467,6 +469,7 @@ fn main() -> ExitCode {
             feature,
             answer,
             file,
+            edits,
             agents,
             json,
         } => explain::run(explain::Options {
@@ -483,6 +486,7 @@ fn main() -> ExitCode {
             file,
             agents,
             json,
+            edits,
         }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
         Command::Rehearse {

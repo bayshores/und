@@ -23,6 +23,9 @@ use und_core::{scan, ScanOptions};
 
 use crate::with_commas;
 
+mod edits;
+pub use edits::Edits;
+
 /// What `und explain` was asked to do.
 pub struct Options {
     pub path: PathBuf,
@@ -38,6 +41,7 @@ pub struct Options {
     pub file: Option<PathBuf>,
     pub agents: bool,
     pub json: bool,
+    pub edits: Box<Edits>,
 }
 
 /// The name stored with an answer that was pasted by hand.
@@ -54,6 +58,9 @@ pub fn run(options: Options) -> Result<()> {
         force: false,
     })?
     .db_path;
+    if options.edits.any() {
+        return edits::apply(&db_path, &options.edits);
+    }
     if options.task {
         return print_task(&root, &db_path, options.feature.as_deref());
     }
@@ -262,6 +269,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "hidden": f.hidden,
                 "out_of_date": f.stale_files,
             })).collect::<Vec<_>>(),
+            "edits": edits::facts(db_path)?,
             "agent": agent.map(|agent| json!({
                 "name": agent.name(),
                 "known": matches!(agent, AgentCommand::Known { .. }),
@@ -282,6 +290,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
         return Ok(());
     }
     print_features(&features);
+    edits::print(db_path)?;
     println!();
     match agent {
         Some(agent) => println!("A run would use {}.", shown(&agent.name())),
