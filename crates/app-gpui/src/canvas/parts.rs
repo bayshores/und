@@ -61,6 +61,9 @@ pub struct FeaturePicture {
     /// The look it is drawn in: the recipe's, or strips when that look
     /// does not fit the project (`parts_looks::feature_scene`).
     pub look: und_core::explain::Arrangement,
+    /// Each feature's way as a line, for a recipe with `ways: lines`
+    /// (`ways_lines`).
+    pub lines: Vec<crate::canvas::ways_lines::WayLine>,
 }
 
 impl FeaturePicture {
@@ -85,10 +88,12 @@ impl FeaturePicture {
         if scene.grounds.is_empty() {
             return None;
         }
+        let walks = walks_of(index, &scene, explained, root);
         Some(Self {
             words: PartsWords::of(index, &scene, project),
             said: FeatureWords::of(index, &scene, explained),
-            walks: walks_of(index, &scene, explained, root),
+            lines: crate::canvas::ways_lines::lines_of(index, &scene, explained, &walks),
+            walks,
             scene,
             look,
         })

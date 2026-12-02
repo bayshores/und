@@ -152,6 +152,9 @@ pub enum Thing {
     /// While a feature is walked, the call that leads to its stop number
     /// `n`, as a line on the ground.
     Call(usize),
+    /// The way of feature `n` drawn as a line, with the dots on its stops
+    /// (`ways_lines`).
+    WayLine(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
