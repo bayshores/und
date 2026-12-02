@@ -9,5 +9,7 @@
 //! put directly in `tests/` still runs, as a program of its own.
 
 mod closed_pipe;
+mod common;
 mod explain;
 mod explain_edits;
+mod foreign_map;

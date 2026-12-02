@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use und_core::agents::AgentCommand;
 use und_core::explain::{
-    apply_features, apply_way, Job, JobEvent, RunLock, ALREADY_RUNNING, CHANGED_FILES,
+    apply_features, apply_way, Job, JobEvent, RunLock, Ways, ALREADY_RUNNING, CHANGED_FILES,
     MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
 };
 use und_core::store::Store;
+use und_core::trust::FOREIGN_MAP;
 use und_core::{scan, ScanOptions};
 
 const KEYS: [&str; 3] = [
@@ -77,6 +78,8 @@ enum Step {
     WaitFor(PathBuf),
     /// Appends a line with this word to the file.
     Append(PathBuf, &'static str),
+    /// Prints this file.
+    Print(PathBuf),
     /// Appends its own process id to the file (Unix only).
     #[cfg(unix)]
     RecordPid(PathBuf),
@@ -105,6 +108,7 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                 match step {
                     Step::Answer => lines.push(format!("type \"{}\"", text(&answer(key)))),
                     Step::Update => lines.push(format!("type \"{}\"", text(&update(key)))),
+                    Step::Print(file) => lines.push(format!("type \"{}\"", text(file))),
                     Step::Hang => lines.push("ping -n 600 127.0.0.1 >nul".to_string()),
                     Step::WaitFor(file) => {
                         label += 1;
@@ -154,6 +158,7 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                 lines.push(match step {
                     Step::Answer => format!("cat '{}'", text(&answer(key))),
                     Step::Update => format!("cat '{}'", text(&update(key))),
+                    Step::Print(file) => format!("cat '{}'", text(file)),
                     Step::Hang => "sleep 600".to_string(),
                     Step::WaitFor(file) => {
                         format!("while [ ! -e '{}' ]; do sleep 0.02; done", text(file))
@@ -957,4 +962,131 @@ fn a_job_through_another_spelling_of_the_path_still_waits_its_turn() {
     // Nothing was put in the project for the lock.
     assert!(!project.join(".und").join("explain.lock").exists());
     drop(held);
+}
+
+// ---------------------------------------------------------------------------
+// The recipe job
+// ---------------------------------------------------------------------------
+
+/// A fake agent that runs `before`, writes "asked" into `log` and prints
+/// the canned answer `name`, for every task.
+fn recipe_agent(folder: &Path, log: &Path, name: &str, before: Vec<Step>) -> AgentCommand {
+    let mut steps = before;
+    steps.push(Step::Append(log.to_path_buf(), "asked"));
+    steps.push(Step::Print(answers().join(name)));
+    fake_agent(folder, &steps, &[])
+}
+
+fn runs(project: &Path) -> i64 {
+    rusqlite::Connection::open(Store::default_path(project))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM explain_runs", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_recipe_job_stores_the_recipe() {
+    let (folder, project) = explained("recipe");
+    let log = folder.join("log.txt");
+    let agent = recipe_agent(&folder, &log, "recipe-subway.json", vec![]);
+    let mut events = Vec::new();
+    let report = Job::recipe(&project, None, agent, "draw it like a subway map", 700)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(logged(&log), ["asked"], "one call");
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.error, None);
+    let said = report.said.as_ref().unwrap();
+    assert_eq!(said.changed, ["arrangement", "ways"]);
+    assert_eq!(
+        said.sentence,
+        "strips, with each feature's way drawn as a line"
+    );
+    assert!(matches!(
+        events[0],
+        JobEvent::Tokens {
+            used: _,
+            estimate: 700
+        }
+    ));
+    assert!(matches!(events.last(), Some(JobEvent::Done(r)) if *r == report));
+    assert_eq!(events.len(), 2, "{events:?}");
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(store.recipe_edits().unwrap().ways, Some(Ways::Lines));
+    let (finished, outcome, _, _) = run_row(&project, report.run);
+    assert!(finished);
+    assert_eq!(outcome, "stored");
+}
+
+#[test]
+fn a_recipe_job_whose_agent_changes_a_file_stores_nothing() {
+    let (folder, project) = explained("recipe-changes");
+    let log = folder.join("log.txt");
+    let change = Step::Append(project.join("src/api.ts"), "changed");
+    let agent = recipe_agent(&folder, &log, "recipe-subway.json", vec![change]);
+    let mut events = Vec::new();
+    let report = Job::recipe(&project, None, agent, "draw it like a subway map", 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert!(report.files_changed && report.said.is_none());
+    assert!(report.error.as_deref().unwrap().starts_with(CHANGED_FILES));
+    assert!(
+        matches!(events.last(), Some(JobEvent::Failed(why)) if why.starts_with(CHANGED_FILES)),
+        "{events:?}"
+    );
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(store.recipe_edits().unwrap().ways, None);
+    assert_eq!(run_row(&project, report.run).1, "refused");
+}
+
+#[test]
+fn a_recipe_job_asks_nothing_when_it_cannot_ask() {
+    // A map someone else made.
+    let (folder, project) = explained("recipe-foreign");
+    let log = folder.join("log.txt");
+    let agent = recipe_agent(&folder, &log, "recipe-subway.json", vec![]);
+    rusqlite::Connection::open(Store::default_path(&project))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let runs_before = runs(&project);
+    let mut events = Vec::new();
+    let report = Job::recipe(&project, None, agent.clone(), "subway", 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+    let error = report.error.unwrap();
+    assert!(error.starts_with(FOREIGN_MAP), "{error}");
+    assert_eq!(events, [JobEvent::Failed(error)]);
+    assert!(!log.exists(), "no agent was asked");
+    assert_eq!(runs(&project), runs_before, "no run was started");
+
+    // A map that looks different from the one the features were written
+    // for.
+    let (folder, project) = explained("recipe-different");
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    let log = folder.join("log.txt");
+    let agent = recipe_agent(&folder, &log, "recipe-subway.json", vec![]);
+    let mut events = Vec::new();
+    let report = Job::recipe(&project, None, agent, "subway", 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+    assert_eq!(report.error.as_deref(), Some(MAP_LOOKS_DIFFERENT));
+    assert_eq!(events, [JobEvent::Failed(MAP_LOOKS_DIFFERENT.to_string())]);
+    assert!(!log.exists(), "no agent was asked");
+
+    // No words.
+    let (folder, project) = explained("recipe-no-words");
+    let log = folder.join("log.txt");
+    let agent = recipe_agent(&folder, &log, "recipe-subway.json", vec![]);
+    let report = Job::recipe(&project, None, agent, "  ", 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.is_some() && report.run == 0);
+    assert!(!log.exists(), "no agent was asked");
 }
