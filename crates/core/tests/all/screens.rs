@@ -74,7 +74,14 @@ impl Project {
     fn add(&self, name: &str, bytes: &[u8]) -> anyhow::Result<screens::Screen> {
         let file = self.work.join("images").join(name);
         fs::write(&file, bytes).unwrap();
-        screens::add(&self.store(), &self.shelf, &file, FUNCTION, Source::Person)
+        screens::add(
+            &self.store(),
+            &self.shelf,
+            &file,
+            FUNCTION,
+            Source::Person,
+            None,
+        )
     }
 
     fn refused(&self, name: &str, bytes: &[u8]) -> String {
@@ -269,6 +276,7 @@ fn what_is_not_a_small_png_jpeg_or_webp_is_refused_in_one_sentence() {
         &file,
         "src/api.ts#noSuchFunction",
         Source::Agent,
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -285,6 +293,7 @@ fn what_is_not_a_small_png_jpeg_or_webp_is_refused_in_one_sentence() {
             &link,
             FUNCTION,
             Source::Person,
+            None,
         )
         .unwrap_err();
         assert_eq!(
@@ -540,6 +549,7 @@ fn escape_codes_in_a_name_do_not_reach_the_sentence() {
         &file,
         function,
         Source::Agent,
+        None,
     )
     .unwrap_err()
     .to_string();
@@ -553,4 +563,74 @@ fn escape_codes_in_a_name_do_not_reach_the_sentence() {
         let said = project.refused("bad\u{1b}[2J\nname.svg", b"<svg/>");
         assert!(!said.contains('\u{1b}') && !said.contains('\n'), "{said:?}");
     }
+}
+
+#[test]
+fn an_agents_name_is_kept_only_as_a_short_clean_label() {
+    assert_eq!(
+        screens::label("claude-code\u{1b}[31m\nnext").as_deref(),
+        Some("claude-code next")
+    );
+    assert_eq!(
+        screens::label(&"x".repeat(500)).unwrap().len(),
+        screens::LABEL_LIMIT
+    );
+    assert_eq!(screens::label(" \u{1b}[2J "), None);
+}
+
+#[test]
+fn refusals_about_the_file_are_marked_so_an_agent_hears_one_sentence() {
+    let project = Project::new("about-file");
+    let marked = |error: anyhow::Error| error.downcast_ref::<NotAdded>().unwrap().about_the_file;
+    let file = project.work.join("images/notes.png");
+    fs::write(&file, "text").unwrap();
+    let add = |path: &Path, function: &str| {
+        screens::add(
+            &project.store(),
+            &project.shelf,
+            path,
+            function,
+            Source::Agent,
+            None,
+        )
+    };
+    assert!(marked(add(&file, FUNCTION).unwrap_err()));
+    assert!(marked(
+        add(&project.work.join("images/gone.png"), FUNCTION).unwrap_err()
+    ));
+    assert!(marked(
+        add(&project.work.join("images"), FUNCTION).unwrap_err()
+    ));
+    let wrong = add(&file, "src/api.ts#nothing").unwrap_err();
+    assert!(!marked(wrong));
+    let tall = project.work.join("images/tall.png");
+    fs::write(&tall, png_claiming(10, 9000, 8)).unwrap();
+    assert!(
+        !marked(add(&tall, FUNCTION).unwrap_err()),
+        "an image may say its size"
+    );
+}
+
+#[test]
+fn a_screens_table_from_before_the_label_gets_one() {
+    let project = Project::new("old-table");
+    Connection::open(Store::default_path(&project.root))
+        .unwrap()
+        .execute("ALTER TABLE screens DROP COLUMN label", [])
+        .unwrap();
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+    let file = project.work.join("images/shot.png");
+    fs::write(&file, &png).unwrap();
+    let screen = screens::add(
+        &project.store(),
+        &project.shelf,
+        &file,
+        FUNCTION,
+        Source::Agent,
+        Some("codex"),
+    )
+    .unwrap();
+    assert_eq!(screen.label.as_deref(), Some("codex"));
+    let listed = screens::list(&project.store(), &project.shelf).unwrap();
+    assert_eq!(listed[0].label.as_deref(), Some("codex"));
 }
