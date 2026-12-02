@@ -1,0 +1,365 @@
+//! How a button feels: the timings and curves of pointing at it, pressing
+//! it and letting go, and the small events its code gives out.
+//!
+//! One place for the whole app, so every button moves the same way. No
+//! GPUI types: everything is a plain function of time in milliseconds, so
+//! a test or a clip can play a press frame by frame.
+//!
+//! - Pointed at: the words light up and a thin line under them draws
+//!   itself, in `POINT_IN_MS`. When the pointer leaves, it fades in
+//!   `POINT_OUT_MS`.
+//! - Pressed: down at once, in the same frame as the mouse button. Not
+//!   eased in.
+//! - Let go: the button comes back in `SETTLE_MS`, past its place by a
+//!   little and back, and the action starts in the same frame.
+//! - With Motion: Less: nothing moves. The colors and the line change at
+//!   once, and a press is only a change of color.
+//!
+//! The events (`ButtonEvent`) are for whatever wants to react to a button:
+//! the sound of issue #312 listens to them. This module plays no sound.
+
+use crate::anim::ease_out_cubic;
+
+/// The words light up and the line under them draws, this long.
+pub const POINT_IN_MS: f32 = 80.0;
+/// The light fades, this long, when the pointer leaves.
+pub const POINT_OUT_MS: f32 = 120.0;
+/// How far a pressed button goes down.
+pub const PRESS_DEPTH_PX: f32 = 2.0;
+/// How long a button takes to come back after it was let go.
+pub const SETTLE_MS: f32 = 160.0;
+/// The line under pointed words is this thick, and this much thicker
+/// while pressed.
+pub const EDGE_PX: f32 = 1.5;
+pub const EDGE_PRESSED_EXTRA_PX: f32 = 1.0;
+/// A button can be clicked at least this high, whatever its text height.
+pub const HIT_MIN_HEIGHT_PX: f32 = 40.0;
+/// And this much wider than its words, on each side.
+pub const HIT_PAD_X_PX: f32 = 8.0;
+
+/// Damping and speed of the settle: `exp(-DAMPING x) cos(TURNS 2 pi x)`
+/// over `x` from 0 to 1. The first crossing of zero is at about 60 ms and
+/// the button goes past its place by about a fifth of its depth.
+const SETTLE_DAMPING: f32 = 2.0;
+const SETTLE_TURNS: f32 = 0.65;
+
+/// How a button looks now, all of it from 0 (at rest) to 1 (full) except
+/// `dy_px`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ButtonLook {
+    /// How lit its words are: they take the color of the thing they act
+    /// on (the accent).
+    pub lit: f32,
+    /// How much of the line under the words is drawn.
+    pub reveal: f32,
+    /// How far down it is, in pixels. Negative while it comes back past
+    /// its place.
+    pub dy_px: f32,
+    /// Pressed: the words and the key flash to white.
+    pub flash: f32,
+    /// Pressed: the line is thicker by `EDGE_PRESSED_EXTRA_PX` times this.
+    pub edge: f32,
+}
+
+impl ButtonLook {
+    /// The thickness of the line under the words.
+    pub fn edge_px(&self) -> f32 {
+        EDGE_PX + EDGE_PRESSED_EXTRA_PX * self.edge
+    }
+}
+
+/// The pointer is on the button since `since_ms`: how lit it is, 0 to 1.
+pub fn pointed_in(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    ease_out_cubic(since_ms / POINT_IN_MS)
+}
+
+/// The pointer left `since_ms` ago while the button was `from` lit.
+pub fn pointed_out(from: f32, since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.0;
+    }
+    from * (1.0 - ease_out_cubic(since_ms / POINT_OUT_MS))
+}
+
+/// How far down a button is, in pixels, `since_ms` after it was let go
+/// (`PRESS_DEPTH_PX` at 0, a little less than 0 once, 0 at the end).
+pub fn settle_dy(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || since_ms >= SETTLE_MS {
+        return 0.0;
+    }
+    let x = (since_ms / SETTLE_MS).max(0.0);
+    PRESS_DEPTH_PX * (-SETTLE_DAMPING * x).exp() * (SETTLE_TURNS * std::f32::consts::TAU * x).cos()
+}
+
+/// Something that happened to a button. `K` names the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonEvent<K> {
+    /// The pointer came onto the button.
+    PointedAt(K),
+    /// The mouse button went down on it.
+    Pressed(K),
+    /// The mouse button went up on it after it went down on it: the
+    /// action starts now.
+    Released(K),
+    /// It was pressed or let go, and it cannot do anything now.
+    CannotDo(K),
+}
+
+/// What the buttons of one screen are doing: which one the pointer is on,
+/// which one is down, and when it started. It gives out the events and
+/// the look of each button for any moment.
+#[derive(Debug, Clone)]
+pub struct ButtonTracker<K> {
+    over: Option<(K, f32)>,
+    /// The button the pointer left last, when, and how lit it was.
+    left: Option<(K, f32, f32)>,
+    down: Option<(K, f32)>,
+    /// The button that was let go last, and when.
+    up: Option<(K, f32)>,
+}
+
+impl<K> Default for ButtonTracker<K> {
+    fn default() -> Self {
+        ButtonTracker {
+            over: None,
+            left: None,
+            down: None,
+            up: None,
+        }
+    }
+}
+
+impl<K: Copy + PartialEq> ButtonTracker<K> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The pointer is now on `over` (`None`: on no button) at `now_ms`.
+    pub fn pointer_moved(
+        &mut self,
+        over: Option<K>,
+        now_ms: f32,
+        reduce_motion: bool,
+    ) -> Vec<ButtonEvent<K>> {
+        let before = self.over.map(|(key, _)| key);
+        if before == over {
+            return Vec::new();
+        }
+        if let Some((key, since)) = self.over.take() {
+            let lit = pointed_in(now_ms - since, reduce_motion);
+            self.left = Some((key, now_ms, lit));
+        }
+        let mut events = Vec::new();
+        if let Some(key) = over {
+            self.over = Some((key, now_ms));
+            events.push(ButtonEvent::PointedAt(key));
+        }
+        events
+    }
+
+    /// The mouse button went down with the pointer on `over`. `can` says
+    /// whether that button can do anything now.
+    pub fn mouse_down(
+        &mut self,
+        over: Option<K>,
+        now_ms: f32,
+        can: impl Fn(K) -> bool,
+    ) -> Vec<ButtonEvent<K>> {
+        let Some(key) = over else {
+            self.down = None;
+            return Vec::new();
+        };
+        self.up = None;
+        if !can(key) {
+            self.down = None;
+            return vec![ButtonEvent::CannotDo(key)];
+        }
+        self.down = Some((key, now_ms));
+        vec![ButtonEvent::Pressed(key)]
+    }
+
+    /// The mouse button went up with the pointer on `over`. The action
+    /// starts (`Released`) only when it went down on the same button.
+    pub fn mouse_up(&mut self, over: Option<K>, now_ms: f32) -> Vec<ButtonEvent<K>> {
+        let down = self.down.take();
+        match (down, over) {
+            (Some((pressed, _)), Some(key)) if pressed == key => {
+                self.up = Some((key, now_ms));
+                vec![ButtonEvent::Released(key)]
+            }
+            (Some((pressed, _)), _) => {
+                // Let go somewhere else: it comes back, and nothing starts.
+                self.up = Some((pressed, now_ms));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// How `key` looks at `now_ms`.
+    pub fn look(&self, key: K, now_ms: f32, reduce_motion: bool) -> ButtonLook {
+        let mut look = ButtonLook::default();
+        if let Some((over, since)) = self.over {
+            if over == key {
+                let lit = pointed_in(now_ms - since, reduce_motion);
+                look.lit = lit;
+                look.reveal = lit;
+            }
+        }
+        if let Some((gone, at, from)) = self.left {
+            if gone == key && self.over.is_none_or(|(over, _)| over != key) {
+                let lit = pointed_out(from, now_ms - at, reduce_motion);
+                look.lit = lit;
+                look.reveal = lit;
+            }
+        }
+        if let Some((down, _)) = self.down {
+            if down == key {
+                // Down at once: the first frame of the press is all the
+                // way down.
+                look.lit = 1.0;
+                look.reveal = 1.0;
+                look.flash = 1.0;
+                look.edge = 1.0;
+                look.dy_px = if reduce_motion { 0.0 } else { PRESS_DEPTH_PX };
+            }
+        } else if let Some((up, at)) = self.up {
+            if up == key && now_ms - at < SETTLE_MS {
+                let since = now_ms - at;
+                let share = 1.0 - ease_out_cubic(since / SETTLE_MS);
+                look.flash = share;
+                look.edge = share;
+                look.dy_px = settle_dy(since, reduce_motion);
+            }
+        }
+        look
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Id {
+        Walk,
+        Exact,
+    }
+
+    #[test]
+    fn pointing_arrives_in_eighty_milliseconds_and_leaves_in_a_hundred_and_twenty() {
+        assert_eq!(pointed_in(0.0, false), 0.0);
+        assert!(pointed_in(40.0, false) > 0.5, "ease-out: fast at first");
+        assert_eq!(pointed_in(POINT_IN_MS, false), 1.0);
+        assert_eq!(pointed_in(500.0, false), 1.0);
+        assert_eq!(pointed_out(1.0, 0.0, false), 1.0);
+        assert_eq!(pointed_out(1.0, POINT_OUT_MS, false), 0.0);
+        assert!((pointed_out(0.5, 60.0, false) - 0.5 * (1.0 - ease_out_cubic(0.5))).abs() < 1e-6);
+        // Motion: Less is a change of color at once.
+        assert_eq!(pointed_in(0.0, true), 1.0);
+        assert_eq!(pointed_out(1.0, 0.0, true), 0.0);
+    }
+
+    #[test]
+    fn the_settle_starts_down_goes_past_its_place_once_and_ends_at_rest() {
+        assert!((settle_dy(0.0, false) - PRESS_DEPTH_PX).abs() < 1e-6);
+        let samples: Vec<f32> = (0..=16)
+            .map(|n| settle_dy(n as f32 * 10.0, false))
+            .collect();
+        let lowest = samples.iter().copied().fold(f32::MAX, f32::min);
+        assert!(lowest < -0.2, "a small overshoot: {lowest}");
+        assert!(
+            lowest > -PRESS_DEPTH_PX * 0.4,
+            "and only a small one: {lowest}"
+        );
+        // One crossing of zero going up, one coming back: no ringing.
+        let crossings = samples
+            .windows(2)
+            .filter(|pair| (pair[0] > 0.0) != (pair[1] > 0.0))
+            .count();
+        assert!(crossings <= 2, "{samples:?}");
+        assert_eq!(settle_dy(SETTLE_MS, false), 0.0);
+        assert_eq!(settle_dy(0.0, true), 0.0);
+    }
+
+    #[test]
+    fn a_press_goes_down_in_its_first_frame_and_the_action_starts_on_release() {
+        let mut tracker = ButtonTracker::new();
+        let can = |_| true;
+        assert_eq!(
+            tracker.pointer_moved(Some(Id::Walk), 100.0, false),
+            [ButtonEvent::PointedAt(Id::Walk)]
+        );
+        assert!(tracker
+            .pointer_moved(Some(Id::Walk), 110.0, false)
+            .is_empty());
+        let rest = tracker.look(Id::Walk, 400.0, false);
+        assert_eq!((rest.lit, rest.reveal, rest.dy_px), (1.0, 1.0, 0.0));
+
+        assert_eq!(
+            tracker.mouse_down(Some(Id::Walk), 500.0, can),
+            [ButtonEvent::Pressed(Id::Walk)]
+        );
+        let down = tracker.look(Id::Walk, 500.0, false);
+        assert_eq!(down.dy_px, PRESS_DEPTH_PX, "all the way down at once");
+        assert_eq!(down.flash, 1.0);
+        // Another button is not touched.
+        assert_eq!(tracker.look(Id::Exact, 500.0, false), ButtonLook::default());
+
+        assert_eq!(
+            tracker.mouse_up(Some(Id::Walk), 620.0),
+            [ButtonEvent::Released(Id::Walk)]
+        );
+        let up = tracker.look(Id::Walk, 620.0, false);
+        assert_eq!(up.dy_px, PRESS_DEPTH_PX, "it starts coming back from down");
+        let later = tracker.look(Id::Walk, 620.0 + SETTLE_MS, false);
+        assert_eq!((later.dy_px, later.flash, later.edge), (0.0, 0.0, 0.0));
+        let past = tracker.look(Id::Walk, 620.0 + 100.0, false);
+        assert!(past.dy_px < 0.0, "a little past its place");
+    }
+
+    #[test]
+    fn letting_go_somewhere_else_starts_nothing_and_a_button_that_cannot_says_so() {
+        let mut tracker = ButtonTracker::new();
+        tracker.mouse_down(Some(Id::Walk), 0.0, |_| true);
+        assert!(tracker.mouse_up(Some(Id::Exact), 50.0).is_empty());
+        assert!(
+            tracker.mouse_up(Some(Id::Walk), 60.0).is_empty(),
+            "already up"
+        );
+        assert_eq!(
+            tracker.mouse_down(Some(Id::Exact), 100.0, |id| id != Id::Exact),
+            [ButtonEvent::CannotDo(Id::Exact)]
+        );
+        assert_eq!(tracker.look(Id::Exact, 100.0, false).dy_px, 0.0);
+        assert!(tracker.mouse_up(Some(Id::Exact), 150.0).is_empty());
+    }
+
+    #[test]
+    fn with_motion_less_a_press_is_only_a_change_of_color() {
+        let mut tracker = ButtonTracker::new();
+        tracker.pointer_moved(Some(Id::Walk), 0.0, true);
+        tracker.mouse_down(Some(Id::Walk), 10.0, |_| true);
+        let down = tracker.look(Id::Walk, 10.0, true);
+        assert_eq!((down.dy_px, down.flash), (0.0, 1.0));
+        tracker.mouse_up(Some(Id::Walk), 20.0);
+        assert_eq!(tracker.look(Id::Walk, 30.0, true).dy_px, 0.0);
+        tracker.pointer_moved(None, 40.0, true);
+        assert_eq!(tracker.look(Id::Walk, 40.0, true).lit, 0.0);
+    }
+
+    #[test]
+    fn leaving_fades_the_light_from_where_it_was() {
+        let mut tracker = ButtonTracker::new();
+        tracker.pointer_moved(Some(Id::Walk), 0.0, false);
+        // Leaves while half lit.
+        let half = pointed_in(20.0, false);
+        tracker.pointer_moved(None, 20.0, false);
+        let start = tracker.look(Id::Walk, 20.0, false).lit;
+        assert!((start - half).abs() < 1e-6);
+        assert_eq!(tracker.look(Id::Walk, 20.0 + POINT_OUT_MS, false).lit, 0.0);
+    }
+}

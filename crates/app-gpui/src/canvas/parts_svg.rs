@@ -1654,19 +1654,55 @@ mod tests {
         found
     }
 
-    /// Where a row's actions stand in a variant, as SVG, and how wide
-    /// each is.
+    /// Where an action stands in a variant: its left edge and right edge
+    /// (the key and the words, with the outline of variant C), and the
+    /// middle of its row.
+    #[derive(Clone, Copy, Debug)]
+    struct Placed {
+        key: ActionKey,
+        left: f32,
+        right: f32,
+        middle: f32,
+    }
+
+    impl Placed {
+        /// Where a click counts: the words and the key, with room around.
+        fn hit(&self) -> (f32, f32, f32, f32) {
+            use crate::anim::button::{HIT_MIN_HEIGHT_PX, HIT_PAD_X_PX};
+            (
+                self.left - HIT_PAD_X_PX,
+                self.middle - HIT_MIN_HEIGHT_PX / 2.0,
+                self.right + HIT_PAD_X_PX,
+                self.middle + HIT_MIN_HEIGHT_PX / 2.0,
+            )
+        }
+    }
+
+    /// The action under `at`, if any.
+    fn action_at(placed: &[Placed], at: Pt) -> Option<ActionKey> {
+        placed
+            .iter()
+            .find(|p| {
+                let (x0, y0, x1, y1) = p.hit();
+                at.x >= x0 && at.x < x1 && at.y >= y0 && at.y < y1
+            })
+            .map(|p| p.key)
+    }
+
+    /// The rows of `actions` in a variant, as SVG, and where each action
+    /// stands. `look` gives how each action looks now.
     fn variant_svg(
         variant: char,
         actions: &[RowAction],
-        pointed: Option<ActionKey>,
+        look: &dyn Fn(ActionKey) -> crate::anim::button::ButtonLook,
         colors: &PartsColors,
         measure: &dyn Measure,
-    ) -> String {
+    ) -> (String, Vec<Placed>) {
         use crate::canvas::parts_frame::mix;
         const KEY_SIZE: f32 = 16.0;
         const WORDS_SIZE: f32 = 18.0;
         let mut svg = String::new();
+        let mut placed = Vec::new();
         let text = |svg: &mut String,
                     x: f32,
                     base: f32,
@@ -1699,7 +1735,7 @@ mod tests {
             let mut x = row[0].left;
             let base = middle + 6.0;
             for action in row {
-                let lit = pointed == Some(action.key);
+                let look = look(action.key);
                 let key = action.key.label();
                 let key_w = measure.width(key, KEY_SIZE, FontWeight::NORMAL, true);
                 let words_w = measure.width(
@@ -1712,35 +1748,55 @@ mod tests {
                     },
                     false,
                 );
-                let words_color = if lit { colors.accent } else { colors.text };
+                // The main action is the one to see at a glance: bold
+                // words and an accent key. The others are quieter.
+                let words_rest = if action.main {
+                    colors.text
+                } else {
+                    mix(colors.text, colors.canvas, 0.15)
+                };
+                let words_color = mix(
+                    mix(words_rest, colors.accent, look.lit),
+                    colors.white,
+                    look.flash,
+                );
+                let key_rest = if action.main {
+                    colors.accent
+                } else {
+                    colors.text_quiet
+                };
+                let key_color = mix(key_rest, colors.white, (look.lit * 0.5).max(look.flash));
+                let box_pad = if variant == 'C' { 8.0 } else { 0.0 };
                 let (key_x, words_x, end) = match variant {
                     'A' => (x, x + key_w + 10.0, x + key_w + 10.0 + words_w),
                     'B' => (x + words_w + 12.0, x, x + words_w + 12.0 + key_w),
-                    _ => (
-                        x + 8.0,
-                        x + key_w + 16.0 + 10.0,
-                        x + key_w + 16.0 + 10.0 + words_w,
-                    ),
+                    _ => {
+                        let words_x = x + key_w + 2.0 * box_pad + 10.0;
+                        (x + box_pad, words_x, words_x + words_w)
+                    }
                 };
-                let key_color = match (variant, lit) {
-                    ('B', false) => colors.text_quiet,
-                    ('B', true) => colors.text,
-                    (_, false) => colors.accent,
-                    (_, true) => colors.white,
-                };
+                placed.push(Placed {
+                    key: action.key,
+                    left: x,
+                    right: end,
+                    middle,
+                });
+                let _ = writeln!(svg, "<g transform=\"translate(0 {:.2})\">", look.dy_px);
                 if variant == 'C' {
-                    let edge = if lit {
+                    let rest = if action.main {
                         colors.accent
                     } else {
-                        mix(colors.accent, colors.canvas, 0.5)
+                        mix(colors.text_quiet, colors.canvas, 0.35)
                     };
+                    let edge = mix(mix(rest, colors.accent, look.lit), colors.white, look.flash);
                     let _ = writeln!(
                         svg,
-                        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"26\" rx=\"3\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\"/>",
+                        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"26\" rx=\"3\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
                         x + 0.5,
                         middle - 13.0,
-                        key_w + 15.0,
-                        css(edge)
+                        key_w + 2.0 * box_pad - 1.0,
+                        css(edge),
+                        1.0 + 0.5 * look.edge
                     );
                 }
                 text(&mut svg, key_x, base, true, KEY_SIZE, false, key_color, key);
@@ -1754,30 +1810,34 @@ mod tests {
                     words_color,
                     &action.words,
                 );
-                if lit {
+                if look.reveal > 0.0 {
                     let _ = writeln!(
                         svg,
-                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"1.5\"/>",
+                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
                         words_x,
                         base + 5.0,
-                        words_x + words_w,
+                        words_x + words_w * look.reveal,
                         base + 5.0,
-                        css(colors.accent)
+                        css(mix(colors.accent, colors.white, look.flash)),
+                        look.edge_px()
                     );
                 }
-                x = end + gap;
+                svg.push_str("</g>\n");
+                x = end + gap + box_pad;
             }
         }
-        svg
+        (svg, placed)
     }
 
     /// The picture by feature in the three ways to draw an action, into
     /// `UND_PARTS_OUT/variants`: screen `b3` (nothing selected) and
-    /// `sel` (the first feature selected), each idle and pointed at,
-    /// for the look now (`now`) and the variants `A`, `B` and `C`.
+    /// `sel` (the first feature selected), each idle, pointed at and
+    /// pressed, for the look now (`N`, idle only) and the variants `A`,
+    /// `B` and `C`.
     #[test]
     #[ignore]
     fn parts_svg_writes_the_action_variants() {
+        use crate::anim::button::{ButtonLook, PRESS_DEPTH_PX};
         use crate::canvas::parts::{sample, PartsState};
         use crate::canvas::parts_edit::EditKey;
 
@@ -1798,7 +1858,6 @@ mod tests {
         assert!(state.show_by_feature());
         let ratio = crate::theme_import::contrast_ratio(theme.text_secondary, theme.canvas_bg);
         eprintln!("quiet text on the canvas: {ratio:.2}");
-        let mut geometry = String::new();
         for screen in ["b3", "sel"] {
             if screen == "sel" {
                 use crate::canvas::parts_edit::Answer;
@@ -1820,50 +1879,249 @@ mod tests {
                 mode: mode.with(&picture, window.0, true),
             };
             let frame = build_frame(&input, &measure);
-            let point_at = if screen == "b3" {
+            let aim = if screen == "b3" {
                 ActionKey::Walk
             } else {
                 ActionKey::Rename
             };
             for variant in ['N', 'A', 'B', 'C'] {
-                for pointed in [false, true] {
-                    let mut ops = frame.ops.clone();
-                    let actions = take_actions(&mut ops);
-                    if variant == 'N' && pointed {
+                for status in ["idle", "pointed", "pressed"] {
+                    if variant == 'N' && status != "idle" {
                         continue;
                     }
+                    let mut ops = frame.ops.clone();
+                    let actions = take_actions(&mut ops);
+                    let look = |key: ActionKey| {
+                        if key != aim {
+                            return ButtonLook::default();
+                        }
+                        match status {
+                            "pointed" => ButtonLook {
+                                lit: 1.0,
+                                reveal: 1.0,
+                                ..ButtonLook::default()
+                            },
+                            "pressed" => ButtonLook {
+                                lit: 1.0,
+                                reveal: 1.0,
+                                flash: 1.0,
+                                edge: 1.0,
+                                dy_px: PRESS_DEPTH_PX,
+                            },
+                            _ => ButtonLook::default(),
+                        }
+                    };
                     let extra = if variant == 'N' {
-                        // The look now: put the keycaps back.
                         ops = frame.ops.clone();
                         String::new()
                     } else {
-                        variant_svg(
-                            variant,
-                            &actions,
-                            pointed.then_some(point_at),
-                            &colors,
-                            &measure,
-                        )
+                        variant_svg(variant, &actions, &look, &colors, &measure).0
                     };
-                    if variant == 'A' && !pointed {
-                        for action in &actions {
-                            let _ = writeln!(
-                                geometry,
-                                "{screen} {:?} left={:.1} middle={:.1}",
-                                action.key, action.left, action.middle
-                            );
-                        }
-                    }
                     let svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts)
                         .replace("</svg>\n", &format!("{extra}</svg>\n"));
-                    let name = format!(
-                        "{screen}-{variant}-{}",
-                        if pointed { "pointed" } else { "idle" }
-                    );
-                    std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+                    std::fs::write(out.join(format!("{screen}-{variant}-{status}.svg")), svg)
+                        .unwrap();
                 }
             }
         }
-        std::fs::write(out.join("geometry.txt"), geometry).unwrap();
+    }
+
+    /// One press of a button, played through the app's own state, frame
+    /// code and `ButtonTracker`, 30 frames a second, one SVG a frame into
+    /// `UND_PARTS_OUT/press-<variant>`. The pointer arrives at "walk me
+    /// through it", presses and lets go; the walk starts in the frame of
+    /// the release. Then the pointer goes to "next", presses and lets go;
+    /// the stop changes in the frame of the release, and the button comes
+    /// back with its settle in view (the button that starts the walk is
+    /// replaced by the walk's own row).
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_press_clips() {
+        use crate::anim::button::{ButtonEvent, ButtonTracker};
+        use crate::anim::{ease_out_cubic, CAMERA_GLIDE_MS};
+        use crate::canvas::parts::WayAt;
+        use crate::canvas::parts::{sample, ModeNow, PartsState};
+        use gpui::{point, px};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let (root, picture) = sample::explained("svg-press", |_| {});
+        const FPS: f32 = 30.0;
+        let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
+        // Seconds: the pointer goes to the first button, presses, lets
+        // go; then goes to the second, presses, lets go.
+        let (move1, down1, up1) = (0.15_f32, 0.95_f32, 1.07_f32);
+        let (move2, down2, up2) = (1.85_f32, 2.55_f32, 2.67_f32);
+        let total = (3.6 * FPS) as usize;
+        let ease = |a: f32| {
+            let a = a.clamp(0.0, 1.0);
+            a * a * (3.0 - 2.0 * a)
+        };
+        let once = |t: f32, at: f32| (t * FPS).round() == (at * FPS).round();
+
+        for variant in ['A', 'B', 'C'] {
+            let frames_dir = PathBuf::from(&out).join(format!("press-{variant}"));
+            let _ = std::fs::remove_dir_all(&frames_dir);
+            std::fs::create_dir_all(&frames_dir).unwrap();
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture.clone()));
+            assert!(state.show_by_feature());
+            let mut tracker: ButtonTracker<ActionKey> = ButtonTracker::new();
+            let mut placed: Vec<Placed> = Vec::new();
+            let mut pointer: Pt = point(window.0 * 0.66, window.1 * 0.52);
+            let mut from = pointer;
+            let mut aim: Option<Pt> = None;
+            let mut step: Option<(f32, Option<usize>)> = None;
+            let mut reframe: Option<(f32, f32)> = None;
+            let mut walked: Option<(WayAt, f32)> = None;
+            let mut events: Vec<String> = Vec::new();
+            let center_of = |placed: &[Placed], key: ActionKey| {
+                placed.iter().find(|p| p.key == key).map(|p| {
+                    let (x0, y0, x1, y1) = p.hit();
+                    point((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+                })
+            };
+
+            for i in 0..total {
+                let t = i as f32 / FPS;
+                let now_ms = t * 1000.0;
+                // The hand.
+                for (begin, key) in [(move1, ActionKey::Walk), (move2, ActionKey::Next)] {
+                    if once(t, begin) {
+                        from = pointer;
+                        aim = center_of(&placed, key);
+                        assert!(aim.is_some(), "the button {key:?} is on the screen");
+                    }
+                    if t >= begin && t < begin + 0.6 {
+                        if let Some(to) = aim {
+                            let k = ease((t - begin) / 0.55);
+                            pointer =
+                                point(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k);
+                        }
+                    }
+                }
+                let over = action_at(&placed, pointer);
+                let mut fired = tracker.pointer_moved(over, now_ms, false);
+                if once(t, down1) || once(t, down2) {
+                    fired.extend(tracker.mouse_down(over, now_ms, |_| true));
+                }
+                if once(t, up1) || once(t, up2) {
+                    fired.extend(tracker.mouse_up(over, now_ms));
+                }
+                for event in fired {
+                    events.push(format!("{t:.2}s {event:?}"));
+                    match event {
+                        ButtonEvent::Released(ActionKey::Walk) => {
+                            assert!(state.run_feature_action(ActionKey::Walk));
+                            step = Some((t, None));
+                            reframe = Some((window.0, t));
+                            walked = state.follow.map(|follow| (follow.way, t));
+                        }
+                        ButtonEvent::Released(ActionKey::Next) => {
+                            let before = state.follow.map(|follow| follow.stop);
+                            assert!(state.step(1));
+                            step = Some((t, before));
+                        }
+                        _ => {}
+                    }
+                }
+                let following = state.follow.is_some();
+                let room = if following { narrow } else { window };
+                let mode = ModeNow {
+                    selected: None,
+                    by_feature: state.by_feature,
+                    follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
+                        (follow.way, follow.stop, t - since, came_from)
+                    }),
+                    reframe: reframe
+                        .map(|(from, since)| (from, (t - since) / glide))
+                        .filter(|(_, share)| *share < 1.0),
+                    next_request: false,
+                    found: None,
+                    walk_view: walked.map(|(at, since)| {
+                        (
+                            at,
+                            state.follow.map_or(0, |follow| follow.stop),
+                            ease_out_cubic((t - since) / glide),
+                        )
+                    }),
+                    edit: None,
+                    hiding: None,
+                    closing: None,
+                };
+                let (scene, words) = mode.scene(&picture);
+                let follow = state.memo.borrow().follow();
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors,
+                    size: room,
+                    t: 30.0 + t,
+                    reduce_motion: false,
+                    pointer: None,
+                    press: None,
+                    follow,
+                    mode: mode.with(&picture, room.0, false),
+                };
+                let frame = build_frame(&input, &measure);
+                let dt = if i == 0 { 0.0 } else { 1.0 / FPS };
+                state.memo.borrow_mut().take_dt(
+                    frame.view,
+                    frame.hits.clone(),
+                    frame.notes.clone(),
+                    point(0.0, 0.0),
+                    false,
+                    room,
+                    dt,
+                );
+                let mut ops = frame.ops.clone();
+                let actions = take_actions(&mut ops);
+                let (extra, now_placed) = variant_svg(
+                    variant,
+                    &actions,
+                    &|key| tracker.look(key, now_ms, false),
+                    &colors,
+                    &measure,
+                );
+                placed = now_placed;
+                let mut svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts);
+                if let Some(following) = input.mode.following {
+                    let (panel, _) = build_panel(
+                        &PanelInput {
+                            following,
+                            colors: &colors,
+                            size: (PANEL_WIDTH, window.1),
+                            reduce_motion: false,
+                        },
+                        &measure,
+                    );
+                    svg = with_panel(
+                        svg,
+                        &panel,
+                        room.0 + PANEL_GAP,
+                        window.1,
+                        crate::canvas::parts_frame::color(theme.surface_sheet),
+                    );
+                }
+                let arrow = format!(
+                    "<g transform=\"translate({:.1} {:.1}) scale(1.1)\"><path d=\"M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></g>\n",
+                    pointer.x, pointer.y
+                );
+                let end = svg.rfind("</svg>").unwrap();
+                svg.insert_str(end, &format!("{extra}{arrow}"));
+                std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
+                let _ = px(0.0);
+            }
+            std::fs::write(frames_dir.join("events.txt"), events.join("\n")).unwrap();
+        }
     }
 }
