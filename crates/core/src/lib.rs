@@ -51,6 +51,7 @@ pub mod scan;
 pub mod store;
 pub mod tour;
 pub mod trail;
+pub mod trust;
 pub mod view;
 pub mod voice;
 pub mod walk;
