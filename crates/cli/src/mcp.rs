@@ -82,7 +82,8 @@ impl Server {
                 Err(err) => Some(error(Value::Null, -32700, &format!("not JSON: {err}"))),
             };
             if let Some(reply) = reply {
-                writeln!(stdout, "{reply}")?;
+                // Its keys sorted on purpose: the same text in every build.
+                writeln!(stdout, "{}", und_core::json_order::sorted(reply))?;
                 stdout.flush()?;
             }
         }
@@ -426,18 +427,22 @@ mod tests {
             .filter(|tool| !tool["name"].as_str().unwrap().starts_with("explain_"))
             .cloned()
             .collect();
-        let older = serde_json::to_string_pretty(
-            &json!({ "instructions_start": OLD_INSTRUCTIONS, "tools": older }),
-        )
-        .unwrap();
+        // Sorted as `run` writes it, so the text is the same in every
+        // build, with serde_json's `preserve_order` or without.
+        let older = und_core::json_order::sorted(
+            json!({ "instructions_start": OLD_INSTRUCTIONS, "tools": older }),
+        );
+        let older_text = serde_json::to_string_pretty(&older).unwrap();
         if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
             std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-            std::fs::write(&snapshot, format!("{older}\n")).unwrap();
+            std::fs::write(&snapshot, format!("{older_text}\n")).unwrap();
         }
         let expected = std::fs::read_to_string(&snapshot)
             .unwrap()
             .replace("\r\n", "\n");
-        assert_eq!(format!("{older}\n"), expected);
+        // The same tools, then the same text.
+        assert_eq!(older, serde_json::from_str::<Value>(&expected).unwrap());
+        assert_eq!(format!("{older_text}\n"), expected);
         assert!(INSTRUCTIONS.starts_with(OLD_INSTRUCTIONS));
     }
 
