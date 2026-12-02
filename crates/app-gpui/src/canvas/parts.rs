@@ -112,6 +112,7 @@ impl ModeNow {
                 .reframe
                 .filter(|_| !reduce_motion)
                 .map(|(from, share)| glide_width(from, width, share)),
+            bare: false,
         }
     }
 }

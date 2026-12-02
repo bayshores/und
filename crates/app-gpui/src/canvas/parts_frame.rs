@@ -349,9 +349,20 @@ impl FrameView {
     /// The camera's view of `scene` in a picture of `room` (width,
     /// height), fitted as `PartsScene::fit` does, with room kept for the
     /// top line and the key row. `None` when the picture is too small.
-    pub fn new(scene: &PartsScene, camera: StackCamera, room: (f32, f32)) -> Option<Self> {
-        let width = room.0 - 2.0 * PICTURE_SIDE;
-        let height = room.1 - PICTURE_TOP - PICTURE_BOTTOM;
+    /// `bare` fits it to the whole room, with no room kept for words.
+    pub fn new(
+        scene: &PartsScene,
+        camera: StackCamera,
+        room: (f32, f32),
+        bare: bool,
+    ) -> Option<Self> {
+        let (side, top, bottom) = if bare {
+            (0.0, 0.0, 0.0)
+        } else {
+            (PICTURE_SIDE, PICTURE_TOP, PICTURE_BOTTOM)
+        };
+        let width = room.0 - 2.0 * side;
+        let height = room.1 - top - bottom;
         if width < 40.0 || height < 40.0 {
             return None;
         }
@@ -381,8 +392,8 @@ impl FrameView {
         let (center_x, center_y) = ((low_x + high_x) / 2.0, (low_y + high_y) / 2.0);
         Some(Self {
             projection: StackProjection::new(camera.turn, camera.tilt),
-            left: PICTURE_SIDE + width / 2.0 - center_x * base * camera.zoom + camera.pan_x,
-            top: PICTURE_TOP + height / 2.0 - center_y * base * camera.zoom + camera.pan_y,
+            left: side + width / 2.0 - center_x * base * camera.zoom + camera.pan_x,
+            top: top + height / 2.0 - center_y * base * camera.zoom + camera.pan_y,
             scale: base * camera.zoom,
             middle,
         })
@@ -835,6 +846,9 @@ pub struct PartsMode<'a> {
     /// While the picture glides to a new width (the reading panel came or
     /// went), the width it is fitted to.
     pub fit_width: Option<f32>,
+    /// Only the boxes, fitted to the whole room: no words, keys, notes,
+    /// lights or flags. The small pictures of the first screen.
+    pub bare: bool,
 }
 
 /// A painted frame.
@@ -1920,12 +1934,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         mode,
     } = *input;
     let following = mode.following;
+    let bare = mode.bare;
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let mut group = 0usize;
 
     // The top line.
     let line_pieces = match &following {
+        _ if bare => Vec::new(),
         Some(following) => crate::canvas::parts_follow::top_line_pieces(following, colors),
         None => top_line_pieces(words, scene, colors),
     };
@@ -1958,6 +1974,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if following.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
+    if bare {
+        keys.clear();
+    }
     let (key_places, row_y) = key_row(&keys, room, measure);
     for place in &key_places {
         let left = place.origin.x - KEY_DEPTH * 0.866;
@@ -1975,7 +1994,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         size: size(room.0, room.1 - (row_y - 34.0)),
     };
 
-    let view = FrameView::new(scene, camera, (mode.fit_width.unwrap_or(room.0), room.1));
+    let view = FrameView::new(
+        scene,
+        camera,
+        (mode.fit_width.unwrap_or(room.0), room.1),
+        bare,
+    );
 
     // The notes: their dots, sentences and places. While a request is
     // followed the reading panel speaks instead.
@@ -1989,7 +2013,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         goal: Pt,
     }
     let mut plans: Vec<NotePlan> = Vec::new();
-    if let (Some(view), None) = (&view, &following) {
+    if let (Some(view), None, false) = (&view, &following, bare) {
         let mut taken = vec![line_bounds, row_bounds];
         let busy = busy_shapes(scene, view);
         for kind in NoteKind::ALL {
@@ -2215,6 +2239,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 box_ops(&mut ops, &view, &shown, Thing::Bridge(b));
             }
         }
+    }
+    if bare {
+        return Frame {
+            ops,
+            hits,
+            notes: Vec::new(),
+            view: Some(view),
+            pointed,
+        };
     }
 
     // A light travels along each bridge while idle. While a request is
@@ -3306,6 +3339,7 @@ mod tests {
                     came_from: stop.checked_sub(1),
                 }),
                 fit_width: None,
+                bare: false,
             },
         };
         build_frame(&input, &CharMeasure)

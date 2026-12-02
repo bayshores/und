@@ -499,6 +499,7 @@ mod tests {
                 selected: None,
                 following: following(moment),
                 fit_width: None,
+                bare: false,
             },
         };
         let at_rest = |name, t| Moment {

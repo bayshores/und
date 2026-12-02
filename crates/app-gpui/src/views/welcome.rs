@@ -154,6 +154,9 @@ pub struct ShellWindow {
     /// The new picture of a project with a web app and a server, which
     /// the Map shows instead of the Stack when the project fits it.
     parts: PartsState,
+    /// "what did you come for?": shown on the Map tab once each time a
+    /// project is opened, until a way is chosen or Esc is pressed.
+    ways_in: Option<ways_view::WaysIn>,
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
@@ -289,6 +292,7 @@ impl ShellWindow {
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
             parts: PartsState::new(),
+            ways_in: None,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
@@ -657,10 +661,9 @@ impl ShellWindow {
                         view.map_reloading = false;
                         let mut prefs = RepoPreferencesStore::load();
                         let overrides = std::mem::take(&mut view.launch_overrides);
-                        // A project with a web app and a server opens on
-                        // its picture, on the Map tab, unless the launch
-                        // asked for another tab.
-                        let opens_on_parts = bundle.parts.is_some();
+                        // A project opens on the Map tab with the question
+                        // what the person came for, unless the launch
+                        // asked for a tab.
                         let asked_tab = overrides.initial_tab.is_some();
                         view.parts.open(&bundle.root, bundle.parts);
                         let mut state = ProjectState::new(
@@ -674,9 +677,10 @@ impl ShellWindow {
                             &mut prefs,
                             &overrides,
                         );
-                        if opens_on_parts && !asked_tab {
+                        if !asked_tab {
                             state.set_tab(ActiveTab::Map);
                         }
+                        view.ways_in = (!asked_tab).then(ways_view::WaysIn::new);
                         view.attach_story_views(&state, cx);
                         view.cached_proof = None;
                         view.expanded_neighbors = None;
@@ -1176,6 +1180,7 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.ways_in = None;
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1398,6 +1403,11 @@ impl ShellWindow {
             self.prev_tab = old_tab;
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
         }
+        // The question of the first screen is not asked again after a
+        // switch of tabs.
+        if tab != ActiveTab::Map {
+            self.ways_in = None;
+        }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
         }
@@ -1478,6 +1488,9 @@ impl ShellWindow {
         }
         let tab = proj.active_tab;
         let glides = !platform::reduce_motion_enabled();
+        if tab == ActiveTab::Map && self.ways_in_key(key, cx) {
+            return;
+        }
         if tab == ActiveTab::Map && self.parts_key(key, back, cx) {
             return;
         }
@@ -1509,6 +1522,9 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        if self.ways_in_escape(cx) {
+            return;
+        }
         if self.parts_escape(cx) {
             return;
         }
@@ -2277,6 +2293,9 @@ impl ShellWindow {
     ) -> AnyElement {
         if self.catch_up.is_some() {
             return self.render_catch_up_workspace(theme, window, cx);
+        }
+        if let Some(screen) = self.ways_in_element(theme, window, cx) {
+            return workspace(theme, screen, None);
         }
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
@@ -4407,6 +4426,7 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 }
 
 mod parts_view;
+mod ways_view;
 
 #[cfg(test)]
 mod window_tests;
