@@ -555,6 +555,7 @@ fn node_kind_from(text: &str) -> NodeKind {
         "config" => NodeKind::Config,
         "function" => NodeKind::Function,
         "class" => NodeKind::Class,
+        "data" => NodeKind::Data,
         _ => NodeKind::File,
     }
 }
@@ -568,6 +569,8 @@ fn edge_kind_from(text: &str) -> EdgeKind {
         "implements" => EdgeKind::Implements,
         "tested_by" => EdgeKind::TestedBy,
         "requests" => EdgeKind::Requests,
+        "reads" => EdgeKind::Reads,
+        "writes" => EdgeKind::Writes,
         _ => EdgeKind::Imports,
     }
 }

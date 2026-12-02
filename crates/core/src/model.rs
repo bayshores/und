@@ -43,6 +43,81 @@ pub struct FileFacts {
     /// Exact line count of the file when extracted.
     #[serde(default)]
     pub loc: Option<u32>,
+    /// Where the file keeps data in memory: `SCANS = {}` at the top of a
+    /// module, or `static cache = new Map()` in a class.
+    #[serde(default)]
+    pub data: Vec<DataDef>,
+    /// The places where a function names such data. See `extract/data.rs`.
+    #[serde(default)]
+    pub data_uses: Vec<DataUse>,
+}
+
+/// A module-level variable or constant (or a class-level static) whose
+/// value is a collection or an object: `SCANS: dict[str, bytes] = {}`,
+/// `const cache = new Map()`, `var users = map[string]User{}`,
+/// `static NAMES: &[&str] = &[...]`. Plain numbers and texts are settings,
+/// not data, and are left out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataDef {
+    pub name: String,
+    pub shape: DataShape,
+    /// For a class-level static: index (into `FileFacts::defs`) of its
+    /// class. `None` means it is at the top level of the file.
+    pub parent: Option<usize>,
+    /// 1-based line numbers of the whole statement.
+    pub start_line: u32,
+    pub end_line: u32,
+    pub exported: bool,
+    /// The first line of the statement, e.g. `SCANS: dict[str, bytes] = {}`.
+    pub signature: String,
+    /// The comment written directly above it, if any.
+    pub doc: Option<String>,
+}
+
+/// What kind of value a piece of data holds, as the code writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataShape {
+    /// A built-in collection: a dict, list, set, map, array, slice, `Vec`.
+    Collection,
+    /// An object literal or a struct instance.
+    Object,
+}
+
+impl DataShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataShape::Collection => "collection",
+            DataShape::Object => "object",
+        }
+    }
+}
+
+/// One function naming a piece of data: `SCANS[scan_id] = file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataUse {
+    /// The data's name as written: `SCANS`.
+    pub name: String,
+    /// For `scans.SCANS` or `Cache.items`: the text `scans` or `Cache`.
+    pub qualifier: Option<String>,
+    pub access: DataAccess,
+    pub line: u32,
+    /// Index of the definition this use sits inside.
+    pub in_def: Option<usize>,
+}
+
+/// How a function uses a piece of data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataAccess {
+    /// Names it without changing it, as far as the code shows.
+    Read,
+    /// Assigns to it or to a part of it: `SCANS[id] = file`, `del X[k]`.
+    Write,
+    /// Calls a method that changes a built-in collection: `items.append(x)`.
+    /// A write when the data is a collection, a read otherwise, because the
+    /// method of an object can be anything.
+    Change,
 }
 
 /// A web address in the code: a request it sends, or one it answers.
@@ -224,6 +299,8 @@ pub enum NodeKind {
     Config,
     Function,
     Class,
+    /// Data a module or class keeps in memory. See `DataDef`.
+    Data,
 }
 
 impl NodeKind {
@@ -235,6 +312,7 @@ impl NodeKind {
             NodeKind::Config => "config",
             NodeKind::Function => "function",
             NodeKind::Class => "class",
+            NodeKind::Data => "data",
         }
     }
 }
@@ -282,6 +360,10 @@ pub enum EdgeKind {
     /// A web app's request answered by this server code: matched by its
     /// web address, so always `Inferred`.
     Requests,
+    /// A function naming a piece of data without changing it.
+    Reads,
+    /// A function changing a piece of data.
+    Writes,
 }
 
 impl EdgeKind {
@@ -295,6 +377,8 @@ impl EdgeKind {
             EdgeKind::Implements => "implements",
             EdgeKind::TestedBy => "tested_by",
             EdgeKind::Requests => "requests",
+            EdgeKind::Reads => "reads",
+            EdgeKind::Writes => "writes",
         }
     }
 }

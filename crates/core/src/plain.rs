@@ -157,6 +157,8 @@ pub fn plain_edge_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Implements => "follows",
         EdgeKind::TestedBy => "checked by",
         EdgeKind::Requests => "asks server",
+        EdgeKind::Reads => "reads",
+        EdgeKind::Writes => "changes",
     }
 }
 
@@ -173,6 +175,7 @@ pub fn plain_node_kind(kind: NodeKind, subkind: Option<&str>) -> &'static str {
         (NodeKind::Class, Some("type")) => "Data shape",
         (NodeKind::Class, Some("enum")) => "Choice list",
         (NodeKind::Class, _) => "Blueprint",
+        (NodeKind::Data, _) => "Stored data",
     }
 }
 
@@ -253,7 +256,10 @@ pub fn line_glosses(index: &GraphIndex, file_idx: usize, source: &str) -> Vec<Li
                     GlossKind::Import,
                     format!("loads from {}", dst_node.name),
                 ),
-                EdgeKind::Contains | EdgeKind::TestedBy => continue,
+                // Data is not shown yet; `GraphIndex` holds it apart.
+                EdgeKind::Contains | EdgeKind::TestedBy | EdgeKind::Reads | EdgeKind::Writes => {
+                    continue
+                }
             };
             offer(
                 line,

@@ -236,7 +236,8 @@ impl GraphIndex {
             .map(|(_, name)| name)
             .unwrap_or(&found.name);
         Some(match found.kind {
-            NodeKind::Module => return None,
+            // Folders have no node there, and data is not exported yet.
+            NodeKind::Module | NodeKind::Data => return None,
             NodeKind::File => format!("file:{path}"),
             NodeKind::Document => format!("document:{path}"),
             NodeKind::Config => format!("config:{path}"),
