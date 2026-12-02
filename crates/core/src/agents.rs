@@ -966,6 +966,13 @@ impl TaskFolder {
 /// temporary folder, so no other user can place anything in a folder
 /// above it. On Unix it is made readable by this user only.
 fn task_root() -> std::io::Result<PathBuf> {
+    private_cache_folder("tasks")
+}
+
+/// `und/<name>` in this user's own cache folder (see `task_root`), made
+/// if it is not there; on Unix readable by this user only. The task
+/// folders and the project locks (`explain::RunLock`) live there.
+pub(crate) fn private_cache_folder(name: &str) -> std::io::Result<PathBuf> {
     let not_found = || std::io::Error::other("there is no cache folder for this user");
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -980,7 +987,7 @@ fn task_root() -> std::io::Result<PathBuf> {
     }
     .filter(|dir| dir.is_absolute())
     .ok_or_else(not_found)?;
-    let root = base.join("und").join("tasks");
+    let root = base.join("und").join(name);
     std::fs::create_dir_all(&root)?;
     #[cfg(unix)]
     {

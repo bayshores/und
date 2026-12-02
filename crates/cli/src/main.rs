@@ -56,6 +56,10 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
+        /// Delete the map first and make a new one of your own, for a
+        /// project that came with a map someone else made.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Read the project, then show its map in your web browser.
     Serve {
@@ -137,8 +141,12 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Run the agent. Shows the cost and asks first, unless --yes.
-        #[arg(long, conflicts_with_all = ["task", "answer", "agents"])]
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents"])]
         run: bool,
+        /// Ask the agent again only about the features that are out of
+        /// date. Shows the cost and asks first, unless --yes.
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents", "json"])]
+        update: bool,
         /// The agent to run: `claude` (Claude Code) or `codex` (Codex).
         /// Defaults to the first one found on this computer.
         #[arg(long, conflicts_with = "command")]
@@ -150,8 +158,8 @@ enum Command {
         /// standard input and prints its answer.
         #[arg(long)]
         command: Option<String>,
-        /// With --run: do not ask before spending tokens.
-        #[arg(long, requires = "run")]
+        /// With --run or --update: do not ask before spending tokens.
+        #[arg(long, requires = "spend")]
         yes: bool,
         /// Print the task for any AI (the copy-and-paste way): the list of
         /// functions, or with --feature the code of one feature.
@@ -396,6 +404,8 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
     closed_pipe::end_quietly(command)
 }
 
@@ -408,7 +418,8 @@ fn command() -> ExitCode {
             force,
             files,
             unlinked,
-        } => run_scan(path, db, force, files, unlinked),
+            fresh,
+        } => run_scan(path, db, force, files, unlinked, fresh),
         Command::Query {
             what,
             name,
@@ -462,6 +473,7 @@ fn command() -> ExitCode {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,
@@ -476,6 +488,7 @@ fn command() -> ExitCode {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,
@@ -523,7 +536,11 @@ fn run_scan(
     force: bool,
     list_files: bool,
     list_unlinked: bool,
+    fresh: bool,
 ) -> Result<()> {
+    if fresh {
+        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+    }
     let report = scan(&ScanOptions {
         root: path,
         db_path: db,
@@ -553,6 +570,13 @@ fn run_scan(
         println!();
     }
     print_report(&report);
+    let store = Store::open(&report.db_path)?;
+    if !store.is_mine() {
+        println!("\n{}", und_core::trust::NotYours);
+    }
+    if store.take_dropped_words()? {
+        println!("\n{}", und_core::trust::DROPPED_WORDS);
+    }
     Ok(())
 }
 
@@ -685,6 +709,10 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
         );
     }
     let store = Store::open(&db_path)?;
+    // Not scanned here: what a foreign map holds is not shown.
+    if !store.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
     print!("{}", query_text(what, &store, name)?);
     Ok(())
 }

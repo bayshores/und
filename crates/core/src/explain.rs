@@ -26,15 +26,17 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod lock;
 mod recipe;
 mod task;
 mod update;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
-    WAYS_AT_ONCE, WAY_TIMEOUT,
+    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
+    STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
 };
+pub use lock::RunLock;
 pub use recipe::{
     apply_said_recipe, apply_said_recipe_in_run, recipe_task, SaidRecipe, RECIPE_TASK,
     SENTENCE_LIMIT,
@@ -44,7 +46,8 @@ pub use task::{
     FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
 };
 pub use update::{
-    apply_update, apply_update_in_run, gone_features, update_estimate, update_task, UPDATE_TASK,
+    apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,
+    update_task, MAP_LOOKS_DIFFERENT, UPDATE_TASK,
 };
 pub use way::{apply_way, apply_way_in_run};
 
@@ -321,6 +324,12 @@ pub struct Feature {
     /// The person hid it (`Store::hide_feature`). `Store::explained` keeps
     /// it out of the picture, in `Explained::hidden`.
     pub hidden: bool,
+    /// None of its functions is in the map now (say, another branch is
+    /// checked out). Worked out each time the features are read, never
+    /// stored: the feature stays as it is and comes back by itself when
+    /// its code is in the map again. `Store::explained` keeps it out of
+    /// the picture, in `Explained::gone`, and no agent is asked about it.
+    pub gone: bool,
 }
 
 impl Feature {
@@ -346,6 +355,10 @@ pub struct Explained {
     /// The features the person hid, in their stored order. They are in
     /// neither `features` nor the recipe, and can be shown again.
     pub hidden: Vec<Feature>,
+    /// The shown features whose code is gone from the map (`Feature::gone`),
+    /// in their stored order. They are in neither `features` nor the
+    /// recipe, and come back when their code does.
+    pub gone: Vec<Feature>,
     /// The recipe fields that are the person's (`arrangement`, `order`,
     /// `lead`, `ways`), not the agent's.
     pub recipe_edited: Vec<String>,

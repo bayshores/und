@@ -24,21 +24,21 @@ pub struct Edits {
         long,
         num_args = 2,
         value_names = ["KEY", "NAME"],
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub rename: Option<Vec<String>>,
     /// Hide a feature, by its key. It stays stored.
     #[arg(
         long,
         value_name = "KEY",
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub hide: Option<String>,
     /// Show a hidden feature again, by its key.
     #[arg(
         long = "show",
         value_name = "KEY",
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub show_feature: Option<String>,
     /// Move a function to another feature: --move <function id> --to <key>.
@@ -47,7 +47,7 @@ pub struct Edits {
         long = "move",
         value_name = "FUNCTION",
         requires = "to",
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub move_function: Option<String>,
     /// The feature that --move moves the function to, by its key.
@@ -57,7 +57,7 @@ pub struct Edits {
     #[arg(
         long,
         value_name = "LOOK",
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub look: Option<String>,
     /// Choose the words the agent writes in next time: plain, or
@@ -65,7 +65,7 @@ pub struct Edits {
     #[arg(
         long,
         value_name = "WORDS",
-        conflicts_with_all = ["run", "task", "answer", "agents", "json"]
+        conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub words: Option<String>,
 }

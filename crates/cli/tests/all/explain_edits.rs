@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ fn project(name: &str) -> String {
 }
 
 fn und(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_und"))
+    crate::common::und_program()
         .arg("explain")
         .args(args)
         .env("UND_AGENT_DIRS", "")
@@ -322,6 +322,7 @@ fn a_move_needs_its_target_and_an_edit_does_not_mix_with_a_run() {
         vec![path.as_str(), "--move", GET_JSON],
         vec![path.as_str(), "--to", UPLOAD],
         vec![path.as_str(), "--hide", UPLOAD, "--run"],
+        vec![path.as_str(), "--rename", UPLOAD, "uploads", "--update"],
         vec![path.as_str(), "--look", "islands", "--task"],
         vec![path.as_str(), "--words", "plain", "--json"],
     ] {
