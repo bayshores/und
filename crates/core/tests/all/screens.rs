@@ -238,6 +238,18 @@ fn what_is_not_a_small_png_jpeg_or_webp_is_refused_in_one_sentence() {
         project.refused("notes.png", b"just some text, named like an image"),
         "notes.png is not a PNG, JPEG or WebP image, so und did not add it"
     );
+    // Formats the app's build of `image` could decode, refused by their
+    // first bytes all the same.
+    for (name, bytes) in [
+        ("moving.gif", &b"GIF89a\x04\x00\x04\x00\x80\x00\x00"[..]),
+        ("scan.tif", &b"II*\x00\x08\x00\x00\x00"[..]),
+        ("scan.tiff", &b"MM\x00*\x00\x00\x00\x08"[..]),
+    ] {
+        assert_eq!(
+            project.refused(name, bytes),
+            format!("{name} is not a PNG, JPEG or WebP image, so und did not add it")
+        );
+    }
     let mut huge = encoded(&picture(4, 4, RED), ImageFormat::Png);
     huge.resize(20 * 1024 * 1024 + 1, 0);
     assert_eq!(
@@ -293,14 +305,21 @@ fn a_header_that_claims_a_huge_image_is_refused_before_decoding() {
     let started = Instant::now();
     let said = project.refused("claims.png", &png_claiming(100_000, 100_000, 8));
     assert!(said.contains("100000 by 100000 pixels"), "{said}");
-    // A few bytes that would unpack to 7999 by 7999 pixels of 8 bytes
-    // each, about 500 MB.
-    let said = project.refused("unpacks.png", &png_claiming(7999, 7999, 16));
+    // A few bytes that would unpack to 6001 by 4000 pixels, just over the
+    // pixel limit.
+    let said = project.refused("wide.png", &png_claiming(6001, 4000, 8));
+    assert_eq!(
+        said,
+        "wide.png is 6001 by 4000 pixels, more than the 24 million und takes, so und did not add it. use a smaller screenshot"
+    );
+    // A few bytes that would unpack to 5000 by 4500 pixels of 8 bytes
+    // each, 180 MB.
+    let said = project.refused("unpacks.png", &png_claiming(5000, 4500, 16));
     assert_eq!(
         said,
         "unpacks.png would take more than 160 MB to open, so und did not add it. use a smaller screenshot"
     );
-    // Neither was decoded: decoding 500 MB takes far longer.
+    // None was decoded: decoding 180 MB takes far longer.
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
@@ -467,4 +486,71 @@ fn a_change_to_the_functions_file_marks_the_screenshot_out_of_date() {
     fs::write(&api, format!("{text}\n// changed\n")).unwrap();
     project.scan();
     assert!(screen.is_out_of_date(&hashes()));
+}
+
+#[test]
+fn a_jpeg_in_too_many_scans_is_refused_before_decoding() {
+    let project = Project::new("scan-bomb");
+    let jpeg = encoded(&picture(64, 64, BLUE), ImageFormat::Jpeg);
+    let scan = jpeg
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xDA])
+        .unwrap();
+    let end = jpeg.len() - 2;
+    assert_eq!(&jpeg[end..], &[0xFF, 0xD9]);
+    // The same scan again and again: a small file the decoder would walk
+    // 5000 times.
+    let mut bomb = jpeg[..scan].to_vec();
+    for _ in 0..5000 {
+        bomb.extend_from_slice(&jpeg[scan..end]);
+    }
+    bomb.extend_from_slice(&[0xFF, 0xD9]);
+    let started = Instant::now();
+    assert_eq!(
+        project.refused("scans.jpg", &bomb),
+        "scans.jpg is a JPEG in more than 100 parts, far more than a screenshot has, so und did not add it. save it again as a PNG"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // One scan is fine.
+    project.add("one.jpg", &jpeg).unwrap();
+}
+
+#[test]
+fn a_full_6k_screenshot_is_taken() {
+    let project = Project::new("6k");
+    let gray =
+        DynamicImage::ImageLuma8(image::GrayImage::from_pixel(6016, 3384, image::Luma([90])));
+    let screen = project
+        .add("6k.png", &encoded(&gray, ImageFormat::Png))
+        .unwrap();
+    let stored = image::open(&screen.image).unwrap();
+    assert_eq!((stored.width(), stored.height()), (STORED_WIDTH, 900));
+}
+
+#[test]
+fn escape_codes_in_a_name_do_not_reach_the_sentence() {
+    let project = Project::new("escapes");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+    let file = project.work.join("images/ok.png");
+    fs::write(&file, &png).unwrap();
+    let function = "src/api.ts#\u{1b}]0;owned\u{7}evil\u{1b}[31m\nnext";
+    let error = screens::add(
+        &project.store(),
+        &project.shelf,
+        &file,
+        function,
+        Source::Agent,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !error.contains('\u{1b}') && !error.contains('\n'),
+        "{error:?}"
+    );
+    assert!(error.starts_with("src/api.ts#evil"), "{error:?}");
+    #[cfg(unix)]
+    {
+        let said = project.refused("bad\u{1b}[2J\nname.svg", b"<svg/>");
+        assert!(!said.contains('\u{1b}') && !said.contains('\n'), "{said:?}");
+    }
 }

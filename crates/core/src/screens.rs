@@ -19,6 +19,12 @@
 //! `screens` table holds one row per screenshot. A map someone else made
 //! shows none and takes none (`trust::NotYours`), and an image is only
 //! ever looked up in the person's folder by its hash.
+//!
+//! Two copies of one project, copied with their `.und` folder, have the
+//! same map id, so they share one folder of images: a screenshot added in
+//! one copy has its image there for the other copy too, though only the
+//! copy whose table has the row lists it. Images of a map that no longer
+//! exists stay in the folder until a sweep removes them (not built yet).
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -27,6 +33,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
+use crate::explain::strip_controls;
 use crate::store::Store;
 use crate::trust::{is_map_id, settings_folder, NotYours};
 use crate::und_folder::{self, is_link, read_plain, write_bytes, NotRead, ReadFailed};
@@ -35,9 +42,31 @@ use crate::und_folder::{self, is_link, read_plain, write_bytes, NotRead, ReadFai
 pub const FILE_LIMIT: u64 = 20 << 20;
 /// The most pixels an image may have on a side.
 pub const SIDE_LIMIT: u32 = 8000;
-/// The most bytes the decoded image may take. 160 MiB holds 40 million
-/// pixels with 4 bytes each, more than a full 6K screen.
+/// The most pixels an image may have in all: a 6K screen (6016 by 3384)
+/// has 20.4 million.
+///
+/// It bounds the memory that opening an image takes at its peak, which is
+/// more than the finished picture. Measured once with a counting
+/// allocator around `add_bytes` (a one-off program, release build, the
+/// file's own bytes not counted), for the largest image of each kind und
+/// takes (6000 by 4000 pixels, and 8000 by 3000 where it differs):
+/// - PNG: 84 MB for RGB, 103 MB for RGBA, 178 MB for a 16-bit RGBA image
+///   of 8000 by 2621 pixels (held back by `DECODE_LIMIT`)
+/// - JPEG: 84 MB baseline, 72 MB progressive gray, 146 MB progressive
+///   color, as the decoder keeps the coefficients of every pixel
+/// - WebP: 111 MB lossy, 168 MB lossless, 288 MB animated, as the decoder
+///   keeps a canvas and a frame (192 MB with five frames)
+///
+/// A 6016 by 3384 screenshot took 124 MB (progressive JPEG) to 244 MB
+/// (animated WebP). Without this limit, 8000 by 6990 pixels took 338 MB
+/// as a progressive JPEG and 503 MB as an animated WebP.
+pub const PIXEL_LIMIT: u64 = 24_000_000;
+/// The most bytes the decoded picture may take: 160 MiB. Only a 16-bit
+/// image comes near it below `PIXEL_LIMIT`.
 pub const DECODE_LIMIT: u64 = 160 << 20;
+/// The most scans a JPEG may have (`jpeg_scans`). A progressive JPEG
+/// from a camera or a browser has about 10.
+pub const SCAN_LIMIT: usize = 100;
 /// The widest image stored; a wider one is made smaller.
 pub const STORED_WIDTH: u32 = 1600;
 
@@ -108,8 +137,10 @@ impl std::fmt::Display for NotAdded {
 
 impl std::error::Error for NotAdded {}
 
+/// The sentence is cleaned here, so that a file name or function id with
+/// escape codes or line breaks in it cannot reach a terminal or a log.
 fn refuse(sentence: String) -> anyhow::Error {
-    NotAdded(sentence).into()
+    NotAdded(strip_controls(&sentence).replace('\n', " ")).into()
 }
 
 /// The folder that holds the screenshots: the person's settings folder,
@@ -296,6 +327,46 @@ fn store_image(
     Ok(screen)
 }
 
+/// The number of scans (start-of-scan markers) in the JPEG `bytes`. Each
+/// scan of a progressive JPEG makes the decoder walk the whole picture
+/// again, so a small file with thousands of near-empty scans takes very
+/// long to open. zune-jpeg stops a progressive file after 100 scans on its
+/// own, but only once it has decoded them; this count is made before.
+fn jpeg_scans(bytes: &[u8]) -> usize {
+    let mut scans = 0;
+    let mut at = 2;
+    while at + 1 < bytes.len() {
+        if bytes[at] != 0xFF {
+            at += 1;
+            continue;
+        }
+        let marker = bytes[at + 1];
+        match marker {
+            // Fill bytes, and markers without a length.
+            0xFF => at += 1,
+            0x00 | 0x01 | 0xD0..=0xD7 => at += 2,
+            0xD9 => break,
+            _ => {
+                let Some(length) = bytes.get(at + 2..at + 4) else {
+                    break;
+                };
+                at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+                if marker == 0xDA {
+                    scans += 1;
+                    // The coded data after a scan's header ends at the next
+                    // marker that is not 0xFF00 or a restart marker.
+                    while at + 1 < bytes.len()
+                        && !(bytes[at] == 0xFF && !matches!(bytes[at + 1], 0x00 | 0xD0..=0xD7))
+                    {
+                        at += 1;
+                    }
+                }
+            }
+        }
+    }
+    scans
+}
+
 /// The format of `bytes` by its first bytes: PNG, JPEG or WebP only.
 fn format_of(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -323,6 +394,16 @@ fn clean_png(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
             "und could not read the image in {name} ({error}), so it did not add it"
         ))
     };
+    if format == ImageFormat::Jpeg && jpeg_scans(bytes) > SCAN_LIMIT {
+        return Err(refuse(format!(
+            "{name} is a JPEG in more than {SCAN_LIMIT} parts, far more than a screenshot has, so und did not add it. save it again as a PNG"
+        )));
+    }
+    // The decoder is chosen by the first bytes above, never guessed:
+    // `with_guessed_format` and `image::load_from_memory` must not be used
+    // here. The app's build of `image` also holds the GIF, TIFF, EXR, AVIF
+    // and QOI decoders (GPUI turns them on), and a guess would hand an
+    // untrusted file to them.
     // The header first, with no side limit, so the sentence can name the
     // size. Reading it allocates nothing that grows with the size.
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
@@ -337,6 +418,12 @@ fn clean_png(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let (width, height) = decoder.dimensions();
     if width > SIDE_LIMIT || height > SIDE_LIMIT {
         return Err(too_many_pixels(name, Some((width, height))));
+    }
+    if u64::from(width) * u64::from(height) > PIXEL_LIMIT {
+        return Err(refuse(format!(
+            "{name} is {width} by {height} pixels, more than the {} million und takes, so und did not add it. use a smaller screenshot",
+            PIXEL_LIMIT / 1_000_000
+        )));
     }
     if decoder.total_bytes() > DECODE_LIMIT {
         return Err(refuse(format!(
@@ -359,11 +446,14 @@ fn clean_png(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
         Err(image::ImageError::Limits(_)) => return Err(too_many_pixels(name, None)),
         Err(error) => return Err(unreadable(error)),
     };
+    // Made smaller first, then turned into RGBA, so the copy is small.
+    // `thumbnail_exact` averages areas with whole numbers: it needs no
+    // buffer of floats the size of the picture, as `resize` does.
     let image = if image.width() > STORED_WIDTH {
         let height = (u64::from(image.height()) * u64::from(STORED_WIDTH)
             / u64::from(image.width()))
         .max(1) as u32;
-        image.resize_exact(STORED_WIDTH, height, image::imageops::FilterType::Triangle)
+        image.thumbnail_exact(STORED_WIDTH, height)
     } else {
         image
     };
