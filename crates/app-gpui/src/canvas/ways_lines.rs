@@ -905,8 +905,9 @@ fn candidates(blocks: &[(f32, f32)], grounds: &[(f32, f32)]) -> Vec<f32> {
 /// Lines that run along the same stretch, set side by side: each leg's
 /// shift across, by line and segment, in the order of `placed`. The first
 /// pass along a stretch keeps its place; each later one moves a lane over,
-/// to the side where it crosses no other pass.
-fn lanes(placed: &[Placed]) -> Vec<Vec<Vec<f32>>> {
+/// to the side where it crosses no other pass and, by `over_words` (line,
+/// segment, leg), no word.
+fn lanes(placed: &[Placed], over_words: &dyn Fn(usize, usize, &Leg) -> bool) -> Vec<Vec<Vec<f32>>> {
     // Every leg, as (line, segment, leg).
     let mut all: Vec<(usize, usize, usize, Leg)> = Vec::new();
     for (n, one) in placed.iter().enumerate() {
@@ -967,10 +968,14 @@ fn lanes(placed: &[Placed]) -> Vec<Vec<Vec<f32>>> {
                     })
                     .collect()
             };
+            // The side where it crosses fewer passes, and no word.
             let crossings = |side: f32| {
                 shifted(legs, &lane(side))
                     .iter()
-                    .map(|leg| others.iter().filter(|other| leg.meets(other)).count())
+                    .map(|leg| {
+                        others.iter().filter(|other| leg.meets(other)).count()
+                            + if over_words(n, s, leg) { 10 } else { 0 }
+                    })
                     .sum::<usize>()
             };
             let side = if crossings(-1.0) < crossings(1.0) {
@@ -1051,7 +1056,7 @@ fn self_crossings(segments: &[((usize, usize), Vec<Leg>)]) -> usize {
         segments: segments.to_vec(),
         rings: Vec::new(),
     }];
-    let shifts = lanes(&alone);
+    let shifts = lanes(&alone, &|_, _, _| false);
     let segments: Vec<((usize, usize), Vec<Leg>)> = segments
         .iter()
         .zip(&shifts[0])
@@ -1270,7 +1275,11 @@ fn place_anew(
             rings,
         });
     }
-    let shifts = lanes(&placed);
+    let shifts = lanes(&placed, &|n, s, leg| {
+        let one = &placed[n];
+        let ground = lines[one.line].stops[one.segments[s].0 .0].ground;
+        router.over_words(leg, ground).0
+    });
     for (one, shifts) in placed.iter_mut().zip(&shifts) {
         for ((_, legs), shifts) in one.segments.iter_mut().zip(shifts) {
             *legs = shifted(legs, shifts);
@@ -1432,6 +1441,9 @@ pub struct LinesInput<'a> {
     /// The feature selected on the picture, by the same place. Its line is
     /// lit like a walked one, unless another feature is walked.
     pub selected: Option<usize>,
+    /// With the lights on (board C2), the lit features: their lines are
+    /// lit, the others quiet.
+    pub lights: Option<&'a [usize]>,
 }
 
 /// The color of a line: the lead's in the accent color, the others in the
@@ -1564,6 +1576,7 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
         reduce_motion: rm,
         walked,
         selected,
+        lights,
     } = *input;
     let lit_one = walked.or(selected);
     let (surface, placed) = place(scene, view, lines, words_of(ops, measure));
@@ -1581,8 +1594,11 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
     let mut glows: Vec<Vec<DrawOp>> = vec![Vec::new(); scene.grounds.len()];
     for (rank, one) in placed.iter().enumerate() {
         let line = &lines[one.line];
-        let lit = lit_one == Some(line.feature);
-        let quiet = lit_one.is_some() && !lit;
+        let lit = match lit_one {
+            Some(one) => one == line.feature,
+            None => lights.is_some_and(|lit| lit.contains(&line.feature)),
+        };
+        let quiet = (lit_one.is_some() || lights.is_some()) && !lit;
         let mut color = line_color(line, scene, colors);
         if lit {
             color = mix(color, colors.white, 0.25);
@@ -1596,7 +1612,7 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
         };
         let glow = (line.lead && !quiet) || lit;
         let what = Thing::WayLine(line.feature);
-        let share = draw_at(rank, lit);
+        let share = draw_at(rank, lit && lit_one.is_some());
         let total: f32 = one
             .segments
             .iter()
@@ -1704,7 +1720,7 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
     }
     // The blocks and bridges step back as the lines draw in, so the lines
     // carry the picture. While a feature is walked, the walk sets them.
-    if walked.is_none() {
+    if walked.is_none() && lights.is_none() {
         let back = STEP_BACK * draw_at(0, false);
         let canvas = colors.canvas;
         for op in ops.iter_mut() {
@@ -1925,6 +1941,7 @@ pub fn lines_input<'a>(
         reduce_motion,
         walked,
         selected: None,
+        lights: None,
     }
 }
 
@@ -2621,6 +2638,15 @@ pub(crate) mod sample {
     /// arrangement `look` and `ways` ("lines" or "off"), and the way of
     /// each feature in `keys` stored.
     pub fn subway(look: &str, ways: &str, keys: &[&str]) -> FeaturePicture {
+        subway_parts(look, ways, keys).0
+    }
+
+    /// [`subway`], with its map and its requests.
+    pub fn subway_parts(
+        look: &str,
+        ways: &str,
+        keys: &[&str],
+    ) -> (FeaturePicture, GraphIndex, und_core::requests::Requests) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
@@ -2653,6 +2679,6 @@ pub(crate) mod sample {
         let picture = FeaturePicture::of(&index, &requests, &explained, "scan-videos", Some(&root))
             .expect("a picture by feature");
         let _ = fs::remove_dir_all(&root);
-        picture
+        (picture, index, requests)
     }
 }
