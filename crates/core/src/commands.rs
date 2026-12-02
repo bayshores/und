@@ -591,7 +591,7 @@ fn module_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use super::*;
@@ -599,7 +599,7 @@ mod tests {
     use crate::lang::{classify, FileClass};
     use crate::resolve::{build_graph, ProjectFile};
 
-    fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
+    pub(crate) fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
         let mut files: Vec<ProjectFile> = sources
             .iter()
             .map(|(path, source)| {
@@ -630,7 +630,7 @@ mod tests {
     /// A click tool in `tool/` and its library in `lib/`. Each command is
     /// (name, library module it calls first, whether it then opens the
     /// map).
-    fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
+    pub(crate) fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
         let mut modules: Vec<&str> = commands.iter().map(|(_, module, _)| *module).collect();
         modules.push("store");
         modules.sort_unstable();

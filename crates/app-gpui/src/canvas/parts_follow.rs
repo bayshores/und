@@ -252,6 +252,84 @@ pub fn ways_of(
         .collect()
 }
 
+/// The way of each bridge of a command-line tool's `scene`
+/// (`build_commands_page` of `commands` and `page`), by bridge: from the
+/// command's handler through its calls to the first library function.
+/// `signs` are the commands as typed, by slab of the tool's ground.
+pub fn command_ways(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    commands: &und_core::commands::Commands,
+    page: usize,
+    signs: &[String],
+    root: Option<&Path>,
+) -> Vec<Option<Way>> {
+    let texts: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    let source = |path: &str| -> Option<String> {
+        let root = root?;
+        texts
+            .borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| std::fs::read_to_string(root.join(path)).ok())
+            .clone()
+    };
+    let nodes = index.nodes();
+    let drawn = und_core::layout_commands::drawn_commands(commands, page);
+    scene
+        .bridges
+        .iter()
+        .enumerate()
+        .map(|(b, bridge)| {
+            let slab = bridge.from_slab.slab;
+            let command = &commands.commands[*drawn.get(slab)?];
+            let last = command.chain.len().checked_sub(1)?;
+            let stops = command
+                .chain
+                .iter()
+                .enumerate()
+                .map(|(n, place)| {
+                    let node = place.function.unwrap_or(place.file);
+                    let path = nodes[place.file]
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| nodes[place.file].id.clone());
+                    let leads = match n {
+                        _ if n == last => Leads::Answers,
+                        _ if n + 1 == last => Leads::Sends,
+                        _ => Leads::Calls,
+                    };
+                    let (on, side) = stop_on(scene, node, place.file);
+                    let code = source(&path)
+                        .map(|text| code_around(&text, place.line))
+                        .unwrap_or_default();
+                    WayStop {
+                        node,
+                        name: nodes[node].name.clone(),
+                        path,
+                        line: place.line,
+                        leads,
+                        side,
+                        on,
+                        code,
+                        said: None,
+                        notes: Vec::new(),
+                    }
+                })
+                .collect();
+            Some(Way {
+                source: WaySource::Request(b),
+                title: signs
+                    .get(slab)
+                    .cloned()
+                    .unwrap_or_else(|| command.name.clone()),
+                from_start: true,
+                stops,
+                agent: None,
+            })
+        })
+        .collect()
+}
+
 /// The way through each feature of `explained`, by feature, on `scene`
 /// (the picture by feature, or any other): the agent's stops with its
 /// sentences and notes. A stop whose file changed since the agent read it
