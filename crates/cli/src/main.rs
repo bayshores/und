@@ -801,7 +801,7 @@ fn run_trail(command: TrailCommand) -> Result<()> {
 fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     let file = agents_note::target(path);
     let shown = file.display();
-    if agents_note::has_note(&file) {
+    if agents_note::has_note(&file)? {
         println!("{shown} already has the note about und's map. Nothing to do.");
         return Ok(());
     }
@@ -1176,8 +1176,18 @@ fn run_export(
     let store = Store::open(&report.db_path)?;
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
+    // A file in the project folder under the format's own name may have
+    // come with the project as a link: it is never written through. A
+    // place the person named with --out is theirs, and written as given:
+    // they typed the path, so a link there is followed.
+    let default_place = out.is_none();
     let write = |file: &PathBuf, text: &str| {
-        std::fs::write(file, text).with_context(|| format!("could not write {}", file.display()))
+        if default_place {
+            und_core::project_file::write(file, text)
+        } else {
+            std::fs::write(file, text)
+                .with_context(|| format!("could not write {}", file.display()))
+        }
     };
 
     match format {

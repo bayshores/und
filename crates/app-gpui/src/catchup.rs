@@ -33,11 +33,13 @@ pub fn read_news(root: &Path, index: &GraphIndex, understood: &Understood) -> Ca
         .and_then(|store| store.file_hashes())
         .unwrap_or_default();
     let commit = head_commit(root);
-    let trail_path = Trail::default_path(root);
-    let events = if trail_path.is_file() {
-        Trail::open(&trail_path)
-            .and_then(|trail| trail.events_after(understood.seen_event))
-            .unwrap_or_default()
+    let events = if Trail::default_path(root).is_file() {
+        match Trail::of_project(root) {
+            Ok(Some(trail)) => trail
+                .events_after(understood.seen_event)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     } else {
         Vec::new()
     };
