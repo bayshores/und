@@ -1,0 +1,9 @@
+{
+  "key": "keeping-scans-on-the-server",
+  "about": "the server gives each new scan a number and keeps its video in memory",
+  "functions": ["src/api.ts#createScan", "backend/app/api/scans.py#create_scan", "backend/app/api/scans.py#upload_video"],
+  "way": [
+    { "at": "src/api.ts#createScan", "line": 6, "text": "this is where the app asks for a scan" },
+    { "at": "backend/app/api/scans.py#create_scan", "line": 11, "text": "this is where the server picks the next number" }
+  ]
+}

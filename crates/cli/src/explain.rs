@@ -1,6 +1,7 @@
 //! `und explain`: the project explained by the user's own coding agent,
 //! from the terminal. Shows what is stored and what a run would cost,
-//! runs the agent (`--run`), or hands out a task and takes its answer
+//! runs the agent (`--run`), asks it again only about what is out of
+//! date (`--update`), or hands out a task and takes its answer
 //! back for any AI (`--task`, `--answer`).
 
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -12,8 +13,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use und_core::agents::{self, AgentCommand, Found, KNOWN};
 use und_core::explain::{
-    estimate, features_task, hand_in, hand_in_text, strip_controls, way_task, Asker, Estimate,
-    Feature, Job, JobEvent, Refused, ANSWER_LIMIT, ESTIMATE_LEAVES_OUT,
+    estimate, features_task, gone_features, hand_in, hand_in_text, map_looks_different,
+    strip_controls, update_estimate, way_task, Asker, Estimate, Feature, Job, JobEvent, Refused,
+    ANSWER_LIMIT, ESTIMATE_LEAVES_OUT, MAP_LOOKS_DIFFERENT,
 };
 use und_core::requests::requests_in_store;
 use und_core::store::Store;
@@ -30,6 +32,7 @@ pub struct Options {
     pub path: PathBuf,
     pub db: Option<PathBuf>,
     pub run: bool,
+    pub update: bool,
     pub agent: Option<String>,
     pub command: Option<String>,
     pub yes: bool,
@@ -68,6 +71,9 @@ pub fn run(options: Options) -> Result<()> {
     let agent = choose_agent(options.agent.as_deref(), options.command.as_deref())?;
     if options.run {
         return run_job(&root, &db_path, &options, agent);
+    }
+    if options.update {
+        return update_job(&root, &db_path, &options, agent);
     }
     show(&root, &db_path, agent.as_ref(), options.json)
 }
@@ -262,6 +268,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "agent": f.agent,
                 "stops": f.body.way.len(),
                 "hidden": f.hidden,
+                "gone": f.gone,
                 "out_of_date": f.stale_files,
             })).collect::<Vec<_>>(),
             "edits": edits::facts(db_path)?,
@@ -311,6 +318,9 @@ fn print_features(all: &[Feature]) {
     // the end names it.
     let (hidden, features): (Vec<&Feature>, Vec<&Feature>) =
         all.iter().partition(|feature| feature.hidden);
+    // So is one whose code is gone from the map; it comes back with it.
+    let (gone, features): (Vec<&Feature>, Vec<&Feature>) =
+        features.into_iter().partition(|feature| feature.gone);
     if !features.is_empty() {
         // Every name once, in the order of the features.
         let mut agents: Vec<String> = Vec::new();
@@ -344,6 +354,9 @@ fn print_features(all: &[Feature]) {
             );
         }
     }
+    if features.iter().any(|feature| feature.is_stale()) {
+        println!("\nRun `und explain --update` to ask again only about these.");
+    }
     if !hidden.is_empty() {
         let names: Vec<String> = hidden.iter().map(|f| shown(&f.name)).collect();
         if !features.is_empty() {
@@ -353,6 +366,14 @@ fn print_features(all: &[Feature]) {
             "You hid {}, so und does not show {}.",
             names.join(", "),
             if hidden.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if !gone.is_empty() {
+        let names: Vec<String> = gone.iter().map(|f| shown(&f.name)).collect();
+        println!(
+            "\nund does not show {}, because {} code is gone from the map.",
+            names.join(", "),
+            if gone.len() == 1 { "its" } else { "their" }
         );
     }
 }
@@ -401,9 +422,7 @@ fn run_job(
     agent: Option<AgentCommand>,
 ) -> Result<()> {
     let Some(agent) = agent else {
-        bail!(
-            "no agent that und knows was found on this computer. Name one with --command \"<program> <arguments>\", or use the copy-and-paste way: `und explain --task`"
-        );
+        bail!("{NO_AGENT}");
     };
     let estimate = estimate_for(root, db_path, Some(&agent))?;
     let name = shown(&agent.name());
@@ -422,22 +441,7 @@ fn run_job(
         }
     }
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancel);
-    let stopping = name.clone();
-    // Ctrl-C stops the agent; the job then ends and keeps what it stored.
-    // A second Ctrl-C ends und at once, with the code a shell gives a
-    // program stopped by Ctrl-C.
-    let handler = ctrlc::set_handler(move || {
-        if flag.swap(true, Ordering::Relaxed) {
-            std::process::exit(130);
-        }
-        eprintln!("\nStopping {stopping}. What und stored so far stays.");
-    });
-    if handler.is_err() {
-        eprintln!("und could not take over Ctrl-C, so Ctrl-C ends und at once and the agent may keep running.");
-    }
-
+    let cancel = stop_on_ctrl_c(&name);
     println!("Running {name}. Ctrl-C stops it.");
     let job = Job::new(root, options.db.as_deref(), agent, estimate.total);
     let report = job
@@ -450,7 +454,10 @@ fn run_job(
             JobEvent::WayFailed(key, reason) => {
                 println!("{}, failed: {}", spoken(&key), shown(&reason))
             }
-            JobEvent::Tokens { .. } | JobEvent::Done(_) | JobEvent::Failed(_) => {}
+            JobEvent::Gone(_)
+            | JobEvent::Tokens { .. }
+            | JobEvent::Done(_)
+            | JobEvent::Failed(_) => {}
         })
         .map_err(|error| anyhow!("{}", shown(&format!("{error:#}"))))?;
 
@@ -483,6 +490,169 @@ fn run_job(
         bail!("you stopped the run. What was stored before that stays");
     }
     Ok(())
+}
+
+/// The flag Ctrl-C sets to stop the agent named `name`; the job then ends
+/// and keeps what it stored. A second Ctrl-C ends und at once, with the
+/// code a shell gives a program stopped by Ctrl-C.
+fn stop_on_ctrl_c(name: &str) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let stopping = name.to_string();
+    let handler = ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+        eprintln!("\nStopping {stopping}. What und stored so far stays.");
+    });
+    if handler.is_err() {
+        eprintln!("und could not take over Ctrl-C, so Ctrl-C ends und at once and the agent may keep running.");
+    }
+    cancel
+}
+
+/// No agent: the error of `--run` and `--update`.
+const NO_AGENT: &str = "no agent that und knows was found on this computer. Name one with --command \"<program> <arguments>\", or use the copy-and-paste way: `und explain --task`";
+
+/// `und explain --update`: ask again only about the shown features whose
+/// files changed. Nothing is deleted and nothing is written here: a
+/// feature whose code is gone from the map is named and left out, and
+/// only the job (which holds the project's lock) stores anything.
+fn update_job(
+    root: &Path,
+    db_path: &Path,
+    options: &Options,
+    agent: Option<AgentCommand>,
+) -> Result<()> {
+    let (store, index) = open(db_path)?;
+    let features = store.features()?;
+    if features.is_empty() {
+        println!("Nothing is explained yet, so nothing is out of date. `und explain --run` explains the project.");
+        return Ok(());
+    }
+    if map_looks_different(&store)? {
+        println!("{MAP_LOOKS_DIFFERENT}.");
+        return Ok(());
+    }
+    // Known from the map alone, so said first: no agent, no tokens.
+    let gone = gone_features(&store)?;
+    for feature in features.iter().filter(|f| gone.contains(&f.key)) {
+        println!(
+            "und does not show {}, because its code is gone from the map.",
+            shown(&feature.name)
+        );
+    }
+    let stale: Vec<&Feature> = features
+        .iter()
+        .filter(|f| f.is_stale() && !f.hidden && !f.gone)
+        .collect();
+    if stale.is_empty() {
+        if gone.is_empty() {
+            println!("Nothing is out of date.");
+        }
+        return Ok(());
+    }
+    let Some(agent) = agent else {
+        bail!("{NO_AGENT}");
+    };
+    let overhead = match &agent {
+        AgentCommand::Known { agent, .. } => agent.overhead_tokens,
+        _ => 0,
+    };
+    let keys: Vec<String> = stale.iter().map(|f| f.key.clone()).collect();
+    let estimate = update_estimate(&index, &store, root, &keys, overhead)?;
+    drop(store);
+    let name = shown(&agent.name());
+    for feature in &stale {
+        println!(
+            "{} is out of date, because {} changed.",
+            shown(&feature.name),
+            shown(&feature.stale_files.join(", "))
+        );
+    }
+    if !options.yes {
+        print_update_estimate(&estimate, &agent);
+        print!(
+            "Spend about {} tokens with {name}? [y/N] ",
+            with_commas(estimate.total)
+        );
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("Stopped. Nothing was spent.");
+            return Ok(());
+        }
+    }
+
+    let cancel = stop_on_ctrl_c(&name);
+    println!("Running {name}. Ctrl-C stops it.");
+    let job = Job::update(root, options.db.as_deref(), agent, keys, estimate.total);
+    let report = job
+        .run(&cancel, |event| match event {
+            JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
+            JobEvent::WayStored(key) => println!("{}, updated", spoken(&key)),
+            JobEvent::WayFailed(key, reason) => {
+                println!("{}, failed: {}", spoken(&key), shown(&reason))
+            }
+            // Already said above, before the question.
+            JobEvent::Gone(_)
+            | JobEvent::FeaturesStored(_)
+            | JobEvent::Tokens { .. }
+            | JobEvent::Done(_)
+            | JobEvent::Failed(_) => {}
+        })
+        .map_err(|error| anyhow!("{}", shown(&format!("{error:#}"))))?;
+
+    if let Some(error) = &report.error {
+        bail!("{}. Nothing was stored", shown(error));
+    }
+    println!(
+        "Updated {} of {} features. {} used about {} tokens{}.",
+        report.ways.len(),
+        report.features.len(),
+        name,
+        with_commas(report.used),
+        if report.used_exact {
+            ""
+        } else {
+            ", counted by und"
+        }
+    );
+    if report.files_changed {
+        bail!("the agent changed files, so und threw that answer away and stopped the run. The updates stored before that stay");
+    }
+    if report.stopped {
+        bail!("you stopped the run. What was stored before that stays");
+    }
+    Ok(())
+}
+
+fn print_update_estimate(estimate: &Estimate, agent: &AgentCommand) {
+    println!(
+        "Updating them takes {} calls of the agent, about {} tokens:",
+        estimate.calls,
+        with_commas(estimate.total)
+    );
+    println!(
+        "  {:>7}  to read the code of {} features",
+        with_commas(estimate.tasks_b),
+        estimate.features
+    );
+    println!(
+        "  {:>7}  for the agent's answers",
+        with_commas(estimate.answers)
+    );
+    match agent {
+        AgentCommand::Known { .. } => println!(
+            "  {:>7}  for the agent's own instructions on each call",
+            with_commas(estimate.agent)
+        ),
+        _ => println!(
+            "           and the agent's own instructions, which und does not know for this agent"
+        ),
+    }
+    println!("It does not count {}.", or_list(ESTIMATE_LEAVES_OUT));
 }
 
 /// "a, b, or c".
