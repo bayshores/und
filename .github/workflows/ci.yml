@@ -25,11 +25,11 @@ jobs:
     timeout-minutes: 10
     env:
       # No debug info: the tests do not need it, and leaving it out makes
-      # the build, the links and the saved cache much smaller.
+      # the build, the links and the saved cache smaller.
       CARGO_PROFILE_DEV_DEBUG: 0
-      # On Windows, link with the LLVM linker that comes with Rust. It is
-      # several times faster than Microsoft's link.exe for the test
-      # programs. Other systems ignore this setting.
+      # On Windows, link with the LLVM linker that comes with Rust instead
+      # of Microsoft's slower link.exe; each test file is its own program
+      # to link. Other systems ignore this setting.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     strategy:
       fail-fast: false
