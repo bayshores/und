@@ -1298,7 +1298,7 @@ fn check_recipe(
             .any(|(k, functions, _)| *k == key && functions.iter().any(|f| f == id))
     };
 
-    for field in raw.keys() {
+    for field in crate::json_order::keys(raw) {
         if !matches!(
             field.as_str(),
             "arrangement" | "order" | "lead" | "home" | "show" | "ways"
@@ -1358,7 +1358,7 @@ fn check_recipe(
     match raw.get("home") {
         None | Some(Value::Null) => {}
         Some(Value::Object(entries)) => {
-            for (function, key) in entries {
+            for (function, key) in crate::json_order::entries(entries) {
                 let what = format!("recipe home {function}");
                 let Some(id) = resolve(function) else {
                     leave_out(what, "no function of the project has this id");
