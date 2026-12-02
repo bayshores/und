@@ -565,6 +565,17 @@ pub struct AppSettings {
     /// by itself, also when the computer's own setting is off.
     #[serde(default)]
     pub less_motion: bool,
+    /// The app's sounds: on unless the person turned them off. Apart
+    /// from "Less motion": that one changes nothing here.
+    #[serde(default = "sounds_on")]
+    pub sounds: bool,
+    /// How loud the sounds are.
+    #[serde(default)]
+    pub sound_loudness: crate::sound::Loudness,
+}
+
+fn sounds_on() -> bool {
+    true
 }
 
 /// Reads the imported themes of the settings file. A theme that an older
@@ -592,6 +603,8 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             imported_themes: Vec::new(),
             less_motion: false,
+            sounds: true,
+            sound_loudness: crate::sound::Loudness::default(),
         }
     }
 }
@@ -736,6 +749,14 @@ impl ThemeStore {
         let _ = self.settings.save();
     }
 
+    /// Sounds on or off, and how loud. Off closes the sound device.
+    pub fn set_sounds(&mut self, on: bool, loudness: crate::sound::Loudness) {
+        self.settings.sounds = on;
+        self.settings.sound_loudness = loudness;
+        crate::sound::settings(on, loudness);
+        let _ = self.settings.save();
+    }
+
     pub fn set_editor(&mut self, editor: EditorPreference) {
         self.settings.editor = editor;
         let _ = self.settings.save();
@@ -750,6 +771,31 @@ impl ThemeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sounds_are_on_and_quiet_unless_turned_off_and_less_motion_keeps_them() {
+        use crate::sound::Loudness;
+        let older: AppSettings = serde_json::from_str(
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir", "less_motion": true }"#,
+        )
+        .unwrap();
+        assert!(older.less_motion);
+        assert!(
+            older.sounds,
+            "a settings file from before sounds has them on"
+        );
+        assert_eq!(older.sound_loudness, Loudness::Quiet);
+
+        let off = AppSettings {
+            sounds: false,
+            sound_loudness: Loudness::Loud,
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains(r#""sound_loudness":"loud""#), "{saved}");
+        let read: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!((read.sounds, read.sound_loudness), (false, Loudness::Loud));
+    }
 
     #[test]
     fn all_six_builtin_themes_exist_with_expected_modes() {

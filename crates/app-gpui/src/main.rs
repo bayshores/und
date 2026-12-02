@@ -12,6 +12,7 @@ mod canvas;
 mod catchup;
 mod config;
 mod platform;
+mod sound;
 mod state;
 mod syntax;
 mod theme;
@@ -160,6 +161,7 @@ fn main() {
     let args = parse_launch_args();
     let glass = platform::detect_glass_support();
     let settings = AppSettings::load();
+    sound::start(settings.sounds, settings.sound_loudness);
 
     Application::new()
         .with_assets(UndAssets)

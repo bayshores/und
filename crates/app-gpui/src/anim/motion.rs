@@ -372,6 +372,13 @@ pub fn block_rise_start(index: usize) -> f32 {
     BLOCK_FIRST_START + BLOCK_STEP * index as f32
 }
 
+/// When block number `index` first reaches its full height, the moment
+/// it lands: `ease_out_back` first reaches 1 at `1 / (BACK_OVERSHOOT + 1)`
+/// of its time (44 percent), before its one overshoot.
+pub fn block_lands(index: usize) -> f32 {
+    block_rise_start(index) + BLOCK_LEN / (BACK_OVERSHOOT + 1.0)
+}
+
 /// A block rising from its ground. `start` is when it begins (see
 /// `block_rise_start`). Returns the share of its full height, from 0 to 1,
 /// with one overshoot: it peaks at `EASE_OUT_BACK_PEAK` (under 6 percent

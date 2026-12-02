@@ -264,6 +264,16 @@ impl QuizSessionSlot {
     /// it ends the question: right gives `SecondTry`, wrong gives `Wrong`.
     /// Returns `true` if the pick changed something.
     pub fn pick_choice(&mut self, index: &GraphIndex, choice_idx: usize) -> bool {
+        let picked = self.pick_choice_quietly(index, choice_idx);
+        crate::sound::play(if picked {
+            crate::sound::Moment::Press
+        } else {
+            crate::sound::Moment::Cannot
+        });
+        picked
+    }
+
+    fn pick_choice_quietly(&mut self, index: &GraphIndex, choice_idx: usize) -> bool {
         let Some(second_try) = self.second_try else {
             let Some(question) = self.current_question() else {
                 return false;
@@ -303,6 +313,7 @@ impl QuizSessionSlot {
         match self.second_try {
             Some(QuizSecondTry::Offered(wrong)) => {
                 self.second_try = Some(QuizSecondTry::Trying(wrong));
+                crate::sound::play(crate::sound::Moment::Press);
                 true
             }
             _ => false,
@@ -354,8 +365,10 @@ impl QuizSessionSlot {
         self.second_try = None;
         if self.question_index + 1 >= self.questions.len() {
             self.finished = true;
+            crate::sound::play(crate::sound::Moment::WalkDone);
         } else {
             self.question_index += 1;
+            crate::sound::play(crate::sound::Moment::WalkStep);
         }
         self.sync_overlay_fields(index);
     }

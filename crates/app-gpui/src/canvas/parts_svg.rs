@@ -1386,6 +1386,16 @@ mod tests {
 
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
+        // The sounds, as the app asks for them, into a track made by the
+        // app's sound thread code: the build from the first frame, then
+        // each key.
+        let mut track = crate::sound::Track::new();
+        {
+            use crate::canvas::parts_frame::rising_count;
+            use crate::sound::{build_due, Request};
+            let blocks = rising_count(&picture.scene);
+            track.ask(0.0, Request::Later(build_due(track.instant(0.0), blocks)));
+        }
 
         const FPS: f32 = 30.0;
         let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
@@ -1493,6 +1503,7 @@ mod tests {
             if once(t, enter_at) {
                 state.key_down(ActionKey::Main);
                 press = Some((ActionKey::Main, enter_at));
+                track.ask(t, crate::sound::Request::Play(ActionKey::Main.sound()));
             }
             if once(t, follow_at) {
                 let first = picture.first_way().expect("a way");
@@ -1505,11 +1516,16 @@ mod tests {
                     let before = state.follow.map(|follow| follow.stop);
                     assert!(state.step(1), "a stop at {at}");
                     press = Some((ActionKey::Next, at));
+                    track.ask(
+                        t,
+                        crate::sound::Request::Play(crate::sound::Moment::WalkStep),
+                    );
                     step = Some((t, before));
                 }
             }
             if once(t, esc_at) {
                 state.leave(false);
+                track.ask(t, crate::sound::Request::Play(crate::sound::Moment::View));
                 step = None;
                 reframe = Some((narrow.0, t));
             }
@@ -1616,6 +1632,7 @@ mod tests {
             }
             std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
         }
+        track.write(&frames_dir.join("sound.wav"), total as f32 / FPS);
         eprintln!("wrote {total} frames");
     }
 }

@@ -125,11 +125,13 @@ jobs:
       # No debug info: the tests do not need it, and the saved build of
       # GPUI and its libraries is much smaller without it.
       CARGO_PROFILE_DEV_DEBUG: 0
-      # The system libraries GPUI builds against.
+      # The system libraries GPUI builds against, and ALSA for the app's
+      # sounds (rodio's cpal).
       GPUI_PACKAGES: >-
         libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev
         libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
-        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
+        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+        pkg-config
     steps:
       - uses: actions/checkout@v4
       # Downloading the packages took 8 seconds from a fast mirror and up

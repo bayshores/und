@@ -173,6 +173,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libvulkan-dev \
+            libasound2-dev \
             pkg-config \
             dpkg-dev \
             file

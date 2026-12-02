@@ -380,6 +380,11 @@ impl ShellWindow {
         match key {
             // Way 3 waits for typing; the others go at once.
             "3" => {
+                sound::play(if ways.chosen == 2 {
+                    Moment::Cannot
+                } else {
+                    Moment::Select
+                });
                 ways.choose(2);
                 cx.notify();
             }
@@ -393,6 +398,11 @@ impl ShellWindow {
                 } else {
                     (ways.chosen + 1).min(2)
                 };
+                sound::play(if way == ways.chosen {
+                    Moment::Cannot
+                } else {
+                    Moment::Select
+                });
                 ways.choose(way);
                 cx.notify();
             }
@@ -427,12 +437,14 @@ impl ShellWindow {
             ways.choose(way);
             // Way 3 waits for typing, unless something was typed.
             if way == 2 && ways.typed.trim().is_empty() {
+                sound::play(Moment::Select);
                 cx.notify();
                 return;
             }
         }
         // Enter on words that match nothing stays: the screen says so.
         if key != WayKey::Map && ways.chosen == 2 && ways.nothing_found() {
+            sound::play(Moment::Cannot);
             return;
         }
         // A key held down repeats; it goes once.
@@ -443,14 +455,19 @@ impl ShellWindow {
             return;
         }
         ways.press = Some((key, Instant::now()));
+        // The way in plays as its key goes down; the screen is gone a
+        // moment later.
+        sound::play(Moment::View);
         cx.notify();
         if platform::reduce_motion_enabled() {
-            self.go_way(key, cx);
+            sound::already_heard(|| self.go_way(key, cx));
             return;
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS_DOWN).await;
-            let _ = this.update(cx, |view, cx| view.go_way(key, cx));
+            let _ = this.update(cx, |view, cx| {
+                sound::already_heard(|| view.go_way(key, cx));
+            });
         })
         .detach();
     }

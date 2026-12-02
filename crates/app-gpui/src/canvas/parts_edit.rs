@@ -1976,6 +1976,43 @@ mod frames {
         let total = enter + 2.0;
         let close_len = CLOSE_LEN.as_secs_f32();
         let pictures = carry_pictures();
+
+        // The sounds: the same keys through the app's edit code, and its
+        // sound for each (`parts::edit_sound`; a move the store kept
+        // lands, as `edit_change` plays it), into a track made by the
+        // app's sound thread code.
+        {
+            use crate::sound::{Heard, Moment as Sound, Request, Track};
+            let heard = Heard::new();
+            let mut track = Track::new();
+            let list = shown(&f.scene, &f.said);
+            let mut edit = FeatureEdit::default();
+            let mut keys = vec![(tab, EditKey::Tab)];
+            keys.extend(arrows.iter().map(|&at| (at, EditKey::Right)));
+            keys.extend([
+                (space, EditKey::Space),
+                (down1, EditKey::Down),
+                (down2, EditKey::Down),
+                (up, EditKey::Up),
+                (enter, EditKey::Enter),
+            ]);
+            for (at, k) in keys {
+                let before = edit.clone();
+                let answer = key(&mut edit, &list, k);
+                crate::canvas::parts::edit_sound(&before, &edit, &answer, k);
+                let mut moments = heard.take();
+                if matches!(answer, Answer::Change(EditChange::Move { .. })) {
+                    moments.push(Sound::Land);
+                }
+                eprintln!("{at:.2}s {k:?}: {moments:?}");
+                for moment in moments {
+                    track.ask(at, Request::Play(moment));
+                }
+            }
+            let played: Vec<Sound> = track.log.iter().map(|(_, m)| *m).collect();
+            assert!(played.contains(&Sound::Lift) && played.contains(&Sound::Land));
+            track.write(&folder.join("sound.wav"), total);
+        }
         // The notes glide to new places as in the app.
         let mut memo = crate::canvas::parts::PartsMemo::default();
         for i in 0..(total * FPS) as usize {
