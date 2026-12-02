@@ -94,6 +94,17 @@ pub struct FeatureArea {
 /// This knows nothing of requests, sides or bridges, so a project with no
 /// server is laid out with it too.
 pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
+    place_areas(areas, true)
+}
+
+/// `place_feature_areas`, where with `shared_ends` false each area is only
+/// as long as its own blocks need. The far ends still line up, so the
+/// names of the features lie in one band that no block stands in, and
+/// every block stands where it would on shared ends; only the near end of
+/// an area with few blocks comes less far forward. A picture with no
+/// bridges needs no shared near end, and a short feature then leaves no
+/// empty ground in front of its blocks.
+fn place_areas(areas: &[FeatureArea], shared_ends: bool) -> PartsScene {
     let most = areas
         .iter()
         .map(|area| area.blocks.len())
@@ -105,6 +116,11 @@ pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
     let mut x = 0.0;
     // From the front, so that the first area ends up at the back.
     for area in areas.iter().rev() {
+        let own = if shared_ends {
+            length
+        } else {
+            strip_length(area.blocks.len(), name_depth)
+        };
         let beside = if area.aside > 0.0 {
             area.aside + BLOCK_GAP
         } else {
@@ -165,9 +181,10 @@ pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
                 z: 0.0,
                 width,
                 height: GROUND_THICKNESS,
-                depth: length,
+                depth: own,
             },
         });
+        grounds.last_mut().expect("just pushed").area.z = length - own;
         x += width + STRIP_GAP;
     }
     grounds.reverse();
@@ -786,6 +803,95 @@ pub fn build_feature_strips(
     }
 }
 
+/// Lays out a project by the features in `explained` as areas, with no
+/// server and no requests: one area per feature, its functions as blocks
+/// in one row, no answering ground and no bridge. Any project the scan
+/// can read is laid out this way, a command-line tool, a library or a
+/// program alike.
+///
+/// - At most `MAX_STRIPS` areas, in the recipe's order; the others are
+///   counted in `left_out_features`.
+/// - A function, class or file the map does not know is skipped.
+/// - A function two features cover stands on one area: the recipe's
+///   `home` when it names one of them, else the first in the picture's
+///   order (`feature_blocks`).
+/// - At most `MAX_BLOCKS_PER_STRIP` blocks on an area, in the order they
+///   are first reached through calls; the rest are counted in the
+///   ground's `left_out_functions`.
+/// - A block's size comes from its lines, as on the exact picture.
+/// - Each area is as long as its own blocks need (`place_areas`).
+///
+/// `name_depth` is the room a feature's name needs at the far end, as for
+/// `build_feature_strips`. The same input gives the same scene every
+/// time.
+pub fn build_feature_areas(
+    index: &GraphIndex,
+    explained: &Explained,
+    name_depth: &dyn Fn(&Feature) -> f32,
+) -> PartsScene {
+    let (chosen, left_out_features) = feature_blocks(index, explained, |_, _| true);
+    let part_of = |nodes: &[usize]| {
+        nodes
+            .iter()
+            .filter_map(|&node| {
+                index
+                    .file_of(node)
+                    .and_then(|file| index.part_number_of(file))
+            })
+            .next()
+    };
+    let areas: Vec<FeatureArea> = chosen
+        .iter()
+        .map(|strip| {
+            let part = part_of(&strip.nodes);
+            let (kind, name) = part
+                .and_then(|part| index.parts().get(part))
+                .map_or((PartKind::Code, String::new()), |info| {
+                    (info.kind, info.name.clone())
+                });
+            FeatureArea {
+                feature: strip.feature,
+                part: part.unwrap_or(0),
+                kind,
+                name,
+                blocks: strip
+                    .nodes
+                    .iter()
+                    .map(|&node| {
+                        let lines = lines_of(index, node);
+                        AreaBlock {
+                            file: index.file_of(node).unwrap_or(node),
+                            block: PartsBlock {
+                                node,
+                                role: BlockRole::Used,
+                                lines,
+                                size: BlockSize::of_lines(lines),
+                                starts: false,
+                                requests: 0,
+                                marks: Vec::new(),
+                                area: Box3 {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                    width: 0.0,
+                                    height: 0.0,
+                                    depth: 0.0,
+                                },
+                            },
+                        }
+                    })
+                    .collect(),
+                left_out_functions: strip.left_out_functions,
+                aside: 0.0,
+                name_depth: name_depth(&explained.features[strip.feature]),
+            }
+        })
+        .collect();
+    let mut scene = place_areas(&areas, false);
+    scene.left_out_features = left_out_features;
+    scene
+}
+
 /// How far apart two answering blocks that stand side by side across from
 /// one strip must be: on one slab, the gap between blocks; on two slabs,
 /// room for both slabs' edges and the gap between slabs; on two grounds,
@@ -1148,8 +1254,10 @@ mod tests {
         assert_no_box_overlaps(scene);
         let strips = strips(scene);
         // The strips come first, in the order of the picture from the back:
-        // along `x`, from the largest. They share both ends, and the gaps
-        // between them are equal.
+        // along `x`, from the largest. They share both ends (with no
+        // bridges, only the far end, where the names lie: each area is as
+        // long as its blocks need), and the gaps between them are equal.
+        let areas_only = scene.bridges.is_empty() && strips.len() == scene.grounds.len();
         assert!(scene.grounds[..strips.len()]
             .iter()
             .all(|ground| ground.feature.is_some()));
@@ -1159,7 +1267,12 @@ mod tests {
                 (back.x - (front.x + front.width) - STRIP_GAP).abs() < 0.01,
                 "{label}: the gap between two strips"
             );
-            assert_eq!((back.z, back.depth), (front.z, front.depth), "{label}");
+            if areas_only {
+                let far = |a: Box3| a.z + a.depth;
+                assert!((far(back) - far(front)).abs() < 0.01, "{label}");
+            } else {
+                assert_eq!((back.z, back.depth), (front.z, front.depth), "{label}");
+            }
         }
         let mut name_room: Option<f32> = None;
         for (g, strip) in strips.iter().enumerate() {
@@ -1193,6 +1306,14 @@ mod tests {
                 assert_eq!(slab.blocks[0].area.y, 0.0);
             }
             assert!(blocks.len() <= MAX_BLOCKS_PER_STRIP, "{label}");
+            // An area holds its blocks and its name, and no empty ground.
+            if areas_only {
+                let room = name_room.unwrap_or(NAME_DEPTH);
+                assert!(
+                    (a.depth - strip_length(blocks.len(), room)).abs() < 0.01,
+                    "{label}: area {g} is longer than its blocks"
+                );
+            }
             // The same margin on both long sides, around the blocks and the
             // bridges that start on the strip.
             let mut left = blocks.iter().map(|b| b.x).fold(f32::INFINITY, f32::min);
@@ -1819,52 +1940,7 @@ mod tests {
     fn features_of_a_project_without_a_server_are_laid_out_as_areas() {
         let (index, requests, explained) = fixture("typescript", "typescript.json", "no-server");
         assert!(requests.requests.is_empty());
-        let (chosen, left_out) = feature_blocks(&index, &explained, |_, _| true);
-        assert_eq!(left_out, 0);
-        let areas: Vec<FeatureArea> = chosen
-            .iter()
-            .map(|strip| {
-                let file = index.file_of(strip.nodes[0]).unwrap();
-                let part = index.part_number_of(file).unwrap_or(0);
-                FeatureArea {
-                    feature: strip.feature,
-                    part,
-                    kind: index.parts()[part].kind,
-                    name: index.parts()[part].name.clone(),
-                    blocks: strip
-                        .nodes
-                        .iter()
-                        .map(|&node| {
-                            let lines = lines_of(&index, node);
-                            AreaBlock {
-                                file: index.file_of(node).unwrap(),
-                                block: PartsBlock {
-                                    node,
-                                    role: BlockRole::Used,
-                                    lines,
-                                    size: BlockSize::of_lines(lines),
-                                    starts: false,
-                                    requests: 0,
-                                    marks: Vec::new(),
-                                    area: Box3 {
-                                        x: 0.0,
-                                        y: 0.0,
-                                        z: 0.0,
-                                        width: 0.0,
-                                        height: 0.0,
-                                        depth: 0.0,
-                                    },
-                                },
-                            }
-                        })
-                        .collect(),
-                    left_out_functions: strip.left_out_functions,
-                    aside: 0.0,
-                    name_depth: NAME_DEPTH,
-                }
-            })
-            .collect();
-        let scene = place_feature_areas(&areas);
+        let scene = build_feature_areas(&index, &explained, &|_| NAME_DEPTH);
         assert_eq!(scene.grounds.len(), 2);
         assert!(scene.bridges.is_empty());
         assert_eq!(
@@ -1876,7 +1952,14 @@ mod tests {
             ["Store", "keep", "report"]
         );
         assert_tidy(&scene, "no server");
-        assert_eq!(place_feature_areas(&areas), scene);
+        assert_eq!(scene.left_out_features, 0);
+        assert_eq!(
+            build_feature_areas(&index, &explained, &|_| NAME_DEPTH),
+            scene
+        );
+        // The area with fewer blocks is shorter: no empty ground in front of
+        // them.
+        assert!(scene.grounds[1].area.depth < scene.grounds[0].area.depth);
 
         // The frame can find its boxes: a block, the bare ground, nothing.
         let projection = StackProjection::new(45.0, 35.264);
@@ -1912,6 +1995,61 @@ mod tests {
         );
         let (scale, _) = scene.fit(&projection, 900.0, 600.0);
         assert!(scale > 0.0);
+    }
+
+    #[test]
+    fn eight_areas_at_most_eight_blocks_each_and_a_shared_function_stands_at_home() {
+        // A program with no server: ten files of functions, the first with
+        // eleven, each other with two.
+        let mut sources: Vec<(String, String)> = Vec::new();
+        for file in 0..10 {
+            let count = if file == 0 { 11 } else { 2 };
+            let mut code = String::new();
+            for function in 0..count {
+                code.push_str(&format!(
+                    "export function f{file}x{function}() {{\n  return {function};\n}}\n"
+                ));
+            }
+            sources.push((format!("src/m{file}.ts"), code));
+        }
+        let (index, requests) = project(&sources);
+        assert!(requests.requests.is_empty());
+        let ids = |file: usize, count: usize| -> Vec<String> {
+            (0..count)
+                .map(|function| format!("src/m{file}.ts#f{file}x{function}"))
+                .collect()
+        };
+        let mut features: Vec<Feature> = Vec::new();
+        for file in 0..10 {
+            let mut own = ids(file, if file == 0 { 11 } else { 2 });
+            // The second feature also covers a function of the third, whose
+            // home is the third.
+            if file == 1 {
+                own.push("src/m2.ts#f2x0".to_string());
+            }
+            // And one that points at nothing is skipped.
+            own.push(format!("src/m{file}.ts#missing"));
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
+            features.push(feature(&format!("feature-{file:02}"), &own, &[]));
+        }
+        let all = explained(features, &[("src/m2.ts#f2x0", "feature-02")], &[]);
+        let scene = build_feature_areas(&index, &all, &|_| NAME_DEPTH);
+        assert_eq!(scene.grounds.len(), MAX_STRIPS);
+        assert_eq!(scene.left_out_features, 2);
+        assert!(scene.bridges.is_empty());
+        let first = &scene.grounds[0];
+        assert_eq!(first.slabs.len(), MAX_BLOCKS_PER_STRIP);
+        assert_eq!(first.left_out_functions, 11 - MAX_BLOCKS_PER_STRIP);
+        assert_eq!(strip_blocks(&index, &scene.grounds[1]), ["f1x0", "f1x1"]);
+        assert_eq!(strip_blocks(&index, &scene.grounds[2]), ["f2x0", "f2x1"]);
+        assert_tidy(&scene, "eight areas");
+        assert_eq!(build_feature_areas(&index, &all, &|_| NAME_DEPTH), scene);
+        // A long name gets its room on every area.
+        let long = build_feature_areas(&index, &all, &|_| 300.0);
+        assert_tidy(&long, "eight areas, long names");
+        for (short, long) in scene.grounds.iter().zip(&long.grounds) {
+            assert!((long.area.depth - short.area.depth - (300.0 - NAME_DEPTH)).abs() < 0.01);
+        }
     }
 
     #[test]

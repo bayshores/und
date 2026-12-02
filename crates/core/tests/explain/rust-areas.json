@@ -1,0 +1,49 @@
+{
+  "summary": "shop is a small library that opens a **store** of items and saves it",
+  "features": [
+    {
+      "name": "opening and saving a store",
+      "about": "the library opens a store with one item in it and saves it again",
+      "functions": [
+        "src/lib.rs#run",
+        "src/store.rs#Store.open",
+        "src/store.rs#Store.save",
+        "src/store.rs#Store.flush",
+        "src/util.rs#helper",
+        "src/model.rs#Item.new",
+        "src/store.rs#Store.load"
+      ]
+    },
+    {
+      "name": "describing items",
+      "about": "an item can say its name, and each kind of item has a name it is found by",
+      "functions": [
+        "src/model.rs#Describe",
+        "src/model.rs#Describe.describe",
+        "src/model.rs#Describe.name",
+        "src/model.rs#Item",
+        "src/model.rs#Item.name",
+        "src/model.rs#Kind",
+        "src/model.rs#Kind.from_name"
+      ]
+    },
+    {
+      "name": "testing the store",
+      "about": "a test opens a store and saves it, to check that both work",
+      "functions": [
+        "tests/it.rs#opens",
+        "src/store.rs#Store.open",
+        "src/store.rs#Store.save"
+      ]
+    }
+  ],
+  "recipe": {
+    "arrangement": "strips",
+    "order": [
+      "opening-and-saving-a-store",
+      "describing-items",
+      "testing-the-store"
+    ],
+    "lead": "opening-and-saving-a-store"
+  }
+}
