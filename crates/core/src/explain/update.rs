@@ -83,9 +83,7 @@ A valid answer for a different, made-up project (a to-do list app). Its ids are 
 /// it: the person's name when they renamed it, so the agent keeps talking
 /// about the same thing.
 pub fn update_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) -> Result<Task> {
-    let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
-        bail!("no feature has the key {key}");
-    };
+    let feature = shown_feature(store, key)?;
     let requests = requests_in_store(index, store)?;
     let hashes = store.file_hashes()?;
     let listed = Listed::of(index, &feature);
@@ -95,7 +93,14 @@ pub fn update_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) ->
     text.push_str(DATA_START);
     text.push_str("\n# Feature\n");
     text.push_str(&format!("key: {}\n", data_line(&feature.key, 80)));
-    text.push_str(&format!("name: {}\n", data_line(&feature.name, 80)));
+    // The person's name wins over any answer, so the agent is told it is
+    // theirs, as in task A.
+    let mark = if feature.edited.iter().any(|field| field == "name") {
+        "  (named by the person, keep it)"
+    } else {
+        ""
+    };
+    text.push_str(&format!("name: {}{mark}\n", data_line(&feature.name, 80)));
     text.push_str(&format!("about: {}\n", data_line(&feature.about, 300)));
     let still: Vec<&str> = feature
         .body
@@ -175,6 +180,19 @@ pub fn update_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) ->
     text.push_str(DATA_END);
     text.push_str("\n\nAnswer now with the JSON object only.\n");
     Ok(finish_task(text, STOP_ANSWER_TOKENS * STOPS_ASSUMED))
+}
+
+/// The stored feature `key`, or an error when there is none or the
+/// person hid it: a hidden feature is not asked about, since it would
+/// cost tokens for something the person does not look at.
+fn shown_feature(store: &Store, key: &str) -> Result<Feature> {
+    let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
+        bail!("no feature has the key {key}");
+    };
+    if feature.hidden {
+        bail!("the feature {key} is hidden; show it again to update it");
+    }
+    Ok(feature)
 }
 
 /// What the update task lists for a feature, and so what its answer may
@@ -257,9 +275,7 @@ pub fn apply_update_in_run(
     text: &str,
     run: i64,
 ) -> Result<ExplainReport> {
-    let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
-        bail!("no feature has the key {key}");
-    };
+    let feature = shown_feature(store, key)?;
     let index = GraphIndex::new(store.load_graph()?);
     let requests = requests_in_store(&index, store)?;
     let hashes = store.file_hashes()?;
@@ -443,7 +459,8 @@ pub fn apply_update_in_run(
 /// The keys of the stored features none of whose functions is in the map
 /// any more. und knows that from the map alone, so such a feature is
 /// removed (`Store::remove_gone`) without asking an agent. A feature with
-/// no functions at all (a body und could not read) is not counted.
+/// no functions at all (a body und could not read) is not counted. A
+/// hidden feature is listed like any other: its code is gone either way.
 pub fn gone_features(index: &GraphIndex, store: &Store) -> Result<Vec<String>> {
     Ok(store
         .features()?
@@ -463,7 +480,8 @@ pub fn gone_features(index: &GraphIndex, store: &Store) -> Result<Vec<String>> {
 /// What updating the features `keys` costs, about: the update tasks'
 /// texts, 70 tokens per stop for 8 stops per answer, and
 /// `agent_overhead` per call, rounded to the nearest 100. Task A's parts
-/// are zero.
+/// are zero. A hidden feature among `keys` is not asked about, so it is
+/// not counted.
 pub fn update_estimate(
     index: &GraphIndex,
     store: &Store,
@@ -471,8 +489,14 @@ pub fn update_estimate(
     keys: &[String],
     agent_overhead: usize,
 ) -> Result<Estimate> {
+    let hidden: HashSet<String> = store
+        .features()?
+        .into_iter()
+        .filter(|feature| feature.hidden)
+        .map(|feature| feature.key)
+        .collect();
     let mut texts = Vec::new();
-    for key in keys {
+    for key in keys.iter().filter(|key| !hidden.contains(*key)) {
         texts.push(update_task(index, store, root, key)?.input_tokens);
     }
     Ok(add_up_updates(&texts, agent_overhead))

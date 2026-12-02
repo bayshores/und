@@ -731,8 +731,12 @@ impl Store {
             if !feature.body.functions.contains(&function) {
                 feature.body.functions.push(function);
             }
+            // A file the target was itself checked with as it is now (an
+            // update of the target saw the moved function) is not out of
+            // date because the move is older.
+            let checked_now = feature.files.contains(&path) && !feature.stale_files.contains(&path);
             insert_sorted(&mut feature.files, &path);
-            if now.as_deref() != Some(hash.as_str()) {
+            if now.as_deref() != Some(hash.as_str()) && !checked_now {
                 insert_sorted(&mut feature.stale_files, &path);
             }
         }

@@ -226,9 +226,9 @@ fn update_keeps_edits() {
         .unwrap();
     project.change_api();
 
-    // The task names the feature by the person's name.
+    // The task names the feature by the person's name, marked as theirs.
     let task = project.update_task(KEY);
-    assert!(data_block(&task).contains("name: my scans\n"));
+    assert!(data_block(&task).contains("name: my scans  (named by the person, keep it)\n"));
 
     apply_update(
         &mut project.store(),
@@ -255,6 +255,169 @@ fn update_keeps_edits() {
         .unwrap();
     assert_eq!(name, "looking at past scans");
     assert!(about.contains("finds the ones you search for"));
+}
+
+/// Everything the person changed, as text, to see that an update writes
+/// none of it.
+fn person_rows(db: &Connection) -> Vec<String> {
+    let mut rows: Vec<String> = db
+        .prepare("SELECT key, field, value FROM feature_edits ORDER BY key, field")
+        .unwrap()
+        .query_map([], |row| {
+            Ok(format!(
+                "edit {} {} {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let moves: Vec<String> = db
+        .prepare("SELECT function, feature, hash FROM function_moves ORDER BY function")
+        .unwrap()
+        .query_map([], |row| {
+            Ok(format!(
+                "move {} {} {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows.extend(moves);
+    rows
+}
+
+#[test]
+fn update_keeps_moved_functions() {
+    let project = Project::new("moves");
+    // The person moves `getScan` from "looking at past scans" to
+    // "uploading a video", then `src/api.ts` changes.
+    project
+        .store()
+        .move_function("src/api.ts#getScan", "uploading-a-video")
+        .unwrap();
+    project.change_api();
+    let db = project.db();
+    let person = person_rows(&db);
+    assert_eq!(person.len(), 1);
+
+    // An update of the old feature: the answer names `getScan` again (it
+    // is in the changed file), but the person's move wins.
+    let task = project.update_task(KEY);
+    assert!(!data_block(&task).contains("functions: src/api.ts#listScans src/api.ts#getScan"));
+    apply_update(
+        &mut project.store(),
+        KEY,
+        &answer("update-looking-at-past-scans.json"),
+    )
+    .unwrap();
+    let old = project.feature(KEY);
+    let new = project.feature("uploading-a-video");
+    assert!(!old
+        .body
+        .functions
+        .contains(&"src/api.ts#getScan".to_string()));
+    assert!(new
+        .body
+        .functions
+        .contains(&"src/api.ts#getScan".to_string()));
+    assert!(!old.is_stale());
+    assert_eq!(
+        person_rows(&db),
+        person,
+        "an update writes no edit and no move"
+    );
+
+    // An update of the new feature, which shows `getScan` as its own.
+    let task = project.update_task("uploading-a-video");
+    assert!(data_block(&task).contains("## src/api.ts#getScan  lines 16-18"));
+    let answer = serde_json::json!({
+        "key": "uploading-a-video",
+        "about": "you pick a video, the web app sends it to the server, and it can show the scan later",
+        "functions": [
+            "src/main.tsx#start",
+            "src/api.ts#createScan",
+            "src/api.ts#uploadVideo",
+            "src/client.ts#postJson",
+            "src/api.ts#getScan"
+        ],
+        "requests": ["POST /scans", "POST /scans/*/video"]
+    });
+    let report = apply_update(
+        &mut project.store(),
+        "uploading-a-video",
+        &answer.to_string(),
+    )
+    .unwrap();
+    assert!(report.dropped.is_empty(), "{:#?}", report.dropped);
+    let new = project.feature("uploading-a-video");
+    assert!(new
+        .body
+        .functions
+        .contains(&"src/api.ts#getScan".to_string()));
+    assert!(!new.is_stale(), "{:?}", new.stale_files);
+    assert!(!project
+        .feature(KEY)
+        .body
+        .functions
+        .contains(&"src/api.ts#getScan".to_string()));
+    assert_eq!(
+        person_rows(&db),
+        person,
+        "an update writes no edit and no move"
+    );
+}
+
+#[test]
+fn a_hidden_feature_is_not_asked_about() {
+    let project = Project::new("hidden");
+    project.change_api();
+    let mut store = project.store();
+    store.hide_feature(KEY, true).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+
+    let error = update_task(&index, &store, &project.root, KEY).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the feature looking-at-past-scans is hidden; show it again to update it"
+    );
+    let error = apply_update(
+        &mut store,
+        KEY,
+        &answer("update-looking-at-past-scans.json"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("is hidden"));
+    assert!(error.downcast_ref::<Refused>().is_none());
+
+    // It costs nothing: the estimate counts only the shown feature.
+    let keys = [KEY.to_string(), "uploading-a-video".to_string()];
+    let both = update_estimate(&index, &store, &project.root, &keys, 1_000).unwrap();
+    let shown = update_task(&index, &store, &project.root, "uploading-a-video").unwrap();
+    assert_eq!(both.calls, 1);
+    assert_eq!(both.tasks_b, shown.input_tokens);
+    assert_eq!(both.agent, 1_000);
+}
+
+#[test]
+fn a_hidden_feature_whose_code_is_gone_is_gone() {
+    let project = Project::new("hidden-gone");
+    project
+        .store()
+        .hide_feature("keeping-scans-on-the-server", true)
+        .unwrap();
+    remove_keeping_scans(&project);
+    let store = project.store();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    assert_eq!(
+        gone_features(&index, &store).unwrap(),
+        ["keeping-scans-on-the-server"]
+    );
 }
 
 #[test]
@@ -401,22 +564,7 @@ fn gone_feature_found_without_agent() {
         assert!(gone_features(&index, &store).unwrap().is_empty());
     }
 
-    // Every function of "keeping scans on the server" goes away.
-    let api = project.root.join("src/api.ts");
-    let text = fs::read_to_string(&api).unwrap();
-    fs::write(&api, text.replace("createScan", "makeScan")).unwrap();
-    let main = project.root.join("src/main.tsx");
-    let text = fs::read_to_string(&main).unwrap();
-    fs::write(&main, text.replace("createScan", "makeScan")).unwrap();
-    let scans = project.root.join("backend/app/api/scans.py");
-    let text = fs::read_to_string(&scans).unwrap();
-    fs::write(
-        &scans,
-        text.replace("def create_scan", "def new_scan")
-            .replace("def upload_video", "def put_video"),
-    )
-    .unwrap();
-    project.scan();
+    remove_keeping_scans(&project);
 
     let mut store = project.store();
     let index = GraphIndex::new(store.load_graph().unwrap());
@@ -511,4 +659,24 @@ fn update_estimate_is_the_sum_of_its_parts() {
     assert_eq!(estimate.features, 1);
     let sum = task.input_tokens + 560 + 6_000;
     assert_eq!(estimate.total, (sum + 50) / 100 * 100);
+}
+
+/// Every function of "keeping scans on the server" goes away (renamed),
+/// and the project is scanned again.
+fn remove_keeping_scans(project: &Project) {
+    let api = project.root.join("src/api.ts");
+    let text = fs::read_to_string(&api).unwrap();
+    fs::write(&api, text.replace("createScan", "makeScan")).unwrap();
+    let main = project.root.join("src/main.tsx");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, text.replace("createScan", "makeScan")).unwrap();
+    let scans = project.root.join("backend/app/api/scans.py");
+    let text = fs::read_to_string(&scans).unwrap();
+    fs::write(
+        &scans,
+        text.replace("def create_scan", "def new_scan")
+            .replace("def upload_video", "def put_video"),
+    )
+    .unwrap();
+    project.scan();
 }
