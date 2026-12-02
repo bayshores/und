@@ -6313,6 +6313,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "image",
  "libc",
  "rusqlite",
  "serde_json",

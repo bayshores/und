@@ -79,11 +79,13 @@ pub enum CommandHandler {
     /// A definition of this file: its index into `FileFacts::defs`. The
     /// function itself: `@app.command() def scan()`.
     Def(usize),
-    /// Code written right where the command is picked, in a `match` arm
-    /// with a block of code in it: lines `first_line` to `last_line` of
-    /// definition `def`.
+    /// Code written right where the command is picked: a `match` arm
+    /// with a block of code in it, or a function written in place
+    /// (`.action(async () => { .. })`, `RunE: func(..) error { .. }`).
+    /// Lines `first_line` to `last_line` of definition `def`, or of the
+    /// top of the file when `def` is `None`.
     Inline {
-        def: usize,
+        def: Option<usize>,
         first_line: u32,
         last_line: u32,
     },

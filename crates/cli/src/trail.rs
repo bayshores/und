@@ -74,7 +74,7 @@ pub fn find_session<'a>(sessions: &'a [TrailSession], wanted: &str) -> Result<&'
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as i64)
@@ -85,7 +85,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `just now`, `5 minutes ago`, `2 hours ago`, `3 days ago`.
-fn ago(then_ms: i64, now_ms: i64) -> String {
+pub(crate) fn ago(then_ms: i64, now_ms: i64) -> String {
     let minutes = ((now_ms - then_ms).max(0) / 60_000) as usize;
     match minutes {
         0 => "just now".to_string(),
