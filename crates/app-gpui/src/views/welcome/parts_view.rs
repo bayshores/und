@@ -347,6 +347,9 @@ impl ShellWindow {
             return;
         };
         match key {
+            // Board B6 is drawn, but not shown yet: its keys come with the
+            // update itself (#242).
+            ActionKey::Update | ActionKey::Later => {}
             ActionKey::Main => {
                 let first = self
                     .parts

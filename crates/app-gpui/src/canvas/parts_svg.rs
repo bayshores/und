@@ -684,6 +684,134 @@ mod tests {
         }
     }
 
+    /// Board B6 on `fixtures/webapp`, into `UND_PARTS_OUT/changed`: one
+    /// changed file, two, three, a feature whose code is gone, a renamed
+    /// feature, on strips, islands and the building, and a narrow window;
+    /// then the frames of the gold edge and the notes arriving, 30 a
+    /// second, into `UND_PARTS_OUT/changed-frames`.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_changed_pictures() {
+        use crate::canvas::parts_features::sample::{changed, gone, webapp_with, Arrange};
+        use crate::canvas::parts_features::{ExplainedMode, OutOfDate, Progress};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let stills = PathBuf::from(&out).join("changed");
+        let frames = PathBuf::from(&out).join("changed-frames");
+        for dir in [&stills, &frames] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let upload = "uploading-a-video";
+        let past = "looking-at-past-scans";
+        let one = |e: &mut und_core::explain::Explained| changed(e, upload, &["src/main.tsx"]);
+        let pictures = [
+            (
+                "1-one-file",
+                webapp_with("b6-one", Arrange::Strips, &measure, one),
+                1424.0,
+            ),
+            (
+                "2-two-files",
+                webapp_with("b6-two", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx", "src/client.ts"])
+                }),
+                1424.0,
+            ),
+            (
+                "3-three-files",
+                webapp_with("b6-three", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx", "src/client.ts", "src/api.ts"]);
+                    changed(e, past, &["src/api.ts"]);
+                }),
+                1424.0,
+            ),
+            (
+                "4-gone",
+                webapp_with("b6-gone", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx"]);
+                    gone(e, "keeping-scans-on-the-server");
+                }),
+                1424.0,
+            ),
+            (
+                "5-renamed",
+                webapp_with("b6-renamed", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx"]);
+                    let renamed = e.features.iter_mut().find(|f| f.key == past).unwrap();
+                    renamed.name = "browsing old scans".into();
+                    renamed.edited.push("name".into());
+                }),
+                1424.0,
+            ),
+            (
+                "6-islands",
+                webapp_with("b6-islands", Arrange::Islands, &measure, one),
+                1424.0,
+            ),
+            (
+                "7-building",
+                webapp_with("b6-building", Arrange::Building, &measure, one),
+                1424.0,
+            ),
+            (
+                "8-narrow",
+                webapp_with("b6-narrow", Arrange::Strips, &measure, one),
+                1100.0,
+            ),
+        ];
+        let draw = |picture: &crate::canvas::parts_features::sample::FeaturePicture,
+                    out: &OutOfDate,
+                    width: f32,
+                    t: f32,
+                    rm: bool| {
+            let window = (width, 838.0);
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: window,
+                    t,
+                    reduce_motion: rm,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&picture.said),
+                            progress: Progress::OutOfDate(out),
+                        }),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts)
+        };
+        for (name, picture, width) in &pictures {
+            let out = OutOfDate::of(&picture.said.explained, 600).expect("something changed");
+            let svg = draw(picture, &out, *width, 30.0, true);
+            std::fs::write(stills.join(format!("{name}.svg")), svg).unwrap();
+        }
+        // The clip: the picture arrives, then the gold edge and the notes.
+        let (_, picture, _) = &pictures[0];
+        let out = OutOfDate::of(&picture.said.explained, 600).unwrap();
+        for i in 0..(7.0 * 30.0) as usize {
+            let svg = draw(picture, &out, 1424.0, i as f32 / 30.0, false);
+            std::fs::write(frames.join(format!("f{i:04}.svg")), svg).unwrap();
+        }
+    }
+
     /// Writes the screens of the picture by feature of `fixtures/webapp`,
     /// with the canned answer and way of the tests, into
     /// `UND_PARTS_OUT/screens`: board B3, and board B4 at the server's
