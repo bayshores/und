@@ -44,6 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Held while a program and its watchdog start (`spawn`).
+static SPAWNING: Mutex<()> = Mutex::new(());
+
 /// Set by `stop_all`: no program starts after it.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
@@ -178,6 +181,16 @@ pub(super) fn spawn(command: &mut Command, folder: &Path) -> std::io::Result<Gua
     if stopped() {
         return Err(stopping());
     }
+    // One start at a time. On macOS (and other systems without `pipe2`)
+    // the standard library makes a pipe and marks it close-on-exec in two
+    // steps; a program started from another thread in between keeps that
+    // pipe open. Two agents started at once could then each hold the
+    // other's standard input open, and an agent that reads its task to the
+    // end would wait until the other agent ends. Starts of programs that
+    // are not agents (elsewhere in und) are short and only delay it.
+    let _one_at_a_time = SPAWNING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tie = Tie::new().map_err(|error| {
         std::io::Error::other(format!(
             "und could not make sure it would stop with und ({error})"
