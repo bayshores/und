@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use und_core::explain::{features_task, hand_in, hand_in_text, way_task, Refused};
+use und_core::explain::{features_task, hand_in, hand_in_text, way_task, Asker, Refused};
 use und_core::requests::requests_in_store;
 use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
@@ -209,7 +209,7 @@ impl Server {
         };
         let agent = self.client.borrow().clone();
         match hand_in(&mut store, &self.root, &answer, feature, &agent) {
-            Ok(report) => hand_in_text(&store, &report, feature),
+            Ok(report) => hand_in_text(&store, &report, feature, Asker::Mcp),
             Err(error) => match error.downcast_ref::<Refused>() {
                 Some(refused) => bail!(
                     "The answer was refused, and nothing was stored: {}. \
