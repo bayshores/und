@@ -1193,6 +1193,7 @@ mod tests {
             files: Vec::new(),
             stale_files: Vec::new(),
             edited: Vec::new(),
+            hidden: false,
         }
     }
 
@@ -1212,6 +1213,7 @@ mod tests {
                 show: show.iter().map(|id| id.to_string()).collect(),
             },
             features,
+            hidden: Vec::new(),
         }
     }
 

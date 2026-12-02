@@ -8,17 +8,18 @@
 //!
 //! Older tables for AI words (`summaries`, `lessons`, `group_names`) and
 //! the tables of features a coding agent found (`features`,
-//! `feature_files`, `explain_runs`, `feature_edits`; see `explain.rs`)
+//! `feature_files`, `explain_runs`; see `explain.rs`) and of the person's
+//! own changes to them (`feature_edits`, `function_moves`)
 //! are kept apart from the exact facts above, so a caller always knows
 //! which words an AI wrote.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
 
-use crate::explain::{Explained, Feature, NewFeature};
+use crate::explain::{check_name, strip_controls, Explained, Feature, FeatureBody, NewFeature};
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 
@@ -154,6 +155,11 @@ impl Store {
                  field TEXT NOT NULL,
                  value TEXT NOT NULL,
                  PRIMARY KEY (key, field)
+             );
+             CREATE TABLE IF NOT EXISTS function_moves (
+                 function TEXT PRIMARY KEY,
+                 feature TEXT NOT NULL,
+                 hash TEXT NOT NULL
              );",
         )?;
 
@@ -616,6 +622,7 @@ impl Store {
                 files: Vec::new(),
                 stale_files: Vec::new(),
                 edited: Vec::new(),
+                hidden: false,
             })
         })?;
         let mut features = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -664,14 +671,218 @@ impl Store {
                 continue;
             };
             let feature = &mut features[at];
+            // Cleaned on the way out too: a `.und` folder can come with a
+            // project someone else made.
             match field.as_str() {
-                "name" => feature.name = value,
-                "about" => feature.about = value,
+                "name" => {
+                    let name = clean_person_text(&value);
+                    if check_name(&name).is_err() {
+                        continue;
+                    }
+                    feature.name = name;
+                }
+                "about" => feature.about = clean_person_text(&value),
+                "hidden" if value == "1" => feature.hidden = true,
                 _ => continue,
             }
             feature.edited.push(field);
         }
+        self.apply_moves(&mut features, &by_key)?;
         Ok(features)
+    }
+
+    /// The person's moves (`function_moves`) over the agent's features: a
+    /// moved function leaves every other feature and joins the end of its
+    /// target's; its file joins the target's `files`, and its
+    /// `stale_files` when the file changed since the move. A feature it
+    /// left keeps the file only while another of its functions, stops or
+    /// notes sits in it. Ways and notes stay as the agent wrote them. A
+    /// move whose function or feature is gone does nothing.
+    fn apply_moves(&self, features: &mut [Feature], by_key: &HashMap<String, usize>) -> Result<()> {
+        let mut statement = self.conn.prepare(
+            "SELECT m.function, m.feature, m.hash, n.path, f.hash FROM function_moves m
+             JOIN nodes n ON n.id = m.function AND n.kind = 'function'
+             LEFT JOIN files f ON f.path = n.path
+             ORDER BY m.function",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        // (feature, file) pairs that may have lost their last reason.
+        let mut left: BTreeSet<(usize, String)> = BTreeSet::new();
+        for row in rows {
+            let (function, key, hash, path, now) = row?;
+            let (Some(&target), Some(path)) = (by_key.get(&key), path) else {
+                continue;
+            };
+            for (at, feature) in features.iter_mut().enumerate() {
+                if at != target && feature.body.functions.contains(&function) {
+                    feature.body.functions.retain(|id| id != &function);
+                    left.insert((at, path.clone()));
+                }
+            }
+            let feature = &mut features[target];
+            if !feature.body.functions.contains(&function) {
+                feature.body.functions.push(function);
+            }
+            insert_sorted(&mut feature.files, &path);
+            if now.as_deref() != Some(hash.as_str()) {
+                insert_sorted(&mut feature.stale_files, &path);
+            }
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        let mut path_of = self.conn.prepare("SELECT path FROM nodes WHERE id = ?1")?;
+        let mut paths: HashMap<String, Option<String>> = HashMap::new();
+        for (at, path) in left {
+            let body = &features[at].body;
+            let ids = body
+                .functions
+                .iter()
+                .chain(body.way.iter().map(|stop| &stop.at))
+                .chain(body.notes.iter().map(|note| &note.at));
+            let mut still_used = false;
+            for id in ids {
+                if !paths.contains_key(id) {
+                    let found = path_of
+                        .query_map(params![id], |row| row.get::<_, Option<String>>(0))?
+                        .next()
+                        .transpose()?
+                        .flatten();
+                    paths.insert(id.clone(), found);
+                }
+                if paths[id].as_deref() == Some(path.as_str()) {
+                    still_used = true;
+                    break;
+                }
+            }
+            if !still_used {
+                let feature = &mut features[at];
+                feature.files.retain(|file| file != &path);
+                feature.stale_files.retain(|file| file != &path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Give a feature the person's own name, which wins over the agent's
+    /// from then on, also when the agent answers again with the feature's
+    /// key. `None` or an empty name takes the person's name away, so the
+    /// agent's is shown again. The name follows the rules of an agent's
+    /// name and must differ from every other shown feature's.
+    pub fn rename_feature(&self, key: &str, name: Option<&str>) -> Result<()> {
+        self.stored_feature(key)?;
+        let name = name.map(clean_person_text).unwrap_or_default();
+        if name.is_empty() {
+            self.conn.execute(
+                "DELETE FROM feature_edits WHERE key = ?1 AND field = 'name'",
+                params![key],
+            )?;
+            return self.mark_changed();
+        }
+        check_name(&name).map_err(|reason| anyhow!(reason.replacen("its name", "the name", 1)))?;
+        let taken = self.features()?.into_iter().find(|other| {
+            other.key != key && !other.hidden && other.name.to_lowercase() == name.to_lowercase()
+        });
+        if let Some(other) = taken {
+            bail!("another feature is already called {}", other.name);
+        }
+        self.conn.execute(
+            "INSERT INTO feature_edits (key, field, value) VALUES (?1, 'name', ?2)
+             ON CONFLICT(key, field) DO UPDATE SET value = excluded.value",
+            params![key, name],
+        )?;
+        self.mark_changed()
+    }
+
+    /// Hide a feature from the picture, or show it again. A hidden
+    /// feature stays stored and is listed in `Explained::hidden`.
+    pub fn hide_feature(&self, key: &str, hidden: bool) -> Result<()> {
+        if hidden {
+            self.stored_feature(key)?;
+            self.conn.execute(
+                "INSERT INTO feature_edits (key, field, value) VALUES (?1, 'hidden', '1')
+                 ON CONFLICT(key, field) DO UPDATE SET value = excluded.value",
+                params![key],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM feature_edits WHERE key = ?1 AND field = 'hidden'",
+                params![key],
+            )?;
+        }
+        self.mark_changed()
+    }
+
+    /// Move a function of the map to the feature `to_key`, over what the
+    /// agent said. Moving it back to the only feature the agent put it in
+    /// removes the move.
+    pub fn move_function(&self, function: &str, to_key: &str) -> Result<()> {
+        let path: Option<String> = self
+            .conn
+            .prepare("SELECT path FROM nodes WHERE id = ?1 AND kind = 'function'")?
+            .query_map(params![function], |row| row.get::<_, Option<String>>(0))?
+            .next()
+            .transpose()?
+            .flatten();
+        let Some(path) = path else {
+            bail!("there is no function {function} in the map");
+        };
+        self.stored_feature(to_key)?;
+        // The features the agent put the function in.
+        let mut statement = self.conn.prepare("SELECT key, body FROM features")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut agent_keys: Vec<String> = Vec::new();
+        for row in rows {
+            let (key, body) = row?;
+            let body: FeatureBody = serde_json::from_str(&body).unwrap_or_default();
+            if body.functions.iter().any(|id| id == function) {
+                agent_keys.push(key);
+            }
+        }
+        if agent_keys == [to_key] {
+            self.conn.execute(
+                "DELETE FROM function_moves WHERE function = ?1",
+                params![function],
+            )?;
+        } else {
+            let hash: String = self
+                .conn
+                .prepare("SELECT hash FROM files WHERE path = ?1")?
+                .query_map(params![path], |row| row.get::<_, String>(0))?
+                .next()
+                .transpose()?
+                .unwrap_or_default();
+            self.conn.execute(
+                "INSERT INTO function_moves (function, feature, hash) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(function) DO UPDATE SET
+                     feature = excluded.feature, hash = excluded.hash",
+                params![function, to_key, hash],
+            )?;
+        }
+        self.mark_changed()
+    }
+
+    /// An error unless the agent's answer stored a feature with `key`.
+    fn stored_feature(&self, key: &str) -> Result<()> {
+        let found: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM features WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )?;
+        if found == 0 {
+            bail!("there is no feature with the key {key}");
+        }
+        Ok(())
     }
 
     /// Everything an agent wrote about the project, as one value, or
@@ -683,19 +894,25 @@ impl Store {
         if features.is_empty() {
             return Ok(None);
         }
+        let first_agent = features[0].agent.clone();
+        // Hidden features leave the picture and the recipe; with the lead
+        // hidden, the first shown feature in the order leads.
+        let (hidden, features): (Vec<Feature>, Vec<Feature>) =
+            features.into_iter().partition(|feature| feature.hidden);
         let recipe = self
             .meta("explain_recipe")?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         let recipe = crate::explain::stored_recipe(recipe.as_ref(), &features);
         let agent = match self.meta("explain_agent")? {
             Some(agent) => agent,
-            None => features[0].agent.clone(),
+            None => first_agent,
         };
         Ok(Some(Explained {
             agent,
             summary: self.meta("explain_summary")?.unwrap_or_default(),
             features,
             recipe,
+            hidden,
         }))
     }
 
@@ -922,6 +1139,22 @@ impl RunOutcome {
 }
 
 /// The time now, in milliseconds since 1970.
+/// Text the person wrote, as stored and as read back: control signs and
+/// terminal escape codes removed, whitespace collapsed.
+fn clean_person_text(raw: &str) -> String {
+    strip_controls(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Add `item` to a sorted list unless it is there.
+fn insert_sorted(list: &mut Vec<String>, item: &str) {
+    if let Err(at) = list.binary_search_by(|probe| probe.as_str().cmp(item)) {
+        list.insert(at, item.to_string());
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

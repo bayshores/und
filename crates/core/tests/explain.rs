@@ -689,7 +689,13 @@ fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
     assert!(store.explained().unwrap().is_none());
     assert_eq!(store.explain_tokens_used().unwrap(), 0);
     drop(store);
-    for table in ["explain_runs", "feature_edits", "feature_files", "features"] {
+    for table in [
+        "explain_runs",
+        "feature_edits",
+        "feature_files",
+        "features",
+        "function_moves",
+    ] {
         assert!(tables(&db).contains(&table.to_string()), "{table}");
     }
     let _ = fs::remove_dir_all(&work);
