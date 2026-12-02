@@ -1030,9 +1030,16 @@ fn package_commands(
         .iter()
         .map(|(path, source)| (path.to_string(), extract(grammar, source).unwrap()))
         .collect();
+    let joined = crate::commands::by_file(&facts);
+    let reversed: Vec<(String, FileFacts)> = facts.iter().rev().cloned().collect();
+    assert_eq!(
+        joined,
+        crate::commands::by_file(&reversed),
+        "the same whatever order the files are read in"
+    );
     let mut listed = std::collections::BTreeMap::new();
     let mut left_out = 0;
-    for (path, found) in crate::commands::by_file(&facts) {
+    for (path, found) in joined {
         let facts = &facts.iter().find(|(p, _)| *p == path).unwrap().1;
         left_out += found.left_out;
         if !found.commands.is_empty() {
