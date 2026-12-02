@@ -3,6 +3,7 @@
 //! and pan/zoom camera.
 
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
@@ -484,13 +485,26 @@ fn render_neighbor_districts(
                         ),
                 )
                 .child(div().flex().flex_col().gap(px(6.0)).pt(px(4.0)).children(
-                    preview_files.into_iter().map(|label| {
+                    preview_files.into_iter().map(|(label, file)| {
                         div()
-                            .truncate()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme.text_muted))
-                            .child(label)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(label),
+                            )
+                            .children(file.map(|file| {
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_MONO_FAMILY)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(file)
+                            }))
                     }),
                 ))
         })
@@ -500,7 +514,7 @@ fn render_neighbor_districts(
         .flex_shrink_0()
         .h_full()
         .pl(px(14.0))
-        .pt(px(32.0))
+        .pt(px(UNDER_VIEW_SWITCH))
         .pb(px(64.0))
         .flex()
         .flex_col()
@@ -546,6 +560,13 @@ fn render_spatial_territory(
     let hovered_owned = hovered_target_id.map(ToOwned::to_owned);
 
     let mut positioned_elements: Vec<AnyElement> = Vec::new();
+    let shared_names = names_there_twice(
+        scene
+            .shelves
+            .iter()
+            .flat_map(|shelf| shelf.cards.iter())
+            .map(|card| card_name(card, label_mode)),
+    );
 
     for shelf in &scene.shelves {
         // Shelf heading placed right above its cards.
@@ -565,6 +586,7 @@ fn render_spatial_territory(
         for card in &shelf.cards {
             positioned_elements.push(render_spatial_card(
                 card,
+                shared_names.contains(card_name(card, label_mode)),
                 has_selection,
                 label_mode,
                 zoom,
@@ -643,7 +665,7 @@ fn render_spatial_territory(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(24.0))
+        .pt(px(UNDER_VIEW_SWITCH))
         .px(px(20.0))
         .pb(px(64.0))
         .child(
@@ -656,10 +678,65 @@ fn render_spatial_territory(
         .into_any_element()
 }
 
+/// How far below the top of the picture a Flat map starts: under the
+/// "3D / Flat" switch, which lies over the picture's top right corner
+/// (14 from the top, 32 high).
+const UNDER_VIEW_SWITCH: f32 = 56.0;
+
+/// The name a card shows first.
+fn card_name(card: &TerritoryCard, label_mode: LabelMode) -> &str {
+    match label_mode {
+        LabelMode::PlainEnglish => &card.plain_label,
+        LabelMode::FileNames => &card.file_label,
+    }
+}
+
+/// The names that more than one of these carries.
+fn names_there_twice<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in names {
+        *count.entry(name).or_default() += 1;
+    }
+    count
+        .into_iter()
+        .filter(|(_, times)| *times > 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// A list of plain names, each with the file it stands for (`name`,
+/// `path`). A name that is there twice would read as one file listed
+/// twice, so each of the two gets its file name to show with it:
+/// "Project Manifest" with "package.json". When the file names are the
+/// same too, it gets the path. A name that is there once gets nothing.
+fn files_of_names_listed_twice(files: &[(String, String)]) -> Vec<Option<String>> {
+    let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let twice = names_there_twice(files.iter().map(|(name, _)| name.as_str()));
+    let with_file_name: Vec<String> = files
+        .iter()
+        .map(|(name, path)| format!("{name}\n{}", file_name(path)))
+        .collect();
+    let still_twice = names_there_twice(with_file_name.iter().map(String::as_str));
+    files
+        .iter()
+        .zip(&with_file_name)
+        .map(|((name, path), both)| {
+            if !twice.contains(name.as_str()) {
+                None
+            } else if still_twice.contains(both.as_str()) {
+                Some(path.clone())
+            } else {
+                Some(file_name(path))
+            }
+        })
+        .collect()
+}
+
 /// Renders one card at its exact `TerritoryCard` world coordinates.
 #[allow(clippy::too_many_arguments)]
 fn render_spatial_card(
     card: &TerritoryCard,
+    shares_its_name: bool,
     has_selection: bool,
     label_mode: LabelMode,
     zoom: f32,
@@ -668,10 +745,7 @@ fn render_spatial_card(
     on_hover: CardHoverAction,
 ) -> AnyElement {
     let icon_path = icon_for_card(&card.icon_kind, &card.file_label);
-    let primary_text = match label_mode {
-        LabelMode::PlainEnglish => card.plain_label.clone(),
-        LabelMode::FileNames => card.file_label.clone(),
-    };
+    let primary_text = card_name(card, label_mode).to_string();
     let secondary_text = match label_mode {
         LabelMode::PlainEnglish if card.file_label != card.plain_label => {
             Some(card.file_label.clone())
@@ -702,7 +776,9 @@ fn render_spatial_card(
         rgba(0x0000_0000)
     };
 
-    let show_sub_label = card.selected;
+    // Two cards with one name both show their second line, so they can be
+    // told apart before one of them is selected.
+    let show_sub_label = card.selected || shares_its_name;
     let bold_label = card.selected || card.connected.is_some();
 
     let text_col = if bold_label {
@@ -981,6 +1057,7 @@ fn render_stacked_territory(
         .h_full()
         .overflow_y_scroll()
         .p(px(18.0))
+        .pt(px(UNDER_VIEW_SWITCH))
         .pb(px(68.0))
         .child(
             div()
@@ -1515,21 +1592,31 @@ fn sample_icon_for_part(index: &GraphIndex, part: &OverviewPart) -> Option<&'sta
     fallback
 }
 
-fn preview_roles_for_part(index: &GraphIndex, part: &OverviewPart, limit: usize) -> Vec<String> {
+/// The first files of a part for its side card: the plain name of each,
+/// and its file when two of them have one name.
+fn preview_roles_for_part(
+    index: &GraphIndex,
+    part: &OverviewPart,
+    limit: usize,
+) -> Vec<(String, Option<String>)> {
     let Some(view) = index.view(&part.id) else {
         return Vec::new();
     };
-    view.nodes
+    let files: Vec<(String, String)> = view
+        .nodes
         .iter()
         .take(limit)
         .map(|vnode| {
-            if let Some(idx) = index.node_index(&vnode.id) {
+            let name = if let Some(idx) = index.node_index(&vnode.id) {
                 plain_role_for_file(&index.nodes()[idx])
             } else {
                 vnode.label.clone()
-            }
+            };
+            (name, vnode.id.clone())
         })
-        .collect()
+        .collect();
+    let told = files_of_names_listed_twice(&files);
+    files.into_iter().map(|(name, _)| name).zip(told).collect()
 }
 
 fn format_file_count(count: usize) -> String {
@@ -1572,6 +1659,40 @@ mod tests {
         for title in &titles {
             assert!(title.chars().count() <= 17, "{title:?}");
         }
+    }
+
+    #[test]
+    fn a_name_that_two_cards_carry_is_found() {
+        let twice = names_there_twice(["Data Loader", "Scans", "Data Loader", "App Entry"]);
+        assert_eq!(twice.into_iter().collect::<Vec<_>>(), ["Data Loader"]);
+        assert!(names_there_twice(["Scans", "App Entry"]).is_empty());
+    }
+
+    #[test]
+    fn a_name_listed_twice_shows_its_file() {
+        let files = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(name, path)| (name.to_string(), path.to_string()))
+                .collect()
+        };
+        let some = |file: &str| Some(file.to_string());
+        // A name that is there once gets nothing.
+        assert_eq!(
+            files_of_names_listed_twice(&files(&[
+                ("Project Manifest", "package.json"),
+                ("Project Manifest", "backend/pyproject.toml"),
+                ("Lint Rules", ".eslintrc.json"),
+            ])),
+            [some("package.json"), some("pyproject.toml"), None]
+        );
+        // The same file name in two folders: the path tells them apart.
+        assert_eq!(
+            files_of_names_listed_twice(&files(&[
+                ("Package Entry", "app/__init__.py"),
+                ("Package Entry", "app/api/__init__.py"),
+            ])),
+            [some("app/__init__.py"), some("app/api/__init__.py")]
+        );
     }
 
     #[test]
