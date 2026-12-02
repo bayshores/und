@@ -26,6 +26,7 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod recipe;
 mod task;
 mod update;
 mod way;
@@ -33,6 +34,10 @@ mod way;
 pub use job::{
     Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
     WAYS_AT_ONCE, WAY_TIMEOUT,
+};
+pub use recipe::{
+    apply_said_recipe, apply_said_recipe_in_run, recipe_task, SaidRecipe, RECIPE_TASK,
+    SENTENCE_LIMIT,
 };
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
@@ -120,6 +125,38 @@ pub struct Recipe {
     /// Up to 6 function ids that get a block although the exact picture
     /// leaves them out. Each is covered by some feature.
     pub show: Vec<String>,
+    /// Whether each shown feature's way is drawn as a line. A recipe
+    /// stored before this field existed reads as `Off`.
+    #[serde(default)]
+    pub ways: Ways,
+}
+
+/// How the ways through features are drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ways {
+    /// Only the way of the feature being walked.
+    #[default]
+    Off,
+    /// Each shown feature's way as a line from block to block, in the
+    /// order of its stops, also when no feature is walked.
+    Lines,
+}
+
+impl Ways {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ways::Off => "off",
+            Ways::Lines => "lines",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<Ways> {
+        [Ways::Off, Ways::Lines]
+            .into_iter()
+            .find(|ways| ways.as_str() == text)
+    }
 }
 
 /// The recipe fields the person chose (`Store::set_recipe_edits`). Each
@@ -132,9 +169,8 @@ pub struct RecipeEdits {
     pub order: Option<Vec<String>>,
     /// A key that is gone or hidden falls back to the first in the order.
     pub lead: Option<String>,
-    /// Whether ways are drawn as lines. Only stored here; it is drawn by
-    /// the work of #232.
-    pub ways: Option<bool>,
+    /// Whether each feature's way is drawn as a line.
+    pub ways: Option<Ways>,
 }
 
 impl RecipeEdits {
@@ -1199,6 +1235,7 @@ fn finish_recipe(
         lead,
         home,
         show,
+        ways: Ways::Off,
     }
 }
 
@@ -1251,11 +1288,11 @@ fn check_recipe(
     for field in raw.keys() {
         if !matches!(
             field.as_str(),
-            "arrangement" | "order" | "lead" | "home" | "show"
+            "arrangement" | "order" | "lead" | "home" | "show" | "ways"
         ) {
             leave_out(
                 format!("recipe {field}"),
-                "a recipe has only arrangement, order, lead, home and show",
+                "a recipe has only arrangement, order, lead, home, show and ways",
             );
         }
     }
@@ -1355,7 +1392,22 @@ fn check_recipe(
         Some(_) => leave_out("recipe show".to_string(), "it is not a list of ids"),
     }
 
-    let recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    let ways = match raw.get("ways") {
+        None | Some(Value::Null) => Ways::Off,
+        Some(value) => match value.as_str().and_then(Ways::from_name) {
+            Some(ways) => ways,
+            None => {
+                leave_out(
+                    format!("recipe ways {value}"),
+                    "it is \"off\" or \"lines\"; off is used",
+                );
+                Ways::Off
+            }
+        },
+    };
+
+    let mut recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    recipe.ways = ways;
     (recipe, dropped, false)
 }
 
@@ -1852,5 +1904,22 @@ mod tests {
         assert!(default_used);
         assert_eq!(dropped.len(), 1);
         assert_eq!(recipe.order, ["b", "a"]);
+    }
+
+    #[test]
+    fn ways_are_off_or_lines() {
+        let a = vec!["f1".to_string()];
+        let features: Vec<(&str, &[String], usize)> = vec![("a", &a, 0)];
+        let resolve = |id: &str| Some(id.to_string());
+        let check = |ways: Value| {
+            let raw = serde_json::json!({ "ways": ways });
+            let (recipe, dropped, _) = check_recipe(Some(&raw), &features, &resolve);
+            (recipe.ways, dropped.len())
+        };
+        assert_eq!(check(serde_json::json!("lines")), (Ways::Lines, 0));
+        assert_eq!(check(serde_json::json!("off")), (Ways::Off, 0));
+        assert_eq!(check(serde_json::json!("everywhere")), (Ways::Off, 1));
+        assert_eq!(check(serde_json::json!(true)), (Ways::Off, 1));
+        assert_eq!(check(Value::Null), (Ways::Off, 0));
     }
 }

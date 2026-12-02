@@ -1219,6 +1219,7 @@ pub(crate) mod tests {
                     .map(|(id, key)| (id.to_string(), key.to_string()))
                     .collect(),
                 show: show.iter().map(|id| id.to_string()).collect(),
+                ways: Default::default(),
             },
             features,
             hidden: Vec::new(),
