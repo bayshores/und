@@ -470,21 +470,45 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             .map_while(Result::ok)
             .any(|line| line.contains("Ctrl-C stops it"));
         assert!(started);
-        for _ in 0..presses {
+        // Standard error is read on its own thread, so the second press
+        // can wait until und has taken the first one. Two signals sent at
+        // the same moment can arrive as one.
+        let (said_tx, said_rx) = std::sync::mpsc::channel::<String>();
+        let errors = BufReader::new(child.stderr.take().unwrap());
+        let reader = std::thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                let _ = said_tx.send(line);
+            }
+        });
+        let press = || {
             let sent = Command::new("kill")
                 .args(["-INT", &child.id().to_string()])
                 .status()
                 .unwrap();
             assert!(sent.success());
+        };
+        press();
+        let mut said = Vec::new();
+        while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            let stopping = line.contains("What und stored so far stays.");
+            said.push(line);
+            if stopping {
+                break;
+            }
         }
-        let output = child.wait_with_output().unwrap();
-        let said = stderr(&output);
+        if presses == 2 {
+            press();
+        }
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        said.extend(said_rx.try_iter());
+        let said = said.join("\n");
         if presses == 1 {
-            assert_eq!(output.status.code(), Some(1), "{said}");
+            assert_eq!(status.code(), Some(1), "{said}");
             assert!(said.contains("What und stored so far stays."), "{said}");
             assert!(said.contains("you stopped sh"), "{said}");
         } else {
-            assert_eq!(output.status.code(), Some(130), "{said}");
+            assert_eq!(status.code(), Some(130), "{said}");
         }
     }
 }
