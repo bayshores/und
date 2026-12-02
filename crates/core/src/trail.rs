@@ -320,7 +320,15 @@ fn cut(text: &str) -> String {
 
 /// `path` as the map writes it: relative to `root`, with `/`. `None`
 /// for a path outside the project. A relative path is taken as it is.
+///
+/// `path` comes from an agent, and a hook may run before the person
+/// allowed the agent's tool call: a path whose text names a network
+/// place or a device (`path_text::is_plain`) is `None` before any file
+/// call, so nothing is recorded for it.
 pub fn path_in_project(root: &Path, path: &str) -> Option<String> {
+    if !crate::path_text::is_plain(path) {
+        return None;
+    }
     let path = Path::new(path);
     let inside = if path.is_absolute() {
         match path.strip_prefix(root) {
@@ -538,6 +546,39 @@ mod tests {
         assert!(skipped(json!({ "hook_event_name": "Stop" })));
         assert!(skipped(json!({ "session_id": "s" })));
         assert!(skipped(json!("not an object")));
+    }
+
+    /// A path whose text names a network place or a device is left out
+    /// before any file call, also when it would lie inside the project:
+    /// `//work/shop/...` is the project's own folder to a unix system.
+    #[test]
+    fn a_network_or_device_path_is_skipped_by_its_text() {
+        let root = root();
+        let skipped = |path: &str| {
+            let hook = tool("s", "Read", json!({ "file_path": path }));
+            event_from_hook(&root, "claude-code", &hook).is_none()
+        };
+        for path in [
+            "\\\\host\\share\\a.ts",
+            "//host/share/a.ts",
+            "\\\\?\\UNC\\host\\share\\a.ts",
+            "\\\\.\\pipe\\x",
+            "src/con.ts",
+            "src/a.ts:stream",
+        ] {
+            assert!(skipped(path), "{path}");
+            assert_eq!(path_in_project(&root, path), None, "{path}");
+        }
+        let doubled = format!("/{}", at("src/a.ts").replace('\\', "/"));
+        assert!(skipped(&doubled), "{doubled}");
+        let search = tool(
+            "s",
+            "Grep",
+            json!({ "pattern": "x", "path": "\\\\host\\share" }),
+        );
+        assert!(event_from_hook(&root, "claude-code", &search).is_none());
+        // The same file, named plainly, is recorded.
+        assert!(!skipped(&at("src/a.ts")));
     }
 
     #[test]

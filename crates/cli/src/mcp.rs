@@ -277,7 +277,7 @@ impl Server {
         };
         // Judged by its text before any file call: on Windows, opening a
         // network path sends the person's login to that computer.
-        if !path_text_is_plain(path) || !path_has_plain_prefix(Path::new(path)) {
+        if !und_core::path_text::is_plain(path) || !path_has_plain_prefix(Path::new(path)) {
             bail!(UNUSABLE_FILE)
         }
         let report = rescan(&self.root, self.db.as_deref())?;
@@ -346,39 +346,6 @@ fn without_verbatim_prefix(root: &Path) -> PathBuf {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
         _ => root.to_path_buf(),
     }
-}
-
-/// `path`, as text only, names no network place or device: no `\\`
-/// start (`\\host\share`, `\\?\UNC\...`, `\\.\pipe`), no colon but
-/// after a drive letter, and no part named like a Windows device (`CON`,
-/// `NUL`, `COM1`, ...). Judged the same on every system.
-pub(crate) fn path_text_is_plain(path: &str) -> bool {
-    let text = path.replace('/', "\\");
-    if text.starts_with("\\\\") {
-        return false;
-    }
-    let rest = match text.as_bytes() {
-        [drive, b':', ..] if drive.is_ascii_alphabetic() => &text[2..],
-        _ => &text[..],
-    };
-    !rest.contains(':') && !rest.split('\\').any(is_device_name)
-}
-
-/// A file name Windows takes as a device, with any extension.
-fn is_device_name(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
-    let upper = stem.to_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let mut chars = upper.chars();
-    let head: String = chars.by_ref().take(3).collect();
-    let tail: Vec<char> = chars.collect();
-    (head == "COM" || head == "LPT")
-        && matches!(tail.as_slice(), [c] if c.is_ascii_digit() && *c != '0' || matches!(c, '¹' | '²' | '³'))
 }
 
 /// On Windows, the path's prefix is a plain drive letter or none
@@ -1310,43 +1277,6 @@ mod tests {
                 without_verbatim_prefix(Path::new(kept)),
                 PathBuf::from(kept)
             );
-        }
-    }
-
-    #[test]
-    fn the_path_text_names_no_network_place_or_device() {
-        for plain in [
-            "shot.png",
-            "screens/shot.png",
-            "/tmp/shot.png",
-            "C:\\Users\\me\\AppData\\Local\\Temp\\shot.png",
-            "c:/temp/shot.png",
-            "D:shot.png",
-            "console.png",
-            "com10.png",
-            "lpt0.png",
-        ] {
-            assert!(path_text_is_plain(plain), "{plain}");
-        }
-        for odd in [
-            "\\\\host\\share\\shot.png",
-            "//host/share/shot.png",
-            "\\\\?\\UNC\\host\\share\\shot.png",
-            "\\\\?\\C:\\shot.png",
-            "\\\\.\\pipe\\name",
-            "\\\\.\\COM1",
-            "shot.png:hidden",
-            "C:\\temp\\x:y.png",
-            "CON",
-            "nul.png",
-            "screens/aux.txt",
-            "Com1.png",
-            "LPT9",
-            "lpt\u{b9}.png",
-            "con .png",
-            "CONIN$",
-        ] {
-            assert!(!path_text_is_plain(odd), "{odd}");
         }
     }
 

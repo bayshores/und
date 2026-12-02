@@ -59,10 +59,10 @@ pub fn for_hook(path: Option<PathBuf>, text: &str) -> Result<Option<String>> {
     let Some(prompt) = hook.get("prompt").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let root = path
-        .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
-        .or_else(|| hook.get("cwd").and_then(Value::as_str).map(PathBuf::from))
-        .context("the event does not say which project it is about")?;
+    let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
+    let Some(root) = crate::trail::event_root(path, project_dir, &hook)? else {
+        return Ok(None);
+    };
     for_prompt(&root, prompt)
 }
 
