@@ -120,7 +120,20 @@ pub fn build_feature_building(
                                 depth: 0.0,
                             },
                         };
-                        (index.file_of(node).unwrap_or(node), block)
+                        let file = index.file_of(node).unwrap_or(node);
+                        // Server code answers requests: its window takes the
+                        // server's color, as its block does on the exact
+                        // picture.
+                        let server = index
+                            .part_number_of(file)
+                            .and_then(|part| index.parts().get(part))
+                            .is_some_and(|part| part.kind == PartKind::Server);
+                        let side = if server {
+                            GroundSide::Answers
+                        } else {
+                            GroundSide::Sends
+                        };
+                        (file, side, block)
                     })
                     .collect(),
                 left_out_functions: chosen.left_out_functions,
@@ -139,8 +152,8 @@ struct Floor {
     part: usize,
     kind: PartKind,
     name: String,
-    /// The functions, in order, as blocks with their file.
-    windows: Vec<(usize, PartsBlock)>,
+    /// The functions, in order, as blocks with their file and side.
+    windows: Vec<(usize, GroundSide, PartsBlock)>,
     left_out_functions: usize,
     name_depth: f32,
 }
@@ -245,7 +258,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
         let left = floor.windows.len() - right;
         let window_y = base + WINDOW_SILL;
         let mut slabs = Vec::with_capacity(floor.windows.len());
-        for (number, (file, block)) in floor.windows.iter().enumerate() {
+        for (number, (file, side, block)) in floor.windows.iter().enumerate() {
             let area = if number < left {
                 // The left face, from its far end toward the corner, with
                 // equal gaps.
@@ -280,6 +293,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
                 blocks: vec![block],
                 left_out_functions: 0,
                 drawn: false,
+                side: *side,
                 area: Box3 {
                     height: 0.0,
                     ..area

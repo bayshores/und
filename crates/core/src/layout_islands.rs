@@ -496,7 +496,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
 
     let name_depth = island.name_depth.max(NAME_DEPTH);
     let mut slabs: Vec<PartsSlab> = Vec::new();
-    let stand = |placed: &AreaBlock, x: f32, z: f32| {
+    let stand = |placed: &AreaBlock, x: f32, z: f32, side: GroundSide| {
         let mut block = placed.block.clone();
         block.area = Box3 {
             x,
@@ -512,6 +512,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
             blocks: vec![block],
             left_out_functions: 0,
             drawn: false,
+            side,
             area: Box3 {
                 x,
                 y: 0.0,
@@ -532,6 +533,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
             placed,
             web_left + column_x[column],
             top - BLOCK_DEPTH,
+            GroundSide::Sends,
         ));
     }
     if web_rows > 0 {
@@ -542,7 +544,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
         z = behind_web(z);
         for (number, (placed, _)) in island.handlers.iter().enumerate() {
             let x = web_left + band_x + number as f32 * (BLOCK_WIDTH + HANDLER_GAP);
-            slabs.push(stand(placed, x, z - BLOCK_DEPTH));
+            slabs.push(stand(placed, x, z - BLOCK_DEPTH, GroundSide::Answers));
         }
         z -= BLOCK_DEPTH;
     }
@@ -560,6 +562,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
                     placed,
                     left + number as f32 * pitch,
                     top - BLOCK_DEPTH,
+                    GroundSide::Answers,
                 ));
             }
         }

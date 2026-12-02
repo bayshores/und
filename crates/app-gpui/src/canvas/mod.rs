@@ -7,6 +7,7 @@ pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;
 pub mod parts_frame;
+pub mod parts_looks;
 pub mod parts_paint;
 #[cfg(test)]
 mod parts_svg;

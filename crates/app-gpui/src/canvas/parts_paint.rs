@@ -209,6 +209,9 @@ pub struct PartsCanvasProps {
     pub pointer: Option<Point<Pixels>>,
     pub press: Option<(ActionKey, f32)>,
     pub mode: ModeNow,
+    /// While the picture by feature changes its look: the old picture and
+    /// seconds since the change began (`PartsState::fading`).
+    pub fading: Option<(Rc<PartsPicture>, f32)>,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub actions: PartsActions,
@@ -225,6 +228,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         pointer,
         press,
         mode,
+        fading,
         memo,
         painted_at,
         actions,
@@ -294,6 +298,24 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         mode: mode.with(&picture, room.0, reduce_motion),
                     };
                     let frame = build_frame(&input, &WindowMeasure { window });
+                    // The old look fades under the new one as it builds.
+                    if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
+                        let (scene, words) = mode.scene(old);
+                        let before = build_frame(
+                            &FrameInput {
+                                scene,
+                                words,
+                                t: 30.0,
+                                pointer: None,
+                                press: None,
+                                mode: mode.with(old, room.0, reduce_motion),
+                                ..input
+                            },
+                            &WindowMeasure { window },
+                        );
+                        let ops = crate::canvas::parts_looks::fading(before.ops, *since);
+                        paint_ops(&ops, origin, window, cx);
+                    }
                     paint_ops(&frame.ops, origin, window, cx);
                     memo.borrow_mut().take(
                         frame.view,

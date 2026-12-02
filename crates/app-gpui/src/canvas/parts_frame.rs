@@ -34,6 +34,7 @@ use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
+use crate::canvas::parts_looks as looks;
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
 
@@ -142,6 +143,8 @@ pub enum Thing {
     Stub(usize),
     /// "Claude Code wrote this", under the agent's words.
     Mark,
+    /// "3 requests are not drawn", under the mark (`parts_looks`).
+    LeftOut,
     /// An agent's note under the code in the reading panel.
     PanelNote,
     /// The check flag on a feature the agent is done with, by ground.
@@ -1762,7 +1765,7 @@ fn busy_shapes(
 ) -> Vec<Busy> {
     let mut busy = Vec::new();
     // Each bridge's tag, where it lies.
-    for (_, tag) in tag_shares_at_rest(scene, view, words, measure) {
+    for (_, _, tag) in tag_shares_at_rest(scene, view, words, &[], measure) {
         let (o, z) = (tag.origin, tag.size);
         let hull = hull_of(vec![
             o,
@@ -2125,12 +2128,9 @@ fn rest_block_names(
                 let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let top = slab.area.y + slab.area.height + a.height;
-                let roof = [
-                    view.at(a.x, top, a.z),
-                    view.at(a.x + a.width, top, a.z),
-                    view.at(a.x + a.width, top, a.z + a.depth),
-                    view.at(a.x, top, a.z + a.depth),
-                ];
+                let Some(roof) = looks::name_face(view, &a, top) else {
+                    continue;
+                };
                 let (k, middle) = match name_fit(&roof, width) {
                     Some(fit) => fit,
                     None if by_feature => (MIN_NAME_SHRINK, roof_middle(&roof)),
@@ -2146,16 +2146,21 @@ fn rest_block_names(
     names
 }
 
-/// Where along its bridge each tag lies, and its place on the screen when
-/// the picture is at rest: on no block's name and no other tag, as near
-/// as it can to the gap between the grounds.
+/// Where along its bridge each tag lies, how far it is moved up or down
+/// from there on the screen, and its place on the screen when the picture
+/// is at rest: on no block's name, no other tag and nothing of `avoid`
+/// (the features' names), as near as it can to the gap between the
+/// grounds. A bridge too short for any free place along it (on an island)
+/// has its tag a row or two above or below it, or beside it.
 fn tag_shares_at_rest(
     scene: &PartsScene,
     view: &FrameView,
     words: &PartsWords,
+    avoid: &[Bounds<f32>],
     measure: &dyn Measure,
-) -> Vec<(f32, Bounds<f32>)> {
+) -> Vec<(f32, Pt, Bounds<f32>)> {
     let mut names = rest_block_names(scene, view, words, measure);
+    names.extend_from_slice(avoid);
     // Nor where a numbered flag stands, when a block is a stop.
     for ground in &scene.grounds {
         for slab in &ground.slabs {
@@ -2167,28 +2172,69 @@ fn tag_shares_at_rest(
             }
         }
     }
-    let mut placed: Vec<(f32, Bounds<f32>)> = Vec::new();
+    let mut placed: Vec<(f32, Pt, Bounds<f32>)> = Vec::new();
     for (b, bridge) in scene.bridges.iter().enumerate() {
         let width = measure.width(&words.tags[b], TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-        let bounds_at = |share: f32| {
+        let bounds_at = |share: f32, by: Pt| {
             let (x, y, z) = bridge_point(bridge.area, share);
             let middle = view.at(x, y, z);
             Bounds {
-                origin: point(middle.x - width / 2.0, middle.y - TAG_RISE),
+                origin: point(middle.x - width / 2.0 + by.x, middle.y - TAG_RISE + by.y),
                 size: size(width, TAG_HEIGHT),
             }
         };
         let free = |mine: &Bounds<f32>| {
             !names
                 .iter()
-                .chain(placed.iter().map(|(_, other)| other))
+                .chain(placed.iter().map(|(_, _, other)| other))
                 .any(|other| overlaps(mine, other, 2.0))
         };
-        let share = tag_shares(scene, bridge.area)
-            .into_iter()
-            .find(|&share| free(&bounds_at(share)))
-            .unwrap_or_else(|| gap_share(scene, bridge.area));
-        placed.push((share, bounds_at(share)));
+        let shares = tag_shares(scene, bridge.area);
+        let (row, side) = (TAG_HEIGHT + 4.0, width / 2.0 + 8.0);
+        let tries: Vec<(f32, Pt)> = [
+            (0.0, 0.0),
+            (0.0, -row),
+            (0.0, row),
+            (-side, 0.0),
+            (side, 0.0),
+            (0.0, -2.0 * row),
+            (0.0, 2.0 * row),
+            (-side, -row),
+            (side, row),
+        ]
+        .into_iter()
+        .flat_map(|(x, y)| shares.iter().map(move |&share| (share, point(x, y))))
+        .collect();
+        // Where no place is free, the one that covers the least.
+        let covered = |mine: &Bounds<f32>| -> f32 {
+            names
+                .iter()
+                .chain(placed.iter().map(|(_, _, other)| other))
+                .map(|other| {
+                    let w = (mine.origin.x + mine.size.width)
+                        .min(other.origin.x + other.size.width)
+                        - mine.origin.x.max(other.origin.x);
+                    let h = (mine.origin.y + mine.size.height)
+                        .min(other.origin.y + other.size.height)
+                        - mine.origin.y.max(other.origin.y);
+                    w.max(0.0) * h.max(0.0)
+                })
+                .sum()
+        };
+        let (share, dy) = tries
+            .iter()
+            .copied()
+            .find(|&(share, dy)| free(&bounds_at(share, dy)))
+            .unwrap_or_else(|| {
+                tries
+                    .iter()
+                    .copied()
+                    .min_by(|p, q| {
+                        covered(&bounds_at(p.0, p.1)).total_cmp(&covered(&bounds_at(q.0, q.1)))
+                    })
+                    .unwrap_or((gap_share(scene, bridge.area), point(0.0, 0.0)))
+            });
+        placed.push((share, dy, bounds_at(share, dy)));
     }
     placed
 }
@@ -2198,6 +2244,9 @@ fn tag_shares_at_rest(
 /// the front left edge of all its strips (board B2). `None` when the
 /// ground has no name of its own.
 fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> {
+    if !looks::shows_part_names(scene) {
+        return None;
+    }
     let a = if features::by_feature(scene) {
         features::names_side(scene, g)?
     } else {
@@ -2705,6 +2754,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some((_, laid, _)) = &mark {
         line_h += 4.0 + laid.size().1;
     }
+    // Under it, what the picture by feature leaves out, in a sentence.
+    let left_out = explained
+        .filter(|_| following.is_none() && !bare)
+        .and_then(|_| looks::left_out_pieces(scene, colors, NOTE_SIZE))
+        .map(|pieces| {
+            let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
+            let origin = point(LEFT, line_origin.y + line_h + 4.0);
+            (pieces, laid, origin)
+        });
+    if let Some((_, laid, _)) = &left_out {
+        line_h += 4.0 + laid.size().1;
+    }
     let line_bounds = Bounds {
         origin: line_origin,
         size: size(line_w, line_h),
@@ -2732,7 +2793,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 keys.push(ActionKey::Walk);
             }
             // A project laid out as areas has no exact picture to show.
-            if !features::areas_only(scene) {
+            if looks::shows_exact_key(scene, mode.can_follow) {
                 keys.push(ActionKey::Exact);
             }
         }
@@ -2833,15 +2894,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             if let Some(said) = explained.and_then(|ex| ex.words) {
                 let mut probe = Vec::new();
-                for (_, area) in features::feature_name_ops(
-                    &mut probe,
-                    scene,
-                    &view,
-                    said,
-                    colors,
-                    measure,
-                    |_| 1.0,
-                ) {
+                for (_, area) in
+                    looks::feature_name_ops(&mut probe, scene, &view, said, colors, measure, |_| {
+                        1.0
+                    })
+                {
                     keep(area.origin);
                     keep(point(
                         area.origin.x + area.size.width,
@@ -2850,11 +2907,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             }
             let grow = need.min(most).max(1.0);
-            Some(FrameView {
+            let view = FrameView {
                 left: middle.x - (middle.x - view.left) * grow,
                 top: middle.y - (middle.y - view.top) * grow,
                 scale: view.scale * grow,
                 ..view
+            };
+            // The building's floor names stand beside it: room for them.
+            Some(match explained.and_then(|ex| ex.words) {
+                Some(said) => looks::room_for_floor_names(
+                    view,
+                    scene,
+                    said,
+                    colors,
+                    measure,
+                    (NAME_ROOM_SIDE, width - NAME_ROOM_SIDE),
+                ),
+                None => view,
             })
         }
         view => view,
@@ -2989,7 +3058,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .map(|(_, at)| on_block(at)),
                 NoteKind::Said(_) => explained
                     .and_then(|ex| ex.warning())
-                    .map(|warning| features::stub_dot(scene, view, warning)),
+                    .map(|warning| looks::warning_dot(scene, view, warning)),
             };
             let Some(anchor) = anchor else {
                 continue;
@@ -3195,7 +3264,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let mut area = scene.block(at).area;
                 area.y = slab.y + slab.height * slab_grow;
                 area.height = (area.height * grow).max(0.01);
-                let faces = match scene.grounds[at.ground].side {
+                let faces = match looks::block_side(scene, at) {
                     GroundSide::Sends => colors.sends,
                     GroundSide::Answers => colors.answers,
                 };
@@ -3322,12 +3391,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let top = slab.area.y + slab.area.height * slab_grow + a.height * grow;
-                let roof = [
-                    view.at(a.x, top, a.z),
-                    view.at(a.x + a.width, top, a.z),
-                    view.at(a.x + a.width, top, a.z + a.depth),
-                    view.at(a.x, top, a.z + a.depth),
-                ];
+                // On the building, a window's name lies on its face.
+                let Some(roof) = looks::name_face(&view, &a, top) else {
+                    continue;
+                };
                 let pointed_here = chosen(Target::Block(at));
                 let look = match (&following, found) {
                     (Some(following), _) => Some(following.block_look(at)),
@@ -3495,16 +3562,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     if let Some(said) = explained.and_then(|ex| ex.words) {
-        let boxes =
-            features::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
-                if rm {
-                    1.0
-                } else {
-                    crate::anim::ease_out_cubic(
-                        ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
-                    )
-                }
-            });
+        let boxes = looks::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
+            if rm {
+                1.0
+            } else {
+                crate::anim::ease_out_cubic(
+                    ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+                )
+            }
+        });
         // A name the window would cut (the view frames a walked
         // feature's stops) is left out whole, and so is one that falls into
         // the top line or the keys.
@@ -3534,7 +3600,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // A tag on each bridge: its method and path, where it covers no
     // block's name, as near as it can to the gap between the grounds.
-    let tag_at = tag_shares_at_rest(scene, &view, words, measure);
+    // The tags keep off the features' names.
+    let feature_names: Vec<Bounds<f32>> = explained
+        .and_then(|ex| ex.words)
+        .map(|said| {
+            let mut probe = Vec::new();
+            looks::feature_name_ops(&mut probe, scene, &view, said, colors, measure, |_| 1.0)
+                .into_iter()
+                .map(|(_, area)| area)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tag_at = tag_shares_at_rest(scene, &view, words, &feature_names, measure);
     for (b, bridge) in scene.bridges.iter().enumerate() {
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
@@ -3554,7 +3631,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             point(middle.x - width / 2.0, middle.y - lift - TAG_RISE)
         };
         let mut origin = origin_at(tag_at[b].0);
-        origin.y += (1.0 - arrive) * 3.0;
+        origin.x += tag_at[b].1.x;
+        origin.y += tag_at[b].1.y + (1.0 - arrive) * 3.0;
         let lit = lit_bridge(b);
         let bounds = Bounds {
             origin,
@@ -3652,11 +3730,26 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             Thing::Mark,
         );
     }
+    if let Some((pieces, laid, origin)) = &left_out {
+        let alpha = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+        };
+        text_ops(
+            &mut ops,
+            laid,
+            pieces,
+            *origin,
+            |_| (alpha, 0.0),
+            Thing::LeftOut,
+        );
+    }
 
     // The agent's warning on its stub, and a check on each feature done.
     if let Some(ex) = explained.filter(|_| following.is_none()) {
         if let Some(warning) = ex.warning() {
-            features::stub_ops(&mut ops, scene, &view, warning, 0, colors);
+            looks::stub_ops(&mut ops, scene, &view, warning, colors);
         }
         for at in ex.checked(scene) {
             let roof = flag_foot(&view, &scene.block(at).area);

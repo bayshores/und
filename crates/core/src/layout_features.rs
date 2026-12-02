@@ -153,6 +153,7 @@ fn place_areas(areas: &[FeatureArea], shared_ends: bool) -> PartsScene {
                     blocks: vec![block],
                     left_out_functions: 0,
                     drawn: false,
+                    side: GroundSide::Sends,
                     area: Box3 {
                         x: column_x,
                         y: 0.0,
@@ -992,6 +993,7 @@ fn place_answering(
                     blocks: Vec::new(),
                     left_out_functions: 0,
                     drawn: true,
+                    side: old.side,
                     area: Box3 {
                         x: x - SLAB_PAD,
                         y: 0.0,
@@ -1062,6 +1064,7 @@ fn place_answering(
                 blocks: Vec::new(),
                 left_out_functions: 0,
                 drawn: true,
+                side: old.side,
                 area: Box3 {
                     x,
                     y: 0.0,
