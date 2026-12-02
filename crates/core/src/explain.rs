@@ -14,6 +14,7 @@
 //! value, `Explained`, never mixed into the exact facts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -278,12 +279,7 @@ pub fn apply_features_in_run(
     agent: &str,
     run: i64,
 ) -> Result<ExplainReport> {
-    // A product name: only control signs and extra spaces go.
-    let agent = strip_controls(agent);
-    let agent = cut(
-        &agent.split_whitespace().collect::<Vec<_>>().join(" "),
-        AGENT_LIMIT,
-    );
+    let agent = agent_name(agent);
     if agent.is_empty() {
         bail!("the agent has no name");
     }
@@ -307,6 +303,127 @@ pub fn apply_features_in_run(
     let mut report = checked.report;
     report.run = run;
     Ok(report)
+}
+
+/// An agent's name as und stores it: a product name, so only control
+/// signs and extra spaces go, cut to 40 characters.
+fn agent_name(raw: &str) -> String {
+    let name = strip_controls(raw);
+    cut(
+        &name.split_whitespace().collect::<Vec<_>>().join(" "),
+        AGENT_LIMIT,
+    )
+}
+
+/// Hand in an agent's answer to a task: answer A when `feature` is
+/// `None`, else answer B for that feature. The answer is checked and
+/// stored as one run, whose tokens are und's own count of the task text
+/// and of the answer (`used_exact` false), because the agent ran the task
+/// in its own session. Used by `und mcp`, and by `und explain` for an
+/// answer pasted back. An unknown feature is an error and records no run.
+pub fn hand_in(
+    store: &mut Store,
+    root: &Path,
+    answer: &str,
+    feature: Option<&str>,
+    agent: &str,
+) -> Result<ExplainReport> {
+    let index = GraphIndex::new(store.load_graph()?);
+    let task = match feature {
+        None => {
+            let requests = requests_in_store(&index, store)?;
+            features_task(&index, &requests, store)?
+        }
+        Some(key) => way_task(&index, store, root, key)?,
+    };
+    let agent = match agent_name(agent) {
+        name if name.is_empty() => "agent".to_string(),
+        name => name,
+    };
+    let run = store.start_explain_run(
+        &agent,
+        None,
+        (task.input_tokens + task.answer_tokens) as u64,
+    )?;
+    let result = match feature {
+        None => apply_features_in_run(store, answer, &agent, run),
+        Some(key) => apply_way_in_run(store, key, answer, run),
+    };
+    let outcome = match &result {
+        Ok(_) => RunOutcome::Stored,
+        Err(error) if error.is::<Refused>() => RunOutcome::Refused,
+        Err(_) => RunOutcome::Failed,
+    };
+    let used = task.input_tokens + task::tokens(answer);
+    store.finish_explain_run(run, outcome, Some(used as u64), false)?;
+    result
+}
+
+/// The most dropped items `hand_in_text` lists one by one.
+const DROPPED_LISTED: usize = 20;
+
+/// What an agent reads after handing in an answer (`hand_in`): what was
+/// stored, what was dropped and why, and which task to do next. Plain
+/// sentences, no internals. `feature` is the one the answer was for.
+pub fn hand_in_text(
+    store: &Store,
+    report: &ExplainReport,
+    feature: Option<&str>,
+) -> Result<String> {
+    let features = store.features()?;
+    let mut text = String::new();
+    match feature {
+        None => {
+            let count = report.stored.len();
+            let s = if count == 1 { "" } else { "s" };
+            text.push_str(&format!(
+                "Stored {count} feature{s}: {}.\n",
+                report.stored.join(", ")
+            ));
+        }
+        Some(key) => {
+            let (stops, notes) = features
+                .iter()
+                .find(|f| f.key == key)
+                .map_or((0, 0), |f| (f.body.way.len(), f.body.notes.len()));
+            if stops == 0 {
+                text.push_str(&format!(
+                    "Stored no way through {key}: a way needs at least 2 good stops.\n"
+                ));
+            } else {
+                text.push_str(&format!(
+                    "Stored the way through {key}: {stops} stops and {notes} notes.\n"
+                ));
+            }
+        }
+    }
+    if !report.dropped.is_empty() {
+        let count = report.dropped.len();
+        let s = if count == 1 { "" } else { "s" };
+        text.push_str(&format!("Dropped {count} item{s}, each with the reason:\n"));
+        for item in report.dropped.iter().take(DROPPED_LISTED) {
+            text.push_str(&format!("- {}: {}\n", item.what, item.reason));
+        }
+        if count > DROPPED_LISTED {
+            text.push_str(&format!("- and {} more\n", count - DROPPED_LISTED));
+        }
+    }
+    // The next feature without a way, after the one just handed in, so
+    // a way that keeps failing is not asked for again and again.
+    let after = feature
+        .and_then(|key| features.iter().find(|f| f.key == key))
+        .map(|f| f.place);
+    let next = features.iter().find(|f| {
+        f.body.way.is_empty() && !f.is_stale() && after.is_none_or(|place| f.place > place)
+    });
+    match next {
+        Some(next) => text.push_str(&format!(
+            "Next: call explain_task with feature \"{}\", answer it, and hand the answer to explain_answer with the same feature.\n",
+            next.key
+        )),
+        None => text.push_str("Done: every feature that could get a way has one. Tell the person the project is explained in und.\n"),
+    }
+    Ok(text)
 }
 
 /// A feature that comes back with the same functions and requests keeps
