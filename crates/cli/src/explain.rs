@@ -514,15 +514,17 @@ mod tests {
         assert_eq!(split_command("   "), Err(SplitError::Empty));
     }
 
+    /// The rules themselves are tested in und_core; here only that
+    /// `--command` gets the rule of the system it runs on.
     #[test]
-    fn backslashes_follow_the_system() {
-        let words = agents::split_command(r#"C:\Tools\agent.exe "C:\My Files\x""#).unwrap();
-        if cfg!(windows) {
-            assert_eq!(words, [r"C:\Tools\agent.exe", r"C:\My Files\x"]);
+    fn the_command_line_splits_by_the_rule_of_this_system() {
+        let words = agents::split_command(r"C:\Tools\agent.exe -p").unwrap();
+        let expected = if cfg!(windows) {
+            r"C:\Tools\agent.exe"
         } else {
-            assert_eq!(words, [r"C:Toolsagent.exe", r"C:\My Files\x"]);
-            assert_eq!(agents::split_command(r"a\ b").unwrap(), ["a b"]);
-        }
+            "C:Toolsagent.exe"
+        };
+        assert_eq!(words, [expected, "-p"]);
     }
 
     #[test]
