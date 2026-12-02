@@ -46,6 +46,22 @@ pub fn remove(id: i64, path: &Path) -> Result<String> {
     }
 }
 
+/// After `und scan`, at most once a day: deletes the stored screenshots
+/// of maps und replaced (`und_core::screen_sweep`), and says so. A sweep
+/// that fails says why and never fails the scan.
+pub fn sweep_after_scan() {
+    let Ok(shelf) = Shelf::person() else {
+        return;
+    };
+    let now = now_ms();
+    if let Some(swept) = und_core::screen_sweep::sweep_if_due(&shelf, now) {
+        let text = swept.text(now);
+        if !text.is_empty() {
+            print!("\n{text}");
+        }
+    }
+}
+
 /// The person's own map of the project in `path`, scanned so that the
 /// files' hashes are those of now.
 pub fn map_of(path: &Path) -> Result<Store> {

@@ -34,6 +34,7 @@ use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::explain::strip_controls;
+use crate::screen_sweep;
 use crate::store::Store;
 use crate::trust::{is_map_id, settings_folder, NotYours};
 use crate::und_folder::{self, is_link, read_plain, write_bytes, NotRead, ReadFailed};
@@ -210,6 +211,11 @@ impl Shelf {
         }
     }
 
+    /// The settings folder this shelf stands for.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     /// The folder of one map's images. Neither it nor `screens` above it
     /// may be a link.
     fn map_folder(&self, map: &str) -> Result<PathBuf> {
@@ -374,6 +380,7 @@ fn store_image(
         image: path,
     };
     screen.id = store.add_screen(&screen)?;
+    screen_sweep::note_seen(shelf, map, store.path(), screen.added_at);
     Ok(screen)
 }
 
@@ -535,8 +542,12 @@ pub fn list(store: &Store, shelf: &Shelf) -> Result<Vec<Screen>> {
     let Some(map) = store.meta("map_id")? else {
         return Ok(Vec::new());
     };
+    let rows = store.screen_rows()?;
+    if !rows.is_empty() {
+        screen_sweep::note_seen(shelf, &map, store.path(), screen_sweep::now_ms());
+    }
     let mut screens = Vec::new();
-    for mut screen in store.screen_rows()? {
+    for mut screen in rows {
         let Some(path) = shelf.image_path(&map, &screen.image_hash)? else {
             continue;
         };

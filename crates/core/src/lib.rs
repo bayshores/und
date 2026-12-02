@@ -56,6 +56,7 @@ pub mod requests;
 pub mod resolve;
 pub mod route;
 pub mod scan;
+pub mod screen_sweep;
 pub mod screens;
 pub mod store;
 pub mod tour;
