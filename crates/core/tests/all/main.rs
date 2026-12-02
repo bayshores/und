@@ -25,4 +25,5 @@ mod export;
 mod fixtures;
 mod impact;
 mod rehearse;
+mod trust;
 mod webapp;

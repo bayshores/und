@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -99,7 +99,7 @@ fn fake_agent(folder: &Path, touch: Option<&Path>) -> String {
 
 /// Runs `und explain <args>` with `input` on standard input.
 fn und(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_und"))
+    let mut child = crate::common::und_program()
         .arg("explain")
         .args(args)
         .env("UND_AGENT_DIRS", "")
@@ -472,7 +472,7 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             ),
         )
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_und"))
+        let mut child = crate::common::und_program()
             .args(["explain", project.to_str().unwrap(), "--run", "--yes"])
             .args(["--command", &format!("sh '{}'", script.display())])
             .env("UND_AGENT_DIRS", "")
@@ -512,7 +512,7 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
         });
         let pid = child.id().to_string();
         let press = || {
-            Command::new("kill")
+            std::process::Command::new("kill")
                 .args(["-INT", &pid])
                 .status()
                 .unwrap()
@@ -575,7 +575,7 @@ fn hidden_features_are_named_once_and_not_listed() {
         &[path, "--answer", "--file", good.to_str().unwrap()],
         "",
     ));
-    let store = und_core::store::Store::open(&project.join(".und/graph.db")).unwrap();
+    let store = crate::common::store_of(&project.join(".und/graph.db"));
     store.hide_feature(KEYS[1], true).unwrap();
     let hidden = store
         .features()

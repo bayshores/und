@@ -155,6 +155,8 @@ fn register_menus(cx: &mut App) {
 }
 
 fn main() {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
     let args = parse_launch_args();
     let glass = platform::detect_glass_support();
     let settings = AppSettings::load();

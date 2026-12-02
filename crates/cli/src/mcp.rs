@@ -191,6 +191,9 @@ impl Server {
         };
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
+        if !store.is_mine() {
+            return Err(und_core::trust::NotYours.into());
+        }
         if tool == "explain_task" {
             let index = GraphIndex::new(store.load_graph()?);
             let task = match feature {
@@ -856,6 +859,38 @@ mod tests {
         assert!(store.features().unwrap().is_empty());
         let (text, error) = call(&server, "explain_answer", json!({}));
         assert!(error && text.contains("needs an `answer`"), "{text}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn the_explain_tools_refuse_a_map_from_someone_else() {
+        let (server, root) = webapp("foreign", "Claude Code");
+        let (text, error) = call(
+            &server,
+            "explain_answer",
+            json!({ "answer": canned("good.json") }),
+        );
+        assert!(!error, "{text}");
+        // Another person's seal: the `.und` folder came with the project.
+        let conn = rusqlite::Connection::open(root.join(".und/graph.db")).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+        drop(conn);
+        for (tool, arguments) in [
+            ("explain_task", json!({})),
+            ("explain_task", json!({ "feature": "uploading-a-video" })),
+            ("explain_answer", json!({ "answer": canned("good.json") })),
+        ] {
+            let (text, error) = call(&server, tool, arguments);
+            assert!(error, "{tool}: {text}");
+            assert!(text.contains(und_core::trust::FOREIGN_MAP), "{text}");
+            assert!(text.contains("und scan --fresh"), "{text}");
+        }
+        let store = Store::open(&root.join(".und/graph.db")).unwrap();
+        assert!(store.features().unwrap().is_empty());
         std::fs::remove_dir_all(root).ok();
     }
 

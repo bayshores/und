@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ fn project(name: &str) -> String {
 }
 
 fn und(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_und"))
+    crate::common::und_program()
         .arg("explain")
         .args(args)
         .env("UND_AGENT_DIRS", "")
