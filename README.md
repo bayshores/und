@@ -366,6 +366,22 @@ A right answer puts a quiet mark on the block of that file: **"You know this"**.
 
 The trail is the file `.und/trail.db` inside your project. It never leaves your computer, and git ignores the `.und` folder. Nothing is recorded for a project that has no `.und` folder, so und does not appear in projects you never used it on. To delete the trail, run `und trail clear --path my-project` or delete the file.
 
+## Screenshots of your app
+
+You can put a screenshot of your app next to the function that draws it. When that function's file changes, und marks the screenshot as out of date.
+
+und takes no screenshots itself. You give it an image, or your agent gives it one that it saved, for example with a browser tool. und takes PNG, JPEG and WebP files up to 20 MB.
+
+```sh
+und screenshot add login.png --at loginRedirect   # add one, by function name or full id
+und screenshot list                               # the screenshots, with their numbers
+und screenshot remove 2                           # take one away
+```
+
+An agent that uses `und mcp` can do the same with the `add_screenshot` tool.
+
+und keeps a clean copy of each image in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
+
 ## How the code is laid out
 
 | Folder | What is in it |

@@ -17,6 +17,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use und_core::explain::{features_task, hand_in, hand_in_text, way_task, Asker, Refused};
 use und_core::requests::requests_in_store;
+use und_core::screens::{self, NotAdded, Shelf, Source, UNUSABLE_FILE};
 use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
@@ -53,6 +54,9 @@ pub struct Server {
     client: RefCell<String>,
     /// This run of the server, as a session of the trail.
     session: String,
+    /// Where screenshots are kept: the person's settings folder, unless a
+    /// test names another one.
+    shelf: Option<Shelf>,
 }
 
 impl Server {
@@ -65,7 +69,15 @@ impl Server {
             db,
             client: RefCell::new("agent".to_string()),
             session: format!("mcp-{started}-{}", std::process::id()),
+            shelf: None,
         }
+    }
+
+    /// Keeps screenshots in `shelf` instead of the settings folder.
+    #[cfg(test)]
+    pub fn with_shelf(mut self, shelf: Shelf) -> Server {
+        self.shelf = Some(shelf);
+        self
     }
 
     /// Reads messages until the agent closes standard input.
@@ -153,6 +165,9 @@ impl Server {
         if tool == "explain_task" || tool == "explain_answer" {
             return self.explain(tool, args);
         }
+        if tool == "add_screenshot" {
+            return self.add_screenshot(args);
+        }
         if tool == "changes" {
             let since = arg("since").unwrap_or("HEAD");
             let impact = impact_of(&self.root, since, self.db.as_deref())?;
@@ -225,6 +240,57 @@ impl Server {
                 None => Err(error),
             },
         }
+    }
+}
+
+impl Server {
+    /// `add_screenshot`: an image the agent saved, through
+    /// `und_core::screens::add` only. The path comes from the agent, so
+    /// every refusal that would say something about a file that may not
+    /// be an image is the one sentence `UNUSABLE_FILE`: the tool cannot be
+    /// used to learn what is on the disk. The agent's own name is kept
+    /// only as a label, cleaned and short.
+    fn add_screenshot(&self, args: &Value) -> Result<String> {
+        let arg = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        };
+        let Some(path) = arg("path") else {
+            bail!("`add_screenshot` needs a `path`, the image file you saved")
+        };
+        let Some(function) = arg("function") else {
+            bail!("`add_screenshot` needs a `function`, the name or id of the function the screenshot shows")
+        };
+        let report = rescan(&self.root, self.db.as_deref())?;
+        let store = Store::open(&report.db_path)?;
+        if !store.is_mine() {
+            return Err(und_core::trust::NotYours.into());
+        }
+        let function = crate::screens::function_id(&store, function)?;
+        let shelf = match &self.shelf {
+            Some(shelf) => shelf.clone(),
+            None => Shelf::person()?,
+        };
+        let image = self.root.join(path);
+        let client = self.client.borrow().clone();
+        let screen = screens::add(
+            &store,
+            &shelf,
+            &image,
+            &function,
+            Source::Agent,
+            Some(&client),
+        )
+        .map_err(|error| match error.downcast_ref::<NotAdded>() {
+            Some(refused) if refused.about_the_file => anyhow::anyhow!(UNUSABLE_FILE),
+            _ => error,
+        })?;
+        Ok(format!(
+            "und added the screenshot as number {} for {}. the person sees it next to that function on the map",
+            screen.id, screen.function
+        ))
     }
 }
 
@@ -349,6 +415,30 @@ fn tools() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": false
             },
+        },
+        {
+            "name": "add_screenshot",
+            "description": "Adds a screenshot of the person's app to the map, next to the function that draws what it shows. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots; it keeps a clean copy on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The image file you saved: a full path, or one inside the project."
+                    },
+                    "function": {
+                        "type": "string",
+                        "description": "The function or class the screenshot shows: a name (`createScan`) or a full id (`src/api.ts#createScan`), as find_definition gives it."
+                    }
+                },
+                "required": ["path", "function"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
         }
     ])
 }
@@ -423,7 +513,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|tool| !tool["name"].as_str().unwrap().starts_with("explain_"))
+            .filter(|tool| {
+                let name = tool["name"].as_str().unwrap();
+                !name.starts_with("explain_") && name != "add_screenshot"
+            })
             .cloned()
             .collect();
         let older = serde_json::to_string_pretty(
@@ -466,7 +559,8 @@ mod tests {
                 "importers",
                 "changes",
                 "explain_task",
-                "explain_answer"
+                "explain_answer",
+                "add_screenshot"
             ]
         );
         for tool in tools {
@@ -1005,6 +1099,87 @@ mod tests {
         );
         assert_eq!(explained.features[0].body.way.len(), 2);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A small PNG of one color.
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        let picture = image::RgbaImage::from_pixel(6, 4, image::Rgba(color));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(picture)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn add_screenshot_stores_it_with_the_agents_name() {
+        let (server, root) = webapp("screenshot", "claude-code\u{1b}[31m");
+        let settings = root.join("../und-mcp-screenshot-settings");
+        std::fs::remove_dir_all(&settings).ok();
+        let server = server.with_shelf(Shelf::at(&settings));
+        std::fs::write(root.join("shot.png"), png([200, 10, 10, 255])).unwrap();
+
+        let (said, failed) = call(
+            &server,
+            "add_screenshot",
+            json!({ "path": "shot.png", "function": "createScan" }),
+        );
+        assert!(!failed, "{said}");
+        assert_eq!(
+            said,
+            "und added the screenshot as number 1 for src/api.ts#createScan. the person sees it next to that function on the map"
+        );
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        let listed = screens::list(&store, &Shelf::at(&settings)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].source, Source::Agent);
+        assert_eq!(listed[0].label.as_deref(), Some("claude-code"));
+        assert!(listed[0].image.starts_with(&settings));
+        std::fs::remove_dir_all(&settings).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn add_screenshot_says_one_sentence_for_any_path_that_is_no_image() {
+        let (server, root) = webapp("screenshot-refused", "agent");
+        let settings = root.join("../und-mcp-screenshot-refused-settings");
+        std::fs::remove_dir_all(&settings).ok();
+        let server = server.with_shelf(Shelf::at(&settings));
+        std::fs::write(root.join("notes.png"), "a text file, named like an image").unwrap();
+        let mut paths = vec![
+            "notes.png".to_string(),
+            "no-such-file.png".to_string(),
+            "src".to_string(),
+            "src/api.ts".to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("real.png"), png([1, 2, 3, 255])).unwrap();
+            std::os::unix::fs::symlink(root.join("real.png"), root.join("link.png")).unwrap();
+            paths.push("link.png".to_string());
+        }
+        for path in paths {
+            let (said, failed) = call(
+                &server,
+                "add_screenshot",
+                json!({ "path": path, "function": "createScan" }),
+            );
+            assert!(failed, "{path}");
+            assert_eq!(said, UNUSABLE_FILE, "{path}");
+        }
+        // A wrong function is said as it is, with the nearest names.
+        let (said, failed) = call(
+            &server,
+            "add_screenshot",
+            json!({ "path": "notes.png", "function": "createScna" }),
+        );
+        assert!(failed);
+        assert!(said.contains("`src/api.ts#createScan`"), "{said}");
+        assert!(!settings.join("screens").exists(), "nothing was stored");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
