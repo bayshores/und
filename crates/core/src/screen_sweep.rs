@@ -246,8 +246,10 @@ fn map_id_read_only(db_path: &Path) -> Option<String> {
     if !std::fs::symlink_metadata(db_path).ok()?.is_file() {
         return None;
     }
+    // A URI needs the full path: `scan .` names a relative one.
+    let full = db_path.canonicalize().ok()?;
     let conn = Connection::open_with_flags(
-        immutable_uri(db_path)?,
+        immutable_uri(&full)?,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -545,4 +547,30 @@ fn is_image_name(name: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_becomes_an_immutable_uri_that_reads_as_the_same_path() {
+        #[cfg(unix)]
+        assert_eq!(
+            immutable_uri(Path::new("/a b/50%?#/.und/graph.db")).unwrap(),
+            "file:/a b/50%25%3F%23/.und/graph.db?mode=ro&immutable=1"
+        );
+        #[cfg(windows)]
+        {
+            let uri = "file:/C:/a/.und/graph.db?mode=ro&immutable=1";
+            assert_eq!(
+                immutable_uri(Path::new(r"C:\a\.und\graph.db")).unwrap(),
+                uri
+            );
+            assert_eq!(
+                immutable_uri(Path::new(r"\\?\C:\a\.und\graph.db")).unwrap(),
+                uri
+            );
+        }
+    }
 }
