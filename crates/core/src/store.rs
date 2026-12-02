@@ -17,8 +17,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::config::DbConfig;
-use rusqlite::limits::Limit;
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
@@ -27,104 +25,11 @@ use crate::explain::{
 };
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
-use crate::trust::{is_map_id, key_for_store, new_map_id, LinkedMap, NotYours, PersonKey};
+use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
+use crate::und_folder::{make_folder, open_database, refuse_links};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
-
-/// The largest value read or written, in bytes: far above the facts of
-/// any source file und reads.
-const VALUE_LIMIT: i32 = 64 << 20;
-
-/// An error when the database, its `-wal` or `-shm` file, or (in a `.und`
-/// folder) the folder or its `.gitignore` is a link, or when `.und` is not
-/// a plain folder. Nothing is written before this is checked.
-fn refuse_links(db_path: &Path) -> Result<()> {
-    let is_link = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-    };
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = db_path.as_os_str().to_owned();
-        path.push(suffix);
-        if is_link(Path::new(&path)) {
-            return Err(LinkedMap.into());
-        }
-    }
-    if let Some(dir) = db_path
-        .parent()
-        .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
-    {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if !meta.is_dir() {
-                return Err(LinkedMap.into());
-            }
-        }
-        if is_link(&dir.join(".gitignore")) {
-            return Err(LinkedMap.into());
-        }
-    }
-    Ok(())
-}
-
-/// The database file, opened without following a link, and whether this
-/// open made it. A file that was there, also an empty one, may come from
-/// someone else. On systems without a way to refuse a link while opening,
-/// the check of `refuse_links` before it is what there is.
-fn open_no_link(db_path: &Path) -> Result<(std::fs::File, bool)> {
-    let failed = |error: std::io::Error| -> anyhow::Error {
-        if refuse_links(db_path).is_err() {
-            LinkedMap.into()
-        } else {
-            anyhow::Error::new(error)
-                .context(format!("could not open the database {}", db_path.display()))
-        }
-    };
-    // `create_new` never follows a link, also not one that points nowhere.
-    let made = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(db_path);
-    let (file, made_now) = match made {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            (options.open(db_path).map_err(failed)?, false)
-        }
-        Err(error) => return Err(failed(error)),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(LinkedMap.into());
-    }
-    Ok((file, made_now))
-}
-
-/// True when `path`, not followed if it is a link, is the file `file`.
-fn same_file(file: &std::fs::File, path: &Path) -> bool {
-    let Ok(now) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if now.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        file.metadata()
-            .is_ok_and(|held| held.dev() == now.dev() && held.ino() == now.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        true
-    }
-}
 
 /// The keys of `meta` whose values an agent or a person wrote (`und
 /// enrich`'s tour among them). In a database someone else made they read
@@ -224,59 +129,10 @@ impl Store {
     pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
         // A `.und` folder that came with a project could point und, through
         // a link, at any file of the person.
-        refuse_links(db_path)?;
         if let Some(dir) = db_path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create the folder {}", dir.display()))?;
-            refuse_links(db_path)?;
-            // Keep our data out of the user's git history. `create_new`
-            // never follows a link, also not one that points nowhere.
-            if dir.file_name().is_some_and(|n| n == DATA_DIR) {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dir.join(".gitignore"))
-                    .and_then(|mut file| std::io::Write::write_all(&mut file, b"*\n"));
-            }
+            make_folder(dir)?;
         }
-        // The database file is opened, or made, without following a link,
-        // and SQLite must then open that same file. (SQLite's own
-        // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
-        // as macOS's `/var`, so it cannot be used.)
-        let (file, made_now) = open_no_link(db_path)?;
-        // A `-wal` file next to a database with nothing in it is not this
-        // database's: SQLite would read the pages in it as the database.
-        // (A database und uses holds its first page in the file itself.)
-        if made_now || file.metadata()?.len() == 0 {
-            for suffix in ["-wal", "-shm"] {
-                let mut path = db_path.as_os_str().to_owned();
-                path.push(suffix);
-                // `refuse_links` checked these are not links.
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("could not delete {}", PathBuf::from(&path).display())
-                        })
-                    }
-                }
-            }
-        }
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("could not open the database {}", db_path.display()))?;
-        if !same_file(&file, db_path) {
-            return Err(LinkedMap.into());
-        }
-        drop(file);
-        // The file may come from someone else: no writing to the schema by
-        // hand, no functions called from it, no triggers or views (und
-        // makes none), and no value larger than und ever writes.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LIMIT)?;
+        let (conn, made_now) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(

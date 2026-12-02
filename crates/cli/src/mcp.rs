@@ -115,8 +115,11 @@ impl Server {
     fn call(&self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+        let answer = self.answer(name, &args);
+        // After the answer: the first one can make the map, and the trail
+        // is kept only next to the person's own map.
         self.remember(name, &args);
-        match self.answer(name, &args) {
+        match answer {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
             Err(err) => json!({
                 "content": [{ "type": "text", "text": format!("{err:#}") }],
@@ -545,6 +548,38 @@ mod tests {
         // No task is a tool error.
         assert_eq!(call(json!({}))["isError"], true);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_question_on_a_map_from_someone_else_is_not_added_to_its_trail() {
+        let root =
+            std::env::temp_dir().join(format!("und-mcp-foreign-trail-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        let root = project_root(&root).unwrap();
+        let db = root.join(".und/graph.db");
+        Store::open(&db).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+                [&"ab".repeat(32)],
+            )
+            .unwrap();
+        let server = Server::new(root.clone(), None);
+        server.handle(&request(
+            1,
+            "tools/call",
+            json!({ "name": "find_definition", "arguments": { "name": "add" } }),
+        ));
+        assert!(crate::trail::open(&root).unwrap().is_none());
+        assert!(!root.join(".und/trail.db").exists(), "nothing is written");
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
