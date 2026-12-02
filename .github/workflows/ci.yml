@@ -101,18 +101,16 @@ jobs:
         run: cargo fmt --all --check
       - name: Lints
         run: cargo clippy --all-targets -- -D warnings
+      # On Windows, the core tests got slower with more test threads: 25 s
+      # with one, 20 s with two, 38 to 42 s with four (the default on
+      # the runner) and 52 s with eight. Each test's database syncs to
+      # disk on every write, and on the runner those syncs slow each
+      # other down. Two threads run fastest there.
       - name: Tests
-        run: cargo test
-      - name: Time the core tests by thread count (measuring aid)
-        if: runner.os == 'Windows'
         shell: bash
         run: |
-          powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
-          for round in 1 2; do
-            for threads in 1 2 4 8; do
-              cargo test -q -p und-core --test all -- --test-threads=$threads 2>&1 | grep "test result" | sed "s/^/round $round threads $threads: /"
-            done
-          done
+          if [ "$RUNNER_OS" = Windows ]; then export RUST_TEST_THREADS=2; fi
+          cargo test
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
