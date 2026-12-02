@@ -106,6 +106,9 @@ fn und_s_own_commands_are_found() {
             "query -> src/main.rs#run_query",
             "rehearse -> src/main.rs#run_rehearse",
             "scan -> src/main.rs#run_scan",
+            "screenshot add -> src/screens.rs#add",
+            "screenshot list -> src/screens.rs#list",
+            "screenshot remove -> src/screens.rs#remove",
             "serve -> src/main.rs#run_serve",
             "tour -> src/main.rs#run_tour",
             "trail clear -> src/main.rs#run_trail",
@@ -214,6 +217,9 @@ fn und_s_commands_lead_into_und_core() {
             "query core/src/store.rs",
             "rehearse core/src/scan.rs",
             "scan core/src/store.rs",
+            "screenshot add core/src/screens.rs",
+            "screenshot list core/src/screens.rs",
+            "screenshot remove core/src/screens.rs",
             "serve core/src/scan.rs",
             "tour core/src/scan.rs",
             "trail clear core/src/trail.rs",
@@ -228,4 +234,65 @@ fn und_s_commands_lead_into_und_core() {
     );
     // Many commands lead first to a file not named like them.
     assert_eq!(odd, None);
+}
+
+#[test]
+fn a_typescript_tool_s_commands_lead_to_the_functions_that_run_them() {
+    let (found, left_out) = commands_of(&fixture("cli-typescript"), "typescript");
+    // `list` and `show` are run by arrow functions written in place: the
+    // code at the top of `commander.ts`, and the code around the yargs
+    // chain of `yargs.ts`.
+    assert_eq!(
+        found,
+        [
+            "add -> src/notes.ts#saveNote",
+            "count -> src/yargs.ts#countNotes",
+            "list -> src/commander.ts",
+            "show -> src/yargs.ts",
+        ]
+    );
+    // A commander name read from the environment, a yargs name made by a
+    // template with a value in it.
+    assert_eq!(left_out, 2);
+
+    let (lines, shared, odd) = joined(&fixture("cli-typescript"), "typescript-joined");
+    assert_eq!(
+        lines,
+        [
+            "add | src/notes.ts#saveNote:7 | src/notes.ts | src/notes.ts#saveNote:7",
+            "count | src/yargs.ts#countNotes:7 | src/notes.ts | src/yargs.ts#countNotes:8 > src/notes.ts#allNotes:3",
+            "list | src/commander.ts:14 | src/notes.ts | src/commander.ts:15 > src/notes.ts#allNotes:3",
+            "show | src/yargs.ts:17 | src/notes.ts | src/yargs.ts:18 > src/notes.ts#allNotes:3",
+        ]
+    );
+    assert_eq!(shared.as_deref(), Some("src/notes.ts#allNotes:3 x3"));
+    assert_eq!(odd, None);
+}
+
+#[test]
+fn a_go_tool_s_commands_lead_to_the_functions_that_run_them() {
+    let (found, left_out) = commands_of(&fixture("cli-go"), "go");
+    // `export` is run by a function of the same package in another file;
+    // `list` by a function written in place inside `newListCmd`.
+    assert_eq!(
+        found,
+        [
+            "add -> main.go#runAdd",
+            "export -> export.go#exportNotes",
+            "list -> main.go#newListCmd",
+        ]
+    );
+    // `Use` read from the environment.
+    assert_eq!(left_out, 1);
+
+    let (lines, shared, odd) = joined(&fixture("cli-go"), "go-joined");
+    assert_eq!(
+        lines,
+        [
+            "add | main.go#runAdd:41 | store/store.go | main.go#runAdd:42 > store/store.go#Save:10",
+            "export | export.go#exportNotes:11 | store/store.go | export.go#exportNotes:12 > store/store.go#All:5",
+            "list | main.go#newListCmd:22 | store/store.go | main.go#newListCmd:23 > store/store.go#All:5",
+        ]
+    );
+    assert_eq!((shared, odd), (None, None));
 }

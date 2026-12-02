@@ -609,7 +609,12 @@ impl ShellWindow {
                     }
                 }
             }
-            ActionKey::Main => {
+            ActionKey::OtherCommands => {
+                if self.parts.next_commands(&root) {
+                    cx.notify();
+                }
+            }
+            ActionKey::Main | ActionKey::FollowCommand => {
                 let first = self
                     .parts
                     .picture(&root)

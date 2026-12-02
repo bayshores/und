@@ -101,7 +101,12 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
             let Some(handler) = handler_place(index, path, file_facts, command, part) else {
                 continue;
             };
-            let walk = handler.function.map(|start| Walk {
+            // Code at the top of the file starts from the file.
+            let start = match command.handler {
+                CommandHandler::Inline { def: None, .. } => Some(handler.file),
+                _ => handler.function,
+            };
+            let walk = start.map(|start| Walk {
                 index,
                 calls: &calls,
                 start,
@@ -197,7 +202,8 @@ fn handler_place(
 ) -> Option<CodePlace> {
     if let Some(node) = handler_id(index, path, facts, command).and_then(|id| index.node_index(&id))
     {
-        let file = index.file_of(node)?;
+        let is_file = index.nodes()[node].kind == NodeKind::File;
+        let file = if is_file { node } else { index.file_of(node)? };
         let line = match command.handler {
             CommandHandler::Inline { first_line, .. } => first_line,
             _ => start_line(index, node),
@@ -205,7 +211,7 @@ fn handler_place(
         return Some(CodePlace {
             part: index.part_number_of(file)?,
             file,
-            function: Some(node),
+            function: (!is_file).then_some(node),
             line,
         });
     }
@@ -239,8 +245,9 @@ fn place(index: &GraphIndex, node: usize, line: u32) -> Option<CodePlace> {
     })
 }
 
-/// For a command run by code written in a `match` arm: the calls made on
-/// the arm's lines. The graph keeps one call link per pair of functions,
+/// For a command run by code written in place (a `match` arm, or a
+/// function written right in `.action(..)` or `RunE:`): the calls made on
+/// its lines. The graph keeps one call link per pair of functions,
 /// with the line of the first call, so the file's own list of calls says
 /// which names are called on the arm's lines, and the links say what each
 /// name is. `None` for any other handler.
@@ -260,11 +267,7 @@ fn inline_calls(
         return None;
     };
     let in_arm = |line: u32| (first_line..=last_line).contains(&line);
-    let refs: Vec<&crate::model::Ref> = facts
-        .refs
-        .iter()
-        .filter(|r| r.in_def == Some(def))
-        .collect();
+    let refs: Vec<&crate::model::Ref> = facts.refs.iter().filter(|r| r.in_def == def).collect();
     let called = calls.get(&start).map_or(&[][..], Vec::as_slice);
     let mut found: Vec<(usize, u32)> = Vec::new();
     for call in refs.iter().filter(|r| in_arm(r.line)) {
@@ -469,9 +472,11 @@ pub fn handler_id(
     let ids = def_ids(path, facts);
     let known = |id: &String| index.node_index(id).is_some();
     match &command.handler {
-        CommandHandler::Def(def) | CommandHandler::Inline { def, .. } => {
+        CommandHandler::Def(def) | CommandHandler::Inline { def: Some(def), .. } => {
             ids.get(*def).filter(|id| known(id)).cloned()
         }
+        // Code at the top of the file: the file.
+        CommandHandler::Inline { def: None, .. } => Some(path.to_string()).filter(|id| known(id)),
         CommandHandler::Named {
             name,
             qualifier,
@@ -513,6 +518,23 @@ pub fn handler_id(
                     .map(|n| n.name.clone())
             };
             match qualifier {
+                // Go: a function of the same package, in another file of
+                // the same folder.
+                None if path.ends_with(".go") && local_name(name).is_none() => {
+                    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+                    one(index
+                        .nodes()
+                        .iter()
+                        .filter(|node| {
+                            node.kind == NodeKind::Function
+                                && node.parent.as_deref().is_some_and(|file| {
+                                    file.ends_with(".go")
+                                        && file.rsplit_once('/').map_or("", |(f, _)| f) == folder
+                                })
+                                && node.name == *name
+                        })
+                        .map(|node| node.id.clone()))
+                }
                 None => {
                     let real = local_name(name)?;
                     one(imported
@@ -569,7 +591,7 @@ fn module_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use super::*;
@@ -577,7 +599,7 @@ mod tests {
     use crate::lang::{classify, FileClass};
     use crate::resolve::{build_graph, ProjectFile};
 
-    fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
+    pub(crate) fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
         let mut files: Vec<ProjectFile> = sources
             .iter()
             .map(|(path, source)| {
@@ -608,7 +630,7 @@ mod tests {
     /// A click tool in `tool/` and its library in `lib/`. Each command is
     /// (name, library module it calls first, whether it then opens the
     /// map).
-    fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
+    pub(crate) fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
         let mut modules: Vec<&str> = commands.iter().map(|(_, module, _)| *module).collect();
         modules.push("store");
         modules.sort_unstable();

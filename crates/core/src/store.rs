@@ -57,6 +57,11 @@ pub struct Store {
     /// When not, what an agent or a person wrote in it reads as nothing,
     /// and nothing of the kind is written to it.
     mine: bool,
+    /// The `screens` table has the `label` column. When a map from before
+    /// it cannot be given the column (another program kept it busy for
+    /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
+    /// without it.
+    screens_label: bool,
 }
 
 /// A file's cached facts, still as JSON text.
@@ -211,6 +216,7 @@ impl Store {
                  file TEXT NOT NULL,
                  file_hash TEXT NOT NULL,
                  source TEXT NOT NULL,
+                 label TEXT,
                  added_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS feature_edits (
@@ -230,6 +236,7 @@ impl Store {
             conn,
             path: db_path.to_path_buf(),
             mine: false,
+            screens_label: true,
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -261,6 +268,9 @@ impl Store {
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
         }
+
+        // Upgrade a `screens` table from before `screens.label`.
+        store.screens_label = store.give_screens_a_label()?;
 
         // Facts made by an older extractor are no longer trusted.
         let current = EXTRACTOR_VERSION.to_string();
@@ -645,18 +655,37 @@ impl Store {
         })
     }
 
+    /// Adds `screens.label` to a table from before it. `false` when the
+    /// table has no such column and cannot be given one now: then it is
+    /// read without it.
+    fn give_screens_a_label(&self) -> Result<bool> {
+        let has_label = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(screens)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "label")
+        };
+        Ok(has_label
+            || self
+                .conn
+                .execute("ALTER TABLE screens ADD COLUMN label TEXT", [])
+                .is_ok())
+    }
+
     /// Stores a screenshot's row (`screens::add`); its number.
     pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
         self.own()?;
         self.conn.execute(
-            "INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 screen.image_hash,
                 screen.function,
                 screen.file,
                 screen.file_hash,
                 screen.source.as_str(),
+                screen.label,
                 screen.added_at
             ],
         )?;
@@ -671,24 +700,30 @@ impl Store {
         if !self.mine {
             return Ok(Vec::new());
         }
-        let mut statement = self.conn.prepare(
-            "SELECT id, image_hash, function, file, file_hash, source, added_at
-             FROM screens ORDER BY id",
-        )?;
+        let mut statement = self.conn.prepare(if self.screens_label {
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at
+                 FROM screens ORDER BY id"
+        } else {
+            "SELECT id, image_hash, function, file, file_hash, source, NULL, added_at
+                 FROM screens ORDER BY id"
+        })?;
         let rows = statement.query_map([], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
         let mut screens = Vec::new();
         for row in rows {
-            let (id, image_hash, function, file, file_hash, source, added_at) = row?;
+            let ((id, image_hash, function, file), file_hash, source, label, added_at) = row?;
             let Some(source) = crate::screens::Source::from_name(&source) else {
                 continue;
             };
@@ -699,6 +734,7 @@ impl Store {
                 file,
                 file_hash,
                 source,
+                label: label.as_deref().and_then(crate::screens::label),
                 added_at,
                 image: PathBuf::new(),
             });
@@ -1389,7 +1425,8 @@ impl Store {
         if let Some(ways) = edits.ways {
             raw.insert("ways".into(), ways.as_str().into());
         }
-        self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
+        let raw = crate::json_order::sorted(serde_json::Value::Object(raw));
+        self.set_meta("recipe_edits", &raw.to_string())?;
         self.mark_changed()
     }
 
@@ -1770,6 +1807,42 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A map from before `screens.label` that cannot be written (here a
+    /// connection that may only read) is read without the column.
+    #[test]
+    fn screens_without_the_label_are_read_when_it_cannot_be_added() {
+        let db = std::env::temp_dir().join(format!("und-store-label-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE screens (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, image_hash TEXT NOT NULL,
+                     function TEXT NOT NULL, file TEXT NOT NULL, file_hash TEXT NOT NULL,
+                     source TEXT NOT NULL, added_at INTEGER NOT NULL);
+                 INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
+                 VALUES ('ab', 'src/a.ts#f', 'src/a.ts', 'cd', 'agent', 1);",
+            )
+            .unwrap();
+        drop(writer);
+        let reader =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut store = Store {
+            conn: reader,
+            path: db.clone(),
+            mine: true,
+            screens_label: true,
+        };
+        store.screens_label = store.give_screens_a_label().unwrap();
+        assert!(!store.screens_label);
+        let rows = store.screen_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, None);
+        assert_eq!(rows[0].function, "src/a.ts#f");
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
 
     #[test]
     fn every_connection_waits_for_the_busy_timeout_of_the_store() {

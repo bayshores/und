@@ -5,6 +5,7 @@
 use serde::Serialize;
 
 use crate::layout_stack::with_commas;
+use crate::lights::{Mark, Piece};
 use crate::manifest::{first_sentence, is_readme};
 use crate::model::NodeKind;
 use crate::parts::PartKind;
@@ -182,44 +183,76 @@ impl GraphIndex {
     /// `summary` in the given voice: "it has a web app made with React
     /// and a server made with FastAPI" for the desktop app.
     pub fn summary_in(&self, voice: Voice) -> String {
-        let programs: Vec<String> = self
+        self.summary_pieces(voice)
+            .into_iter()
+            .map(|piece| piece.text)
+            .collect()
+    }
+
+    /// `summary_in` in pieces, so a screen can color the name of each
+    /// kind of program and the names of what it is made with. The texts of
+    /// the pieces make up the sentence exactly.
+    pub fn summary_pieces(&self, voice: Voice) -> Vec<Piece> {
+        let programs: Vec<Vec<Piece>> = self
             .parts
             .iter()
             .filter(|part| part.kind.is_program())
             .map(|part| {
-                let what = match part.kind {
-                    PartKind::PhoneApp => "a phone app".to_string(),
-                    PartKind::DesktopApp => "a desktop app".to_string(),
-                    PartKind::WebApp => "a web app".to_string(),
-                    PartKind::Server => "a server".to_string(),
-                    PartKind::CommandLine => "a command-line tool".to_string(),
-                    PartKind::MachineLearning => "machine-learning code".to_string(),
-                    PartKind::Library => "a library".to_string(),
-                    _ => format!("code in {}", part.folder),
+                let mut pieces = match part.kind {
+                    PartKind::PhoneApp => with_kind("a ", "phone app", part.kind),
+                    PartKind::DesktopApp => with_kind("a ", "desktop app", part.kind),
+                    PartKind::WebApp => with_kind("a ", "web app", part.kind),
+                    PartKind::Server => with_kind("a ", "server", part.kind),
+                    PartKind::CommandLine => with_kind("a ", "command-line tool", part.kind),
+                    PartKind::MachineLearning => with_kind("", "machine-learning code", part.kind),
+                    PartKind::Library => with_kind("a ", "library", part.kind),
+                    _ => vec![Piece::plain(format!("code in {}", part.folder))],
                 };
-                match part.made_with {
-                    Some(name) => format!("{what} made with {name}"),
-                    None => what,
+                if let Some(name) = part.made_with {
+                    pieces.push(Piece::plain(" made with "));
+                    pieces.push(Piece::new(name, Mark::Code));
                 }
+                pieces
             })
             .collect();
-        match (voice, programs.as_slice()) {
-            (Voice::Written, []) => {
-                "It holds no code that und reads, only documents and settings.".to_string()
-            }
-            (Voice::Written, [one]) => format!("It holds {one}."),
-            (Voice::Written, [first @ .., last]) => {
-                format!("It holds {} and {last}.", first.join(", "))
-            }
-            (Voice::Spoken, []) => {
-                "there's no code here that und can read, only documents and settings".to_string()
-            }
-            (Voice::Spoken, [one]) => format!("it has {one}"),
-            (Voice::Spoken, [first @ .., last]) => {
-                format!("it has {} and {last}", first.join(", "))
-            }
+        let (nothing, lead) = match voice {
+            Voice::Written => (
+                "It holds no code that und reads, only documents and settings.",
+                "It holds ",
+            ),
+            Voice::Spoken => (
+                "there's no code here that und can read, only documents and settings",
+                "it has ",
+            ),
+        };
+        if programs.is_empty() {
+            return vec![Piece::plain(nothing)];
         }
+        let mut pieces = vec![Piece::plain(lead)];
+        let last = programs.len() - 1;
+        for (number, program) in programs.into_iter().enumerate() {
+            match number {
+                0 => {}
+                n if n == last => pieces.push(Piece::plain(" and ")),
+                _ => pieces.push(Piece::plain(", ")),
+            }
+            pieces.extend(program);
+        }
+        if voice == Voice::Written {
+            pieces.push(Piece::plain("."));
+        }
+        pieces
     }
+}
+
+/// "a " + "web app" marked as the part's kind.
+fn with_kind(before: &str, kind_name: &str, kind: PartKind) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    if !before.is_empty() {
+        pieces.push(Piece::plain(before));
+    }
+    pieces.push(Piece::new(kind_name, Mark::Part(kind)));
+    pieces
 }
 
 #[cfg(test)]

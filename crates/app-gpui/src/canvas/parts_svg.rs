@@ -510,6 +510,7 @@ mod tests {
                 hiding: None,
                 closing: None,
                 held_fit: None,
+                commands: None,
             },
         };
         let at_rest = |name, t| Moment {

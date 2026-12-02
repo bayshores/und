@@ -31,6 +31,7 @@ use crate::canvas::draw::key::{
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
@@ -161,6 +162,9 @@ pub enum Thing {
     Refused,
     /// The shadow a selected or lifted block casts on its ground.
     Shadow,
+    /// The white sign of a command-line tool's command, by slab of the
+    /// tool's ground.
+    Sign(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,6 +188,12 @@ pub enum NoteKind {
     Changed(u8),
     /// "these didn't change", with a line to each feature that did not.
     Unchanged,
+    /// On a command-line tool's picture: "13 of the commands call
+    /// `Store.open`", on that function's file.
+    Shared,
+    /// On a command-line tool's picture: "`und diff` is the odd one, its
+    /// code is in `impact.rs`", on that file.
+    Odd,
 }
 
 impl NoteKind {
@@ -199,6 +209,8 @@ impl NoteKind {
             NoteKind::Finished => 1,
             NoteKind::Said(_) => 2,
             NoteKind::Unchanged => 0,
+            NoteKind::Shared => 0,
+            NoteKind::Odd => 1,
             NoteKind::Changed(n) => 1 + usize::from(n) % 2,
         }
     }
@@ -258,6 +270,11 @@ pub enum ActionKey {
     PutHere,
     /// Next to a carried block, Esc: puts it back where it stood.
     PutBack,
+    /// On a command-line tool's picture, Enter: follows one command.
+    FollowCommand,
+    /// On a command-line tool's picture with more commands than fit, the
+    /// right arrow: the next page of commands.
+    OtherCommands,
 }
 
 impl ActionKey {
@@ -272,7 +289,8 @@ impl ActionKey {
             | ActionKey::Walk
             | ActionKey::WalkThis
             | ActionKey::KeepName
-            | ActionKey::PutHere => "Enter",
+            | ActionKey::PutHere
+            | ActionKey::FollowCommand => "Enter",
             ActionKey::Move => "Space",
             ActionKey::PutBack => "Esc",
             ActionKey::Rename => "R",
@@ -284,7 +302,7 @@ impl ActionKey {
             ActionKey::Building => "B",
             ActionKey::Update => "Enter",
             ActionKey::Later => "Esc",
-            ActionKey::Next => "→",
+            ActionKey::Next | ActionKey::OtherCommands => "→",
             ActionKey::Back => "←",
         }
     }
@@ -316,6 +334,8 @@ impl ActionKey {
             ActionKey::Move => "move it to another feature",
             ActionKey::PutHere => "put it here",
             ActionKey::PutBack => "put it back",
+            ActionKey::FollowCommand => "follow one command",
+            ActionKey::OtherCommands => "show the other commands",
         }
     }
 
@@ -335,6 +355,7 @@ impl ActionKey {
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
                 | ActionKey::PutHere
+                | ActionKey::FollowCommand
         )
     }
 }
@@ -1108,6 +1129,9 @@ pub struct PartsMode<'a> {
     /// view is fitted to all at once, and how far the view has glided
     /// to that fit (0 to 1).
     pub held_fit: Option<(&'a [std::rc::Rc<crate::canvas::parts::PartsPicture>], f32)>,
+    /// The picture of a command-line tool, with its words
+    /// (`parts_commands`).
+    pub commands: Option<&'a CommandWords>,
 }
 
 /// The selected feature as the frame draws it.
@@ -1194,7 +1218,7 @@ impl Piece {
         self
     }
 
-    fn naming(mut self, names: Names) -> Self {
+    pub(crate) fn naming(mut self, names: Names) -> Self {
         self.names = Some(names);
         self
     }
@@ -1559,7 +1583,9 @@ fn note_pieces(
         | NoteKind::Reading
         | NoteKind::Finished
         | NoteKind::Changed(_)
-        | NoteKind::Unchanged => Vec::new(),
+        | NoteKind::Unchanged
+        | NoteKind::Shared
+        | NoteKind::Odd => Vec::new(),
     }
 }
 
@@ -1742,6 +1768,8 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
         NoteKind::Changed(n) if n % 2 == 0 => (true, point(-120.0, -70.0), WARNING_WIDTH),
         NoteKind::Changed(_) => (false, point(120.0, 70.0), WARNING_WIDTH),
         NoteKind::Unchanged => (false, point(150.0, -90.0), NOTE_WIDTH),
+        NoteKind::Shared => (false, point(150.0, 90.0), WARNING_WIDTH),
+        NoteKind::Odd => (true, point(-150.0, 90.0), WARNING_WIDTH),
     }
 }
 
@@ -3053,6 +3081,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let explained = mode
         .explained
         .filter(|_| (following.is_none() || walking) && found.is_none() && !bare);
+    let commands = mode
+        .commands
+        .filter(|_| following.is_none() && found.is_none() && !bare);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -3060,6 +3091,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         _ if bare => Vec::new(),
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
+        }
+        None if commands.is_some() => {
+            crate::canvas::parts_commands::top_line_pieces(&words.project, colors, LINE_SIZE)
         }
         None if found.is_some() => {
             crate::canvas::parts_found::top_line_pieces(found.unwrap(), colors, LINE_SIZE)
@@ -3078,12 +3112,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let (line_w, mut line_h) = line.size();
     // Under the agent's words, the mark that says who wrote them.
     let mark = explained.filter(|_| following.is_none()).and_then(|ex| {
-        let pieces =
-            features::mark_pieces(&ex, colors).or_else(|| features::gone_pieces(&ex, colors))?;
-        let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
-        let origin = point(LEFT, line_origin.y + line_h + 4.0);
-        Some((pieces, laid, origin))
+        features::mark_pieces(&ex, colors).or_else(|| features::gone_pieces(&ex, colors))
     });
+    let mark = mark
+        .or_else(|| commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE)))
+        .map(|pieces| {
+            let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
+            let origin = point(LEFT, line_origin.y + line_h + 4.0);
+            (pieces, laid, origin)
+        });
     if let Some((_, laid, _)) = &mark {
         line_h += 4.0 + laid.size().1;
     }
@@ -3110,6 +3147,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 keys.push(ActionKey::Next);
             }
             keys.extend([ActionKey::Back, ActionKey::GotIt]);
+        }
+        (None, _) if commands.is_some() => {
+            keys.push(ActionKey::FollowCommand);
+            if commands.is_some_and(|said| said.left_out > 0) {
+                keys.push(ActionKey::OtherCommands);
+            }
         }
         (None, _) if explained.is_some_and(|ex| ex.out_of_date().is_some()) => {
             keys.extend([ActionKey::Update, ActionKey::Later]);
@@ -3140,7 +3183,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if mode.exact_back && following.is_none() && found.is_none() && explained.is_none() {
         keys.push(ActionKey::ByFeature);
     }
-    if following.is_none() && found.is_none() && explained.is_none() {
+    if following.is_none() && found.is_none() && explained.is_none() && commands.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
     if bare {
@@ -3148,6 +3191,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
     let words_of = |key: ActionKey| match (key, mode.walk) {
         (ActionKey::Walk, Some(name)) => format!("walk me through {}", name.to_lowercase()),
+        (ActionKey::OtherCommands, _) if commands.is_some() => {
+            commands.map(CommandWords::next_words).unwrap_or_default()
+        }
         _ => key.words().to_string(),
     };
     let tail_of = |key: ActionKey| match (key, explained.and_then(|ex| ex.out_of_date())) {
@@ -3172,7 +3218,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     };
 
     // A headline of two lines and the mark push the picture down.
-    let picture_top = explained.map(|_| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
+    let picture_top = (explained.is_some() || commands.is_some())
+        .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
     // The view fitted to a scene: the one that shows, or each one a
     // carried block can lead to.
     let fit_of = |scene: &PartsScene, words: &PartsWords| -> Option<FrameView> {
@@ -3354,6 +3401,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 )));
             }
         }
+        // Nor do they cover the signs of a command-line tool.
+        if let Some(said) = commands {
+            taken.extend(
+                crate::canvas::parts_commands::sign_places(scene, view, said, measure)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
         let mut busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
@@ -3376,6 +3431,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 kinds.extend((0..changed).map(|n| NoteKind::Changed(n as u8)));
                 if !ex.unchanged_grounds(scene).is_empty() {
                     kinds.push(NoteKind::Unchanged);
+                }
+                kinds
+            }
+            (None, None) if commands.is_some() => {
+                let said = commands.unwrap();
+                let mut kinds = Vec::new();
+                if said.shared.is_some() {
+                    kinds.push(NoteKind::Shared);
+                }
+                if said.odd.is_some() {
+                    kinds.push(NoteKind::Odd);
                 }
                 kinds
             }
@@ -3465,6 +3531,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .and_then(|ex| ex.changed_grounds(scene).get(usize::from(n)).copied())
                     .map(|(g, _)| on_ground(g)),
                 NoteKind::Unchanged => unchanged.first().copied(),
+                NoteKind::Shared => commands
+                    .and_then(|said| said.shared.as_ref())
+                    .map(|shared| on_block(shared.spot.block)),
+                NoteKind::Odd => commands
+                    .and_then(|said| said.odd.as_ref())
+                    .map(|odd| on_block(odd.spot.block)),
             };
             let Some(anchor) = anchor else {
                 continue;
@@ -3499,6 +3571,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .unwrap_or_default(),
                 (NoteKind::Unchanged, _) => explained
                     .map(|ex| features::unchanged_pieces(&ex, colors, NOTE_SIZE))
+                    .unwrap_or_default(),
+                (NoteKind::Shared, _) => commands
+                    .map(|said| said.shared_pieces(colors, NOTE_SIZE, PLACE_SIZE))
+                    .unwrap_or_default(),
+                (NoteKind::Odd, _) => commands
+                    .map(|said| said.odd_pieces(colors, NOTE_SIZE, PLACE_SIZE))
                     .unwrap_or_default(),
                 _ => note_pieces(kind, words, scene, colors),
             };
@@ -3887,7 +3965,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let (k, middle) = match name_fit(&roof, width) {
                     Some(fit) => fit,
                     None if walking => continue,
-                    None if pointed_here || on_way || by_feature => {
+                    None if pointed_here || on_way || by_feature || commands.is_some() => {
                         (MIN_NAME_SHRINK, roof_middle(&roof))
                     }
                     None => continue,
@@ -4086,10 +4164,32 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // The white sign of each command, coming with its block as its name
+    // does.
+    if let Some(said) = commands {
+        let shown = |slab: usize| {
+            let (_, raw) = rise(PartsItem::Block(BlockRef {
+                ground: 0,
+                slab,
+                block: 0,
+            }));
+            ((raw - 0.55) / 0.45).clamp(0.0, 1.0)
+        };
+        crate::canvas::parts_commands::sign_ops(
+            &mut ops, scene, &view, said, measure, colors, &shown,
+        );
+    }
+
     // A tag on each bridge: its method and path, where it covers no
     // block's name, as near as it can to the gap between the grounds.
     let tag_at = tag_shares_at_rest(scene, &view, words, measure);
-    for (b, bridge) in scene.bridges.iter().enumerate() {
+    // A command-line tool's bridges carry no tag: the signs name them.
+    let tagged = if commands.is_some() {
+        0
+    } else {
+        scene.bridges.len()
+    };
+    for (b, bridge) in scene.bridges.iter().enumerate().take(tagged) {
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
             1.0
@@ -6164,7 +6264,9 @@ mod tests {
                         | NoteKind::Reading
                         | NoteKind::Finished
                         | NoteKind::Changed(_)
-                        | NoteKind::Unchanged => unreachable!("no typed words or agent here"),
+                        | NoteKind::Unchanged
+                        | NoteKind::Shared
+                        | NoteKind::Odd => unreachable!("no typed words or agent here"),
                     };
                     assert!(
                         ring_contains(&roof(&view, thing), note.anchor),
@@ -6403,6 +6505,7 @@ mod tests {
                 hiding: None,
                 closing: None,
                 held_fit: None,
+                commands: None,
             },
         };
         build_frame(&input, &CharMeasure)
