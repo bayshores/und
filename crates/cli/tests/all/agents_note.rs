@@ -93,6 +93,23 @@ fn a_replaced_file_keeps_its_permissions() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_is_refused_and_stays_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = project("read-only");
+    let file = root.join("CLAUDE.md");
+    fs::write(&file, "# Rules\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let output = note(&root, true);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: CLAUDE.md is read-only, so und did not change it. Make it writable and run the command again.\n"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "# Rules\n");
+}
+
 /// The file the link points at, outside the project, and its text.
 #[cfg(unix)]
 fn outside(root: &Path) -> (PathBuf, &'static str) {

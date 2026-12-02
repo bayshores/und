@@ -310,6 +310,22 @@ fn draft_prefix(path: &Path) -> Result<String> {
     Ok(format!(".{file_name}-"))
 }
 
+/// How many random bytes make the name of a draft, and so how many
+/// lowercase hex characters stand between `.<name>-` and `.new`.
+const DRAFT_BYTES: usize = 8;
+
+/// True when `name` is exactly the form of a draft name `draft_path`
+/// makes: the prefix, `DRAFT_BYTES * 2` lowercase hex characters, `.new`.
+/// A file of the person's own, like `.CLAUDE.md-backup.new`, is not one.
+fn is_draft_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(".new"))
+        .is_some_and(|hex| {
+            hex.len() == DRAFT_BYTES * 2
+                && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 /// Deletes the drafts of the file at `path` that are older than a day,
 /// left by a program that ended between writing and renaming. Only plain
 /// files named like a draft of this file are touched.
@@ -325,7 +341,7 @@ pub(crate) fn remove_old_drafts(path: &Path) -> Result<()> {
                     .modified()
                     .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD_DRAFT))
         });
-        if old && name.starts_with(&draft_start) && name.ends_with(".new") {
+        if old && is_draft_name(&name, &draft_start) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -336,7 +352,7 @@ pub(crate) fn remove_old_drafts(path: &Path) -> Result<()> {
 /// other file has: a random one.
 pub(crate) fn draft_path(path: &Path) -> Result<std::path::PathBuf> {
     let dir = path.parent().context("a file in no folder")?;
-    let mut name = [0u8; 8];
+    let mut name = [0u8; DRAFT_BYTES];
     getrandom::fill(&mut name).expect("the system gives random bytes");
     let hex: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(dir.join(format!("{}{hex}.new", draft_prefix(path)?)))
@@ -360,7 +376,12 @@ pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&draft)
-        .and_then(|mut file| file.write_all(text.as_bytes()));
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            // On disk before the rename, so a crash leaves the old file
+            // or the whole new one.
+            file.sync_all()
+        });
     if let Err(error) = written {
         let _ = std::fs::remove_file(&draft);
         return Err(error).with_context(|| format!("could not write {}", path.display()));

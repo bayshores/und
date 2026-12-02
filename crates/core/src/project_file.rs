@@ -71,6 +71,36 @@ impl std::fmt::Display for NotText {
 
 impl std::error::Error for NotText {}
 
+/// The error of a file the person made read-only. It is not replaced.
+#[derive(Debug)]
+pub struct ReadOnly(pub String);
+
+impl std::fmt::Display for ReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is read-only, so und did not change it. Make it writable and run the command again.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ReadOnly {}
+
+/// True when the person who runs und cannot write to the file: on Unix
+/// the owner's write bit is off, elsewhere the read-only flag is on.
+fn is_read_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o200 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.permissions().readonly()
+    }
+}
+
 /// The name of the file for a sentence.
 fn name_of(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -113,6 +143,7 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
             // Made by this call: nothing was there to be a link.
             return file
                 .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
                 .with_context(|| format!("could not write {}", path.display()));
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -129,20 +160,28 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
     if !existing.file_type().is_file() {
         return Err(LinkedFile(name).into());
     }
+    // A file the person made read-only stays as it is: a rename would
+    // replace it whatever its permissions say.
+    if is_read_only(&existing) {
+        return Err(ReadOnly(name).into());
+    }
     remove_old_drafts(path)?;
     let draft = draft_path(path)?;
     let cleanup = |error: anyhow::Error| {
         let _ = std::fs::remove_file(&draft);
         error
     };
+    // The permissions are set on the open draft, not on its path, and the
+    // draft is on disk before the rename.
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&draft)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .with_context(|| format!("could not write {}", path.display()))
-        .map_err(cleanup)?;
-    std::fs::set_permissions(&draft, existing.permissions())
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.set_permissions(existing.permissions())?;
+            file.sync_all()
+        })
         .with_context(|| format!("could not write {}", path.display()))
         .map_err(cleanup)?;
     // Checked again just before: a rename replaces a link at `path`
@@ -188,18 +227,33 @@ mod tests {
         std::fs::write(&file, "one\n").unwrap();
         let old = dir.join(".NOTE.md-0000000000000000.new");
         let young = dir.join(".NOTE.md-1111111111111111.new");
-        std::fs::write(&old, "x").unwrap();
-        std::fs::write(&young, "x").unwrap();
+        // Old, but not in the form of a draft: the person's own files.
+        let own = [
+            ".NOTE.md-backup.new",
+            ".NOTE.md-000000000000000.new",
+            ".NOTE.md-00000000000000000.new",
+            ".NOTE.md-ABCDEF0123456789.new",
+            ".NOTE.md-0000000000000000.new.bak",
+        ]
+        .map(|name| dir.join(name));
         let two_days = std::time::Duration::from_secs(2 * 24 * 60 * 60);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - two_days)
-            .unwrap();
+        for path in own.iter().chain([&old, &young]) {
+            std::fs::write(path, "x").unwrap();
+        }
+        for path in own.iter().chain([&old]) {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - two_days)
+                .unwrap();
+        }
         write(&file, "two\n").unwrap();
         assert!(!old.exists());
         assert!(young.exists());
+        for path in &own {
+            assert!(path.exists(), "{} was deleted", path.display());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -256,6 +310,24 @@ mod tests {
         write(&file, "two\n").unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("read-only");
+        let file = dir.join("NOTE.md");
+        std::fs::write(&file, "mine\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let error = write(&file, "theirs\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "NOTE.md is read-only, so und did not change it. Make it writable and run the command again."
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no draft");
         let _ = std::fs::remove_dir_all(dir);
     }
 

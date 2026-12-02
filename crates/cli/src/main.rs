@@ -1178,7 +1178,8 @@ fn run_export(
     let name = project_name(&root);
     // A file in the project folder under the format's own name may have
     // come with the project as a link: it is never written through. A
-    // place the person named with --out is theirs, and written as given.
+    // place the person named with --out is theirs, and written as given:
+    // they typed the path, so a link there is followed.
     let default_place = out.is_none();
     let write = |file: &PathBuf, text: &str| {
         if default_place {
