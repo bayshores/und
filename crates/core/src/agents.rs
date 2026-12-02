@@ -801,13 +801,39 @@ impl fmt::Display for SplitError {
 
 impl std::error::Error for SplitError {}
 
+/// What a backslash means in a typed command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backslash {
+    /// macOS and Linux: outside quotes a backslash keeps the next sign as
+    /// it is (`a\ b` is one word); in double quotes `\"` and `\\` are a
+    /// quote and a backslash.
+    Escapes,
+    /// Windows: a backslash is a plain sign, as in `C:\Tools\agent.exe`,
+    /// except `\"` in double quotes, which is a quote in the text.
+    Plain,
+}
+
 /// Splits a typed command line ("other command") into the program and its
-/// arguments, without a shell: words are parted by spaces, a word in
-/// single quotes is kept as it is, a word in double quotes keeps its
-/// spaces and takes `\"` and `\\` as a quote and a backslash, and outside
-/// quotes a backslash keeps the next sign as it is. Nothing else is
-/// special: no `$`, no `~`, no `*`, no `;`.
+/// arguments, without a shell, with the backslash rule of this computer
+/// (see [`split_command_with`]).
 pub fn split_command(line: &str) -> std::result::Result<Vec<String>, SplitError> {
+    let rule = if cfg!(windows) {
+        Backslash::Plain
+    } else {
+        Backslash::Escapes
+    };
+    split_command_with(line, rule)
+}
+
+/// Splits a typed command line into words: words are parted by spaces, a
+/// word in single quotes is kept as it is, a word in double quotes keeps
+/// its spaces, and a backslash means what `rule` says. Nothing else is
+/// special: no `$`, no `~`, no `*`, no `;`.
+pub fn split_command_with(
+    line: &str,
+    rule: Backslash,
+) -> std::result::Result<Vec<String>, SplitError> {
+    let plain = rule == Backslash::Plain;
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     // A word has started, also an empty one written as `""`.
@@ -836,6 +862,9 @@ pub fn split_command(line: &str) -> std::result::Result<Vec<String>, SplitError>
                 loop {
                     match chars.next() {
                         Some('"') => break,
+                        Some('\\') if plain && chars.clone().next() != Some('"') => {
+                            word.push('\\');
+                        }
                         Some('\\') => match chars.next() {
                             Some(next @ ('"' | '\\')) => word.push(next),
                             Some(next) => {
@@ -848,6 +877,10 @@ pub fn split_command(line: &str) -> std::result::Result<Vec<String>, SplitError>
                         None => return Err(SplitError::OpenQuote),
                     }
                 }
+            }
+            '\\' if plain => {
+                started = true;
+                word.push('\\');
             }
             '\\' => {
                 started = true;
@@ -1434,7 +1467,7 @@ mod tests {
 
     #[test]
     fn a_typed_command_is_split_into_words_without_a_shell() {
-        let split = |line: &str| split_command(line).unwrap();
+        let split = |line: &str| split_command_with(line, Backslash::Escapes).unwrap();
         assert_eq!(split("my-agent --json"), ["my-agent", "--json"]);
         assert_eq!(split("  a   b\tc  "), ["a", "b", "c"]);
         assert_eq!(
@@ -1451,6 +1484,43 @@ mod tests {
         assert_eq!(split_command("   "), Err(SplitError::Empty));
         assert_eq!(split_command("run 'open"), Err(SplitError::OpenQuote));
         assert_eq!(split_command("run \"open"), Err(SplitError::OpenQuote));
+    }
+
+    #[test]
+    fn a_backslash_is_a_plain_sign_on_windows_and_escapes_elsewhere() {
+        let plain = |line: &str| split_command_with(line, Backslash::Plain).unwrap();
+        let unix = |line: &str| split_command_with(line, Backslash::Escapes).unwrap();
+        // Windows paths keep their separators.
+        assert_eq!(
+            plain(r"C:\Tools\agent.exe --json"),
+            [r"C:\Tools\agent.exe", "--json"]
+        );
+        assert_eq!(
+            plain(r#""C:\Program Files\Agent\agent.exe" -p"#),
+            [r"C:\Program Files\Agent\agent.exe", "-p"]
+        );
+        assert_eq!(plain(r"\\server\share\a.exe"), [r"\\server\share\a.exe"]);
+        // In double quotes `\"` is still a quote in the text.
+        assert_eq!(plain(r#"run "say \"hi\"""#), ["run", r#"say "hi""#]);
+        // On macOS and Linux a space goes into a word with single quotes
+        // or with a backslash before it.
+        assert_eq!(
+            unix("'/opt/my agent/run' --json"),
+            ["/opt/my agent/run", "--json"]
+        );
+        assert_eq!(
+            unix(r"/opt/my\ agent/run --json"),
+            ["/opt/my agent/run", "--json"]
+        );
+        // The same Windows path loses its backslashes there, as in a shell.
+        assert_eq!(unix(r"C:\Tools\agent.exe"), ["C:Toolsagent.exe"]);
+        // `split_command` takes the rule of this computer.
+        let here = if cfg!(windows) {
+            Backslash::Plain
+        } else {
+            Backslash::Escapes
+        };
+        assert_eq!(split_command(r"a\b c"), split_command_with(r"a\b c", here));
     }
 
     #[test]
