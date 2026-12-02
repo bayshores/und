@@ -12,6 +12,7 @@
 //! `view` cuts the graph into small pictures, `layout` places their nodes.
 //! `requests` lists the requests a web app sends to its server, and
 //! `layout_parts` lays them out as two grounds with a bridge per request.
+//! `commands` finds the code that runs each command of a command-line tool.
 //! `impact` lists what changed since a commit and what uses it.
 //! `pack` lists the files that matter for a task given in plain words.
 //! `trail` records what a coding agent read, searched and edited.
@@ -19,7 +20,9 @@
 //! for descriptions and stores the answers.
 
 pub mod agents;
+pub mod body_hash;
 pub mod catchup;
+pub mod commands;
 pub mod enrich;
 pub mod explain;
 pub mod export;

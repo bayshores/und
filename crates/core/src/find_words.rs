@@ -389,6 +389,7 @@ mod tests {
             doc: None,
             summary: None,
             loc: None,
+            body_hash: None,
         }
     }
 

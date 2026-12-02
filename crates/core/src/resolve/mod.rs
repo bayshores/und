@@ -1547,6 +1547,7 @@ impl<'a> Linker<'a> {
                 doc: None,
                 summary: None,
                 loc: None,
+                body_hash: None,
             });
         }
 
@@ -1580,6 +1581,7 @@ impl<'a> Linker<'a> {
                 doc: file.facts.as_ref().and_then(|facts| facts.doc.clone()),
                 summary: None,
                 loc: file.facts.as_ref().and_then(|facts| facts.loc).or(file.loc),
+                body_hash: None,
             });
 
             let Some(facts) = &file.facts else { continue };
@@ -1627,6 +1629,8 @@ impl<'a> Linker<'a> {
                     doc: def.doc.clone(),
                     summary: None,
                     loc: Some(def.end_line.saturating_sub(def.start_line) + 1),
+                    // Filled in by the scan, which has the source text.
+                    body_hash: None,
                 });
             }
         }
@@ -1898,6 +1902,7 @@ impl Linker<'_> {
                     doc: data.doc.clone(),
                     summary: None,
                     loc: Some(data.end_line.saturating_sub(data.start_line) + 1),
+                    body_hash: None,
                 });
                 ids.push(Some(id));
             }

@@ -148,7 +148,8 @@ impl Store {
                  exported INTEGER NOT NULL,
                  signature TEXT,
                  doc TEXT,
-                 loc INTEGER
+                 loc INTEGER,
+                 body_hash TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
@@ -243,6 +244,22 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
+        }
+
+        // Upgrade older databases that predate `nodes.body_hash`. The
+        // column is empty until the next scan, which writes every node
+        // again; an empty hash means "not known", never "changed".
+        let has_body_hash = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "body_hash")
+        };
+        if !has_body_hash {
+            store
+                .conn
+                .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
         }
 
         // Facts made by an older extractor are no longer trusted.
@@ -486,8 +503,8 @@ impl Store {
             tx.execute("DELETE FROM edges", [])?;
             let mut insert_node = tx.prepare(
                 "INSERT INTO nodes (id, kind, subkind, name, path, start_line, end_line,
-                                    parent, exported, signature, doc, loc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                    parent, exported, signature, doc, loc, body_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for node in &graph.nodes {
                 insert_node.execute(params![
@@ -503,6 +520,7 @@ impl Store {
                     node.signature,
                     node.doc,
                     node.loc,
+                    node.body_hash,
                 ])?;
             }
             let mut insert_edge = tx.prepare(
@@ -561,7 +579,7 @@ impl Store {
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
-                    signature, doc, loc
+                    signature, doc, loc, body_hash
              FROM nodes {where_clause}"
         );
         let mut statement = self.conn.prepare(&sql)?;
@@ -581,6 +599,7 @@ impl Store {
                 doc: row.get(10)?,
                 summary: None,
                 loc: row.get(11)?,
+                body_hash: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1842,6 +1861,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(42),
+                    body_hash: None,
                 },
                 Node {
                     id: "src/Button.tsx".to_string(),
@@ -1857,6 +1877,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(15),
+                    body_hash: None,
                 },
             ],
             edges: vec![Edge {
