@@ -553,8 +553,8 @@ pub struct FollowState {
     pub way: WayAt,
     pub stop: usize,
     /// When the reader came to `stop`.
-    step_at: Instant,
-    came_from: Option<usize>,
+    pub(crate) step_at: Instant,
+    pub(crate) came_from: Option<usize>,
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
     /// When following began.
@@ -1346,10 +1346,14 @@ impl PartsState {
     }
 
     /// The bridge of the request after the followed one, while the
-    /// requests are followed one after the other.
+    /// requests are followed one after the other; on a command-line
+    /// tool's picture, of the command after the followed one.
     pub fn next_request(&self) -> Option<usize> {
-        let follow = self.follow.filter(|_| self.tour)?;
         let (_, picture) = self.picture.as_ref()?;
+        // On a command-line tool's picture, each command leads to the next.
+        let follow = self
+            .follow
+            .filter(|_| self.tour || picture.commands.is_some())?;
         let WayAt::Request(bridge) = follow.way else {
             return None;
         };

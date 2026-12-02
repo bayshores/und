@@ -445,7 +445,7 @@ fn toml_first_key(text: &str, header: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
     use und_core::store::Store;
@@ -463,7 +463,7 @@ mod tests {
     use und_core::layout_parts::BlockRef;
 
     /// The repo's own folders: `fixtures/<name>`, or `crates` for und.
-    fn folder(name: &str) -> PathBuf {
+    pub(crate) fn folder(name: &str) -> PathBuf {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         match name {
             "und" => repo.join("crates"),

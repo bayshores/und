@@ -91,6 +91,13 @@ const TAG_HEIGHT: f32 = 19.0;
 /// How far above its bridge's middle a tag's middle stands.
 const TAG_RISE: f32 = 26.0;
 const GROUND_NAME_SIZE: f32 = 18.0;
+/// How strong the signs of the commands not followed are drawn.
+const SIGN_DIM: f32 = 0.3;
+/// The height of a ground's name.
+const GROUND_NAME_HEIGHT: f32 = 26.0;
+/// The least room between a ground's name and an edge of the window or
+/// the panel.
+pub(crate) const NAME_EDGE: f32 = 24.0;
 /// How far a lit bridge lifts, in pixels.
 const BRIDGE_LIFT_PX: f32 = 4.0;
 /// How much a lit block or bridge mixes toward white.
@@ -238,6 +245,8 @@ pub enum ActionKey {
     /// On the last stop of a request while the requests are followed one
     /// after the other, Enter: the next request.
     NextRequest,
+    /// On the last stop of a command, Enter: follows the next command.
+    NextCommand,
     /// On a found place, Enter: opens its code.
     OpenFound,
     /// On a found place, P: pins its file for the agent, or unpins it.
@@ -285,6 +294,7 @@ impl ActionKey {
             | ActionKey::FollowThis
             | ActionKey::Done
             | ActionKey::NextRequest
+            | ActionKey::NextCommand
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::WalkThis
@@ -318,6 +328,7 @@ impl ActionKey {
             ActionKey::Back => "back",
             ActionKey::Done => "done",
             ActionKey::NextRequest => "next request",
+            ActionKey::NextCommand => "follow the next command",
             ActionKey::OpenFound => "show me its code",
             ActionKey::Pin => "pin it for my agent",
             ActionKey::Unpin => "unpin it",
@@ -350,6 +361,7 @@ impl ActionKey {
                 | ActionKey::Next
                 | ActionKey::Done
                 | ActionKey::NextRequest
+                | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
                 | ActionKey::WalkThis
@@ -3087,6 +3099,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let commands = mode
         .commands
         .filter(|_| following.is_none() && found.is_none() && !bare);
+    // The signs of a command-line tool stay while a command is followed:
+    // its own sign lit, the others dim.
+    let signed = mode.commands.filter(|_| found.is_none() && !bare);
+    let followed_slab = following
+        .as_ref()
+        .and_then(|following| following.way.bridge())
+        .and_then(|b| scene.bridges.get(b))
+        .map(|bridge| bridge.from_slab.slab);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -3171,7 +3191,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         (Some(following), _) if following.at_last() => {
             let enter = if mode.next_request {
-                ActionKey::NextRequest
+                following.way.next_key()
             } else {
                 ActionKey::Done
             };
@@ -3301,6 +3321,57 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     scale: view.scale * grow,
                     ..view
                 })
+            }
+            // The names of the grounds stand left of them: when one would
+            // come nearer than `NAME_EDGE` to an edge of the window or to
+            // the panel, the picture is drawn smaller about its middle
+            // until it keeps that room.
+            Some(view) if !bare => {
+                let width = mode.fit_width.unwrap_or(room.0);
+                let middle = point(
+                    width / 2.0,
+                    (picture_top.unwrap_or(PICTURE_TOP) + room.1 - PICTURE_BOTTOM) / 2.0,
+                );
+                let scaled = |k: f32| FrameView {
+                    left: middle.x - (middle.x - view.left) * k,
+                    top: middle.y - (middle.y - view.top) * k,
+                    scale: view.scale * k,
+                    ..view
+                };
+                // A name's box at scale `k`: its place moves with the
+                // picture, its size and its offset from the ground do not.
+                let name_box = |g: usize, k: f32| {
+                    let at = ground_name_at(scene, &scaled(k), g)?;
+                    let name = words.grounds.get(g)?;
+                    let w = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+                    Some([at.x, at.y, at.x + w, at.y + GROUND_NAME_HEIGHT])
+                };
+                // Each side of each box is `a + b * k`: the largest `k` up
+                // to 1 that keeps every side in.
+                let limits = [NAME_EDGE, NAME_EDGE, width - NAME_EDGE, room.1 - NAME_EDGE];
+                let mut k = 1.0_f32;
+                for g in 0..scene.grounds.len() {
+                    let (Some(one), Some(half)) = (name_box(g, 1.0), name_box(g, 0.5)) else {
+                        continue;
+                    };
+                    for side in 0..4 {
+                        let b = 2.0 * (one[side] - half[side]);
+                        let a = one[side] - b;
+                        let low = side < 2;
+                        let out = if low {
+                            one[side] < limits[side]
+                        } else {
+                            one[side] > limits[side]
+                        };
+                        if out && b.abs() > 0.01 {
+                            let fit = (limits[side] - a) / b;
+                            if fit > 0.2 {
+                                k = k.min(fit);
+                            }
+                        }
+                    }
+                }
+                Some(scaled(k))
             }
             view => view,
         }
@@ -3972,7 +4043,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let (k, middle) = match name_fit(&roof, width) {
                     Some(fit) => fit,
                     None if walking => continue,
-                    None if pointed_here || on_way || by_feature || commands.is_some() => {
+                    None if pointed_here || on_way || by_feature || signed.is_some() => {
                         (MIN_NAME_SHRINK, roof_middle(&roof))
                     }
                     None => continue,
@@ -4173,22 +4244,77 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // The white sign of each command, coming with its block as its name
     // does.
-    if let Some(said) = commands {
+    // The top of each command's drawn sign, by slab: a flag stands on it.
+    let mut sign_tops: Vec<Option<Pt>> = Vec::new();
+    if let Some(said) = signed {
+        // While a command is followed the picture is smaller: a dim sign
+        // that would cover a sign kept before it, or a name, is left out.
+        // The followed command's sign is kept first.
+        let mut kept: Vec<Bounds<f32>> = Vec::new();
+        let mut left_out = vec![false; said.signs.len()];
+        if let Some(followed) = followed_slab {
+            let places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
+            let names: Vec<Bounds<f32>> = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.what(),
+                        Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+                    )
+                })
+                .filter_map(|op| op_bounds(op, measure))
+                .collect();
+            let order =
+                std::iter::once(followed).chain((0..places.len()).filter(|&slab| slab != followed));
+            for slab in order {
+                let Some(Some(place)) = places.get(slab) else {
+                    continue;
+                };
+                let b = place.bounds;
+                let covers = kept
+                    .iter()
+                    .chain(names.iter())
+                    .any(|other| overlaps(&b, other, 2.0));
+                if covers && slab != followed {
+                    left_out[slab] = true;
+                } else {
+                    kept.push(b);
+                }
+            }
+        }
         let shown = |slab: usize| {
+            if left_out.get(slab).copied().unwrap_or(false) {
+                return 0.0;
+            }
             let (_, raw) = rise(PartsItem::Block(BlockRef {
                 ground: 0,
                 slab,
                 block: 0,
             }));
-            ((raw - 0.55) / 0.45).clamp(0.0, 1.0)
+            let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
+            match followed_slab {
+                Some(followed) if followed != slab => alpha * SIGN_DIM,
+                _ => alpha,
+            }
         };
         let places = crate::canvas::parts_commands::sign_ops(
             &mut ops, scene, &view, said, measure, colors, &shown,
         );
+        sign_tops = places
+            .iter()
+            .enumerate()
+            .map(|(slab, place)| {
+                place
+                    .filter(|_| shown(slab) > 0.0)
+                    .map(|place| point(place.top.x, place.bounds.origin.y))
+            })
+            .collect();
         // A click on a sign follows its command, as Enter does; on a
         // command that leads nowhere it opens its code.
         for (slab, place) in places.iter().enumerate() {
-            let Some(place) = place else { continue };
+            let Some(place) = place.filter(|_| following.is_none()) else {
+                continue;
+            };
             let from = BlockRef {
                 ground: 0,
                 slab,
@@ -4211,7 +4337,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // block's name, as near as it can to the gap between the grounds.
     let tag_at = tag_shares_at_rest(scene, &view, words, measure);
     // A command-line tool's bridges carry no tag: the signs name them.
-    let tagged = if commands.is_some() {
+    let tagged = if signed.is_some() {
         0
     } else {
         scene.bridges.len()
@@ -4300,7 +4426,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 StopOn::Slab(at) => scene.slab(at).area,
                 StopOn::Nowhere => continue,
             };
-            let roof = flag_foot(&view, &area);
+            // On a command's block with a sign, the flag stands on the
+            // sign, as its post goes on.
+            let on_sign = match stop.on {
+                StopOn::Block(at) if at.ground == 0 => sign_tops.get(at.slab).copied().flatten(),
+                _ => None,
+            };
+            let roof = on_sign.unwrap_or_else(|| flag_foot(&view, &area));
             flag_ops(&mut ops, following, number, roof, colors, measure, rm);
         }
     }
