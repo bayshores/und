@@ -9,6 +9,7 @@ use und_core::layout_stack::build_stack;
 use und_core::model::EdgeKind;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
+use und_core::voice::Voice;
 use und_core::{scan, ScanOptions};
 
 #[test]
@@ -206,7 +207,7 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
     assert_eq!(page.files, report.files_total);
     assert_eq!(
         page.files_line(),
-        "13 files: 10 code files, 3 other files (documents and settings)"
+        "13 files in all, 10 of them code and 3 documents or settings"
     );
     // Each part is counted the same way, and no file is in two parts.
     for part in &page.parts {
@@ -223,7 +224,7 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
     // "13 files" is what the Story's line starts with too.
     assert_eq!(
         scene.left_out_note().as_deref(),
-        Some("The other 5 of the 13 files read are tests, documents and settings")
+        Some("the other 5 of the 13 files are tests, documents and settings")
     );
     // With folders as blocks, the numbers stay the same.
     let folders = build_stack(&index, None, 3);
@@ -239,4 +240,45 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
     assert_eq!(server.left_out, 0);
     assert_eq!(server.files_title(), "4 files");
     assert_eq!(server.left_out_note(), None);
+}
+
+/// The desktop app tells the same story in its own voice: lowercase, no
+/// period at the end, and words for the picture it shows (blocks and
+/// lines, no numbered boxes, no dashed line).
+#[test]
+fn the_app_s_story_is_worded_as_a_person_would_say_it() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-webapp-spoken-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+    let index = GraphIndex::new(graph);
+    let tour = index.tour_in(None, Voice::Spoken);
+    let written = index.tour(None);
+    let titles = |tour: &und_core::tour::Tour| -> Vec<String> {
+        tour.steps.iter().map(|step| step.title.clone()).collect()
+    };
+    assert_eq!(titles(&tour), titles(&written), "the titles are the same");
+    let texts: Vec<&str> = tour.steps.iter().map(|step| step.text.as_str()).collect();
+    assert_eq!(
+        texts[..4],
+        [
+            "A small web app that uploads videos of scans to its server, which stores them and lists them again. it has a web app made with React and a server made with FastAPI",
+            "in `src/` there's the web app, the screens people use in a web browser, made with React. in `backend/` there's the server, the code on a server that answers the apps, made with FastAPI. next to them are tests (2 files), settings (2 files) and docs (1 file). a line from one block to another means the first uses the second",
+            "the web app starts in `src/main.tsx`. the server starts in `backend/app/main.py`. a start is the best first file to read, everything else runs from there",
+            "`main.tsx` starts the web app and leads to `api.ts`. there `createScan` sends a request to the server, and `create_scan` in `scans.py` answers it",
+        ]
+    );
+    for text in &texts {
+        assert!(!text.ends_with('.'), "{text}");
+        assert!(!text.contains("box"), "{text}");
+    }
+    assert!(tour.explain.starts_with("A small web app"));
+    assert!(tour.explain.contains(". the web app starts in src/main.tsx and the server in backend/app/main.py. when someone uses the web app"));
+    assert!(!tour.explain.ends_with('.'));
 }

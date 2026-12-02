@@ -76,8 +76,8 @@ pub struct StackBand {
     /// `None` for the last bands, which hold the files no start leads to.
     pub steps: Option<usize>,
     pub reach: Reach,
-    /// "Start", "1 step", "2 steps", then "Other way in", "Further in",
-    /// "No links found".
+    /// "start", "1 step", "2 steps", then "other way in", "further in",
+    /// "not linked".
     pub label: String,
     pub x0: f32,
     pub x1: f32,
@@ -142,7 +142,7 @@ impl StackScene {
         }
     }
 
-    /// "The other 78 of the 177 files read are tests, documents and
+    /// "the other 78 of the 177 files are tests, documents and
     /// settings", when the building of the whole project leaves files
     /// out. The second number is the one `Overview::files_line` starts
     /// with, so the Map and the Story name it with the same words.
@@ -151,35 +151,35 @@ impl StackScene {
         match self.left_out {
             0 => None,
             1 => Some(format!(
-                "The other one of the {all} files read is a test, a document or a settings file"
+                "the other one of the {all} files is a test, a document or a settings file"
             )),
             more => Some(format!(
-                "The other {} of the {all} files read are tests, documents and settings",
+                "the other {} of the {all} files are tests, documents and settings",
                 with_commas(more)
             )),
         }
     }
 
-    /// "No start leads to 847 of the 1,122 files", when that holds for
+    /// "no start leads to 847 of the 1,122 files", when that holds for
     /// at least half of them: the person should know that the bands of
     /// steps cover the smaller part of this project.
     pub fn no_start_note(&self) -> Option<String> {
         (self.files > 0 && self.no_start * 2 >= self.files).then(|| {
             format!(
-                "No start leads to {} of the {} files",
+                "no start leads to {} of the {} files",
                 with_commas(self.no_start),
                 with_commas(self.files)
             )
         })
     }
 
-    /// "No start leads to 847 of these files": `no_start_note` for a
+    /// "no start leads to 847 of these files": `no_start_note` for a
     /// screen that already says how many files there are (the panel
     /// beside a building of folders), so the count is not said twice.
     pub fn no_start_of_these_note(&self) -> Option<String> {
         self.no_start_note().map(|_| {
             format!(
-                "No start leads to {} of these files",
+                "no start leads to {} of these files",
                 with_commas(self.no_start)
             )
         })
@@ -406,7 +406,7 @@ fn build(
             Row {
                 id: folder,
                 plain_label: if name.is_empty() {
-                    "Top folder".to_string()
+                    "top folder".to_string()
                 } else {
                     name
                 },
@@ -1079,12 +1079,12 @@ mod tests {
         assert_eq!(scene.files_title(), "99 files");
         assert_eq!(
             scene.left_out_note().as_deref(),
-            Some("The other 78 of the 177 files read are tests, documents and settings")
+            Some("the other 78 of the 177 files are tests, documents and settings")
         );
         (scene.files, scene.left_out) = (1_122, 1);
         assert_eq!(
             scene.left_out_note().as_deref(),
-            Some("The other one of the 1,123 files read is a test, a document or a settings file")
+            Some("the other one of the 1,123 files is a test, a document or a settings file")
         );
         scene.grouped = true;
         assert_eq!(scene.files_title(), "1,122 files in 10 folders");
@@ -1102,17 +1102,17 @@ mod tests {
         scene.no_start = 5;
         assert_eq!(
             scene.no_start_note().as_deref(),
-            Some("No start leads to 5 of the 10 files")
+            Some("no start leads to 5 of the 10 files")
         );
         (scene.files, scene.no_start) = (1_122, 847);
         assert_eq!(
             scene.no_start_note().as_deref(),
-            Some("No start leads to 847 of the 1,122 files")
+            Some("no start leads to 847 of the 1,122 files")
         );
         // Beside the count of files, the count is not said twice.
         assert_eq!(
             scene.no_start_of_these_note().as_deref(),
-            Some("No start leads to 847 of these files")
+            Some("no start leads to 847 of these files")
         );
         scene.no_start = 3;
         assert_eq!(scene.no_start_of_these_note(), None);
@@ -1158,25 +1158,25 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Start",
+                "start",
                 "1 step",
                 "2 steps",
                 "3 steps",
-                "Other way in",
-                "Further in",
-                "No links found"
+                "other way in",
+                "further in",
+                "not linked"
             ]
         );
         assert_eq!(scene.no_start, 3);
         assert_eq!(scene.no_start_note(), None, "3 of 9 is not half");
         for (id, label) in [
-            ("src/main.tsx", "Start"),
+            ("src/main.tsx", "start"),
             ("src/App.tsx", "1 step"),
             ("src/RehearsePanel.tsx", "2 steps"),
             ("src/api.ts", "3 steps"),
-            ("src/seed.ts", "Other way in"),
-            ("src/seedRows.ts", "Further in"),
-            ("src/Orphan.ts", "No links found"),
+            ("src/seed.ts", "other way in"),
+            ("src/seedRows.ts", "further in"),
+            ("src/Orphan.ts", "not linked"),
         ] {
             let (floor, block) = find(&scene, id);
             let band = &scene.bands[block.band];
@@ -1337,13 +1337,13 @@ mod tests {
             scene.floors[floor].title
         };
         for (id, floor) in [
-            ("src/main.tsx", "Starts & Shell"),
-            ("src/theme.css", "Starts & Shell"),
-            ("src/components/LoginPage.tsx", "Screens"),
-            ("src/components/ErrorList.tsx", "Shared Pieces"),
-            ("src/api/check.ts", "Shared Pieces"),
-            ("src/previewTable.ts", "Data & Helpers"),
-            ("src/store/index.ts", "Data & Helpers"),
+            ("src/main.tsx", "starts & shell"),
+            ("src/theme.css", "starts & shell"),
+            ("src/components/LoginPage.tsx", "screens"),
+            ("src/components/ErrorList.tsx", "shared pieces"),
+            ("src/api/check.ts", "shared pieces"),
+            ("src/previewTable.ts", "data & helpers"),
+            ("src/store/index.ts", "data & helpers"),
         ] {
             assert_eq!(floor_of(id), floor, "{id}");
         }
