@@ -83,8 +83,6 @@ impl StorySheet {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let step_num = state.step_number();
-        let total = state.total_steps();
         let is_first_step = state.current_step == 0;
         let on_jump = self.on_jump_to_map.clone();
 
@@ -122,27 +120,14 @@ impl StorySheet {
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)));
         }
 
+        // No "Step 1 of 6" here: the list under this row marks the step
+        // you are on, and its length is the number of steps.
         div()
             .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.accent_outgoing))
-                            .child(format!("Step {step_num} of {total}")),
-                    )
-                    .child(jump_btn),
-            )
+            .items_center()
+            .justify_end()
+            .child(jump_btn)
             .into_any_element()
     }
 

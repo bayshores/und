@@ -167,7 +167,11 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
     let node = &props.detail.node;
     let rel_path = node.path.as_deref().unwrap_or(&node.id);
     let plain_title = plain_role_for_file(node);
-    let summary = plain_summary_for_file(node);
+    let has_own_words = [node.summary.as_deref(), node.doc.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|words| !words.trim().is_empty());
+    let summary = sentence_under_title(&plain_summary_for_file(node), &plain_title, !has_own_words);
     let icon_kind = node
         .subkind
         .as_deref()
@@ -346,7 +350,11 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                 ))
                 // 4. Clickable "From the start" breadcrumb trace
                 .children(route.and_then(|r| {
-                    if r.reason == "ok" && !r.steps.is_empty() {
+                    if r.reason != "ok" || r.steps.is_empty() {
+                        None
+                    } else if is_a_start_itself(&r.steps, &node.id) {
+                        Some(render_starts_here(theme))
+                    } else {
                         Some(render_from_start_trace(
                             props.index,
                             &r.steps,
@@ -354,8 +362,6 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                             theme,
                             Rc::clone(&actions.on_jump_to_file),
                         ))
-                    } else {
-                        None
                     }
                 }))
                 // 5. Real syntax-highlighted inline Code Proof block with line glosses
@@ -589,6 +595,44 @@ fn neighbors_shown(total: usize, open: bool) -> usize {
         total.min(NEIGHBORS_SHOWN)
     }
 }
+
+/// The sentence under the panel's title. A sentence that und makes itself
+/// (`made_by_und`) starts with the title: "App Entry written in
+/// TypeScript." under the title "App Entry". The title stands right above
+/// it, so it is taken off: "Written in TypeScript." A sentence from the
+/// file's own comment is left as it is, also when it starts with the same
+/// word by chance.
+fn sentence_under_title(summary: &str, title: &str, made_by_und: bool) -> String {
+    let rest = match summary.strip_prefix(title) {
+        Some(rest) if made_by_und && !title.is_empty() && rest.starts_with(' ') => rest.trim(),
+        _ => return summary.to_string(),
+    };
+    let mut letters = rest.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => summary.to_string(),
+    }
+}
+
+/// `true` when the way from the start to the open file is that file alone:
+/// it is a start. A list of one name, the name in the panel's title, would
+/// say nothing new.
+fn is_a_start_itself(steps: &[und_core::route::RouteStep], open_id: &str) -> bool {
+    matches!(steps, [only] if only.id == open_id)
+}
+
+/// The line in place of the `From the start` list for a file that is a
+/// start.
+fn render_starts_here(theme: &ThemeTokens) -> AnyElement {
+    div()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(12.0))
+        .text_color(rgb(theme.text_muted))
+        .child(STARTS_HERE_WORDS)
+        .into_any_element()
+}
+
+const STARTS_HERE_WORDS: &str = "The way from the start begins here.";
 
 /// Renders the clickable `From the start` breadcrumb trace.
 fn render_from_start_trace(
@@ -971,6 +1015,57 @@ fn format_line_count(loc: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sentence_does_not_start_with_the_title_over_it() {
+        assert_eq!(
+            sentence_under_title("App Entry written in TypeScript.", "App Entry", true),
+            "Written in TypeScript."
+        );
+        assert_eq!(
+            sentence_under_title("Theme styling rules for the app.", "Theme", true),
+            "Styling rules for the app."
+        );
+        // A sentence that does not start with the title stays.
+        assert_eq!(
+            sentence_under_title("Folder holding Scans files.", "Scans", true),
+            "Folder holding Scans files."
+        );
+        // The title must be whole words, and something must be left.
+        assert_eq!(
+            sentence_under_title("Scanshot written in Go.", "Scans", true),
+            "Scanshot written in Go."
+        );
+        assert_eq!(
+            sentence_under_title("App Entry", "App Entry", true),
+            "App Entry"
+        );
+    }
+
+    #[test]
+    fn a_sentence_from_the_files_own_comment_is_left_as_it_is() {
+        assert_eq!(
+            sentence_under_title("Scans a folder for videos.", "Scans", false),
+            "Scans a folder for videos."
+        );
+    }
+
+    #[test]
+    fn a_start_file_is_not_listed_as_its_own_way_from_the_start() {
+        let step = |id: &str| und_core::route::RouteStep {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind: "file",
+            box_id: None,
+        };
+        assert!(is_a_start_itself(&[step("src/main.tsx")], "src/main.tsx"));
+        assert!(!is_a_start_itself(
+            &[step("src/main.tsx"), step("src/api.ts")],
+            "src/api.ts"
+        ));
+        assert!(!is_a_start_itself(&[step("src/main.tsx")], "src/api.ts"));
+        assert!(!is_a_start_itself(&[], "src/main.tsx"));
+    }
 
     #[test]
     fn a_long_list_shows_five_files_until_it_is_opened() {
