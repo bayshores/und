@@ -82,9 +82,19 @@ fn agent_dirs() -> Vec<PathBuf> {
 /// none.
 fn choose_agent(id: Option<&str>, command: Option<&str>) -> Result<Option<AgentCommand>> {
     if let Some(line) = command {
-        let words = split_command(line)?;
-        if words.is_empty() {
-            bail!("--command is empty. Name the program und should run, with its full path");
+        // The same rule as the app's agent screen, in und_core.
+        let words = match agents::split_command(line) {
+            Ok(words) => words,
+            Err(agents::SplitError::Empty) => {
+                bail!("--command is empty. Name the program und should run, with its full path")
+            }
+            Err(error) => bail!("und could not read --command: {error}"),
+        };
+        if !agents::other_program_found(&words[0]) {
+            bail!(
+                "und could not find the program {}. Give its full path, or a name that is on your PATH. A relative path is refused",
+                words[0]
+            );
         }
         return Ok(Some(AgentCommand::Other(words)));
     }
@@ -118,59 +128,6 @@ fn known_list() -> String {
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         None => String::new(),
     }
-}
-
-/// Splits `--command` into words, the way a shell would, but never runs a
-/// shell: double or single quotes keep spaces inside a word. On Unix a
-/// backslash keeps the next sign as it is; on Windows a backslash is part
-/// of a path and stays.
-pub fn split_command(line: &str) -> Result<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut signs = line.chars();
-    while let Some(sign) = signs.next() {
-        match (quote, sign) {
-            (Some(open), _) if sign == open => quote = None,
-            (Some('"'), '\\') if cfg!(unix) => match signs.next() {
-                Some(next @ ('"' | '\\' | '$' | '`')) => word.push(next),
-                Some(next) => {
-                    word.push('\\');
-                    word.push(next);
-                }
-                None => word.push('\\'),
-            },
-            (Some(_), _) => word.push(sign),
-            (None, '"' | '\'') => {
-                quote = Some(sign);
-                in_word = true;
-            }
-            (None, '\\') if cfg!(unix) => {
-                if let Some(next) = signs.next() {
-                    word.push(next);
-                }
-                in_word = true;
-            }
-            (None, _) if sign.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            (None, _) => {
-                word.push(sign);
-                in_word = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        bail!("--command has a quote that is never closed");
-    }
-    if in_word {
-        words.push(word);
-    }
-    Ok(words)
 }
 
 /// `und explain --agents`.
@@ -493,34 +450,6 @@ fn spoken_list(keys: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_command_is_split_into_words_without_a_shell() {
-        assert_eq!(
-            split_command("/usr/bin/my-agent --mode 'read only' -p \"a b\"").unwrap(),
-            ["/usr/bin/my-agent", "--mode", "read only", "-p", "a b"]
-        );
-        assert_eq!(split_command("  a   b ").unwrap(), ["a", "b"]);
-        assert_eq!(split_command("a '' b").unwrap(), ["a", "", "b"]);
-        // Shell signs are only letters: nothing is piped or chained.
-        assert_eq!(
-            split_command("agent ; rm -rf x | y $(z)").unwrap(),
-            ["agent", ";", "rm", "-rf", "x", "|", "y", "$(z)"]
-        );
-        assert!(split_command("agent 'open").is_err());
-        assert!(split_command("").unwrap().is_empty());
-    }
-
-    #[test]
-    fn backslashes_follow_the_system() {
-        let words = split_command(r#"C:\Tools\agent.exe "C:\My Files\x""#).unwrap();
-        if cfg!(windows) {
-            assert_eq!(words, [r"C:\Tools\agent.exe", r"C:\My Files\x"]);
-        } else {
-            assert_eq!(words, [r"C:Toolsagent.exe", r"C:\My Files\x"]);
-            assert_eq!(split_command(r"a\ b").unwrap(), ["a b"]);
-        }
-    }
 
     #[test]
     fn the_known_list_names_every_known_agent() {

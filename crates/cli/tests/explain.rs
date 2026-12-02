@@ -324,3 +324,21 @@ fn the_readme_lists_the_exact_commands_of_the_known_agents() {
         .collect();
     assert_eq!(rows, expected);
 }
+
+#[test]
+fn a_command_with_a_relative_program_is_refused_before_anything_runs() {
+    let folder = work_folder("relative");
+    let project = folder.join("project");
+    let project = project.to_str().unwrap();
+    for line in ["./my-agent --print", "tools/my-agent", "'open quote"] {
+        let output = und(&[project, "--run", "--command", line, "--yes"], "");
+        assert!(!output.status.success(), "{line}");
+        assert!(stdout(&output).is_empty(), "{line}: {}", stdout(&output));
+    }
+    let output = und(&[project, "--run", "--command", "./my-agent", "--yes"], "");
+    assert!(
+        stderr(&output).contains("A relative path is refused"),
+        "{}",
+        stderr(&output)
+    );
+}
