@@ -13,7 +13,9 @@
 //!   `.action(..)`) and yargs (`.command("scan", "..", builder, handler)`),
 //!   in `commands/script.rs`.
 //! - Go: cobra (`&cobra.Command{Use: "scan", RunE: ..}` given to
-//!   `AddCommand`), in `commands/go.rs`.
+//!   `AddCommand`), in `commands/go.rs`. A file only records its part;
+//!   the commands are put together for each package, because they are
+//!   often spread over its files (`FileFacts::cobra`).
 //!
 //! Only the commands that the code shows exactly are kept. A command whose
 //! name is made at run time, or whose handler is not named anywhere in the
@@ -24,6 +26,8 @@
 
 mod go;
 mod script;
+
+pub(crate) use go::find as cobra;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -65,7 +69,8 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Found {
         Grammar::Rust => rust(root, bytes),
         Grammar::Python => python(root, bytes),
         Grammar::TypeScript | Grammar::Tsx => script::find(root, bytes),
-        Grammar::Go => go::find(root, bytes),
+        // Put together for the whole package: see `cobra`.
+        Grammar::Go => Found::default(),
     };
     found
         .commands

@@ -33,8 +33,7 @@ fn every_answer_is_a_proven_link_and_every_other_choice_is_wrong() {
     let mut kinds_seen = std::collections::BTreeSet::new();
     for language in ["typescript", "python", "rust", "go"] {
         let root = fixtures.join(language);
-        let db_path =
-            std::env::temp_dir().join(format!("und-rehearse-{language}-{}.db", std::process::id()));
+        let db_path = crate::own_file::own_path(&format!("rehearse-{language}.db"));
         scan(&ScanOptions {
             root: root.clone(),
             db_path: Some(db_path.clone()),
@@ -128,10 +127,7 @@ fn the_app_s_questions_are_spoken_and_say_the_same_facts() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     for language in ["typescript", "python", "rust", "go"] {
         let root = fixtures.join(language);
-        let db_path = std::env::temp_dir().join(format!(
-            "und-rehearse-spoken-{language}-{}.db",
-            std::process::id()
-        ));
+        let db_path = crate::own_file::own_path(&format!("rehearse-spoken-{language}.db"));
         scan(&ScanOptions {
             root: root.clone(),
             db_path: Some(db_path.clone()),
