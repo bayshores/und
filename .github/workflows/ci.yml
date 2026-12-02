@@ -116,16 +116,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          for round in 1 2; do
+          for t in 4 2; do
             for mode in full hybrid normal; do
-              for t in 1 2 4; do
-                s=$(date +%s.%N)
-                UND_SYNC_PROBE=$mode RUST_TEST_THREADS=$t cargo test -q -p und-core --test all >/dev/null 2>&1 || echo FAILED
-                c=$(date +%s.%N)
-                UND_SYNC_PROBE=$mode RUST_TEST_THREADS=$t cargo test -q >/dev/null 2>&1 || echo FAILED
-                e=$(date +%s.%N)
-                python -c "print('PROBE round=$round mode=$mode threads=$t core_all=%.1f all=%.1f' % ($c-$s, $e-$c))"
-              done
+              s=$(date +%s.%N)
+              UND_SYNC_PROBE=$mode RUST_TEST_THREADS=$t cargo test -- --skip waits_for_the_disk --skip does_not_wait_for_the_disk > out.txt 2>&1 || echo FAILED
+              e=$(date +%s.%N)
+              progs=$(grep -E '^\s+Running|test result' out.txt | sed -E 's/.*deps.([a-z0-9_]+)-[0-9a-f]+(\.exe)?\).*/\1/; s/.*finished in ([0-9.]+)s.*/\1/' | paste -sd' ')
+              python -c "print('PROBE mode=$mode threads=$t total=%.1f' % ($e-$s))"
+              echo "PROBE   $progs"
             done
           done
 
