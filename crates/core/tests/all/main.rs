@@ -15,6 +15,7 @@
 mod body_hash;
 mod busy_writer;
 mod cli_words;
+mod commands;
 mod enrich;
 mod explain;
 mod explain_choices;
@@ -28,6 +29,7 @@ mod fixtures;
 mod impact;
 mod lights;
 mod rehearse;
+mod screens;
 mod trust;
 mod und_files;
 mod webapp;
