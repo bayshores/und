@@ -131,6 +131,92 @@ pub fn settle_dy(since_ms: f32, reduce_motion: bool) -> f32 {
     PRESS_DEPTH_PX * (-SETTLE_DAMPING * x).exp() * (SETTLE_TURNS * std::f32::consts::TAU * x).cos()
 }
 
+// Round 3 of issue #311: what the four new looks need besides the tracker.
+// Still only numbers and functions of time; the tracker is not changed.
+
+/// The light block (the cursor look) flies from one action to the next in
+/// this long, with a small overshoot.
+pub const CURSOR_SPRING_MS: f32 = 220.0;
+/// The block shoots across the words of a pressed action in this long.
+pub const SELECT_MS: f32 = 90.0;
+/// A glass button goes down this far, in pixels, when pressed. Settling
+/// uses the same curve as `settle_dy`, scaled to this travel.
+pub const GLASS_TRAVEL_PX: f32 = 5.0;
+/// A ring of light crosses the floor of the picture in this long.
+pub const FLOOR_RING_MS: f32 = 520.0;
+/// A block the ring passes goes up this far, once, and comes back in
+/// `BOB_MS`.
+pub const BOB_PX: f32 = 2.5;
+pub const BOB_MS: f32 = 170.0;
+/// An action that cannot be done shakes, and dims, this long.
+pub const CANNOT_MS: f32 = 240.0;
+/// How far its words shake sideways, at most.
+pub const CANNOT_SHAKE_PX: f32 = 3.5;
+
+/// How far a flight of the light block has come, `since_ms` after it
+/// started: 0 at the start, 1 at the end, and a little over 1 once (about
+/// 3 percent). With Motion: Less it is there at once.
+pub fn cursor_spring(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || since_ms >= CURSOR_SPRING_MS {
+        return 1.0;
+    }
+    let u = (since_ms / CURSOR_SPRING_MS).max(0.0);
+    1.0 - (-6.0 * u).exp() * (0.75 * std::f32::consts::TAU * u).cos()
+}
+
+/// How far the block has shot across the words, 0 to 1 over `SELECT_MS`.
+/// Fast at the start (ease-out), and all of it at once with Motion: Less.
+pub fn select_sweep(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    ease_out_cubic(since_ms / SELECT_MS)
+}
+
+/// How far down a glass button is, in pixels, from the look of the
+/// tracker (whose travel is `PRESS_DEPTH_PX`).
+pub fn glass_dy(look: &ButtonLook) -> f32 {
+    look.dy_px * GLASS_TRAVEL_PX / PRESS_DEPTH_PX
+}
+
+/// How far the ring has spread over the floor, 0 to 1, `since_ms` after
+/// a press. `None` after it is gone, and always with Motion: Less.
+pub fn floor_ring(since_ms: f32, reduce_motion: bool) -> Option<f32> {
+    if reduce_motion || !(0.0..FLOOR_RING_MS).contains(&since_ms) {
+        return None;
+    }
+    Some(ease_out_cubic(since_ms / FLOOR_RING_MS))
+}
+
+/// How far up a block is, in pixels, `since_ms` after the ring passed it.
+pub fn bob_dy(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || !(0.0..BOB_MS).contains(&since_ms) {
+        return 0.0;
+    }
+    -BOB_PX * (std::f32::consts::PI * since_ms / BOB_MS).sin()
+}
+
+/// How far to the side the words of an action that cannot be done are,
+/// `since_ms` after the press: a short shake that dies down. Nothing with
+/// Motion: Less.
+pub fn cannot_shake_dx(since_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || !(0.0..CANNOT_MS).contains(&since_ms) {
+        return 0.0;
+    }
+    let x = since_ms / CANNOT_MS;
+    CANNOT_SHAKE_PX * (2.5 * std::f32::consts::TAU * x).sin() * (1.0 - x) * (1.0 - x)
+}
+
+/// How much the words of an action that cannot be done blink darker,
+/// 0 to 1 to 0 over `CANNOT_MS`. This stays with Motion: Less: it is a
+/// change of color, not of place.
+pub fn cannot_dip(since_ms: f32) -> f32 {
+    if !(0.0..CANNOT_MS).contains(&since_ms) {
+        return 0.0;
+    }
+    (std::f32::consts::PI * since_ms / CANNOT_MS).sin()
+}
+
 /// Something that happened to a button. `K` names the button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonEvent<K> {
@@ -455,6 +541,40 @@ mod tests {
         tracker.mouse_up(Some(Id::Walk), 10.0);
         let look = tracker.look(Id::Walk, 20.0, true);
         assert_eq!((look.flourish, look.ring), (None, None));
+    }
+
+    #[test]
+    fn the_round_three_timings_start_and_end_where_they_should() {
+        // The flight of the light block ends at 1 and goes a little past.
+        assert!(cursor_spring(0.0, false).abs() < 0.01);
+        let peak = (0..=22)
+            .map(|n| cursor_spring(n as f32 * 10.0, false))
+            .fold(0.0_f32, f32::max);
+        assert!(peak > 1.01 && peak < 1.08, "a small overshoot: {peak}");
+        assert_eq!(cursor_spring(CURSOR_SPRING_MS, false), 1.0);
+        assert_eq!(cursor_spring(0.0, true), 1.0);
+        // The block is across the words in a quarter of a second at most.
+        assert_eq!(select_sweep(SELECT_MS, false), 1.0);
+        assert!(select_sweep(30.0, false) > 0.6, "fast at first");
+        // The glass goes down 5 px and comes back past its place by a little.
+        let down = ButtonLook {
+            dy_px: PRESS_DEPTH_PX,
+            ..ButtonLook::default()
+        };
+        assert_eq!(glass_dy(&down), GLASS_TRAVEL_PX);
+        // A ring and a bob are over in time and are not there with Motion: Less.
+        assert!(floor_ring(0.0, false).is_some());
+        assert!(floor_ring(FLOOR_RING_MS, false).is_none());
+        assert!(floor_ring(100.0, true).is_none());
+        assert!(bob_dy(BOB_MS / 2.0, false) <= -BOB_PX + 1e-4);
+        assert_eq!(bob_dy(BOB_MS, false), 0.0);
+        assert_eq!(bob_dy(BOB_MS / 2.0, true), 0.0);
+        // The shake dies down; Motion: Less keeps the dip and drops the shake.
+        let late = cannot_shake_dx(CANNOT_MS * 0.95, false).abs();
+        assert!(late < 0.2, "{late}");
+        assert_eq!(cannot_shake_dx(40.0, true), 0.0);
+        assert!(cannot_dip(CANNOT_MS / 2.0) > 0.99);
+        assert_eq!(cannot_dip(CANNOT_MS), 0.0);
     }
 
     #[test]

@@ -351,6 +351,9 @@ pub fn fonts_folder() -> PathBuf {
 }
 
 #[cfg(test)]
+mod round3;
+
+#[cfg(test)]
 mod tests {
     use std::time::Instant;
 
@@ -1609,18 +1612,18 @@ mod tests {
     }
 
     /// One action of a row, as the frame draws it today.
-    struct RowAction {
-        key: ActionKey,
-        words: String,
-        main: bool,
+    pub(super) struct RowAction {
+        pub(super) key: ActionKey,
+        pub(super) words: String,
+        pub(super) main: bool,
         /// Where the old keycap began, and the middle of the row.
-        left: f32,
-        middle: f32,
+        pub(super) left: f32,
+        pub(super) middle: f32,
     }
 
     /// The actions of the frame, with the keycap and words ops taken out
     /// of `ops`.
-    fn take_actions(ops: &mut Vec<DrawOp>) -> Vec<RowAction> {
+    pub(super) fn take_actions(ops: &mut Vec<DrawOp>) -> Vec<RowAction> {
         use crate::canvas::parts_frame::Thing;
         let mut found: Vec<RowAction> = Vec::new();
         let mut lefts: HashMap<ActionKey, f32> = HashMap::new();
