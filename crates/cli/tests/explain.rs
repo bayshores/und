@@ -273,7 +273,7 @@ fn the_first_form_shows_the_estimate_then_what_is_out_of_date() {
     fs::write(&api, format!("{code}\n// changed\n")).unwrap();
 
     let said = ok(und(&[path], ""));
-    assert!(said.starts_with("3 features are stored"), "{said}");
+    assert!(said.starts_with("3 features are shown"), "{said}");
     assert!(
         said.contains("It is out of date, because src/api.ts changed since."),
         "{said}"
@@ -487,4 +487,44 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             assert_eq!(output.status.code(), Some(130), "{said}");
         }
     }
+}
+
+#[test]
+fn hidden_features_are_named_once_and_not_listed() {
+    let folder = work_folder("hidden");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    let store = und_core::store::Store::open(&project.join(".und/graph.db")).unwrap();
+    store.hide_feature(KEYS[1], true).unwrap();
+    let hidden = store
+        .features()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.key == KEYS[1])
+        .unwrap();
+    drop(store);
+
+    let said = ok(und(&[path], ""));
+    assert!(said.starts_with("2 features are shown"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "You hid {}, so und does not show it.",
+            hidden.name
+        )),
+        "{said}"
+    );
+    assert!(!said.contains(&hidden.about), "{said}");
+    let value = stored(path);
+    let flags: Vec<bool> = value["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["hidden"].as_bool().unwrap())
+        .collect();
+    assert_eq!(flags, [false, true, false]);
 }

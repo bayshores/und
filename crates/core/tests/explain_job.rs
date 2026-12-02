@@ -547,3 +547,29 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
     .unwrap();
     assert!(both_gone);
 }
+
+#[test]
+fn a_feature_the_person_hid_gets_no_task_b() {
+    let folder = work_folder("hidden");
+    let project = folder.join("project");
+    let log = folder.join("log.txt");
+    let steps = vec![Step::Append(log.clone(), "started"), Step::Answer];
+    let agent = fake_agent(&folder, &[Step::Answer], &each_key(steps.clone()));
+    // A first run stores the features; the person hides one.
+    Job::new(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    store.hide_feature(KEYS[1], true).unwrap();
+    drop(store);
+    fs::remove_file(&log).unwrap();
+
+    let agent = fake_agent(&folder, &[Step::Answer], &each_key(steps));
+    let report = Job::new(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.features, [KEYS[0], KEYS[2]]);
+    assert_eq!(sorted(&report.ways), [KEYS[2], KEYS[0]]);
+    let started = fs::read_to_string(&log).unwrap();
+    assert_eq!(started.lines().count(), 2, "{started}");
+}

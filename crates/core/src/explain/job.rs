@@ -67,7 +67,8 @@ pub enum JobEvent {
 pub struct JobReport {
     /// The `explain_runs` row of the job.
     pub run: i64,
-    /// The keys of the stored features, in the order of the picture.
+    /// The keys of the stored features, in the order of the picture,
+    /// without the ones the person hid (they get no task B).
     pub features: Vec<String>,
     /// The features that got their way.
     pub ways: Vec<String>,
@@ -256,8 +257,14 @@ impl Job {
         }
         match apply_features_in_run(store, &output.text, &self.agent.name(), report.run) {
             Ok(_) => {
-                // In the order of the picture, the order task B goes in.
-                report.features = store.features()?.into_iter().map(|f| f.key).collect();
+                // In the order of the picture, the order task B goes in. A
+                // feature the person hid gets no task B, so no tokens.
+                report.features = store
+                    .features()?
+                    .into_iter()
+                    .filter(|f| !f.hidden)
+                    .map(|f| f.key)
+                    .collect();
                 on_event(JobEvent::FeaturesStored(report.features.clone()));
                 Ok(None)
             }

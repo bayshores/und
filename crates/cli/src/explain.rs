@@ -254,6 +254,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "about": f.about,
                 "agent": f.agent,
                 "stops": f.body.way.len(),
+                "hidden": f.hidden,
                 "out_of_date": f.stale_files,
             })).collect::<Vec<_>>(),
             "agent": agent.map(|agent| json!({
@@ -292,30 +293,36 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
     Ok(())
 }
 
-fn print_features(features: &[Feature]) {
-    if features.is_empty() {
+fn print_features(all: &[Feature]) {
+    if all.is_empty() {
         println!("Nothing is explained yet.");
         return;
     }
-    // Every name once, in the order of the features.
-    let mut agents: Vec<String> = Vec::new();
-    for feature in features {
-        let name = shown(&feature.agent);
-        if !agents.contains(&name) {
-            agents.push(name);
+    // A feature the person hid is not listed as shown; one sentence at
+    // the end names it.
+    let (hidden, features): (Vec<&Feature>, Vec<&Feature>) =
+        all.iter().partition(|feature| feature.hidden);
+    if !features.is_empty() {
+        // Every name once, in the order of the features.
+        let mut agents: Vec<String> = Vec::new();
+        for feature in &features {
+            let name = shown(&feature.agent);
+            if !agents.contains(&name) {
+                agents.push(name);
+            }
         }
+        println!(
+            "{} {} shown, written by {}.",
+            features.len(),
+            if features.len() == 1 {
+                "feature is"
+            } else {
+                "features are"
+            },
+            agents.join(" and ")
+        );
     }
-    println!(
-        "{} {} stored, written by {}.",
-        features.len(),
-        if features.len() == 1 {
-            "feature is"
-        } else {
-            "features are"
-        },
-        agents.join(" and ")
-    );
-    for feature in features {
+    for feature in &features {
         println!("\n  {}", shown(&feature.name));
         println!("    {}", shown(&feature.about));
         if feature.body.way.is_empty() {
@@ -327,6 +334,17 @@ fn print_features(features: &[Feature]) {
                 shown(&feature.stale_files.join(", "))
             );
         }
+    }
+    if !hidden.is_empty() {
+        let names: Vec<String> = hidden.iter().map(|f| shown(&f.name)).collect();
+        if !features.is_empty() {
+            println!();
+        }
+        println!(
+            "You hid {}, so und does not show {}.",
+            names.join(", "),
+            if hidden.len() == 1 { "it" } else { "them" }
+        );
     }
 }
 
