@@ -137,6 +137,20 @@ pub struct ThemeTokens {
     pub accent_outgoing: u32,
     pub accent_success: u32,
     pub accent_danger: u32,
+    /// Words and things that belong to a web app part of a project.
+    /// `0` in a theme saved by an older version: see `fill_missing_part_colors`.
+    #[serde(default)]
+    pub accent_web_app: u32,
+    /// Words and things that belong to a server part of a project.
+    #[serde(default)]
+    pub accent_server: u32,
+    /// Words and things that belong to a bridge, a request that goes
+    /// from one part to another.
+    #[serde(default)]
+    pub accent_bridge: u32,
+    /// Words and things that warn about a part, such as a missing check.
+    #[serde(default)]
+    pub accent_warning: u32,
     pub primary_cta_bg: u32,
     pub primary_cta_text: u32,
 
@@ -198,6 +212,10 @@ impl ThemeTokens {
             accent_outgoing: 0x3B82F6,
             accent_success: 0x2F855A,
             accent_danger: 0xDC443B,
+            accent_web_app: 0x56668F,
+            accent_server: 0x86663C,
+            accent_bridge: 0x0B6F87,
+            accent_warning: 0x9A5F06,
             primary_cta_bg: 0x181B22,
             primary_cta_text: 0xFFFFFF,
             syntax_keyword: 0x805AD5,
@@ -245,6 +263,10 @@ impl ThemeTokens {
             accent_outgoing: 0x4A6FA5,
             accent_success: 0x4A7C59,
             accent_danger: 0xC8623B,
+            accent_web_app: 0x56668F,
+            accent_server: 0x7A5F3C,
+            accent_bridge: 0x0B6F87,
+            accent_warning: 0x8F5C00,
             primary_cta_bg: 0x2A2116,
             primary_cta_text: 0xFFFBF0,
             syntax_keyword: 0x8B5E83,
@@ -292,6 +314,10 @@ impl ThemeTokens {
             accent_outgoing: 0x2563EB,
             accent_success: 0x15803D,
             accent_danger: 0xDC2626,
+            accent_web_app: 0x56668F,
+            accent_server: 0x86663C,
+            accent_bridge: 0x0B6F87,
+            accent_warning: 0x9A5F06,
             primary_cta_bg: 0x14171F,
             primary_cta_text: 0xFFFFFF,
             syntax_keyword: 0x7C3AED,
@@ -339,6 +365,10 @@ impl ThemeTokens {
             accent_outgoing: 0x6B9BD2,
             accent_success: 0x7AB08C,
             accent_danger: 0xE06C5A,
+            accent_web_app: 0xA6B4DC,
+            accent_server: 0xD9BA92,
+            accent_bridge: 0x7DCFE8,
+            accent_warning: 0xE8CC4E,
             primary_cta_bg: 0xF4EFE8,
             primary_cta_text: 0x181512,
             syntax_keyword: 0xC48DB8,
@@ -386,6 +416,10 @@ impl ThemeTokens {
             accent_outgoing: 0x6BA8EB,
             accent_success: 0x8FD19E,
             accent_danger: 0xE0443E,
+            accent_web_app: 0xA6B4DC,
+            accent_server: 0xD9BA92,
+            accent_bridge: 0x7DCFE8,
+            accent_warning: 0xD9A04A,
             primary_cta_bg: 0xF2F4F8,
             primary_cta_text: 0x0C0D12,
             syntax_keyword: 0xCC9BF0,
@@ -433,6 +467,10 @@ impl ThemeTokens {
             accent_outgoing: 0x7AA2F7,
             accent_success: 0x7DD3A8,
             accent_danger: 0xF472B6,
+            accent_web_app: 0xA6B4DC,
+            accent_server: 0xD9BA92,
+            accent_bridge: 0x7DCFE8,
+            accent_warning: 0xD9A04A,
             primary_cta_bg: 0xF2EEFA,
             primary_cta_text: 0x161322,
             syntax_keyword: 0xA78BFA,
@@ -449,6 +487,34 @@ impl ThemeTokens {
                 0x221D33, 0xF472B6, 0x7DD3A8, 0xF0C674, 0x7AA2F7, 0xA78BFA, 0x7DCFFF, 0xD8D2EC,
             ],
         }
+    }
+
+    /// Gives a theme saved before the part colors existed (all `0`) four
+    /// colors derived from its own colors, the same way an import gets them.
+    pub fn fill_missing_part_colors(&mut self) {
+        let parts = [
+            self.accent_web_app,
+            self.accent_server,
+            self.accent_bridge,
+            self.accent_warning,
+        ];
+        if parts.iter().all(|&color| color != 0) {
+            return;
+        }
+        let derived = crate::theme_import::derive_part_colors(
+            self.canvas_bg,
+            self.text_primary,
+            self.mode == ThemeMode::Light,
+            crate::theme_import::PartSources {
+                blue: Some(self.accent_outgoing),
+                yellow: Some(self.accent_incoming),
+                cyan: Some(self.syntax_type),
+            },
+        );
+        self.accent_web_app = derived.web_app;
+        self.accent_server = derived.server;
+        self.accent_bridge = derived.bridge;
+        self.accent_warning = derived.warning;
     }
 
     pub fn active_ring_color(&self) -> Rgba {
@@ -480,12 +546,27 @@ pub struct AppSettings {
     pub editor: EditorPreference,
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_imported_themes")]
     pub imported_themes: Vec<ThemeTokens>,
     /// The "Less motion" switch: views change at once and nothing moves
     /// by itself, also when the computer's own setting is off.
     #[serde(default)]
     pub less_motion: bool,
+}
+
+/// Reads the imported themes of the settings file. A theme that an older
+/// version saved has no part colors yet; they are derived from its other colors.
+fn deserialize_imported_themes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ThemeTokens>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut themes = Vec::<ThemeTokens>::deserialize(deserializer)?;
+    for theme in &mut themes {
+        theme.fill_missing_part_colors();
+    }
+    Ok(themes)
 }
 
 impl Default for AppSettings {
@@ -703,6 +784,101 @@ mod tests {
         saved["surface_tray"] = serde_json::json!(0x0E0F15);
         let loaded: ThemeTokens = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded, theme);
+    }
+
+    fn part_colors(theme: &ThemeTokens) -> [u32; 4] {
+        [
+            theme.accent_web_app,
+            theme.accent_server,
+            theme.accent_bridge,
+            theme.accent_warning,
+        ]
+    }
+
+    #[test]
+    fn every_builtin_theme_has_four_readable_part_colors_that_differ() {
+        use crate::theme_import::{
+            color_distance, contrast_ratio, PART_COLOR_MIN_CONTRAST, PART_COLOR_MIN_DISTANCE,
+        };
+        for id in ThemeId::builtin_light()
+            .into_iter()
+            .chain(ThemeId::builtin_dark())
+        {
+            let theme = ThemeTokens::builtin(&id).expect("builtin theme");
+            let parts = part_colors(&theme);
+            for color in parts {
+                assert!(
+                    contrast_ratio(color, theme.canvas_bg) >= PART_COLOR_MIN_CONTRAST,
+                    "{}: {color:06X} is hard to read on the canvas",
+                    theme.name
+                );
+                for other in [theme.accent_primary, theme.accent_danger] {
+                    assert!(
+                        color_distance(color, other) >= PART_COLOR_MIN_DISTANCE,
+                        "{}: {color:06X} is too close to {other:06X}",
+                        theme.name
+                    );
+                }
+            }
+            for (i, a) in parts.iter().enumerate() {
+                for b in &parts[..i] {
+                    assert!(
+                        color_distance(*a, *b) >= PART_COLOR_MIN_DISTANCE,
+                        "{}: {a:06X} is too close to {b:06X}",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_dark_theme_has_the_chosen_part_colors() {
+        let noir = ThemeTokens::static_noir();
+        assert_eq!(noir.accent_web_app, 0xA6B4DC);
+        assert_eq!(noir.accent_server, 0xD9BA92);
+        assert_eq!(noir.accent_bridge, 0x7DCFE8);
+        assert_eq!(noir.accent_warning, 0xD9A04A);
+    }
+
+    #[test]
+    fn an_imported_theme_saved_before_the_part_colors_existed_still_loads() {
+        use crate::theme_import::{color_distance, contrast_ratio, PART_COLOR_MIN_DISTANCE};
+        let mut theme = ThemeTokens::static_noir();
+        theme.id = ThemeId::Custom("old".to_string());
+        theme.is_builtin = false;
+        let mut saved = serde_json::to_value(&theme).unwrap();
+        for key in [
+            "accent_web_app",
+            "accent_server",
+            "accent_bridge",
+            "accent_warning",
+        ] {
+            saved.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "light_theme": "coastal_linen",
+            "dark_theme": "static_noir",
+            "imported_themes": [saved],
+        }))
+        .unwrap();
+
+        let loaded = &settings.imported_themes[0];
+        let parts = part_colors(loaded);
+        assert!(parts.iter().all(|&color| color != 0));
+        for (i, a) in parts.iter().enumerate() {
+            assert!(contrast_ratio(*a, loaded.canvas_bg) >= 4.5);
+            for b in &parts[..i] {
+                assert!(color_distance(*a, *b) >= PART_COLOR_MIN_DISTANCE);
+            }
+        }
+        // Everything else is read as it was saved.
+        let mut expected = theme.clone();
+        expected.accent_web_app = loaded.accent_web_app;
+        expected.accent_server = loaded.accent_server;
+        expected.accent_bridge = loaded.accent_bridge;
+        expected.accent_warning = loaded.accent_warning;
+        assert_eq!(loaded, &expected);
     }
 
     #[test]
