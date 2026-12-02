@@ -173,7 +173,7 @@ impl Trail {
         // Several hooks can write at the same moment: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS events (
                  id      INTEGER PRIMARY KEY AUTOINCREMENT,
                  at_ms   INTEGER NOT NULL,
