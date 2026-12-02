@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -471,7 +471,7 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             .any(|line| line.contains("Ctrl-C stops it"));
         assert!(started);
         for _ in 0..presses {
-            let sent = Command::new("kill")
+            let sent = std::process::Command::new("kill")
                 .args(["-INT", &child.id().to_string()])
                 .status()
                 .unwrap();
