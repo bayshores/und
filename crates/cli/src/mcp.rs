@@ -1388,7 +1388,10 @@ mod tests {
             "../{}/away.png",
             outside.file_name().unwrap().to_string_lossy()
         );
-        let away = outside.join("away.png").to_string_lossy().to_string();
+        // As an agent gives them: on Windows `C:\...`, not `\\?\C:\...`.
+        let away = without_verbatim_prefix(&outside.join("away.png"))
+            .to_string_lossy()
+            .to_string();
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut refused = vec![out_by_dots, away];
         #[cfg(unix)]
@@ -1404,7 +1407,8 @@ mod tests {
         }
         assert!(!settings.join("screens").exists(), "nothing was stored");
 
-        let (said, failed) = add(&temp.join("saved.png").to_string_lossy());
+        let (said, failed) =
+            add(&without_verbatim_prefix(&temp.join("saved.png")).to_string_lossy());
         assert!(!failed, "{said}");
         for folder in [&outside, &temp, &settings, &root] {
             std::fs::remove_dir_all(folder).ok();
