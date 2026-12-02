@@ -184,9 +184,12 @@ pub struct Feature {
     /// The files that changed or are gone since the answer was checked.
     /// The feature is still shown, marked out of date.
     pub stale_files: Vec<String>,
-    /// The fields the user changed (`name`, `about`); their values are
-    /// the user's, not the agent's.
+    /// The fields the user changed (`name`, `about`, `hidden`); their
+    /// values are the user's, not the agent's.
     pub edited: Vec<String>,
+    /// The person hid it (`Store::hide_feature`). `Store::explained` keeps
+    /// it out of the picture, in `Explained::hidden`.
+    pub hidden: bool,
 }
 
 impl Feature {
@@ -206,9 +209,12 @@ pub struct Explained {
     pub agent: String,
     /// One sentence about the whole project.
     pub summary: String,
-    /// In the order of the picture.
+    /// In the order of the picture. Hidden features are not here.
     pub features: Vec<Feature>,
     pub recipe: Recipe,
+    /// The features the person hid, in their stored order. They are in
+    /// neither `features` nor the recipe, and can be shown again.
+    pub hidden: Vec<Feature>,
 }
 
 /// A part of an answer that was not stored, and why.
@@ -947,7 +953,7 @@ fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<
 }
 
 /// Why a feature's name cannot be stored, if it cannot.
-fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("its name is empty".to_string());
     }
