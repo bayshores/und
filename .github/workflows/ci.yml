@@ -23,6 +23,14 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      # No debug info: the tests do not need it, and leaving it out makes
+      # the build, the links and the saved cache smaller.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # On Windows, link with the LLVM linker that comes with Rust instead
+      # of Microsoft's slower link.exe; each test file is its own program
+      # to link. Other systems ignore this setting.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +45,40 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
+      # One run waited 103 seconds for a single registry answer. A request
+      # now gives up after 15 seconds, and a failed install is tried once
+      # more with the default settings.
       - name: Build the web UI
         working-directory: ui
-        run: pnpm install --frozen-lockfile && pnpm build
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile --fetch-timeout 15000 || pnpm install --frozen-lockfile
+          pnpm build
+      # Windows only. Cargo's downloads and the tests' temporary files go
+      # on the drive the runner builds on, because the system drive is
+      # much slower with many small files. If both are the same drive,
+      # nothing moves and the job is only slower. And the runner's Rust
+      # also holds the 32-bit and the GNU targets, which this job never
+      # builds for; updating Rust would download them too, so they are
+      # removed first.
+      - name: Prepare Rust (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          build_drive=$(echo "${RUNNER_TEMP:0:2}" | tr a-z A-Z)
+          system_drive=$(echo "${SYSTEMDRIVE:-C:}" | tr a-z A-Z)
+          if [ "$build_drive" = "$system_drive" ]; then
+            echo "The runner builds on the system drive ($SYSTEMDRIVE); Cargo and the temporary files stay where they are."
+          else
+            cargo_home="${RUNNER_TEMP%\\*}\\cargo"
+            mkdir -p "$(cygpath -u "$cargo_home")"
+            echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
+            echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "Cargo's folder is $cargo_home; temporary files go to $RUNNER_TEMP."
+          fi
+          extra=$(rustup target list --installed | grep -vx x86_64-pc-windows-msvc || true)
+          if [ -n "$extra" ]; then rustup target remove $extra; fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
