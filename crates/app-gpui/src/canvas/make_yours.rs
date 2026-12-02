@@ -33,7 +33,7 @@ use crate::canvas::parts_frame::{
     brighten, build_frame, faded, lay_out, mix, piece_boxes, text_ops, DrawOp, FrameInput, Measure,
     PartsColors, PartsMode, Piece, Thing, FIRST_CAMERA, KEY_AXES,
 };
-use crate::canvas::ways_in::{dim, key_place_of, moved};
+use crate::canvas::ways_in::key_place_of;
 use crate::theme::ThemeMode;
 
 pub const HEADLINE: &str = "make it yours, it stays when the AI updates";
@@ -57,9 +57,9 @@ const COLUMN_GAP: f32 = 44.0;
 const TITLE_TO_PICTURES: f32 = 28.0;
 /// A picture that is not the current look is drawn this much smaller.
 const OTHER_SCALE: f32 = 0.84;
-/// A picture that is not the current look mixes this far toward the
-/// canvas.
-const NOT_CHOSEN_DIM: f32 = 0.12;
+/// A picture that is not the current look keeps this share of its
+/// lightness over the canvas (`quiet`).
+const QUIET_STRENGTH: f32 = 0.55;
 /// From the bottom of the pictures to the middle of their keys.
 const PICTURE_TO_KEY: f32 = 52.0;
 /// The words of a look start this far right of its key.
@@ -85,7 +85,6 @@ const CARET_HEIGHT: f32 = 20.0;
 const CARET_GAP: f32 = 3.0;
 const CARET_BLINKS: f32 = 1.1;
 /// The gap between the typed words and "Enter asks ..." after them.
-const ASK_GAP: f32 = 24.0;
 /// The key row at the bottom, as on the other screens.
 const ROW_FROM_BOTTOM: f32 = 48.0;
 const ROW_WORDS_SIZE: f32 = 18.0;
@@ -425,7 +424,6 @@ pub enum Part {
     Hidden,
     Typed,
     Caret,
-    Ask,
     Tokens,
     RowKey(&'static str),
     RowWords(&'static str),
@@ -472,6 +470,13 @@ impl Said {
         self.words.push(None);
     }
 
+    /// The same, starting a new row.
+    fn row(&mut self, text: &str, colors: &PartsColors, size: f32) {
+        self.pieces
+            .push(Piece::plain(text, colors.text, size).on_new_row());
+        self.words.push(None);
+    }
+
     fn word(&mut self, screen: &MakeYours, at: usize, colors: &PartsColors, size: f32) {
         let text = word_text(screen, &screen.words[at]);
         self.pieces
@@ -499,22 +504,24 @@ fn choices_sentence(screen: &MakeYours, colors: &PartsColors) -> Said {
         said.plain("by", colors, size);
         said.word(screen, agent, colors, size);
     }
+    // The rule for tokens starts its own row, where the comma would be,
+    // so no word is left alone on a row.
     if let Some(spend) = at(|w| matches!(w, Word::Spend(_))) {
         match screen.words[spend] {
             Word::Spend(SpendRule::GoAhead) => {
-                said.plain(", und spends tokens", colors, size);
+                said.row("und spends tokens", colors, size);
                 said.word(screen, spend, colors, size);
             }
             _ => {
-                said.plain(", und asks", colors, size);
+                said.row("und asks", colors, size);
                 said.word(screen, spend, colors, size);
                 said.plain("before spending tokens", colors, size);
             }
         }
     }
     if screen.ask_again.is_some() {
-        said.plain(
-            &format!(", the words change when {} reads it again", screen.agent),
+        said.row(
+            &format!("the words change when {} reads it again", screen.agent),
             colors,
             size,
         );
@@ -543,22 +550,6 @@ fn hidden_sentence(screen: &MakeYours, colors: &PartsColors) -> Option<Said> {
     Some(said)
 }
 
-/// "Enter asks Claude Code, about **800** tokens".
-fn ask_pieces(screen: &MakeYours, colors: &PartsColors) -> Vec<Piece> {
-    let size = SENTENCE_SIZE;
-    let mut pieces = vec![Piece::plain(
-        &format!("Enter asks {}", screen.agent),
-        colors.text,
-        size,
-    )];
-    if let Some(estimate) = screen.estimate {
-        pieces.push(Piece::plain(", about", colors.text, size));
-        pieces.push(Piece::plain(&with_commas(estimate), colors.text, size).bold());
-        pieces.push(Piece::plain("tokens", colors.text, size));
-    }
-    pieces
-}
-
 /// "**3,140** tokens used on this project so far".
 fn tokens_pieces(used: u64, colors: &PartsColors) -> Vec<Piece> {
     if used == 0 {
@@ -582,16 +573,19 @@ fn tokens_pieces(used: u64, colors: &PartsColors) -> Vec<Piece> {
 /// The keys of the bottom row with their words. `Enter` is the main key
 /// when it is there, else `Tab`.
 fn row_keys(screen: &MakeYours) -> Vec<(&'static str, String)> {
+    let about = |cost: Option<u64>| {
+        cost.map(|cost| format!(", about {} tokens", with_commas(cost)))
+            .unwrap_or_default()
+    };
     let mut row = vec![("Tab", "next word".to_string())];
     if !screen.typed.trim().is_empty() {
-        row.push(("Enter", format!("ask {}", screen.agent)));
+        let words = format!("ask {}{}", screen.agent, about(screen.estimate));
+        row.push(("Enter", words));
     } else {
         row.push(("Space", "change it".to_string()));
         if let Some(cost) = screen.ask_again {
-            row.push((
-                "Enter",
-                format!("ask now, about {} tokens", with_commas(cost)),
-            ));
+            let words = format!("ask {} again{}", screen.agent, about(Some(cost)));
+            row.push(("Enter", words));
         }
     }
     row.push(("Esc", "done".to_string()));
@@ -659,7 +653,8 @@ fn lit_share(input: &MakeYoursInput, column: usize) -> f32 {
     }
 }
 
-/// The small picture of one look, fitted into `room`, with its lowest
+/// The small picture of one look, fitted into `room` by the same rule
+/// for every look (as large as fits, keeping its shape), with its lowest
 /// point on `bottom` and its middle on `middle_x`. Returns its commands
 /// and where it landed.
 fn small_picture(
@@ -673,92 +668,124 @@ fn small_picture(
 ) -> (Vec<DrawOp>, Option<Bounds<f32>>) {
     let colors = input.colors;
     let rm = input.reduce_motion;
+    let frame_at = |t: f32, reduce_motion: bool| {
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors,
+                size: room,
+                t,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    bare: true,
+                    ..PartsMode::default()
+                },
+            },
+            measure,
+        )
+    };
     let t = if rm {
         10.0
     } else {
         ((input.t - PICTURE_STAGGER * column as f32) * PICTURE_SPEED).max(0.0)
     };
-    let frame = build_frame(
-        &FrameInput {
-            scene: &picture.scene,
-            words: &picture.words,
-            camera: FIRST_CAMERA,
-            colors,
-            size: room,
-            t,
-            reduce_motion: rm,
-            pointer: None,
-            press: None,
-            follow: [None; 3],
-            mode: PartsMode {
-                bare: true,
-                ..PartsMode::default()
-            },
-        },
-        measure,
-    );
-    // Where the finished picture lands: worked out from its last frame,
-    // so it does not move while it builds.
-    let settled = build_frame(
-        &FrameInput {
-            scene: &picture.scene,
-            words: &picture.words,
-            camera: FIRST_CAMERA,
-            colors,
-            size: room,
-            t: 10.0,
-            reduce_motion: true,
-            pointer: None,
-            press: None,
-            follow: [None; 3],
-            mode: PartsMode {
-                bare: true,
-                ..PartsMode::default()
-            },
-        },
-        measure,
-    );
-    let Some(bounds) = polygon_bounds(&settled.ops) else {
+    let frame = frame_at(t, rm);
+    // Where the finished picture lands and how large: worked out from its
+    // last frame, so it does not move while it builds.
+    let Some(bounds) = polygon_bounds(&frame_at(10.0, true).ops) else {
         return (Vec::new(), None);
     };
-    let by = point(
-        middle_x - (bounds.origin.x + bounds.size.width / 2.0),
-        bottom - (bounds.origin.y + bounds.size.height),
+    let k = (room.0 / bounds.size.width.max(1.0)).min(room.1 / bounds.size.height.max(1.0));
+    let anchor = point(
+        bounds.origin.x + bounds.size.width / 2.0,
+        bounds.origin.y + bounds.size.height,
     );
+    let place = |p: Pt| {
+        point(
+            middle_x + (p.x - anchor.x) * k,
+            bottom + (p.y - anchor.y) * k,
+        )
+    };
     let lit = lit_share(input, column);
-    let share = NOT_CHOSEN_DIM * (1.0 - lit);
+    let tone = |color: Hsla| mix(quiet(color, colors), color, lit);
     let ops = frame
         .ops
         .into_iter()
-        .map(|op| {
-            let op = match op {
-                DrawOp::Polygon {
-                    points,
-                    fill,
-                    edge,
-                    what,
-                } => {
-                    let toned = mix(dim(fill, colors.web_app, input.mode), fill, lit);
-                    DrawOp::Polygon {
-                        points,
-                        fill: mix(toned, colors.canvas.opacity(fill.a), share),
-                        edge: edge.map(|edge| {
-                            mix(colors.tag_edge.opacity(fill.a), edge, lit)
-                                .opacity(edge.a * (1.0 - share))
-                        }),
-                        what,
-                    }
-                }
-                other => other,
-            };
-            moved(op, by)
+        .map(|op| match op {
+            DrawOp::Polygon {
+                points,
+                fill,
+                edge,
+                what,
+            } => DrawOp::Polygon {
+                points: points.into_iter().map(place).collect(),
+                fill: tone(fill),
+                edge: edge.map(tone),
+                what,
+            },
+            DrawOp::Line {
+                from,
+                to,
+                width,
+                color,
+                what,
+            } => DrawOp::Line {
+                from: place(from),
+                to: place(to),
+                width: width * k,
+                color: tone(color),
+                what,
+            },
+            DrawOp::Ring {
+                points,
+                width,
+                color,
+                what,
+            } => DrawOp::Ring {
+                points: points.into_iter().map(place).collect(),
+                width: width * k,
+                color: tone(color),
+                what,
+            },
+            DrawOp::Ellipse {
+                center,
+                rx,
+                ry,
+                color,
+                what,
+            } => DrawOp::Ellipse {
+                center: place(center),
+                rx: rx * k,
+                ry: ry * k,
+                color: tone(color),
+                what,
+            },
+            other => other,
         })
         .collect();
     let landed = Bounds {
-        origin: point(bounds.origin.x + by.x, bounds.origin.y + by.y),
-        size: bounds.size,
+        origin: place(bounds.origin),
+        size: size(bounds.size.width * k, bounds.size.height * k),
     };
     (ops, Some(landed))
+}
+
+/// A color of a look that is not chosen: the same lightness steps at
+/// about half their strength over the canvas, with no color of its own,
+/// so its shapes read clearly but quieter than the chosen look's.
+fn quiet(color: Hsla, colors: &PartsColors) -> Hsla {
+    let canvas = colors.canvas;
+    Hsla {
+        h: colors.web_app.h,
+        s: color.s.min(0.1),
+        l: canvas.l + (color.l - canvas.l) * QUIET_STRENGTH,
+        a: color.a,
+    }
 }
 
 /// The box around every shape of `ops`.
@@ -1157,9 +1184,9 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     }
 }
 
-/// "or say it in your own words", what was typed and the caret, and once
-/// there is text, what asking costs. Only the end of a long text shows,
-/// as in a field that scrolls.
+/// "or say it in your own words", what was typed and the caret. What
+/// asking costs stands in the key row only. Only the end of a long text
+/// shows, as in a field that scrolls.
 fn typed_line(
     ops: &mut Vec<DrawOp>,
     parts: &mut Vec<Part>,
@@ -1192,15 +1219,8 @@ fn typed_line(
     ));
     parts.resize(ops.len(), Part::Typed);
     let mut x = at.x + width(TYPED_PROMPT, false) + width(" ", false) * 2.0;
-    let ask = ask_pieces(screen, colors);
-    let has_text = !screen.typed.trim().is_empty();
-    let ask_width = if has_text {
-        lay_out(&ask, f32::MAX, SENTENCE_HEIGHT, measure).size().0 + ASK_GAP
-    } else {
-        0.0
-    };
     let mut shown = screen.typed.as_str();
-    let free = (at.x + room - x - ask_width - CARET_GAP * 2.0).max(0.0);
+    let free = (at.x + room - x - CARET_GAP * 2.0).max(0.0);
     while !shown.is_empty() && width(shown, true) > free {
         let mut chars = shown.chars();
         chars.next();
@@ -1232,18 +1252,6 @@ fn typed_line(
             what: Thing::TopLine,
         });
         parts.resize(ops.len(), Part::Caret);
-    }
-    if has_text {
-        let laid = lay_out(&ask, f32::MAX, SENTENCE_HEIGHT, measure);
-        text_ops(
-            ops,
-            &laid,
-            &ask,
-            point(x + CARET_GAP * 2.0 + ASK_GAP, at.y),
-            |_| (alpha, 0.0),
-            Thing::TopLine,
-        );
-        parts.resize(ops.len(), Part::Ask);
     }
 }
 
@@ -1409,6 +1417,11 @@ mod tests {
 
     /// The words of the parts `wanted` picks, as one line per row.
     fn said(frame: &MakeYoursFrame, wanted: impl Fn(Part) -> bool) -> String {
+        said_rows(frame, wanted).join(" ")
+    }
+
+    /// The words of the parts `wanted` picks, one string per row.
+    fn said_rows(frame: &MakeYoursFrame, wanted: impl Fn(Part) -> bool) -> Vec<String> {
         let mut rows: Vec<(f32, String)> = Vec::new();
         for (text, at, ..) in runs(frame, wanted) {
             match rows.last_mut() {
@@ -1421,16 +1434,15 @@ mod tests {
                 _ => rows.push((at.y, text)),
             }
         }
-        rows.into_iter()
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>()
-            .join(" ")
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn is_sentence(part: Part) -> bool {
+        matches!(part, Part::Sentence | Part::Word(0..=3))
     }
 
     fn sentence(frame: &MakeYoursFrame) -> String {
-        said(frame, |part| {
-            matches!(part, Part::Sentence | Part::Word(0..=3))
-        })
+        said(frame, is_sentence)
     }
 
     fn all_text(frame: &MakeYoursFrame) -> String {
@@ -1563,9 +1575,11 @@ mod tests {
         }
 
         assert_eq!(
-            sentence(&frame),
-            "grouped by what it does, explained in plain words by Claude Code, \
-             und asks once per project before spending tokens"
+            said_rows(&frame, is_sentence),
+            [
+                "grouped by what it does, explained in plain words by Claude Code",
+                "und asks once per project before spending tokens"
+            ]
         );
         let accents = accent_words(&frame);
         assert_eq!(
@@ -1584,7 +1598,6 @@ mod tests {
         assert_eq!(lit_word(&frame), [0]);
         assert!(said(&frame, |p| p == Part::Hidden).is_empty());
         assert_eq!(said(&frame, |p| p == Part::Typed), TYPED_PROMPT);
-        assert!(said(&frame, |p| p == Part::Ask).is_empty());
         assert_eq!(
             said(&frame, |p| p == Part::Tokens),
             "3,140 tokens used on this project so far"
@@ -1635,14 +1648,7 @@ mod tests {
         );
         let typed = runs(&frame, |p| p == Part::Typed);
         assert_eq!(typed[1].4, FontWeight::BOLD, "the person's words stand out");
-        assert_eq!(
-            said(&frame, |p| p == Part::Ask),
-            "Enter asks Claude Code, about 800 tokens"
-        );
-        let ask = runs(&frame, |p| p == Part::Ask);
-        let number = ask.iter().find(|r| r.0 == "800").unwrap();
-        assert_eq!(number.4, FontWeight::BOLD);
-        // The caret sits after the words, before "Enter asks".
+        // Nothing after the typed words but the caret.
         let caret = frame
             .ops
             .iter()
@@ -1654,14 +1660,19 @@ mod tests {
             .expect("the caret shows on the typed line");
         let last = typed.last().unwrap();
         let end = last.1.x + measure().width(&last.0, last.2, last.4, false);
-        assert!(caret.origin.x >= end && caret.origin.x < ask[0].1.x);
+        assert!(caret.origin.x >= end && caret.origin.x < end + 2.0 * CARET_GAP);
+        let caret_row = |x: f32, y: f32| (y - typed[0].1.y).abs() < 0.5 && x > caret.origin.x;
+        assert!(!frame.ops.iter().any(|op| match op {
+            DrawOp::Text { at, .. } => caret_row(at.x, at.y),
+            _ => false,
+        }));
         // No lit word while the typed line is the stop.
         assert!(lit_word(&frame).is_empty());
         assert_eq!(
             row(&frame),
             [
                 ("Tab", "next word".to_string()),
-                ("Enter", "ask Claude Code".to_string()),
+                ("Enter", "ask Claude Code, about 800 tokens".to_string()),
                 ("Esc", "done".to_string())
             ]
         );
@@ -1709,12 +1720,12 @@ mod tests {
     #[test]
     fn after_a_words_change_the_sentence_and_the_row_offer_to_ask_now() {
         let frame = settled(&after_words(), Project::Webapp);
-        assert!(
-            sentence(&frame).ends_with(
-                "before spending tokens, the words change when Claude Code reads it again"
-            ),
-            "{}",
-            sentence(&frame)
+        assert_eq!(
+            said_rows(&frame, is_sentence)[1..],
+            [
+                "und asks once per project before spending tokens",
+                "the words change when Claude Code reads it again"
+            ]
         );
         assert!(sentence(&frame).contains("explained in words for a programmer by"));
         assert_eq!(
@@ -1722,7 +1733,10 @@ mod tests {
             [
                 ("Tab", "next word".to_string()),
                 ("Space", "change it".to_string()),
-                ("Enter", "ask now, about 2,400 tokens".to_string()),
+                (
+                    "Enter",
+                    "ask Claude Code again, about 2,400 tokens".to_string()
+                ),
                 ("Esc", "done".to_string())
             ]
         );
@@ -1929,6 +1943,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_sentence_leaves_one_word_alone_on_a_row() {
+        let lines = |part: Part| {
+            matches!(
+                part,
+                Part::Sentence | Part::Word(_) | Part::Hidden | Part::Typed | Part::Tokens
+            )
+        };
+        for size in SIZES {
+            for (name, screen, project) in cases() {
+                let frame = frame_of(&screen, project, size, 8.0, true);
+                for row in said_rows(&frame, lines) {
+                    assert!(
+                        row.split_whitespace().count() > 1,
+                        "{name} at {size:?}: {row:?} stands alone"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_three_pictures_are_fitted_by_one_rule() {
+        // Each picture fills its box in width or in height; only the
+        // chosen one's box is larger.
+        let frame = settled(&webapp(), Project::Webapp);
+        let layout_box = |frame: &MakeYoursFrame, c: usize| {
+            let b = frame.pictures[c].unwrap();
+            (b.size.width, b.size.height)
+        };
+        let full = layout_box(&frame, 0);
+        let others: Vec<(f32, f32)> = (1..3).map(|c| layout_box(&frame, c)).collect();
+        let tallest = others.iter().map(|b| b.1).fold(0.0, f32::max);
+        let widest = others.iter().map(|b| b.0).fold(0.0, f32::max);
+        for (w, h) in others {
+            assert!(
+                (h - tallest).abs() < 0.5 || (w - widest).abs() < 0.5,
+                "{w} x {h} fills neither"
+            );
+        }
+        assert!(full.0 > 0.0 && full.1 > 0.0);
     }
 
     #[test]
