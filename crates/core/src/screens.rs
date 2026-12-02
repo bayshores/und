@@ -148,7 +148,7 @@ impl std::fmt::Display for NotAdded {
 
 /// One sentence for every refusal that is `about_the_file`, for a caller
 /// that takes paths from an agent.
-pub const UNUSABLE_FILE: &str = "und did not add the screenshot, because that path is not a PNG, JPEG or WebP image of at most 20 MB that und can read. save the screenshot as an ordinary PNG file and give its path";
+pub const UNUSABLE_FILE: &str = "und did not add the screenshot. it takes a PNG, JPEG or WebP image of at most 20 MB, saved as an ordinary file in the project or in the temp folder. save the screenshot there and give its path";
 
 /// The most characters of a label (`Screen::label`).
 pub const LABEL_LIMIT: usize = 40;

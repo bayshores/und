@@ -57,6 +57,9 @@ pub struct Server {
     /// Where screenshots are kept: the person's settings folder, unless a
     /// test names another one.
     shelf: Option<Shelf>,
+    /// The temp folder, where browser tools save screenshots. A test
+    /// names its own.
+    temp: PathBuf,
 }
 
 impl Server {
@@ -70,6 +73,7 @@ impl Server {
             client: RefCell::new("agent".to_string()),
             session: format!("mcp-{started}-{}", std::process::id()),
             shelf: None,
+            temp: std::env::temp_dir(),
         }
     }
 
@@ -77,6 +81,13 @@ impl Server {
     #[cfg(test)]
     pub fn with_shelf(mut self, shelf: Shelf) -> Server {
         self.shelf = Some(shelf);
+        self
+    }
+
+    /// Takes screenshots from `temp` instead of the system's temp folder.
+    #[cfg(test)]
+    pub fn with_temp_folder(mut self, temp: PathBuf) -> Server {
+        self.temp = temp;
         self
     }
 
@@ -264,6 +275,11 @@ impl Server {
         let Some(function) = arg("function") else {
             bail!("`add_screenshot` needs a `function`, the name or id of the function the screenshot shows")
         };
+        // Judged by its text before any file call: on Windows, opening a
+        // network path sends the person's login to that computer.
+        if !path_text_is_plain(path) || !path_has_plain_prefix(Path::new(path)) {
+            bail!(UNUSABLE_FILE)
+        }
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
         if !store.is_mine() {
@@ -274,7 +290,9 @@ impl Server {
             Some(shelf) => shelf.clone(),
             None => Shelf::person()?,
         };
-        let image = self.root.join(path);
+        let Some(image) = self.screenshot_file(Path::new(path)) else {
+            bail!(UNUSABLE_FILE)
+        };
         let client = self.client.borrow().clone();
         let screen = screens::add(
             &store,
@@ -293,6 +311,88 @@ impl Server {
             screen.id, screen.function
         ))
     }
+}
+
+impl Server {
+    /// The file `path` names, with every link and `..` resolved, when it
+    /// lies in the project or in the temp folder and is not a link
+    /// itself. Both sides are compared resolved (on Windows in the
+    /// `\\?\C:\...` form).
+    fn screenshot_file(&self, path: &Path) -> Option<PathBuf> {
+        let named = without_verbatim_prefix(&self.root).join(path);
+        if std::fs::symlink_metadata(&named)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+        let resolved = named.canonicalize().ok()?;
+        [&self.root, &self.temp]
+            .into_iter()
+            .filter_map(|folder| folder.canonicalize().ok())
+            .any(|folder| resolved.starts_with(&folder) && resolved != folder)
+            .then_some(resolved)
+    }
+}
+
+/// `root` without the `\\?\` start that `canonicalize` gives on
+/// Windows (`\\?\C:\project` to `C:\project`): in that form Windows
+/// takes `/` and `..` as plain letters, so a path joined to it would not
+/// be found. Other systems have no such start.
+fn without_verbatim_prefix(root: &Path) -> PathBuf {
+    let text = root.to_string_lossy();
+    match text.strip_prefix("\\\\?\\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => root.to_path_buf(),
+    }
+}
+
+/// `path`, as text only, names no network place or device: no `\\`
+/// start (`\\host\share`, `\\?\UNC\...`, `\\.\pipe`), no colon but
+/// after a drive letter, and no part named like a Windows device (`CON`,
+/// `NUL`, `COM1`, ...). Judged the same on every system.
+pub(crate) fn path_text_is_plain(path: &str) -> bool {
+    let text = path.replace('/', "\\");
+    if text.starts_with("\\\\") {
+        return false;
+    }
+    let rest = match text.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &text[2..],
+        _ => &text[..],
+    };
+    !rest.contains(':') && !rest.split('\\').any(is_device_name)
+}
+
+/// A file name Windows takes as a device, with any extension.
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = upper.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    let tail: Vec<char> = chars.collect();
+    (head == "COM" || head == "LPT")
+        && matches!(tail.as_slice(), [c] if c.is_ascii_digit() && *c != '0' || matches!(c, '¹' | '²' | '³'))
+}
+
+/// On Windows, the path's prefix is a plain drive letter or none
+/// (`Path::components`); on other systems a path has no prefix.
+fn path_has_plain_prefix(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            return matches!(prefix.kind(), Prefix::Disk(_));
+        }
+    }
+    let _ = path;
+    true
 }
 
 fn query_kind(tool: &str) -> Option<QueryKind> {
@@ -1177,6 +1277,16 @@ mod tests {
             assert!(failed, "{path}");
             assert_eq!(said, UNUSABLE_FILE, "{path}");
         }
+        let (said, failed) = call(
+            &server,
+            "add_screenshot",
+            json!({ "path": "notes.png", "function": "x".repeat(301) }),
+        );
+        assert!(failed);
+        assert!(
+            said.starts_with("that function name is longer than 300 characters"),
+            "{said}"
+        );
         // A wrong function is said as it is, with the nearest names.
         let (said, failed) = call(
             &server,
@@ -1187,6 +1297,118 @@ mod tests {
         assert!(said.contains("`src/api.ts#createScan`"), "{said}");
         assert!(!settings.join("screens").exists(), "nothing was stored");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_root_loses_only_the_verbatim_start_of_a_drive() {
+        assert_eq!(
+            without_verbatim_prefix(Path::new("\\\\?\\C:\\work\\app")),
+            PathBuf::from("C:\\work\\app")
+        );
+        for kept in ["\\\\?\\UNC\\host\\share", "/home/me/app"] {
+            assert_eq!(
+                without_verbatim_prefix(Path::new(kept)),
+                PathBuf::from(kept)
+            );
+        }
+    }
+
+    #[test]
+    fn the_path_text_names_no_network_place_or_device() {
+        for plain in [
+            "shot.png",
+            "screens/shot.png",
+            "/tmp/shot.png",
+            "C:\\Users\\me\\AppData\\Local\\Temp\\shot.png",
+            "c:/temp/shot.png",
+            "D:shot.png",
+            "console.png",
+            "com10.png",
+            "lpt0.png",
+        ] {
+            assert!(path_text_is_plain(plain), "{plain}");
+        }
+        for odd in [
+            "\\\\host\\share\\shot.png",
+            "//host/share/shot.png",
+            "\\\\?\\UNC\\host\\share\\shot.png",
+            "\\\\?\\C:\\shot.png",
+            "\\\\.\\pipe\\name",
+            "\\\\.\\COM1",
+            "shot.png:hidden",
+            "C:\\temp\\x:y.png",
+            "CON",
+            "nul.png",
+            "screens/aux.txt",
+            "Com1.png",
+            "LPT9",
+            "lpt\u{b9}.png",
+            "con .png",
+            "CONIN$",
+        ] {
+            assert!(!path_text_is_plain(odd), "{odd}");
+        }
+    }
+
+    /// Only a file in the project or in the temp folder is taken, judged
+    /// after links and `..` are resolved; everything else gets the one
+    /// sentence and touches nothing.
+    #[test]
+    fn add_screenshot_takes_files_only_from_the_project_and_the_temp_folder() {
+        let (server, root) = webapp("screenshot-places", "agent");
+        let outside = root.with_file_name(format!(
+            "{}-outside",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let temp = root.with_file_name(format!(
+            "{}-temp",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let settings = root.with_file_name(format!(
+            "{}-settings",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        for folder in [&outside, &temp, &settings] {
+            std::fs::remove_dir_all(folder).ok();
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let server = server
+            .with_shelf(Shelf::at(&settings))
+            .with_temp_folder(temp.clone());
+        std::fs::write(outside.join("away.png"), png([9, 9, 9, 255])).unwrap();
+        std::fs::write(temp.join("saved.png"), png([7, 7, 7, 255])).unwrap();
+        let add = |path: &str| {
+            call(
+                &server,
+                "add_screenshot",
+                json!({ "path": path, "function": "createScan" }),
+            )
+        };
+        let out_by_dots = format!(
+            "../{}/away.png",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        let away = outside.join("away.png").to_string_lossy().to_string();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut refused = vec![out_by_dots, away];
+        #[cfg(unix)]
+        {
+            // A folder in the project that is a link to another place.
+            std::os::unix::fs::symlink(&outside, root.join("shots")).unwrap();
+            refused.push("shots/away.png".to_string());
+        }
+        for path in refused {
+            let (said, failed) = add(&path);
+            assert!(failed, "{path}");
+            assert_eq!(said, UNUSABLE_FILE, "{path}");
+        }
+        assert!(!settings.join("screens").exists(), "nothing was stored");
+
+        let (said, failed) = add(&temp.join("saved.png").to_string_lossy());
+        assert!(!failed, "{said}");
+        for folder in [&outside, &temp, &settings, &root] {
+            std::fs::remove_dir_all(folder).ok();
+        }
     }
 
     #[test]

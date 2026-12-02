@@ -58,11 +58,13 @@ pub fn map_of(path: &Path) -> Result<Store> {
     Ok(store)
 }
 
-/// Who added a screenshot, in words.
+/// Who added a screenshot, in words. An agent's label is its own name
+/// for itself, so it is shown as a name of an agent and nothing more.
 fn who(screen: &Screen) -> String {
     match (screen.source, &screen.label) {
         (Source::Person, _) => "you".to_string(),
-        (Source::Agent, Some(label)) => shown(label),
+        // Always "the agent ...": a label can never read as the person.
+        (Source::Agent, Some(label)) => format!("the agent `{}`", shown(label)),
         (Source::Agent, None) => "an agent".to_string(),
         (Source::Project, _) => "a file of the project".to_string(),
     }
@@ -108,6 +110,11 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
 /// fits none, or more than one, is refused with the nearest real names.
 pub fn function_id(store: &Store, given: &str) -> Result<String> {
     let given = given.trim();
+    if given.chars().count() > FUNCTION_LIMIT {
+        bail!(
+            "that function name is longer than {FUNCTION_LIMIT} characters, so it is not on the map and und did not add the screenshot. give the name as `und query def` prints it"
+        )
+    }
     let graph = store.load_graph()?;
     let functions: Vec<_> = graph
         .nodes
@@ -137,21 +144,16 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
     match fitting.as_slice() {
         [one] => Ok(one.id.clone()),
         [] => {
-            let mut near: Vec<_> = functions
-                .iter()
-                .map(|node| {
-                    let name = distance(&given.to_lowercase(), &node.name.to_lowercase());
-                    let id = distance(&given.to_lowercase(), &node.id.to_lowercase());
-                    (name.min(id), &node.id)
-                })
-                .collect();
-            near.sort();
-            near.dedup_by(|a, b| a.1 == b.1);
-            let near: Vec<String> = near
-                .iter()
-                .take(3)
-                .map(|(_, id)| format!("`{}`", shown(id)))
-                .collect();
+            let near: Vec<String> = nearest(
+                given,
+                functions
+                    .iter()
+                    .map(|node| (node.name.as_str(), node.id.as_str())),
+                3,
+            )
+            .iter()
+            .map(|id| format!("`{}`", shown(id)))
+            .collect();
             if near.is_empty() {
                 bail!("the map of this project has no functions yet, so und cannot add a screenshot. run `und scan` first")
             }
@@ -177,6 +179,74 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
     }
 }
 
+/// The longest function name or id `function_id` takes.
+pub const FUNCTION_LIMIT: usize = 300;
+
+/// The ids of the `count` candidates (name, id) nearest to `given`, by
+/// the smaller distance of their name or id, nearest first. A candidate
+/// whose length, or whose count of letters, differs from `given` by at
+/// least the distance of the last one kept is skipped without measuring:
+/// it cannot come nearer.
+fn nearest<'a>(
+    given: &str,
+    candidates: impl Iterator<Item = (&'a str, &'a str)>,
+    count: usize,
+) -> Vec<&'a str> {
+    let given: Vec<char> = given.to_lowercase().chars().collect();
+    let given_letters = letters(&given);
+    let mut kept: Vec<(usize, &str)> = Vec::new();
+    for (name, id) in candidates {
+        let mut best = usize::MAX;
+        for text in [name, id] {
+            let bound = if kept.len() == count {
+                kept[count - 1].0.min(best)
+            } else {
+                best
+            };
+            let length = text.chars().count();
+            if length.abs_diff(given.len()) >= bound {
+                continue;
+            }
+            let text: Vec<char> = text.to_lowercase().chars().collect();
+            if fewest_changes(&given_letters, &letters(&text)) >= bound {
+                continue;
+            }
+            best = best.min(distance(&given, &text, bound));
+        }
+        if best == usize::MAX || kept.iter().any(|(_, kept_id)| *kept_id == id) {
+            continue;
+        }
+        let at = kept.partition_point(|(distance, _)| *distance <= best);
+        if at < count {
+            kept.insert(at, (best, id));
+            kept.truncate(count);
+        }
+    }
+    kept.into_iter().map(|(_, id)| id).collect()
+}
+
+/// How often each character is in `text`: one count per ASCII sign, and
+/// one for all others together.
+fn letters(text: &[char]) -> [u32; 129] {
+    let mut counts = [0; 129];
+    for c in text {
+        counts[(*c as usize).min(128)] += 1;
+    }
+    counts
+}
+
+/// The fewest changes that can turn a text with the letters `a` into one
+/// with the letters `b`: each change takes away at most one letter that
+/// `a` has too many, and adds at most one that it has too few.
+fn fewest_changes(a: &[u32; 129], b: &[u32; 129]) -> usize {
+    let (mut more, mut fewer) = (0, 0);
+    for (x, y) in a.iter().zip(b) {
+        more += x.saturating_sub(*y) as usize;
+        fewer += y.saturating_sub(*x) as usize;
+    }
+    more.max(fewer)
+}
+
 /// "a", "a or b", "a, b or c".
 fn or_list(items: &[String]) -> String {
     match items {
@@ -187,21 +257,26 @@ fn or_list(items: &[String]) -> String {
 }
 
 /// The number of single-character changes that turn `a` into `b`
-/// (Levenshtein distance).
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
+/// (Levenshtein distance). Once every way is at least `bound` long, it
+/// stops and gives `bound`.
+fn distance(a: &[char], b: &[char], bound: usize) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
+    for (i, ca) in a.iter().enumerate() {
         let mut previous = row[0];
         row[0] = i + 1;
+        let mut smallest = row[0];
         for (j, cb) in b.iter().enumerate() {
             let here = row[j + 1];
-            row[j + 1] = if ca == *cb {
+            row[j + 1] = if ca == cb {
                 previous
             } else {
                 1 + previous.min(row[j]).min(row[j + 1])
             };
+            smallest = smallest.min(row[j + 1]);
             previous = here;
+        }
+        if smallest >= bound {
+            return bound;
         }
     }
     row[b.len()]
@@ -213,10 +288,74 @@ mod tests {
 
     #[test]
     fn distance_counts_changes() {
-        assert_eq!(distance("createscan", "createscan"), 0);
-        assert_eq!(distance("creatscan", "createscan"), 1);
-        assert_eq!(distance("", "abc"), 3);
-        assert_eq!(distance("kitten", "sitting"), 3);
+        let chars = |text: &str| text.chars().collect::<Vec<_>>();
+        let d = |a: &str, b: &str| distance(&chars(a), &chars(b), usize::MAX);
+        assert_eq!(d("createscan", "createscan"), 0);
+        assert_eq!(d("creatscan", "createscan"), 1);
+        assert_eq!(d("", "abc"), 3);
+        assert_eq!(d("kitten", "sitting"), 3);
+        assert_eq!(distance(&chars("kitten"), &chars("sitting"), 2), 2);
+    }
+
+    #[test]
+    fn an_agent_is_never_shown_as_you() {
+        let screen = |source, label: Option<&str>| Screen {
+            id: 1,
+            image_hash: String::new(),
+            function: String::new(),
+            file: String::new(),
+            file_hash: String::new(),
+            source,
+            label: label.map(str::to_string),
+            added_at: 0,
+            image: std::path::PathBuf::new(),
+        };
+        assert_eq!(who(&screen(Source::Person, None)), "you");
+        assert_eq!(who(&screen(Source::Agent, Some("you"))), "the agent `you`");
+        assert_eq!(who(&screen(Source::Agent, None)), "an agent");
+    }
+
+    #[test]
+    fn the_nearest_names_come_first() {
+        let candidates = [
+            ("createScan", "src/api.ts#createScan"),
+            ("getScan", "src/api.ts#getScan"),
+            ("uploadVideo", "src/api.ts#uploadVideo"),
+            ("createScanner", "src/scan.ts#createScanner"),
+        ];
+        assert_eq!(
+            nearest("createScna", candidates.into_iter(), 3),
+            [
+                "src/api.ts#createScan",
+                "src/scan.ts#createScanner",
+                "src/api.ts#getScan"
+            ]
+        );
+    }
+
+    /// A miss on a map of 100,000 functions, with a name of usual length
+    /// and with the longest name taken.
+    #[test]
+    fn a_miss_on_a_large_map_is_quick() {
+        let nodes: Vec<(String, String)> = (0..100_000)
+            .map(|i| {
+                let name = format!("handle_request_{i}");
+                let id = format!("src/part_{}/file_{}.rs#{name}", i % 97, i / 50);
+                (name, id)
+            })
+            .collect();
+        for given in ["handle_reqest_zzz".to_string(), "q".repeat(FUNCTION_LIMIT)] {
+            let started = std::time::Instant::now();
+            let near = nearest(
+                &given,
+                nodes.iter().map(|(name, id)| (name.as_str(), id.as_str())),
+                3,
+            );
+            let took = started.elapsed();
+            eprintln!("a miss of {} characters took {took:?}", given.len());
+            assert_eq!(near.len(), 3);
+            assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        }
     }
 
     #[test]
