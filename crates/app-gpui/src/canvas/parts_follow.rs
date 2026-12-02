@@ -487,6 +487,41 @@ pub fn flag_ops(
     });
 }
 
+/// The check flag on a feature the agent is done with (board B2): the
+/// flag of a stop passed, with a check mark instead of a number.
+pub fn check_flag_ops(ops: &mut Vec<DrawOp>, roof: Pt, ground: usize, colors: &PartsColors) {
+    let what = Thing::Check(ground);
+    let center = point(roof.x, roof.y - FLAG_POLE - FLAG_RADIUS);
+    ops.push(DrawOp::Line {
+        from: roof,
+        to: point(center.x, center.y + FLAG_RADIUS),
+        width: 1.0,
+        color: colors.text.opacity(0.6),
+        what,
+    });
+    ops.push(DrawOp::Ellipse {
+        center,
+        rx: FLAG_RADIUS,
+        ry: FLAG_RADIUS,
+        color: colors.success,
+        what,
+    });
+    let tick = [
+        point(center.x - 4.5, center.y + 0.5),
+        point(center.x - 1.5, center.y + 3.5),
+        point(center.x + 4.5, center.y - 3.5),
+    ];
+    for pair in tick.windows(2) {
+        ops.push(DrawOp::Line {
+            from: pair[0],
+            to: pair[1],
+            width: 2.0,
+            color: colors.canvas,
+            what,
+        });
+    }
+}
+
 /// `motion::key_drop` starts its drop at this time: a flag's drop is that
 /// of the first key, started when the step is.
 const KEY_DROP_FROM: f32 = 4.1;

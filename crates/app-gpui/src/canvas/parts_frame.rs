@@ -31,6 +31,7 @@ use crate::canvas::draw::key::{
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn};
 use crate::canvas::parts_found::FoundState;
 use crate::canvas::stack::StackCamera;
@@ -52,6 +53,7 @@ const LEFT: f32 = 36.0;
 const LINE_TOP: f32 = 32.0;
 const LINE_SIZE: f32 = 26.0;
 const LINE_HEIGHT: f32 = 32.5;
+const MARK_HEIGHT: f32 = 22.0;
 const LINE_WIDTH: f32 = 700.0;
 /// The middle of the key row, up from the bottom edge.
 const ROW_FROM_BOTTOM: f32 = 48.0;
@@ -125,6 +127,14 @@ pub enum Thing {
     PanelPlace,
     PanelCode,
     PanelBand,
+    /// A feature's name lying on its strip, by ground.
+    FeatureName(usize),
+    /// The stub of the agent's warning number `n`.
+    Stub(usize),
+    /// "Claude Code wrote this", under the agent's words.
+    Mark,
+    /// The check flag on a feature the agent is done with, by ground.
+    Check(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,6 +147,12 @@ pub enum NoteKind {
     Warning,
     /// Why one of the best three places matches the typed words.
     Match(u8),
+    /// A warning the agent wrote, number `n` of the picture.
+    Said(u8),
+    /// "reading this now", on the feature the agent reads.
+    Reading,
+    /// "uploading a video, done. click it to look".
+    Finished,
 }
 
 impl NoteKind {
@@ -148,6 +164,9 @@ impl NoteKind {
             NoteKind::Bridge => 1,
             NoteKind::Warning => 2,
             NoteKind::Match(n) => usize::from(n).min(2),
+            NoteKind::Reading => 0,
+            NoteKind::Finished => 1,
+            NoteKind::Said(_) => 2,
         }
     }
 }
@@ -374,16 +393,19 @@ impl FrameView {
     /// height), fitted as `PartsScene::fit` does, with room kept for the
     /// top line and the key row. `None` when the picture is too small.
     /// `bare` fits it to the whole room, with no room kept for words.
-    pub fn new(
+    /// The view that fits `scene` into `room`, with the picture's top at
+    /// `top` when it is given instead of the usual place.
+    pub fn framed(
         scene: &PartsScene,
         camera: StackCamera,
         room: (f32, f32),
         bare: bool,
+        top: Option<f32>,
     ) -> Option<Self> {
         let (side, top, bottom) = if bare {
             (0.0, 0.0, 0.0)
         } else {
-            (PICTURE_SIDE, PICTURE_TOP, PICTURE_BOTTOM)
+            (PICTURE_SIDE, top.unwrap_or(PICTURE_TOP), PICTURE_BOTTOM)
         };
         let width = room.0 - 2.0 * side;
         let height = room.1 - top - bottom;
@@ -514,11 +536,15 @@ impl PartsWords {
             .grounds
             .iter()
             .map(|ground| {
+                // Two parts of one kind; the strips of one part by feature
+                // are still one part.
                 let twin = scene
                     .grounds
                     .iter()
                     .filter(|other| other.kind == ground.kind)
-                    .count()
+                    .map(|other| other.part)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
                     > 1;
                 if twin {
                     parts.get(ground.part).map_or_else(
@@ -878,6 +904,9 @@ pub struct PartsMode<'a> {
     pub next_request: bool,
     /// The places that match typed words, lit and numbered.
     pub found: Option<&'a FoundState>,
+    /// The picture by feature, with what an agent wrote and how far its
+    /// run has come (`parts_features`).
+    pub explained: Option<ExplainedMode<'a>>,
 }
 
 /// A painted frame.
@@ -1261,8 +1290,11 @@ fn note_pieces(
                     .on_new_row(),
             ]
         }
-        // The found places speak for themselves (`parts_found`).
-        NoteKind::Match(_) => Vec::new(),
+        // The found places and the agent's notes speak for themselves
+        // (`parts_found`, `parts_features`).
+        NoteKind::Match(_) | NoteKind::Said(_) | NoteKind::Reading | NoteKind::Finished => {
+            Vec::new()
+        }
     }
 }
 
@@ -1439,6 +1471,9 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
         NoteKind::Warning => (true, point(-92.0, 183.0), WARNING_WIDTH),
         NoteKind::Match(n) if n % 2 == 0 => (true, point(-110.0, -60.0), WARNING_WIDTH),
         NoteKind::Match(_) => (false, point(105.0, -60.0), WARNING_WIDTH),
+        NoteKind::Said(_) => (true, point(-92.0, 183.0), WARNING_WIDTH),
+        NoteKind::Reading => (false, point(170.0, 220.0), NOTE_WIDTH),
+        NoteKind::Finished => (false, point(260.0, -170.0), NOTE_WIDTH),
     }
 }
 
@@ -1976,9 +2011,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let found = mode.found.filter(|_| following.is_none() && !bare);
     // While a request is followed or places are found, what is not on
     // them is dim, in one look (`parts_follow::faces_for`).
-    let dims = following.is_some() || found.is_some();
+    let explained = mode
+        .explained
+        .filter(|_| following.is_none() && found.is_none() && !bare);
+    let dims = following.is_some()
+        || found.is_some()
+        || explained.is_some_and(|ex| ex.progress != Progress::Shown);
     let line_pieces = match &following {
         _ if bare => Vec::new(),
+        None if explained.is_some() => {
+            features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
+        }
         None if found.is_some() => {
             crate::canvas::parts_found::top_line_pieces(found.unwrap(), colors, LINE_SIZE)
         }
@@ -1993,7 +2036,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     );
     let line_origin = point(LEFT, LINE_TOP);
     word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
-    let (line_w, line_h) = line.size();
+    let (line_w, mut line_h) = line.size();
+    // Under the agent's words, the mark that says who wrote them.
+    let mark = explained.and_then(|ex| {
+        let pieces = features::mark_pieces(&ex, colors)?;
+        let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
+        let origin = point(LEFT, line_origin.y + line_h + 4.0);
+        Some((pieces, laid, origin))
+    });
+    if let Some((_, laid, _)) = &mark {
+        line_h += 4.0 + laid.size().1;
+    }
     let line_bounds = Bounds {
         origin: line_origin,
         size: size(line_w, line_h),
@@ -2027,7 +2080,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if following.is_none() && found.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
-    if bare {
+    // The keys of the picture by feature come with its screens (#204,
+    // #205).
+    if bare || explained.is_some() {
         keys.clear();
     }
     let (key_places, row_y) = key_row(&keys, room, measure);
@@ -2047,11 +2102,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         size: size(room.0, room.1 - (row_y - 34.0)),
     };
 
-    let view = FrameView::new(
+    // A headline of two lines and the mark push the picture down.
+    let picture_top = explained.map(|_| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
+    let view = FrameView::framed(
         scene,
         camera,
         (mode.fit_width.unwrap_or(room.0), room.1),
         bare,
+        picture_top,
     );
 
     // The notes: their dots, sentences and places. While a request is
@@ -2088,11 +2146,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
         let busy = busy_shapes(scene, view);
-        let kinds: Vec<NoteKind> = match found {
-            Some(found) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
+        let kinds: Vec<NoteKind> = match (found, explained) {
+            (Some(found), _) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
                 .map(|n| NoteKind::Match(n as u8))
                 .collect(),
-            None => NoteKind::ALL.to_vec(),
+            (None, Some(ex)) => {
+                let mut kinds = Vec::new();
+                if ex.reading_block(scene).is_some() {
+                    kinds.push(NoteKind::Reading);
+                }
+                if ex.last_done(scene).is_some() {
+                    kinds.push(NoteKind::Finished);
+                }
+                if ex.warning().is_some() {
+                    kinds.push(NoteKind::Said(0));
+                }
+                kinds
+            }
+            (None, None) => NoteKind::ALL.to_vec(),
+        };
+        let on_block = |at: BlockRef| {
+            let a = scene.block(at).area;
+            view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.5)
         };
         for kind in kinds {
             let anchor = match kind {
@@ -2116,6 +2191,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         StopOn::Nowhere => None,
                     })
                     .map(|a| view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.75)),
+                NoteKind::Reading => explained
+                    .and_then(|ex| ex.reading_block(scene))
+                    .map(on_block),
+                NoteKind::Finished => explained
+                    .and_then(|ex| ex.last_done(scene))
+                    .map(|(_, at)| on_block(at)),
+                NoteKind::Said(_) => explained
+                    .and_then(|ex| ex.warning())
+                    .map(|warning| features::stub_dot(scene, view, warning)),
             };
             let Some(anchor) = anchor else {
                 continue;
@@ -2127,6 +2211,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     NOTE_SIZE,
                     PLACE_SIZE,
                 ),
+                (NoteKind::Reading, _) => features::reading_pieces(colors, NOTE_SIZE),
+                (NoteKind::Finished, _) => explained
+                    .and_then(|ex| ex.last_done(scene))
+                    .map(|(name, _)| features::done_pieces(&name, colors, NOTE_SIZE))
+                    .unwrap_or_default(),
+                (NoteKind::Said(_), _) => explained
+                    .and_then(|ex| Some((ex.warning()?, ex.words?)))
+                    .map(|(warning, said)| {
+                        features::warning_pieces(
+                            warning,
+                            &said.code_names,
+                            colors,
+                            NOTE_SIZE,
+                            PLACE_SIZE,
+                        )
+                    })
+                    .unwrap_or_default(),
                 _ => note_pieces(kind, words, scene, colors),
             };
             if pieces.is_empty() {
@@ -2260,7 +2361,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             PartsItem::Slab(at) => {
                 let (grow, raw) = rise(item);
-                if raw <= 0.0 {
+                // A strip's slabs only carry its blocks.
+                if raw <= 0.0 || !scene.slab(at).drawn {
                     continue;
                 }
                 let mut area = scene.slab(at).area;
@@ -2272,7 +2374,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (None, Some(found)) => {
                         faces_for(found.look(StopOn::Slab(at)), colors.slab, colors)
                     }
-                    (None, None) => colors.slab,
+                    (None, None) => match explained.and_then(|ex| ex.look(scene, StopOn::Slab(at)))
+                    {
+                        Some(look) => features::faces(look, colors.slab, colors),
+                        None => colors.slab,
+                    },
                 };
                 let shown = Shown {
                     area,
@@ -2305,7 +2411,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
                     (None, Some(found)) => faces_for(found.look(StopOn::Block(at)), faces, colors),
-                    (None, None) => faces,
+                    (None, None) => {
+                        match explained.and_then(|ex| ex.look(scene, StopOn::Block(at))) {
+                            Some(look) => features::faces(look, faces, colors),
+                            None => faces,
+                        }
+                    }
                 };
                 let shown = Shown {
                     area,
@@ -2330,7 +2441,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     Some(following) => faces_for(following.bridge_look(b), colors.bridge, colors),
                     // The places found stand on the boxes; every bridge is dim.
                     None if found.is_some() => faces_for(Look::Dim, colors.bridge, colors),
-                    None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
+                        Some(look) => features::faces(look, colors.bridge, colors),
+                        None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    },
                 };
                 let shown = Shown {
                     area,
@@ -2424,7 +2538,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let look = match (&following, found) {
                     (Some(following), _) => Some(following.block_look(at)),
                     (None, Some(found)) => Some(found.look(StopOn::Block(at))),
-                    (None, None) => None,
+                    (None, None) => explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                 };
                 let on_way = look.is_some_and(|look| look != Look::Dim);
                 if width + 8.0 > reach && !pointed_here && !on_way {
@@ -2454,7 +2568,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         for (s, slab) in ground.slabs.iter().enumerate() {
             // A file whose one block stands for the whole file already
             // shows its name on that block; once is enough.
-            if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) {
+            if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) || !slab.drawn {
                 continue;
             }
             let at = SlabRef { ground: g, slab: s };
@@ -2491,7 +2605,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // Each ground's name, below its front left edge, in the part's color.
+    // On a picture by feature, each part's name once, beside all its
+    // strips; the features' names lie on the strips.
+    let by_feature = features::by_feature(scene);
     for (g, ground) in scene.grounds.iter().enumerate() {
+        let area = if by_feature {
+            match features::names_side(scene, g) {
+                Some(area) => area,
+                None => continue,
+            }
+        } else {
+            ground.area
+        };
         let arrive = if rm {
             1.0
         } else {
@@ -2502,7 +2627,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if arrive <= 0.0 {
             continue;
         }
-        let a = ground.area;
+        let a = area;
         let corners = [
             view.at(a.x, a.y, a.z),
             view.at(a.x + a.width, a.y, a.z),
@@ -2528,9 +2653,36 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         } else {
             tint
         };
+        // On a picture by feature, the part's name stands behind its
+        // strips, over the back edge that runs right from the top corner
+        // (board B3): the front edges carry the strips' ends.
+        let at = if by_feature {
+            let top = a.y + a.height;
+            let roof = [
+                view.at(a.x, top, a.z),
+                view.at(a.x + a.width, top, a.z),
+                view.at(a.x + a.width, top, a.z + a.depth),
+                view.at(a.x, top, a.z + a.depth),
+            ];
+            let highest = (0..4)
+                .min_by(|&p, &q| roof[p].y.total_cmp(&roof[q].y))
+                .unwrap_or(0);
+            let right = [(highest + 1) % 4, (highest + 3) % 4]
+                .into_iter()
+                .max_by(|&p, &q| roof[p].x.total_cmp(&roof[q].x))
+                .unwrap_or(0);
+            let (from, to) = (roof[highest], roof[right]);
+            let along = point(
+                from.x + (to.x - from.x) * 0.5,
+                from.y + (to.y - from.y) * 0.5,
+            );
+            point(along.x + 8.0, along.y - 34.0)
+        } else {
+            point(middle.x - 150.0, middle.y + 25.0 - 13.0)
+        };
         ops.push(DrawOp::Text {
             text: words.grounds[g].clone(),
-            at: point(middle.x - 150.0, middle.y + 25.0 - 13.0),
+            at,
             size: GROUND_NAME_SIZE,
             line_height: 26.0,
             color: tint.opacity(arrive),
@@ -2538,6 +2690,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             mono: false,
             halo: None,
             what: Thing::GroundName(g),
+        });
+    }
+
+    if let Some(said) = explained.and_then(|ex| ex.words) {
+        features::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
+            if rm {
+                1.0
+            } else {
+                crate::anim::ease_out_cubic(
+                    ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+                )
+            }
         });
     }
 
@@ -2577,7 +2741,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let look = match (&following, found) {
             (Some(following), _) => Some(following.bridge_look(b)),
             (None, Some(_)) => Some(Look::Dim),
-            (None, None) => None,
+            // The feature being read lights its tags; a done one keeps
+            // them as they are.
+            (None, None) => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
+                Some(Look::Now) => Some(Look::Lit),
+                Some(Look::Done) => None,
+                other => other,
+            },
         };
         let (fill, border, words_color) = match look {
             Some(Look::Lit) => (colors.bridge_word, None, colors.canvas),
@@ -2638,6 +2808,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // The mark under the agent's words.
+    if let Some((pieces, laid, origin)) = &mark {
+        let alpha = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+        };
+        text_ops(
+            &mut ops,
+            laid,
+            pieces,
+            *origin,
+            |_| (alpha, 0.0),
+            Thing::Mark,
+        );
+    }
+
+    // The agent's warning on its stub, and a check on each feature done.
+    if let Some(ex) = explained {
+        if let Some(warning) = ex.warning() {
+            features::stub_ops(&mut ops, scene, &view, warning, 0, colors);
+        }
+        for at in ex.checked(scene) {
+            let roof = flag_foot(&view, &scene.block(at).area);
+            crate::canvas::parts_follow::check_flag_ops(&mut ops, roof, at.ground, colors);
+        }
+    }
+
     // The notes.
     let pointed_group = pointed_hit
         .filter(|hit| matches!(hit.target, Target::Word(_)))
@@ -2662,11 +2860,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 plan.anchor.x + (plan.text_at.x - plan.anchor.x) * arrival.line,
                 plan.anchor.y + (plan.text_at.y - plan.anchor.y) * arrival.line,
             );
+            let color = match plan.kind {
+                NoteKind::Said(_) => colors.warning.opacity(0.8),
+                _ => colors.note_line,
+            };
             ops.push(DrawOp::Line {
                 from: plan.anchor,
                 to,
                 width: 1.0,
-                color: colors.note_line,
+                color,
                 what,
             });
         }
@@ -3235,7 +3437,10 @@ mod tests {
                                 .area
                         }
                         NoteKind::Bridge => scene.bridges.last().unwrap().area,
-                        NoteKind::Match(_) => unreachable!("no typed words here"),
+                        NoteKind::Match(_)
+                        | NoteKind::Said(_)
+                        | NoteKind::Reading
+                        | NoteKind::Finished => unreachable!("no typed words or agent here"),
                     };
                     assert!(
                         ring_contains(&roof(&view, thing), note.anchor),
@@ -3466,6 +3671,7 @@ mod tests {
                 bare: false,
                 next_request: false,
                 found: None,
+                explained: None,
             },
         };
         build_frame(&input, &CharMeasure)

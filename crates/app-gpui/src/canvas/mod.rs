@@ -3,6 +3,7 @@
 pub mod draw;
 pub mod overview;
 pub mod parts;
+pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;
 pub mod parts_frame;
