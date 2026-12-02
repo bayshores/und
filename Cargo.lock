@@ -6329,6 +6329,7 @@ dependencies = [
  "dirs 7.0.0",
  "getrandom 0.3.4",
  "ignore",
+ "image",
  "libc",
  "rayon",
  "roxmltree",
