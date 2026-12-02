@@ -105,7 +105,7 @@ fn keys_sorted(text: &str) -> bool {
 
 #[test]
 fn the_export_is_the_same_text_in_every_build() {
-    with_fixture("ua", "typescript", |store, index, _| {
+    with_fixture("same-text", "typescript", |store, index, _| {
         let tour = index.tour(store.meta("tour").unwrap().as_deref());
         let graph = index.ua_json("sample", None, &tour);
         let text = serde_json::to_string_pretty(&graph).unwrap();
