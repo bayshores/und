@@ -32,6 +32,7 @@ use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn};
+use crate::canvas::parts_found::FoundState;
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
 
@@ -134,6 +135,8 @@ pub enum NoteKind {
     Bridge,
     /// A request no route answers, on the block that sends it.
     Warning,
+    /// Why one of the best three places matches the typed words.
+    Match(u8),
 }
 
 impl NoteKind {
@@ -144,6 +147,7 @@ impl NoteKind {
             NoteKind::Start => 0,
             NoteKind::Bridge => 1,
             NoteKind::Warning => 2,
+            NoteKind::Match(n) => usize::from(n).min(2),
         }
     }
 }
@@ -170,6 +174,11 @@ pub enum ActionKey {
     /// On the last stop of a request while the requests are followed one
     /// after the other, Enter: the next request.
     NextRequest,
+    /// On a found place, Enter: opens its code.
+    OpenFound,
+    /// On a found place, P: pins its file for the agent, or unpins it.
+    Pin,
+    Unpin,
 }
 
 impl ActionKey {
@@ -179,7 +188,9 @@ impl ActionKey {
             | ActionKey::Open
             | ActionKey::FollowThis
             | ActionKey::Done
-            | ActionKey::NextRequest => "Enter",
+            | ActionKey::NextRequest
+            | ActionKey::OpenFound => "Enter",
+            ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
             ActionKey::Building => "B",
             ActionKey::Next => "→",
@@ -198,6 +209,9 @@ impl ActionKey {
             ActionKey::Back => "back",
             ActionKey::Done => "done",
             ActionKey::NextRequest => "next request",
+            ActionKey::OpenFound => "show me its code",
+            ActionKey::Pin => "pin it for my agent",
+            ActionKey::Unpin => "unpin it",
         }
     }
 
@@ -211,6 +225,7 @@ impl ActionKey {
                 | ActionKey::Next
                 | ActionKey::Done
                 | ActionKey::NextRequest
+                | ActionKey::OpenFound
         )
     }
 }
@@ -861,6 +876,8 @@ pub struct PartsMode<'a> {
     /// On the last stop of a request, Enter goes on to the next request
     /// instead of being done.
     pub next_request: bool,
+    /// The places that match typed words, lit and numbered.
+    pub found: Option<&'a FoundState>,
 }
 
 /// A painted frame.
@@ -922,7 +939,7 @@ impl Piece {
         self
     }
 
-    fn on_new_row(mut self) -> Self {
+    pub(crate) fn on_new_row(mut self) -> Self {
         self.new_row = true;
         self
     }
@@ -1244,6 +1261,8 @@ fn note_pieces(
                     .on_new_row(),
             ]
         }
+        // The found places speak for themselves (`parts_found`).
+        NoteKind::Match(_) => Vec::new(),
     }
 }
 
@@ -1418,6 +1437,8 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
         NoteKind::Start => (true, point(-110.0, -31.0), NOTE_WIDTH),
         NoteKind::Bridge => (false, point(105.0, -93.0), NOTE_WIDTH),
         NoteKind::Warning => (true, point(-92.0, 183.0), WARNING_WIDTH),
+        NoteKind::Match(n) if n % 2 == 0 => (true, point(-110.0, -60.0), WARNING_WIDTH),
+        NoteKind::Match(_) => (false, point(105.0, -60.0), WARNING_WIDTH),
     }
 }
 
@@ -1952,8 +1973,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut group = 0usize;
 
     // The top line.
+    let found = mode.found.filter(|_| following.is_none() && !bare);
     let line_pieces = match &following {
         _ if bare => Vec::new(),
+        None if found.is_some() => {
+            crate::canvas::parts_found::top_line_pieces(found.unwrap(), colors, LINE_SIZE)
+        }
         Some(following) => crate::canvas::parts_follow::top_line_pieces(following, colors),
         None => top_line_pieces(words, scene, colors),
     };
@@ -1974,6 +1999,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The key row.
     let mut keys = Vec::new();
     match (&following, mode.selected) {
+        (None, _) if found.is_some() => {
+            let pin = if found.is_some_and(|found| found.pinned) {
+                ActionKey::Unpin
+            } else {
+                ActionKey::Pin
+            };
+            keys.extend([ActionKey::OpenFound, pin]);
+        }
         (Some(following), _) if following.at_last() => {
             let enter = if mode.next_request {
                 ActionKey::NextRequest
@@ -1988,7 +2021,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
         (None, _) => {}
     }
-    if following.is_none() {
+    if following.is_none() && found.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
     if bare {
@@ -2033,7 +2066,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let (Some(view), None, false) = (&view, &following, bare) {
         let mut taken = vec![line_bounds, row_bounds];
         let busy = busy_shapes(scene, view);
-        for kind in NoteKind::ALL {
+        let kinds: Vec<NoteKind> = match found {
+            Some(found) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
+                .map(|n| NoteKind::Match(n as u8))
+                .collect(),
+            None => NoteKind::ALL.to_vec(),
+        };
+        for kind in kinds {
             let anchor = match kind {
                 NoteKind::Start => words.start.as_ref().map(|spot| {
                     let a = scene.block(spot.block).area;
@@ -2047,11 +2086,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     let a = scene.block(warning.spot.block).area;
                     view.at(a.x + a.width * 0.2, a.y + a.height, a.z + a.depth * 0.5)
                 }),
+                NoteKind::Match(n) => found
+                    .and_then(|found| found.places.get(usize::from(n)))
+                    .and_then(|place| match place.on {
+                        StopOn::Block(at) => Some(scene.block(at).area),
+                        StopOn::Slab(at) => Some(scene.slab(at).area),
+                        StopOn::Nowhere => None,
+                    })
+                    .map(|a| view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.75)),
             };
             let Some(anchor) = anchor else {
                 continue;
             };
-            let pieces = note_pieces(kind, words, scene, colors);
+            let pieces = match (kind, found) {
+                (NoteKind::Match(n), Some(found)) => crate::canvas::parts_found::note_pieces(
+                    &found.places[usize::from(n)],
+                    colors,
+                    NOTE_SIZE,
+                    PLACE_SIZE,
+                ),
+                _ => note_pieces(kind, words, scene, colors),
+            };
             if pieces.is_empty() {
                 continue;
             }
@@ -2188,9 +2243,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 let mut area = scene.slab(at).area;
                 area.height *= grow;
-                let faces = match &following {
-                    Some(following) => following.faces(StopOn::Slab(at), colors.slab, colors, rm).0,
-                    None => colors.slab,
+                let faces = match (&following, found) {
+                    (Some(following), _) => {
+                        following.faces(StopOn::Slab(at), colors.slab, colors, rm).0
+                    }
+                    (None, Some(found)) => {
+                        crate::canvas::parts_found::faces(found, StopOn::Slab(at), colors.slab)
+                    }
+                    (None, None) => colors.slab,
                 };
                 let shown = Shown {
                     area,
@@ -2220,9 +2280,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 };
                 let lit = chosen(Target::Block(at));
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
-                let faces = match &following {
-                    Some(following) => following.faces(StopOn::Block(at), faces, colors, rm).0,
-                    None => faces,
+                let faces = match (&following, found) {
+                    (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
+                    (None, Some(found)) => {
+                        crate::canvas::parts_found::faces(found, StopOn::Block(at), faces)
+                    }
+                    (None, None) => faces,
                 };
                 let shown = Shown {
                     area,
@@ -2529,6 +2592,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             };
             let roof = flag_foot(&view, &area);
             flag_ops(&mut ops, following, number, roof, colors, measure, rm);
+        }
+    }
+    // The numbered flags on the found places.
+    if let Some(found) = found {
+        for (number, place) in found.places.iter().enumerate() {
+            let area = match place.on {
+                StopOn::Block(at) => scene.block(at).area,
+                StopOn::Slab(at) => scene.slab(at).area,
+                StopOn::Nowhere => continue,
+            };
+            let roof = flag_foot(&view, &area);
+            crate::canvas::parts_found::flag_ops(&mut ops, found, number, roof, colors, measure);
         }
     }
 
@@ -3129,6 +3204,7 @@ mod tests {
                                 .area
                         }
                         NoteKind::Bridge => scene.bridges.last().unwrap().area,
+                        NoteKind::Match(_) => unreachable!("no typed words here"),
                     };
                     assert!(
                         ring_contains(&roof(&view, thing), note.anchor),
@@ -3358,6 +3434,7 @@ mod tests {
                 fit_width: None,
                 bare: false,
                 next_request: false,
+                found: None,
             },
         };
         build_frame(&input, &CharMeasure)

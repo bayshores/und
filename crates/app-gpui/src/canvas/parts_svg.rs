@@ -501,6 +501,7 @@ mod tests {
                 fit_width: None,
                 bare: false,
                 next_request: false,
+                found: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -750,6 +751,7 @@ mod tests {
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
+                found: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))

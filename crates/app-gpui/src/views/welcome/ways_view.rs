@@ -9,11 +9,13 @@ use gpui::canvas;
 use super::*;
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::PRESS_DOWN;
+use crate::canvas::parts_found::places_of;
 use crate::canvas::parts_frame::PartsColors;
 use crate::canvas::parts_paint::{paint_ops, WindowMeasure};
 use crate::canvas::ways_in::{
-    build_ways_in, minutes_for, Changed, Layout, Small, WayHit, WayKey, WaysInput,
+    build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WaysInput,
 };
+use und_core::find_words::{find, typed_words, Found};
 
 /// What the last painted screen left for the mouse and the next render.
 #[derive(Default)]
@@ -33,6 +35,10 @@ pub(in crate::views) struct WaysIn {
     /// A key that went down, and when.
     press: Option<(WayKey, Instant)>,
     pub(in crate::views) memo: Rc<RefCell<WaysMemo>>,
+    /// What was typed into the line of way 3, and what in the code
+    /// matches it, the best first.
+    pub(in crate::views) typed: String,
+    pub(in crate::views) found: Vec<Found>,
 }
 
 impl WaysIn {
@@ -43,7 +49,14 @@ impl WaysIn {
             shown_since: Cell::new(None),
             press: None,
             memo: Rc::new(RefCell::new(WaysMemo::default())),
+            typed: String::new(),
+            found: Vec::new(),
         }
+    }
+
+    /// Something was typed and nothing in the code matches it.
+    pub(in crate::views) fn nothing_found(&self) -> bool {
+        self.found.is_empty() && !typed_words(&self.typed).is_empty()
     }
 
     /// Seconds since the screen first showed. The first call starts the
@@ -75,6 +88,9 @@ pub(in crate::views) enum Lead {
     Changes,
     /// The normal picture.
     Map,
+    /// The picture with the places that match the typed words (way 3
+    /// with words typed).
+    Found,
 }
 
 impl ShellWindow {
@@ -147,9 +163,19 @@ impl ShellWindow {
             .as_ref()
             .map(|picture| changed_on_picture(picture, &index, &changed_files))
             .unwrap_or_default();
-        let lit = picture
-            .as_ref()
-            .and_then(|picture| picture.words.start.as_ref().map(|spot| spot.block));
+        // Way 3 lights what matches the typed words, else the start.
+        let typed = ways.typed.clone();
+        let nothing_found = ways.nothing_found();
+        let lit: Vec<Lit> = match &picture {
+            Some(picture) if !typed.trim().is_empty() => lit_of(picture, &index, &ways.found),
+            Some(picture) => picture
+                .words
+                .start
+                .iter()
+                .map(|spot| Lit::Block(spot.block))
+                .collect(),
+            None => Vec::new(),
+        };
         if !reduce_motion && (window.is_window_active() || t < 3.0) {
             let handle = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
@@ -168,7 +194,7 @@ impl ShellWindow {
                 let small = picture.as_ref().map(|picture| Small {
                     picture,
                     changed: &outlined,
-                    lit,
+                    lit: &lit,
                 });
                 let input = WaysInput {
                     small,
@@ -182,6 +208,8 @@ impl ShellWindow {
                     chosen,
                     was,
                     press,
+                    typed: &typed,
+                    nothing_found,
                 };
                 let frame = build_ways_in(&input, &WindowMeasure { window });
                 paint_ops(&frame.ops, origin, window, cx);
@@ -266,7 +294,15 @@ impl ShellWindow {
         };
         let scene = self.stack.scene_for(&proj.root, &proj.index);
         let layout = Layout::of(room);
-        let first = scene.outline().next().map(|(_, block)| block.id.clone());
+        // Way 3 chooses the block of the best match, else the first one.
+        let best_file = self
+            .ways_in
+            .as_ref()
+            .and_then(|ways| ways.found.first())
+            .map(|found| found.path.clone());
+        let first = best_file
+            .and_then(|path| scene.block_id_of(&path))
+            .or_else(|| scene.outline().next().map(|(_, block)| block.id.clone()));
         (0..3)
             .map(|way| {
                 let marks = match way {
@@ -332,7 +368,12 @@ impl ShellWindow {
             return false;
         };
         match key {
-            "1" | "2" | "3" => {
+            // Way 3 waits for typing; the others go at once.
+            "3" => {
+                ways.choose(2);
+                cx.notify();
+            }
+            "1" | "2" => {
                 let way = key.parse::<usize>().unwrap_or(1) - 1;
                 self.press_way_key(WayKey::Choice(way), cx);
             }
@@ -374,6 +415,15 @@ impl ShellWindow {
         };
         if let WayKey::Choice(way) = key {
             ways.choose(way);
+            // Way 3 waits for typing, unless something was typed.
+            if way == 2 && ways.typed.trim().is_empty() {
+                cx.notify();
+                return;
+            }
+        }
+        // Enter on words that match nothing stays: the screen says so.
+        if key != WayKey::Map && ways.chosen == 2 && ways.nothing_found() {
+            return;
         }
         // A key held down repeats; it goes once.
         if ways
@@ -402,6 +452,7 @@ impl ShellWindow {
         };
         let lead = match key {
             WayKey::Map => Lead::Map,
+            _ if ways.chosen == 2 && !ways.found.is_empty() => Lead::Found,
             _ => self.lead_of(ways.chosen),
         };
         match lead {
@@ -410,9 +461,102 @@ impl ShellWindow {
             }
             Lead::Story => self.select_tab(ActiveTab::Story, cx),
             Lead::Changes => self.select_tab(ActiveTab::Changes, cx),
+            Lead::Found => self.show_found(&ways.typed, &ways.found, cx),
             Lead::Map => {}
         }
         cx.notify();
+    }
+}
+
+impl ShellWindow {
+    /// Typing on the screen while way 3 is chosen: letters, digits and
+    /// signs go into its line, Backspace takes the last one away. `true`
+    /// when the key was typed.
+    pub(super) fn ways_in_typing(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map && !proj.search_open);
+        let Some(ways) = self
+            .ways_in
+            .as_mut()
+            .filter(|ways| on_map && ways.chosen == 2)
+        else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "backspace" {
+            ways.typed.pop();
+        } else {
+            let Some(ch) = event.keystroke.key_char.as_deref() else {
+                return false;
+            };
+            if ch.is_empty() || ch.chars().any(char::is_control) {
+                return false;
+            }
+            ways.typed.push_str(ch);
+        }
+        self.find_typed();
+        cx.notify();
+        true
+    }
+
+    /// Matches the typed words with the project's names again.
+    fn find_typed(&mut self) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let requests = self
+            .parts
+            .picture(&proj.root)
+            .map(|picture| picture.requests.clone())
+            .unwrap_or_default();
+        if let Some(ways) = self.ways_in.as_mut() {
+            ways.found = find(&proj.index, &requests, &ways.typed);
+        }
+    }
+
+    /// Enter on typed words that match: the picture with the places lit
+    /// and numbered. A project with only the building selects the best
+    /// match's file there; a match off the picture opens its code.
+    fn show_found(&mut self, typed: &str, found: &[Found], cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let root = proj.root.clone();
+        let places = match self
+            .parts
+            .picture(&root)
+            .filter(|_| self.parts.shows(&root))
+        {
+            Some(picture) => places_of(&picture.scene, &proj.index, found),
+            None => Vec::new(),
+        };
+        if self.parts.show_found(typed.trim(), places) {
+            self.sync_found_pin();
+            return;
+        }
+        let Some(best) = found.first() else {
+            return;
+        };
+        if self.parts.shows(&root) {
+            let (path, line) = (best.path.clone(), best.line);
+            self.open_project_file(&path, line, cx);
+        } else {
+            let path = best.path.clone();
+            self.select_on_map(&path, cx);
+        }
+    }
+
+    /// Tells the found places whether the chosen one's file is pinned.
+    pub(super) fn sync_found_pin(&mut self) {
+        let pinned = self
+            .parts
+            .found
+            .as_ref()
+            .and_then(|found| found.chosen_place())
+            .is_some_and(|place| self.pins.contains(&place.path));
+        self.parts.set_found_pinned(pinned);
     }
 }
 

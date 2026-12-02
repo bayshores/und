@@ -792,13 +792,77 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
     });
     assert_eq!(bridges, ways, "every request, in order");
 
-    // `3`: for now the normal picture, as Esc.
+    // `3`: the line of way 3 takes the typing; the small picture lights
+    // what matches, and Enter shows the places on the picture.
     open_again(&project, &window, cx);
     cx.simulate_keystrokes("3");
-    wait_for(&window, cx, "way 3 shows the map", |window| {
+    step(cx);
+    assert!(asks(&window, cx), "way 3 waits for the words");
+    cx.simulate_keystrokes("m a k e space c r e a t e space s c a n");
+    let (typed, found) = window.read_with(cx, |window, _| {
+        let ways = window.ways_in.as_ref().unwrap();
+        (ways.typed.clone(), ways.found.clone())
+    });
+    assert_eq!(typed, "make create scan");
+    assert!(!found.is_empty());
+    assert_eq!(found[0].words, ["create", "scan"]);
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter shows the found places", |window| {
+        window.ways_in.is_none() && window.parts.found.is_some()
+    });
+    let places = window.read_with(cx, |window, _| {
+        let found = window.parts.found.as_ref().unwrap();
+        assert_eq!(found.typed, "make create scan");
+        assert_eq!(found.chosen, 0);
+        found.places.clone()
+    });
+    assert!(places.len() > 1, "{places:?}");
+    assert!(places[0].name.to_lowercase().contains("create"));
+    // The arrow keys choose a place; P pins its file and takes it away.
+    cx.simulate_keystrokes("right");
+    let chosen = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let found = window.parts.found.as_ref().unwrap();
+            (
+                found.chosen,
+                found.pinned,
+                found.places[found.chosen].path.clone(),
+            )
+        })
+    };
+    let (at, pinned, path) = chosen(&window, cx);
+    assert_eq!((at, pinned), (1, false));
+    cx.simulate_keystrokes("p");
+    wait_for(&window, cx, "P pins the file", |window| {
+        window.pins.contains(&path) && window.parts.found.as_ref().unwrap().pinned
+    });
+    cx.simulate_keystrokes("p");
+    wait_for(&window, cx, "P again takes the pin away", |window| {
+        !window.pins.contains(&path) && !window.parts.found.as_ref().unwrap().pinned
+    });
+    // Esc goes back to the normal picture.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.found.is_none()));
+    assert!(shows_parts(&window, cx));
+
+    // Words that match nothing: the screen says so, and Enter stays.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3 q z x j");
+    assert!(window.read_with(cx, |window, _| {
+        window.ways_in.as_ref().unwrap().nothing_found()
+    }));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(asks(&window, cx), "nothing to show");
+    // With the line empty again, Enter shows the map, as Esc.
+    cx.simulate_keystrokes("backspace backspace backspace backspace enter");
+    wait_for(&window, cx, "way 3 with no words shows the map", |window| {
         window.ways_in.is_none()
     });
-    assert!(window.read_with(cx, |window, _| window.parts.follow.is_none()));
+    assert!(window.read_with(cx, |window, _| {
+        window.parts.follow.is_none() && window.parts.found.is_none()
+    }));
     assert_eq!(tab(&window, cx), ActiveTab::Map);
 
     // A click on a way goes it too.

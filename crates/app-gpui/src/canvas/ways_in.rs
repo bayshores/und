@@ -10,8 +10,12 @@
 //! with one block lit. A project with no such picture shows its building
 //! in the three places instead; the view draws it there.
 
+use crate::canvas::parts_follow::StopOn;
+use crate::canvas::parts_found::place_on;
 use gpui::{point, size, Bounds, FontWeight, Hsla};
+use und_core::find_words::Found;
 use und_core::layout_parts::{BlockRef, Box3, SlabRef};
+use und_core::view::GraphIndex;
 
 use crate::anim::motion::{
     breathing, key_drop, keycap_press, span, word_arrival, WordTiming, IDLE_START,
@@ -34,6 +38,8 @@ pub const CHOICES: [&str; 3] = [
     "i want to change something",
 ];
 pub const QUESTION: &str = "what did you come for?";
+/// Said under the typed words when no name in the code matches them.
+pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
 
 /// Where the question and the bottom row start from the left edge, and
 /// the margin on the right: as on the picture (`parts_frame`).
@@ -65,6 +71,11 @@ const PICTURE_LOW: f32 = 90.0;
 const PICTURE_HIGH: f32 = 260.0;
 /// A picture that is not the chosen one mixes this far toward the canvas.
 const NOT_CHOSEN_DIM: f32 = 0.3;
+/// The caret of the line of way 3: its height, its gap after the last
+/// letter, and how often it blinks a second.
+const CARET_HEIGHT: f32 = 18.0;
+const CARET_GAP: f32 = 2.0;
+const CARET_BLINKS: f32 = 1.1;
 /// The time a picture takes to light when its way is chosen.
 const CHOOSE_LEN: f32 = 0.2;
 
@@ -119,6 +130,10 @@ impl WayKey {
 pub enum Part {
     Question,
     Picture(usize),
+    /// The caret of the line of way 3.
+    Caret,
+    /// "nothing in the code is named like that"
+    NothingFound,
     Key(WayKey),
     /// The words of a way, beside its key.
     Words(usize),
@@ -144,6 +159,33 @@ pub enum Changed {
     Ground(usize),
 }
 
+/// What is lit on the picture of way 3: the start, or what matches the
+/// typed words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lit {
+    Block(BlockRef),
+    /// A file whose functions have no blocks of their own, or a file
+    /// found by its name.
+    Slab(SlabRef),
+}
+
+/// Where each found place stands on the picture: its function's block,
+/// else its file's slab. Places that are not on the picture are left out.
+pub fn lit_of(picture: &PartsPicture, index: &GraphIndex, found: &[Found]) -> Vec<Lit> {
+    let mut lit: Vec<Lit> = Vec::new();
+    for place in found {
+        let at = match place_on(&picture.scene, index, place.node) {
+            StopOn::Block(at) => Lit::Block(at),
+            StopOn::Slab(at) => Lit::Slab(at),
+            StopOn::Nowhere => continue,
+        };
+        if !lit.contains(&at) {
+            lit.push(at);
+        }
+    }
+    lit
+}
+
 /// The project's own picture, for the small pictures.
 #[derive(Clone, Copy)]
 pub struct Small<'a> {
@@ -151,7 +193,7 @@ pub struct Small<'a> {
     /// Outlined on the picture of way 2.
     pub changed: &'a [Changed],
     /// Lit on the picture of way 3.
-    pub lit: Option<BlockRef>,
+    pub lit: &'a [Lit],
 }
 
 /// Everything the screen depends on.
@@ -177,6 +219,10 @@ pub struct WaysInput<'a> {
     pub was: Option<(usize, f32)>,
     /// A key going down: which, and seconds since it was pressed.
     pub press: Option<(WayKey, f32)>,
+    /// What was typed into the line of way 3.
+    pub typed: &'a str,
+    /// Something was typed and nothing in the code matches it.
+    pub nothing_found: bool,
 }
 
 /// A worked out screen.
@@ -480,7 +526,12 @@ fn small_picture(
         };
         let (fill, edge) = match (column, what) {
             (0, _) => (fill, edge),
-            (2, Thing::Block(at)) if Some(at) == small.lit => {
+            (2, Thing::Block(at)) if small.lit.contains(&Lit::Block(at)) => {
+                let face = [lit_faces.left, lit_faces.right, lit_faces.top][face_of_lit % 3];
+                face_of_lit += 1;
+                (face.opacity(fill.a), edge)
+            }
+            (2, Thing::Slab(at)) if small.lit.contains(&Lit::Slab(at)) => {
                 let face = [lit_faces.left, lit_faces.right, lit_faces.top][face_of_lit % 3];
                 face_of_lit += 1;
                 (face.opacity(fill.a), edge)
@@ -620,6 +671,81 @@ fn key_place(key: WayKey, x: f32, y: f32) -> (Pt, f32) {
     (point(origin_x, origin_y), origin_x + width * 0.866)
 }
 
+/// The line of way 3: what was typed, with the caret after it, and the
+/// sentence when nothing matches. Only its end shows when it is longer
+/// than the column, as in a field that scrolls.
+fn typed_line(
+    ops: &mut Vec<DrawOp>,
+    parts: &mut Vec<Part>,
+    input: &WaysInput,
+    at: Pt,
+    room: f32,
+    alpha: f32,
+    measure: &dyn Measure,
+) {
+    let colors = input.colors;
+    let typing = input.chosen == 2;
+    if input.typed.is_empty() && !typing {
+        return;
+    }
+    let mut shown = input.typed;
+    let width = |text: &str| measure.width(text, LINE_SIZE, FontWeight::NORMAL, false);
+    while !shown.is_empty() && width(shown) > room - CARET_GAP * 2.0 {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    let top = at.y - LINE_HEIGHT / 2.0;
+    if !shown.is_empty() {
+        ops.push(DrawOp::Text {
+            text: shown.to_string(),
+            at: point(at.x, top),
+            size: LINE_SIZE,
+            line_height: LINE_HEIGHT,
+            color: colors.text.opacity(alpha),
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+        parts.resize(ops.len(), Part::Line(2));
+    }
+    // The caret blinks while the line takes the typing.
+    let on = input.reduce_motion || (input.t * CARET_BLINKS).fract() < 0.6;
+    if typing && on {
+        let x = if shown.is_empty() {
+            at.x
+        } else {
+            at.x + width(shown) + CARET_GAP
+        };
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(x, at.y - CARET_HEIGHT / 2.0),
+                size: size(2.0, CARET_HEIGHT),
+            },
+            radius: 0.0,
+            fill: colors.accent.opacity(alpha),
+            border: None,
+            what: Thing::TopLine,
+        });
+        parts.resize(ops.len(), Part::Caret);
+    }
+    if input.nothing_found {
+        ops.push(DrawOp::Text {
+            text: NOTHING_FOUND.to_string(),
+            at: point(at.x, top + LINE_HEIGHT + 6.0),
+            size: LINE_SIZE,
+            line_height: LINE_HEIGHT,
+            color: colors.text.opacity(alpha),
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+        parts.resize(ops.len(), Part::NothingFound);
+    }
+}
+
 /// Builds the whole screen.
 pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     let colors = input.colors;
@@ -733,6 +859,18 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
             1 => input.changed.map(|files| changed_pieces(files, colors)),
             _ => None,
         };
+        if column == 2 {
+            let room = layout.columns[2] + layout.column_width - words_x;
+            typed_line(
+                &mut ops,
+                &mut parts,
+                input,
+                point(words_x, layout.line_y),
+                room,
+                alpha,
+                measure,
+            );
+        }
         if let Some(line) = line {
             let laid = lay_out(&line, f32::MAX, LINE_HEIGHT, measure);
             text_ops(
@@ -829,6 +967,7 @@ mod tests {
         picture: PartsPicture,
         colors: PartsColors,
         changed: Vec<Changed>,
+        lit: Vec<Lit>,
     }
 
     fn setup() -> Setup {
@@ -840,6 +979,12 @@ mod tests {
                 slab: warning.slab,
             })],
             colors: PartsColors::of(&ThemeTokens::static_noir()),
+            lit: picture
+                .words
+                .start
+                .iter()
+                .map(|spot| Lit::Block(spot.block))
+                .collect(),
             picture,
         }
     }
@@ -849,7 +994,7 @@ mod tests {
             small: Some(Small {
                 picture: &setup.picture,
                 changed: &setup.changed,
-                lit: setup.picture.words.start.as_ref().map(|spot| spot.block),
+                lit: &setup.lit,
             }),
             minutes: Some(5),
             changed: Some(1),
@@ -861,6 +1006,8 @@ mod tests {
             chosen: 0,
             was: None,
             press: None,
+            typed: "",
+            nothing_found: false,
         }
     }
 
@@ -1229,9 +1376,18 @@ mod tests {
             ground: at.ground,
             slab: at.slab,
         });
-        let setup = Setup {
+        let typed = "make delete really delete";
+        let found = und_core::find_words::find(&index, &picture.requests, typed);
+        let found_lit = lit_of(&picture, &index, &found);
+        let mut setup = Setup {
             changed: changed_slab.into_iter().map(Changed::Slab).collect(),
             colors: PartsColors::of(&ThemeTokens::static_noir()),
+            lit: picture
+                .words
+                .start
+                .iter()
+                .map(|spot| Lit::Block(spot.block))
+                .collect(),
             picture,
         };
         let stops: usize = setup
@@ -1274,5 +1430,135 @@ mod tests {
             let svg = to_svg(&frame.ops, ROOM.0, ROOM.1, setup.colors.canvas, &fonts);
             std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
         }
+        // Way 3 while words are typed: what matches is lit. Then words
+        // that match nothing.
+        setup.lit = found_lit;
+        for (name, typed, nothing) in [
+            ("typing", typed, false),
+            ("nothing-found", "make the colors brighter", true),
+        ] {
+            if nothing {
+                setup.lit.clear();
+            }
+            let mut now = input(&setup, 5.5);
+            now.minutes = Some(minutes_for(stops));
+            now.chosen = 2;
+            now.was = Some((0, 5.0));
+            now.typed = typed;
+            now.nothing_found = nothing;
+            let frame = build_ways_in(&now, &measure);
+            let svg = to_svg(&frame.ops, ROOM.0, ROOM.1, setup.colors.canvas, &fonts);
+            std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+        }
+        // After Enter: the picture with the places lit and numbered.
+        let places = crate::canvas::parts_found::places_of(&setup.picture.scene, &index, &found);
+        let state = crate::canvas::parts_found::FoundState {
+            typed: typed.to_string(),
+            places,
+            chosen: 0,
+            pinned: false,
+        };
+        let now = crate::canvas::parts::ModeNow {
+            found: Some(std::rc::Rc::new(state)),
+            ..Default::default()
+        };
+        let frame = crate::canvas::parts_frame::build_frame(
+            &crate::canvas::parts_frame::FrameInput {
+                scene: &setup.picture.scene,
+                words: &setup.picture.words,
+                camera: crate::canvas::parts_frame::FIRST_CAMERA,
+                colors: &setup.colors,
+                size: ROOM,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: now.with(&setup.picture, ROOM.0, true),
+            },
+            &measure,
+        );
+        let svg = to_svg(&frame.ops, ROOM.0, ROOM.1, setup.colors.canvas, &fonts);
+        std::fs::write(out.join("found.svg"), svg).unwrap();
+    }
+
+    #[test]
+    fn the_line_of_way_3_shows_the_typing_and_says_when_nothing_matches() {
+        let setup = setup();
+        let measure = FontMeasure::new(&fonts_folder());
+        let line = |input: &WaysInput| {
+            let frame = build_ways_in(input, &measure);
+            let parts: Vec<Part> = frame.parts.clone();
+            (frame, parts)
+        };
+        // Way 1 chosen and nothing typed: no line, no caret.
+        let mut now = input(&setup, 30.0);
+        now.reduce_motion = true;
+        let (_, parts) = line(&now);
+        assert!(!parts.contains(&Part::Caret));
+        assert!(!parts.contains(&Part::Line(2)));
+        // Way 3 chosen: the caret waits at the start of the line.
+        now.chosen = 2;
+        let (frame, parts) = line(&now);
+        let caret = parts.iter().position(|part| *part == Part::Caret).unwrap();
+        let DrawOp::Rect { bounds, .. } = &frame.ops[caret] else {
+            panic!("the caret is a bar");
+        };
+        let words = parts
+            .iter()
+            .position(|part| *part == Part::Words(2))
+            .unwrap();
+        let DrawOp::Text { at, .. } = &frame.ops[words] else {
+            panic!("words are text");
+        };
+        assert_eq!(bounds.origin.x, at.x, "the line starts under the words");
+        // Typed words, the caret after them.
+        now.typed = "make delete really delete";
+        let (frame, parts) = line(&now);
+        let typed = parts
+            .iter()
+            .position(|part| *part == Part::Line(2))
+            .unwrap();
+        let DrawOp::Text { text, .. } = &frame.ops[typed] else {
+            panic!("the typed words are text");
+        };
+        assert_eq!(text, "make delete really delete");
+        let caret = parts.iter().position(|part| *part == Part::Caret).unwrap();
+        let DrawOp::Rect { bounds: after, .. } = &frame.ops[caret] else {
+            panic!("the caret is a bar");
+        };
+        assert!(after.origin.x > bounds.origin.x + 100.0);
+        assert!(!parts.contains(&Part::NothingFound));
+        // A long line shows its end, inside its column.
+        let long = "make the button that deletes a scan really delete it from the disk";
+        now.typed = long;
+        let (frame, parts) = line(&now);
+        let typed = parts
+            .iter()
+            .position(|part| *part == Part::Line(2))
+            .unwrap();
+        let DrawOp::Text { text, .. } = &frame.ops[typed] else {
+            panic!("the typed words are text");
+        };
+        assert!(long.ends_with(text.as_str()) && text.len() < long.len());
+        let layout = Layout::of(ROOM);
+        let caret = parts.iter().position(|part| *part == Part::Caret).unwrap();
+        let DrawOp::Rect { bounds: end, .. } = &frame.ops[caret] else {
+            panic!("the caret is a bar");
+        };
+        assert!(end.origin.x <= layout.columns[2] + layout.column_width);
+        // Words that match nothing: one plain sentence under the line.
+        now.typed = "make the colors brighter";
+        now.nothing_found = true;
+        let (frame, parts) = line(&now);
+        let said = parts
+            .iter()
+            .position(|part| *part == Part::NothingFound)
+            .unwrap();
+        let DrawOp::Text { text, color, .. } = &frame.ops[said] else {
+            panic!("the sentence is text");
+        };
+        assert_eq!(text, NOTHING_FOUND);
+        assert_eq!(*color, setup.colors.text);
     }
 }
