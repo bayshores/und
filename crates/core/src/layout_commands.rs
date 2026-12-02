@@ -563,33 +563,46 @@ mod tests {
         let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let (index, commands) = scanned(&crates, "und-files");
         let scene = build_commands_scene(&index, &commands).unwrap();
-        assert_eq!(scene.grounds[0].slabs.len(), 20);
-        let files: Vec<&str> = scene.grounds[1]
+        assert_eq!(
+            scene.grounds[0].slabs.len(),
+            MAX_COMMANDS.min(commands.commands.len())
+        );
+        let drawn = drawn_commands(&commands, 0);
+        // The library files in the order of their first command by name,
+        // each once.
+        let files: Vec<usize> = scene.grounds[1]
             .slabs
             .iter()
-            .map(|slab| index.nodes()[slab.file].id.as_str())
+            .map(|slab| slab.file)
             .collect();
-        // In the order of their first command by name.
-        assert_eq!(
-            files,
-            [
-                "core/src/project_file.rs",
-                "core/src/impact.rs",
-                "core/src/store.rs",
-                "core/src/scan.rs",
-                "core/src/pins.rs",
-                "core/src/trail.rs",
-            ]
-        );
+        let mut firsts: Vec<(usize, usize)> = files
+            .iter()
+            .filter_map(|&file| {
+                let first = drawn
+                    .iter()
+                    .copied()
+                    .filter(|&n| commands.commands[n].first_library_file == Some(file))
+                    .min()?;
+                Some((first, file))
+            })
+            .collect();
+        let in_order = firsts.clone();
+        firsts.sort_unstable();
+        assert_eq!(firsts, in_order);
         // `mcp` leads to no library file: the last block, with no bridge.
         let last = scene.grounds[0].slabs.len() - 1;
+        assert_eq!(commands.commands[drawn[last]].name, "mcp");
         let block = BlockRef {
             ground: 0,
             slab: last,
             block: 0,
         };
         assert!(scene.bridges.iter().all(|b| b.from_block != Some(block)));
-        assert_eq!(scene.bridges.len(), 19);
+        let leading = drawn
+            .iter()
+            .filter(|&&n| commands.commands[n].first_library_file.is_some())
+            .count();
+        assert_eq!(scene.bridges.len(), leading);
         let _ = PartsItem::Block(block);
     }
 

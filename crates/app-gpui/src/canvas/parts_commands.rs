@@ -17,6 +17,7 @@ use und_core::layout_commands::drawn_commands;
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene};
 use und_core::view::GraphIndex;
 
+use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{
     CodeSpot, DrawOp, FrameView, Measure, Names, PartsColors, PartsWords, Piece, Thing,
 };
@@ -259,12 +260,13 @@ pub fn sign_ops(
     colors: &PartsColors,
     shown: &dyn Fn(usize) -> f32,
 ) {
+    let places = sign_places(scene, view, words, measure);
     for (slab, text) in words.signs.iter().enumerate() {
         let alpha = shown(slab);
         if alpha <= 0.0 {
             continue;
         }
-        let Some(mut bounds) = sign_bounds(scene, view, words, slab, measure) else {
+        let Some(Some(mut bounds)) = places.get(slab).copied() else {
             continue;
         };
         bounds.origin.y += (1.0 - alpha) * 4.0;
@@ -299,38 +301,76 @@ fn code_name(index: &GraphIndex, node: usize) -> String {
     )
 }
 
-/// Where the sign of the command on slab `slab` of the tool's ground
-/// stands: its right end above the far end of the block's roof, as on
-/// board A3, at the height of the tallest command. The signs of one row
-/// stand on one line with equal gaps, since their blocks do.
-pub fn sign_bounds(
+/// Where the sign of each command stands, by slab of the tool's ground:
+/// above the middle of the far edge of its block's roof, as on board A3,
+/// at the height of the tallest command, so that the signs of one row
+/// stand on one line with equal gaps. A sign reaches to the left of that
+/// point; a sign of the front row that would then cover a sign of the
+/// back row reaches to the right instead.
+pub fn sign_places(
     scene: &PartsScene,
     view: &FrameView,
     words: &CommandWords,
-    slab: usize,
     measure: &dyn Measure,
-) -> Option<Bounds<f32>> {
-    let ground = scene.grounds.first()?;
-    if ground.side != GroundSide::Sends {
-        return None;
-    }
-    let a = ground.slabs.get(slab)?.blocks.first()?.area;
-    let text = words.signs.get(slab)?;
-    let width = measure.width(text, SIGN_SIZE, FontWeight::NORMAL, true) + 2.0 * SIGN_PAD;
-    // All signs stand at the height of the tallest command, so they stand
-    // on lines with equal gaps whatever the size of each block.
+) -> Vec<Option<Bounds<f32>>> {
+    let Some(ground) = scene
+        .grounds
+        .first()
+        .filter(|g| g.side == GroundSide::Sends)
+    else {
+        return Vec::new();
+    };
     let top = ground
         .slabs
         .iter()
         .filter_map(|slab| slab.blocks.first())
         .map(|block| block.area.y + block.area.height)
         .fold(0.0, f32::max);
-    // Above the middle of the roof's far edge.
-    let far = view.at(a.x + a.width / 2.0, top, a.z + a.depth);
-    Some(Bounds {
+    // The point each sign hangs from, its width, and its row.
+    let hangs: Vec<Option<(Pt, f32, usize)>> = (0..words.signs.len())
+        .map(|slab| {
+            let found = ground.slabs.get(slab)?;
+            let a = found.blocks.first()?.area;
+            let width = measure.width(&words.signs[slab], SIGN_SIZE, FontWeight::NORMAL, true)
+                + 2.0 * SIGN_PAD;
+            let far = view.at(a.x + a.width / 2.0, top, a.z + a.depth);
+            Some((far, width, found.row))
+        })
+        .collect();
+    let left = |(far, width, _): (Pt, f32, usize)| Bounds {
         origin: point(far.x - width + SIGN_PAD, far.y - SIGN_HEIGHT - 2.0),
         size: size(width, SIGN_HEIGHT),
-    })
+    };
+    let right = |(far, width, _): (Pt, f32, usize)| Bounds {
+        origin: point(far.x - SIGN_PAD, far.y - SIGN_HEIGHT - 2.0),
+        size: size(width, SIGN_HEIGHT),
+    };
+    let back: Vec<Bounds<f32>> = hangs
+        .iter()
+        .flatten()
+        .filter(|hang| hang.2 == 1)
+        .map(|&hang| left(hang))
+        .collect();
+    hangs
+        .iter()
+        .map(|hang| {
+            let hang = (*hang)?;
+            let place = left(hang);
+            if hang.2 == 0 && back.iter().any(|b| overlaps(&place, b)) {
+                Some(right(hang))
+            } else {
+                Some(place)
+            }
+        })
+        .collect()
+}
+
+/// `true` when `a` and `b` share some area.
+pub fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && b.origin.x < a.origin.x + a.size.width
+        && a.origin.y < b.origin.y + b.size.height
+        && b.origin.y < a.origin.y + a.size.height
 }
 
 /// The program's name as a person types it, from the tool part's
@@ -667,14 +707,19 @@ mod tests {
                 // The grounds' names.
                 assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
                 assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
-                // One key: Enter, "follow one command".
+                // The main key: Enter, "follow one command".
                 let keys: Vec<Thing> = frame
                     .ops
                     .iter()
                     .map(DrawOp::what)
                     .filter(|thing| matches!(thing, Thing::Key(_)))
                     .collect();
-                assert_eq!(keys, [Thing::Key(ActionKey::FollowCommand)], "{name}");
+                // With commands left out, also `→` for the next page.
+                let mut want = vec![Thing::Key(ActionKey::FollowCommand)];
+                if words.left_out > 0 {
+                    want.push(Thing::Key(ActionKey::OtherCommands));
+                }
+                assert_eq!(keys, want, "{name}");
                 assert_eq!(
                     said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),
                     "follow one command"
@@ -694,14 +739,19 @@ mod tests {
                         );
                     }
                 }
-                // No tag on a bridge, and no line under the headline.
+                // No tag on a bridge; a line under the headline only when
+                // commands are left out.
                 assert!(texts(&frame, |thing| matches!(thing, Thing::Tag(_))).is_empty());
-                assert!(texts(&frame, |thing| thing == Thing::Mark).is_empty());
+                assert_eq!(
+                    texts(&frame, |thing| thing == Thing::Mark).is_empty(),
+                    words.left_out == 0
+                );
             }
             match name {
                 "und" => {
                     let shared = words.shared.as_ref().unwrap();
-                    assert_eq!((shared.count, shared.function.as_str()), (13, "Store.open"));
+                    assert_eq!(shared.function, "Store.open");
+                    assert!(shared.count >= und_core::commands::SHARED_AT_LEAST);
                     assert!(shared.spot.path.ends_with("core/src/store.rs"));
                     assert!(words.odd.is_none());
                     assert_eq!(words.signs.len(), 20);

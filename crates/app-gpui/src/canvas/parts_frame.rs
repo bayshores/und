@@ -3304,13 +3304,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         // Nor do they cover the signs of a command-line tool.
         if let Some(said) = commands {
-            for slab in 0..said.signs.len() {
-                if let Some(sign) =
-                    crate::canvas::parts_commands::sign_bounds(scene, view, said, slab, measure)
-                {
-                    taken.push(sign);
-                }
-            }
+            taken.extend(
+                crate::canvas::parts_commands::sign_places(scene, view, said, measure)
+                    .into_iter()
+                    .flatten(),
+            );
         }
         let mut busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
