@@ -155,6 +155,10 @@ pub enum Thing {
     Edge(usize),
     /// Under the headline of board B6: the features whose code is gone.
     Gone,
+    /// The cursor of a typed feature name.
+    Caret,
+    /// The sentence of a refused feature name.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -237,6 +241,14 @@ pub enum ActionKey {
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
     GotIt,
+    /// Next to a selected feature's name, Enter: walks that feature.
+    WalkThis,
+    /// Next to a selected feature's name, R: its name becomes a typed line.
+    Rename,
+    /// Next to a selected feature's name, H: hides the feature.
+    Hide,
+    /// Next to a typed name, Enter: keeps it.
+    KeepName,
 }
 
 impl ActionKey {
@@ -248,7 +260,11 @@ impl ActionKey {
             | ActionKey::Done
             | ActionKey::NextRequest
             | ActionKey::OpenFound
-            | ActionKey::Walk => "Enter",
+            | ActionKey::Walk
+            | ActionKey::WalkThis
+            | ActionKey::KeepName => "Enter",
+            ActionKey::Rename => "R",
+            ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
@@ -281,6 +297,10 @@ impl ActionKey {
             ActionKey::Exact => "show the exact picture",
             ActionKey::ByFeature => "show what it does",
             ActionKey::GotIt => "got it",
+            ActionKey::WalkThis => "walk me through it",
+            ActionKey::Rename => "rename it",
+            ActionKey::Hide => "hide it",
+            ActionKey::KeepName => "keep this name",
         }
     }
 
@@ -297,6 +317,8 @@ impl ActionKey {
                 | ActionKey::NextRequest
                 | ActionKey::OpenFound
                 | ActionKey::Walk
+                | ActionKey::WalkThis
+                | ActionKey::KeepName
         )
     }
 }
@@ -372,7 +394,6 @@ pub enum DrawOp {
 }
 
 impl DrawOp {
-    #[cfg(test)]
     pub fn what(&self) -> Thing {
         match self {
             DrawOp::Polygon { what, .. }
@@ -1058,6 +1079,26 @@ pub struct PartsMode<'a> {
     /// The walked feature's way, the stop the reader is (or was last) at,
     /// and how far the view has come to frame its stops (0 to 1, eased).
     pub walk_view: Option<(&'a Way, usize, f32)>,
+    /// The feature selected on the picture by feature, with its typed
+    /// name (`parts_edit`).
+    pub edit: Option<EditView<'a>>,
+    /// A feature being hidden: its ground, and how far it has sunk (0 to
+    /// 1). It sinks and fades out.
+    pub hiding: Option<(usize, f32)>,
+    /// After a feature was hidden: the picture before, and how far the
+    /// other features have come from their old places (0 to 1).
+    pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,
+}
+
+/// The selected feature as the frame draws it.
+#[derive(Clone, Copy, Debug)]
+pub struct EditView<'a> {
+    /// The feature's ground.
+    pub ground: usize,
+    /// The name being typed in place of the name.
+    pub typing: Option<&'a str>,
+    /// The sentence of a refused name.
+    pub refused: Option<&'a str>,
 }
 
 /// A painted frame.
@@ -2960,7 +3001,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.extend([ActionKey::Update, ActionKey::Later]);
         }
         (None, _) if explained.is_some() => {
-            if mode.walk.is_some() {
+            if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
             }
             // A project laid out as areas has no exact picture to show.
@@ -3076,6 +3117,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     said,
                     colors,
                     measure,
+                    None,
                     |_| 1.0,
                 ) {
                     keep(area.origin);
@@ -3215,6 +3257,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 said,
                 colors,
                 measure,
+                None,
                 |_| 1.0,
             )
             .into_iter()
@@ -3414,7 +3457,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             _ => None,
         }
     });
+    let edit = mode
+        .edit
+        .filter(|_| explained.is_some() && following.is_none());
+    let picked = |g: usize| edit.is_some_and(|edit| edit.ground == g);
     let lit_ground = |g: usize| match pointed {
+        _ if picked(g) => true,
         Some(Target::Word(Names::Ground(lit))) => lit == g,
         Some(Target::Word(Names::Project)) => true,
         Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
@@ -3542,7 +3590,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     GroundSide::Sends => colors.sends,
                     GroundSide::Answers => colors.answers,
                 };
-                let lit = chosen(Target::Block(at));
+                // The blocks of a selected feature are lit with its edge.
+                let lit = chosen(Target::Block(at)) || picked(at.ground);
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
@@ -3837,9 +3886,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
+    let typed_name = edit.and_then(|edit| Some((edit.ground, edit.typing?)));
+    let mut picked_name = None;
     if let Some(said) = explained.and_then(|ex| ex.words) {
-        let boxes =
-            features::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
+        let boxes = features::feature_name_ops(
+            &mut ops,
+            scene,
+            &view,
+            said,
+            colors,
+            measure,
+            typed_name,
+            |g| {
                 if rm {
                     1.0
                 } else {
@@ -3847,7 +3905,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
                     )
                 }
-            });
+            },
+        );
         // A name the window would cut (the view frames a walked
         // feature's stops) is left out whole, and so is one that falls into
         // the top line or the keys.
@@ -3865,6 +3924,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             |op| !matches!(op, DrawOp::Text { what: Thing::FeatureName(g), .. } if cut.contains(g)),
         );
         let boxes = boxes.into_iter().filter(|(g, _)| !cut.contains(g));
+        let boxes: Vec<(usize, Bounds<f32>)> = boxes.collect();
+        picked_name = edit.and_then(|edit| boxes.iter().find(|(g, _)| *g == edit.ground).copied());
         // A click on a feature's name walks it.
         for (g, area) in boxes {
             hits.push(Hit {
@@ -4245,6 +4306,100 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // Next to a selected feature's name: its keys, or while its name is
+    // typed, the cursor and what Enter does or why the name was refused.
+    if let (Some(edit), Some((g, name))) = (edit, picked_name) {
+        // The keys step past what they would cover: a block, a name, a
+        // tag or a note.
+        let obstacles: Vec<Bounds<f32>> = ops
+            .iter()
+            .filter(|op| match op.what() {
+                Thing::Block(_)
+                | Thing::BlockName(_)
+                | Thing::FileName(_)
+                | Thing::GroundName(_)
+                | Thing::Tag(_)
+                | Thing::Note(_)
+                | Thing::Stub(_) => true,
+                Thing::FeatureName(other) => other != g,
+                _ => false,
+            })
+            .filter_map(|op| op_bounds(op, measure))
+            .collect();
+        let room = mode.fit_width.unwrap_or(room.0);
+        let covered = beside_name_ops(
+            &mut ops, &mut hits, edit, name, &obstacles, room, colors, press, t, rm, measure,
+        );
+        // What the keys still lie over steps back, so they read clearly.
+        if !covered.is_empty() {
+            // A block steps back whole, with its name.
+            let mut stepped: Vec<Thing> = Vec::new();
+            for op in &ops {
+                if let Thing::Block(at) = op.what() {
+                    if op_bounds(op, measure)
+                        .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
+                        && !stepped.contains(&Thing::Block(at))
+                    {
+                        stepped.extend([Thing::Block(at), Thing::BlockName(at)]);
+                    }
+                }
+            }
+            for op in &mut ops {
+                if stepped.contains(&op.what()) {
+                    *op = fade_op(op.clone(), UNDER_KEYS);
+                    continue;
+                }
+                let under = match op.what() {
+                    Thing::FileName(_) | Thing::Tag(_) | Thing::Bridge(_) => true,
+                    Thing::FeatureName(other) => other != g,
+                    _ => false,
+                };
+                if under
+                    && op_bounds(op, measure)
+                        .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
+                {
+                    *op = fade_op(op.clone(), UNDER_KEYS);
+                }
+            }
+        }
+    }
+    // A feature being hidden sinks and fades; after it, the others come
+    // from their old places.
+    if !rm {
+        if let Some((g, share)) = mode.hiding {
+            let share = crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            for op in &mut ops {
+                if ground_of(scene, op.what()) == Some(g) {
+                    *op = fade_op(
+                        shift_op(op.clone(), point(0.0, SINK_PX * share)),
+                        1.0 - share,
+                    );
+                }
+            }
+        }
+        if let (Some((old, old_explained, share)), Some(said)) =
+            (mode.closing, explained.and_then(|ex| ex.words))
+        {
+            let left = 1.0 - crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            let from: Vec<Option<Pt>> = (0..scene.grounds.len())
+                .map(|g| {
+                    let key = &said.explained.features.get(scene.grounds[g].feature?)?.key;
+                    let was = crate::canvas::parts_edit::ground_of(old, old_explained, key)?;
+                    let (a, b) = (old.grounds[was].area, scene.grounds[g].area);
+                    let (p, q) = (view.at(a.x, a.y, a.z), view.at(b.x, b.y, b.z));
+                    Some(point((p.x - q.x) * left, (p.y - q.y) * left))
+                })
+                .collect();
+            if left > 0.0 {
+                for op in &mut ops {
+                    if let Some(by) = ground_of(scene, op.what()).and_then(|g| from[g]) {
+                        *op = shift_op(op.clone(), by);
+                    }
+                }
+            }
+        }
+    }
+
     Frame {
         ops,
         hits,
@@ -4252,6 +4407,445 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         view: Some(view),
         pointed,
     }
+}
+
+/// How far a hidden feature sinks, in pixels.
+const SINK_PX: f32 = 28.0;
+/// Between a feature's name and the keys next to it, and between them.
+const BESIDE_GAP: f32 = 18.0;
+const BESIDE_KEY_GAP: f32 = 26.0;
+/// The height a key with its words takes on the line.
+const BESIDE_BAND: f32 = 30.0;
+/// What the keys next to a name lie over is drawn at this share of its
+/// opacity.
+const UNDER_KEYS: f32 = 0.22;
+/// The cursor of a typed name, for the name's line.
+const NAME_CARET_SHARE: f32 = 0.8;
+
+/// The ground a drawing command belongs to, for the motion of a feature
+/// being hidden or closing up: its ground, its slabs, blocks, names and
+/// edges, and the bridges it sends.
+fn ground_of(scene: &PartsScene, what: Thing) -> Option<usize> {
+    match what {
+        Thing::Ground(g)
+        | Thing::Rim(g)
+        | Thing::GroundName(g)
+        | Thing::FeatureName(g)
+        | Thing::Edge(g) => Some(g),
+        Thing::Slab(at) | Thing::FileName(at) => Some(at.ground),
+        Thing::Block(at) | Thing::BlockName(at) => Some(at.ground),
+        Thing::Bridge(b) | Thing::Tag(b) | Thing::Light(b) => {
+            Some(scene.bridges.get(b)?.from_slab.ground)
+        }
+        _ => None,
+    }
+}
+
+/// A drawing command moved by `by`.
+fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
+    let at = |p: Pt| point(p.x + by.x, p.y + by.y);
+    match op {
+        DrawOp::Polygon {
+            points,
+            fill,
+            edge,
+            what,
+        } => DrawOp::Polygon {
+            points: points.into_iter().map(at).collect(),
+            fill,
+            edge,
+            what,
+        },
+        DrawOp::Line {
+            from,
+            to,
+            width,
+            color,
+            what,
+        } => DrawOp::Line {
+            from: at(from),
+            to: at(to),
+            width,
+            color,
+            what,
+        },
+        DrawOp::Ring {
+            points,
+            width,
+            color,
+            what,
+        } => DrawOp::Ring {
+            points: points.into_iter().map(at).collect(),
+            width,
+            color,
+            what,
+        },
+        DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color,
+            what,
+        } => DrawOp::Ellipse {
+            center: at(center),
+            rx,
+            ry,
+            color,
+            what,
+        },
+        DrawOp::Rect {
+            bounds,
+            radius,
+            fill,
+            border,
+            what,
+        } => DrawOp::Rect {
+            bounds: Bounds {
+                origin: at(bounds.origin),
+                size: bounds.size,
+            },
+            radius,
+            fill,
+            border,
+            what,
+        },
+        DrawOp::Text {
+            text,
+            at: place,
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        } => DrawOp::Text {
+            text,
+            at: at(place),
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        },
+        DrawOp::Key {
+            axes,
+            origin,
+            label,
+            state,
+            palette,
+            what,
+        } => DrawOp::Key {
+            axes,
+            origin: at(origin),
+            label,
+            state,
+            palette,
+            what,
+        },
+    }
+}
+
+/// A drawing command at `share` of its opacity.
+fn fade_op(op: DrawOp, share: f32) -> DrawOp {
+    let f = |color: Hsla| color.opacity(color.a * share);
+    match op {
+        DrawOp::Polygon {
+            points,
+            fill,
+            edge,
+            what,
+        } => DrawOp::Polygon {
+            points,
+            fill: f(fill),
+            edge: edge.map(f),
+            what,
+        },
+        DrawOp::Line {
+            from,
+            to,
+            width,
+            color,
+            what,
+        } => DrawOp::Line {
+            from,
+            to,
+            width,
+            color: f(color),
+            what,
+        },
+        DrawOp::Ring {
+            points,
+            width,
+            color,
+            what,
+        } => DrawOp::Ring {
+            points,
+            width,
+            color: f(color),
+            what,
+        },
+        DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color,
+            what,
+        } => DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color: f(color),
+            what,
+        },
+        DrawOp::Rect {
+            bounds,
+            radius,
+            fill,
+            border,
+            what,
+        } => DrawOp::Rect {
+            bounds,
+            radius,
+            fill: f(fill),
+            border: border.map(f),
+            what,
+        },
+        DrawOp::Text {
+            text,
+            at,
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        } => DrawOp::Text {
+            text,
+            at,
+            size,
+            line_height,
+            color: f(color),
+            weight,
+            mono,
+            halo,
+            what,
+        },
+        other => other,
+    }
+}
+
+/// The box a drawing command covers on the screen, for the shapes and
+/// words the keys next to a name must not cover.
+fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
+    let around = |points: &[Pt]| {
+        let first = *points.first()?;
+        let (mut lo, mut hi) = (first, first);
+        for p in points {
+            lo = point(lo.x.min(p.x), lo.y.min(p.y));
+            hi = point(hi.x.max(p.x), hi.y.max(p.y));
+        }
+        Some(Bounds {
+            origin: lo,
+            size: size(hi.x - lo.x, hi.y - lo.y),
+        })
+    };
+    match op {
+        DrawOp::Polygon { points, .. } | DrawOp::Ring { points, .. } => around(points),
+        DrawOp::Line { from, to, .. } => around(&[*from, *to]),
+        DrawOp::Rect { bounds, .. } => Some(*bounds),
+        DrawOp::Text {
+            text,
+            at,
+            size: font,
+            line_height,
+            weight,
+            mono,
+            ..
+        } => Some(Bounds {
+            origin: *at,
+            size: size(measure.width(text, *font, *weight, *mono), *line_height),
+        }),
+        _ => None,
+    }
+}
+
+/// The keys next to a selected feature's name, on the name's line:
+/// `Enter` "walk me through it", `R` "rename it", `H` "hide it". While the
+/// name is typed: the cursor after it, then `Enter` "keep this name", or
+/// the sentence of a refused name.
+#[allow(clippy::too_many_arguments, reason = "what the keys need to be drawn")]
+fn beside_name_ops(
+    ops: &mut Vec<DrawOp>,
+    hits: &mut Vec<Hit>,
+    edit: EditView,
+    name: Bounds<f32>,
+    obstacles: &[Bounds<f32>],
+    room: f32,
+    colors: &PartsColors,
+    press: Option<(ActionKey, f32)>,
+    t: f32,
+    rm: bool,
+    measure: &dyn Measure,
+) -> Vec<Bounds<f32>> {
+    let middle = name.origin.y + name.size.height / 2.0;
+    let mut x = name.origin.x + name.size.width;
+    if edit.typing.is_some() {
+        let height = name.size.height * NAME_CARET_SHARE;
+        let on = rm || (t * 1.1).fract() < 0.6;
+        if on {
+            ops.push(DrawOp::Rect {
+                bounds: Bounds {
+                    origin: point(x + 3.0, middle - height / 2.0),
+                    size: size(2.0, height),
+                },
+                radius: 0.0,
+                fill: colors.accent,
+                border: None,
+                what: Thing::Caret,
+            });
+        }
+        x += 5.0;
+        if let Some(refused) = edit.refused {
+            ops.push(DrawOp::Text {
+                text: refused.to_string(),
+                at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
+                size: KEY_WORDS_SIZE,
+                line_height: KEY_WORDS_HEIGHT,
+                color: colors.text,
+                weight: FontWeight::NORMAL,
+                mono: false,
+                halo: None,
+                what: Thing::Refused,
+            });
+            return Vec::new();
+        }
+    }
+    let keys: &[ActionKey] = if edit.typing.is_some() {
+        &[ActionKey::KeepName]
+    } else {
+        &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
+    };
+    x += BESIDE_GAP;
+    // Each key with its words, as one piece on the line.
+    let pieces: Vec<f32> = keys
+        .iter()
+        .map(|key| {
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            (KEY_DEPTH + key_width(key.label())) * 0.866
+                + 14.0
+                + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
+        })
+        .collect();
+    let band = |x: f32, width: f32| Bounds {
+        origin: point(x, middle - BESIDE_BAND / 2.0),
+        size: size(width, BESIDE_BAND),
+    };
+    // Where every piece goes: past anything it would cover, while the
+    // line still fits in the window; else where it would have gone.
+    let mut places = Vec::new();
+    let mut at = x;
+    for &width in &pieces {
+        let mut tries = 0;
+        while let Some(block) = obstacles
+            .iter()
+            .filter(|o| overlaps(&band(at, width), o, 0.0))
+            .map(|o| o.origin.x + o.size.width)
+            .reduce(f32::max)
+        {
+            at = block + 10.0;
+            tries += 1;
+            if tries > 20 {
+                break;
+            }
+        }
+        places.push(at);
+        at += width + BESIDE_KEY_GAP;
+    }
+    // When stepping past does not fit, the keys stand right after the
+    // name and what they lie over steps back (the bands returned).
+    let mut covered = Vec::new();
+    if at - BESIDE_KEY_GAP > room - 12.0 {
+        // Right after the name; on a name near the window's right edge,
+        // ending just before the name instead.
+        let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len() - 1) as f32;
+        let mut at = if x + total > room - 12.0 {
+            (name.origin.x - BESIDE_GAP - total).max(12.0)
+        } else {
+            x
+        };
+        places.clear();
+        for &width in &pieces {
+            places.push(at);
+            covered.push(band(at, width));
+            at += width + BESIDE_KEY_GAP;
+        }
+    }
+    for (&key, &x) in keys.iter().zip(&places) {
+        let width = key_width(key.label());
+        let origin_x = x + KEY_DEPTH * 0.866;
+        let origin_y = middle
+            - ((width + KEY_DEPTH) / 2.0
+                - crate::canvas::draw::key::BASE_HEIGHT
+                - crate::canvas::draw::key::CAP_BOX_HEIGHT)
+                / 2.0;
+        let pressed = match press {
+            Some((down, since)) if down == key => keycap_press(since, 0.0, rm),
+            _ => 0.0,
+        };
+        let main = key.is_main();
+        let mut palette = colors.keys;
+        if main {
+            palette.main.cap = brighten(palette.main.cap, 0.06 * pressed);
+        }
+        ops.push(DrawOp::Key {
+            axes: KEY_AXES,
+            origin: point(origin_x, origin_y),
+            label: key.label(),
+            state: KeyState {
+                main,
+                pressed,
+                lift: 0.0,
+            },
+            palette: Box::new(palette),
+            what: Thing::Key(key),
+        });
+        let words_x = origin_x + width * 0.866 + 14.0;
+        let weight = if main {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let words = key.words();
+        let words_width = measure.width(words, KEY_WORDS_SIZE, weight, false);
+        ops.push(DrawOp::Text {
+            text: words.to_string(),
+            at: point(words_x, middle - KEY_WORDS_HEIGHT / 2.0),
+            size: KEY_WORDS_SIZE,
+            line_height: KEY_WORDS_HEIGHT,
+            color: colors.text,
+            weight,
+            mono: false,
+            halo: None,
+            what: Thing::KeyWords(key),
+        });
+        hits.push(Hit {
+            target: Target::Key(key),
+            area: Bounds {
+                origin: point(x, middle - 30.0),
+                size: size(words_x + words_width - x, 60.0),
+            },
+            group: 0,
+        });
+    }
+    covered
 }
 
 fn motion_sweep_start() -> f32 {
@@ -4868,6 +5462,9 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
             },
         };
         build_frame(&input, &CharMeasure)
