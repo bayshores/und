@@ -2070,7 +2070,7 @@
                           "type": "text",
                           "id": "b7hWb",
                           "name": "Legend meaning A block",
-                          "fill": "#929BAD",
+                          "fill": "#C0C8D6",
                           "content": "one file",
                           "fontFamily": "B612",
                           "fontSize": 12,
@@ -2099,7 +2099,7 @@
                           "type": "text",
                           "id": "Trt6U",
                           "name": "Legend meaning Wide",
-                          "fill": "#929BAD",
+                          "fill": "#C0C8D6",
                           "content": "many lines of code",
                           "fontFamily": "B612",
                           "fontSize": 12,
@@ -2128,7 +2128,7 @@
                           "type": "text",
                           "id": "UgaHd",
                           "name": "Legend meaning Tall",
-                          "fill": "#929BAD",
+                          "fill": "#C0C8D6",
                           "content": "many files use it",
                           "fontFamily": "B612",
                           "fontSize": 12,
@@ -2157,7 +2157,7 @@
                           "type": "text",
                           "id": "HjPQe",
                           "name": "Legend meaning A floor",
-                          "fill": "#929BAD",
+                          "fill": "#C0C8D6",
                           "content": "the job of the file",
                           "fontFamily": "B612",
                           "fontSize": 12,
@@ -2186,7 +2186,7 @@
                           "type": "text",
                           "id": "S8Tm8",
                           "name": "Legend meaning Left to right",
-                          "fill": "#929BAD",
+                          "fill": "#C0C8D6",
                           "content": "steps from the start",
                           "fontFamily": "B612",
                           "fontSize": 12,
@@ -2288,11 +2288,11 @@
                               "type": "text",
                               "id": "Bh67J",
                               "name": "Starts & Shell title",
-                              "fill": "#929BAD",
+                              "fill": "#B5A2F0",
                               "content": "Starts & Shell",
                               "fontFamily": "B612",
                               "fontSize": 12,
-                              "fontWeight": "normal"
+                              "fontWeight": "700"
                             }
                           ]
                         },
@@ -2453,11 +2453,11 @@
                               "type": "text",
                               "id": "b7i2e5",
                               "name": "Screens title",
-                              "fill": "#929BAD",
+                              "fill": "#E79BB6",
                               "content": "Screens",
                               "fontFamily": "B612",
                               "fontSize": 12,
-                              "fontWeight": "normal"
+                              "fontWeight": "700"
                             }
                           ]
                         },
@@ -2652,11 +2652,11 @@
                               "type": "text",
                               "id": "Uuq8X",
                               "name": "Shared Pieces title",
-                              "fill": "#929BAD",
+                              "fill": "#6FCFC0",
                               "content": "Shared Pieces",
                               "fontFamily": "B612",
                               "fontSize": 12,
-                              "fontWeight": "normal"
+                              "fontWeight": "700"
                             }
                           ]
                         },
@@ -2885,11 +2885,11 @@
                               "type": "text",
                               "id": "OemoD",
                               "name": "Data & Helpers title",
-                              "fill": "#929BAD",
+                              "fill": "#9AA6BF",
                               "content": "Data & Helpers",
                               "fontFamily": "B612",
                               "fontSize": 12,
-                              "fontWeight": "normal"
+                              "fontWeight": "700"
                             }
                           ]
                         },
@@ -4839,7 +4839,7 @@
                   "x": 201.13,
                   "y": 440.5,
                   "name": "Ground name Web app",
-                  "fill": "#F4F6FA",
+                  "fill": "#A6B4DC",
                   "content": "web app",
                   "fontFamily": "B612",
                   "fontSize": 18,
@@ -4851,25 +4851,10 @@
                   "x": 608.15,
                   "y": 675.5,
                   "name": "Ground name Server",
-                  "fill": "#F4F6FA",
+                  "fill": "#D9BA92",
                   "content": "server",
                   "fontFamily": "B612",
                   "fontSize": 18,
-                  "fontWeight": "700"
-                },
-                {
-                  "type": "text",
-                  "id": "zLGUw",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "this is scan-videos, every piece of its code and how they call each other",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
                   "fontWeight": "700"
                 },
                 {
@@ -4911,17 +4896,126 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "txHzD",
+                      "type": "frame",
+                      "id": "H4oeNo",
                       "name": "Callout words",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "each bridge is one request from the web app to the server, there are 4",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "width": 380,
+                      "height": 46.4,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "F8N1B",
+                          "x": 0,
+                          "y": 0,
+                          "name": "Run each",
+                          "fill": "#F4F6FA",
+                          "content": "each",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "Y6GWK",
+                          "x": 41,
+                          "y": 0,
+                          "name": "Run bridge",
+                          "fill": "#7DCFE8",
+                          "content": "bridge",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "o13TH",
+                          "x": 96,
+                          "y": 0,
+                          "name": "Run is one request from ",
+                          "fill": "#F4F6FA",
+                          "content": "is one request from the",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "dQFTs",
+                          "x": 283,
+                          "y": 0,
+                          "name": "Run web app",
+                          "fill": "#A6B4DC",
+                          "content": "web app",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "LUjSL",
+                          "x": 353,
+                          "y": 0,
+                          "name": "Run to",
+                          "fill": "#F4F6FA",
+                          "content": "to",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "lizdX",
+                          "x": 0,
+                          "y": 23.2,
+                          "name": "Run the",
+                          "fill": "#F4F6FA",
+                          "content": "the",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "lAPcU",
+                          "x": 31,
+                          "y": 23.2,
+                          "name": "Run server",
+                          "fill": "#D9BA92",
+                          "content": "server",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "t6vJk",
+                          "x": 79,
+                          "y": 23.2,
+                          "name": "Run , there are",
+                          "fill": "#F4F6FA",
+                          "content": ", there are",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "F9bTdR",
+                          "x": 164,
+                          "y": 23.2,
+                          "name": "Run 4",
+                          "fill": "#F4F6FA",
+                          "content": "4",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        }
+                      ]
                     }
                   ]
                 },
@@ -5083,13 +5177,51 @@
                       "fontWeight": "700"
                     },
                     {
-                      "type": "text",
-                      "id": "ZkZwV",
+                      "type": "frame",
+                      "id": "Ks365",
                       "name": "Key more",
-                      "fill": "#C0C8D6",
-                      "content": "Claude Code reads it, about 3,000 tokens",
-                      "fontFamily": "B612",
-                      "fontSize": 18
+                      "width": 361,
+                      "height": 22,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "JNHC8",
+                          "x": 0,
+                          "y": 0,
+                          "name": "Run Claude Code reads it",
+                          "fill": "#C0C8D6",
+                          "content": "Claude Code reads it, about",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18
+                        },
+                        {
+                          "type": "text",
+                          "id": "VUMkZ",
+                          "x": 245,
+                          "y": 0,
+                          "name": "Run 3,000",
+                          "fill": "#C0C8D6",
+                          "content": "3,000",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "jUefQ",
+                          "x": 304,
+                          "y": 0,
+                          "name": "Run tokens",
+                          "fill": "#C0C8D6",
+                          "content": "tokens",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18
+                        }
+                      ]
                     }
                   ]
                 },
@@ -5247,8 +5379,7 @@
                       "fill": "#F4F6FA",
                       "content": "not now",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -5389,8 +5520,7 @@
                       "fill": "#F4F6FA",
                       "content": "use another agent",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -5410,6 +5540,70 @@
                   "fill": "#F4F6FA",
                   "width": 20.48090000000002,
                   "height": 11.835999999999899
+                },
+                {
+                  "type": "frame",
+                  "id": "gjn4x",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "width": 700,
+                  "height": 65,
+                  "layout": "none",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "v7BdZQ",
+                      "x": 0,
+                      "y": 0,
+                      "name": "Run this is",
+                      "fill": "#F4F6FA",
+                      "content": "this is",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "J0QBO6",
+                      "x": 83,
+                      "y": 0,
+                      "name": "Run scan-videos",
+                      "fill": "#8CC0FA",
+                      "content": "scan-videos",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "GX2PI",
+                      "x": 228,
+                      "y": 0,
+                      "name": "Run , every piece of its",
+                      "fill": "#F4F6FA",
+                      "content": ", every piece of its code and how",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "Q1GZ7",
+                      "x": 0,
+                      "y": 32.5,
+                      "name": "Run they call each other",
+                      "fill": "#F4F6FA",
+                      "content": "they call each other",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    }
+                  ]
                 }
               ]
             }
@@ -7177,7 +7371,7 @@
                           "type": "text",
                           "id": "ubBOh",
                           "name": "Label word Web app",
-                          "fill": "#F4F6FA",
+                          "fill": "#A6B4DC",
                           "content": "web app",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -7200,7 +7394,7 @@
                           "type": "text",
                           "id": "e1ZJ8",
                           "name": "Label word Server",
-                          "fill": "#F4F6FA",
+                          "fill": "#D9BA92",
                           "content": "server",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -7726,8 +7920,7 @@
                       "fill": "#F4F6FA",
                       "content": "back",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -7868,8 +8061,7 @@
                       "fill": "#F4F6FA",
                       "content": "got it",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -7952,22 +8144,138 @@
                   "id": "Nfslv",
                   "name": "Sentence part",
                   "width": "fill_container",
-                  "height": 128,
-                  "layout": "none",
+                  "layout": "vertical",
+                  "padding": [
+                    0,
+                    28
+                  ],
                   "children": [
                     {
-                      "type": "text",
-                      "id": "kn3Vt",
-                      "x": 28,
-                      "y": 0,
-                      "name": "Stop sentence",
-                      "fill": "#F4F6FA",
-                      "content": "this is where the server creates\nthe scan. it picks the next\nnumber, saves an empty scan in\nSCANS and sends the number back",
-                      "lineHeight": 1.35,
-                      "fontFamily": "B612",
-                      "fontSize": 24,
-                      "fontWeight": "700",
-                      "letterSpacing": -0.5
+                      "type": "frame",
+                      "id": "Cj05N",
+                      "name": "Panel sentence",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "veT8T",
+                          "name": "Row 1",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "UdMM8",
+                              "name": "Run this is where the ",
+                              "fill": "#F4F6FA",
+                              "content": "this is where the ",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            },
+                            {
+                              "type": "text",
+                              "id": "Kz89o",
+                              "name": "Run server",
+                              "fill": "#D9BA92",
+                              "content": "server",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            },
+                            {
+                              "type": "text",
+                              "id": "T0mlM2",
+                              "name": "Run  creates",
+                              "fill": "#F4F6FA",
+                              "content": " creates",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "qq1FA",
+                          "name": "Row 2",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "AMhcv",
+                              "name": "Run the scan. it picks t",
+                              "fill": "#F4F6FA",
+                              "content": "the scan. it picks the next",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "N9uye0",
+                          "name": "Row 3",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "tPJow",
+                              "name": "Run number, saves an emp",
+                              "fill": "#F4F6FA",
+                              "content": "number, saves an empty scan in",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "Hd6gA",
+                          "name": "Row 4",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "Brkq1",
+                              "name": "Run SCANS",
+                              "fill": "#D9BA92",
+                              "content": "SCANS",
+                              "lineHeight": 1.408695652173913,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 23,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "osp8c",
+                              "name": "Run  and sends the numbe",
+                              "fill": "#F4F6FA",
+                              "content": " and sends the number back",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -8566,17 +8874,61 @@
                   ],
                   "children": [
                     {
-                      "type": "text",
-                      "id": "zlGFw",
+                      "type": "frame",
+                      "id": "D2toA",
                       "name": "Memory warning",
-                      "fill": "#D9A04A",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "SCANS only lives in memory, so every scan is gone when the server restarts",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "kUoHC",
+                          "name": "Row 1",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "TK2HT",
+                              "name": "Run SCANS",
+                              "fill": "#D9A04A",
+                              "content": "SCANS",
+                              "lineHeight": 1.5466666666666666,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 15,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "Uv7sf",
+                              "name": "Run  only lives in memor",
+                              "fill": "#D9A04A",
+                              "content": " only lives in memory, so every scan is",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "D9lMyu",
+                          "name": "Row 2",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "nbUsL",
+                              "name": "Run gone when the server",
+                              "fill": "#D9A04A",
+                              "content": "gone when the server restarts",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -10376,7 +10728,7 @@
                   "x": 201.13,
                   "y": 440.5,
                   "name": "Ground name web app",
-                  "fill": "#F4F6FA",
+                  "fill": "#A6B4DC",
                   "content": "web app",
                   "fontFamily": "B612",
                   "fontSize": 18,
@@ -10388,25 +10740,10 @@
                   "x": 608.15,
                   "y": 675.5,
                   "name": "Ground name server",
-                  "fill": "#F4F6FA",
+                  "fill": "#D9BA92",
                   "content": "server",
                   "fontFamily": "B612",
                   "fontSize": 18,
-                  "fontWeight": "700"
-                },
-                {
-                  "type": "text",
-                  "id": "Qah29",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "scan-videos is a web app that talks to its own server",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
                   "fontWeight": "700"
                 },
                 {
@@ -10513,17 +10850,101 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "umnrs",
+                      "type": "frame",
+                      "id": "v5Nxq",
                       "name": "Callout words",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "each bridge is one request from the web app to the server",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "width": 380,
+                      "height": 46.4,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "rzmgI",
+                          "x": 0,
+                          "y": 0,
+                          "name": "Run each",
+                          "fill": "#F4F6FA",
+                          "content": "each",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "K6yLT8",
+                          "x": 41,
+                          "y": 0,
+                          "name": "Run bridge",
+                          "fill": "#7DCFE8",
+                          "content": "bridge",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "dxQ3x",
+                          "x": 96,
+                          "y": 0,
+                          "name": "Run is one request from ",
+                          "fill": "#F4F6FA",
+                          "content": "is one request from the",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "OHJ91",
+                          "x": 283,
+                          "y": 0,
+                          "name": "Run web app",
+                          "fill": "#A6B4DC",
+                          "content": "web app",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "t0IQh",
+                          "x": 353,
+                          "y": 0,
+                          "name": "Run to",
+                          "fill": "#F4F6FA",
+                          "content": "to",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "HjJmz",
+                          "x": 0,
+                          "y": 23.2,
+                          "name": "Run the",
+                          "fill": "#F4F6FA",
+                          "content": "the",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "kLWkg",
+                          "x": 31,
+                          "y": 23.2,
+                          "name": "Run server",
+                          "fill": "#D9BA92",
+                          "content": "server",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        }
+                      ]
                     }
                   ]
                 },
@@ -10567,18 +10988,64 @@
                   "alignItems": "end",
                   "children": [
                     {
-                      "type": "text",
-                      "id": "clqNr",
+                      "type": "frame",
+                      "id": "dEZkt",
                       "name": "Callout words",
-                      "fill": "#D9A04A",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "deleteScan doesn't delete anything, it calls createScan",
-                      "lineHeight": 1.45,
-                      "textAlign": "right",
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "width": 300,
+                      "height": 46.4,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "KIlRq",
+                          "x": 1,
+                          "y": 0.3200000000000003,
+                          "name": "Run deleteScan",
+                          "fill": "#D9A04A",
+                          "content": "deleteScan",
+                          "lineHeight": 1.5466666666666666,
+                          "fontFamily": "JetBrains Mono",
+                          "fontSize": 15,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "g5evuC",
+                          "x": 98,
+                          "y": 0,
+                          "name": "Run doesn't delete anyth",
+                          "fill": "#D9A04A",
+                          "content": "doesn't delete anything, it",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "v7zcXJ",
+                          "x": 168,
+                          "y": 23.2,
+                          "name": "Run calls",
+                          "fill": "#D9A04A",
+                          "content": "calls",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "D5KG1C",
+                          "x": 209,
+                          "y": 23.52,
+                          "name": "Run createScan",
+                          "fill": "#D9A04A",
+                          "content": "createScan",
+                          "lineHeight": 1.5466666666666666,
+                          "fontFamily": "JetBrains Mono",
+                          "fontSize": 15,
+                          "fontWeight": "700"
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -10888,8 +11355,7 @@
                       "fill": "#F4F6FA",
                       "content": "quiz me",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -10909,6 +11375,44 @@
                   "fill": "#F4F6FA",
                   "width": 18.86148000000003,
                   "height": 14.134999999999991
+                },
+                {
+                  "type": "frame",
+                  "id": "A2Jnb",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "width": 700,
+                  "height": 32.5,
+                  "layout": "none",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "CTbqx",
+                      "x": 0,
+                      "y": 0,
+                      "name": "Run scan-videos",
+                      "fill": "#8CC0FA",
+                      "content": "scan-videos",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "OJ2jd",
+                      "x": 153,
+                      "y": 0,
+                      "name": "Run is a web app that ta",
+                      "fill": "#F4F6FA",
+                      "content": "is a web app that talks to its own server",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    }
+                  ]
                 }
               ]
             }
@@ -12676,7 +13180,7 @@
                           "type": "text",
                           "id": "ELPaE",
                           "name": "Label word web app",
-                          "fill": "#F4F6FA",
+                          "fill": "#A6B4DC",
                           "content": "web app",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -12699,7 +13203,7 @@
                           "type": "text",
                           "id": "b0kQL",
                           "name": "Label word server",
-                          "fill": "#F4F6FA",
+                          "fill": "#D9BA92",
                           "content": "server",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -12708,21 +13212,6 @@
                       ]
                     }
                   ]
-                },
-                {
-                  "type": "text",
-                  "id": "nZRRD",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "following POST /scans from the click to the server",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
-                  "fontWeight": "700"
                 },
                 {
                   "type": "rectangle",
@@ -13151,8 +13640,7 @@
                       "fill": "#F4F6FA",
                       "content": "back",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -13189,6 +13677,69 @@
                   "fill": "#F4F6FA",
                   "width": 17.337320000000034,
                   "height": 10.009999999999991
+                },
+                {
+                  "type": "frame",
+                  "id": "t98R1h",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "QrCfl",
+                      "name": "Row 1",
+                      "height": 32.5,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "M2ejhJ",
+                          "name": "Run following ",
+                          "fill": "#F4F6FA",
+                          "content": "following ",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "UYwsm",
+                          "name": "Run POST /scans",
+                          "fill": "#7DCFE8",
+                          "content": "POST /scans",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "n6nY7",
+                          "name": "Run  from the click to t",
+                          "fill": "#F4F6FA",
+                          "content": " from the click to the ",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "Uxx0E",
+                          "name": "Run server",
+                          "fill": "#D9BA92",
+                          "content": "server",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        }
+                      ]
+                    }
+                  ]
                 }
               ]
             },
@@ -13224,18 +13775,100 @@
                   ],
                   "children": [
                     {
-                      "type": "text",
-                      "id": "NXQIv",
+                      "type": "frame",
+                      "id": "YVOhi",
                       "name": "Panel sentence",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "createScan hands the request to postJson, which sends it",
-                      "lineHeight": 1.35,
-                      "fontFamily": "B612",
-                      "fontSize": 24,
-                      "fontWeight": "700",
-                      "letterSpacing": -0.5
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "T45XI",
+                          "name": "Row 1",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "WelFS",
+                              "name": "Run createScan",
+                              "fill": "#A6B4DC",
+                              "content": "createScan",
+                              "lineHeight": 1.408695652173913,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 23,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "QNRaN",
+                              "name": "Run  hands the ",
+                              "fill": "#F4F6FA",
+                              "content": " hands the ",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            },
+                            {
+                              "type": "text",
+                              "id": "iZUS9",
+                              "name": "Run request",
+                              "fill": "#7DCFE8",
+                              "content": "request",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            },
+                            {
+                              "type": "text",
+                              "id": "m9zJc",
+                              "name": "Run  to",
+                              "fill": "#F4F6FA",
+                              "content": " to",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "a2Y2O",
+                          "name": "Row 2",
+                          "height": 32.4,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "RWhF9",
+                              "name": "Run postJson",
+                              "fill": "#A6B4DC",
+                              "content": "postJson",
+                              "lineHeight": 1.408695652173913,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 23,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "o8Xc5H",
+                              "name": "Run , which sends it",
+                              "fill": "#F4F6FA",
+                              "content": ", which sends it",
+                              "lineHeight": 1.3499999999999999,
+                              "fontFamily": "B612",
+                              "fontSize": 24,
+                              "fontWeight": "700",
+                              "letterSpacing": -0.5
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -15713,7 +16346,7 @@
                       "type": "text",
                       "id": "HFfxq",
                       "name": "Label word web app",
-                      "fill": "#8FA3C2",
+                      "fill": "#A6B4DC",
                       "content": "web app",
                       "fontFamily": "B612",
                       "fontSize": 18,
@@ -15736,28 +16369,13 @@
                       "type": "text",
                       "id": "TOGyL",
                       "name": "Label word server",
-                      "fill": "#C4AC90",
+                      "fill": "#D9BA92",
                       "content": "server",
                       "fontFamily": "B612",
                       "fontSize": 18,
                       "fontWeight": "700"
                     }
                   ]
-                },
-                {
-                  "type": "text",
-                  "id": "A0rGR",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "scan-videos lets you upload a video to get it scanned,",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
-                  "fontWeight": "700"
                 },
                 {
                   "type": "text",
@@ -15811,18 +16429,76 @@
                   "alignItems": "end",
                   "children": [
                     {
-                      "type": "text",
-                      "id": "pBYbb",
+                      "type": "frame",
+                      "id": "UOQcU",
                       "name": "Callout words",
-                      "fill": "#E2705C",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "deleting doesn't work yet, deleteScan calls createScan and there's no DELETE request",
-                      "lineHeight": 1.45,
-                      "textAlign": "right",
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "width": 450,
+                      "height": 46.4,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "q5NeoP",
+                          "x": 15,
+                          "y": 0,
+                          "name": "Run deleting doesn't wor",
+                          "fill": "#E2705C",
+                          "content": "deleting doesn't work yet,",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "vxzXN",
+                          "x": 221,
+                          "y": 0.3200000000000003,
+                          "name": "Run deleteScan",
+                          "fill": "#E2705C",
+                          "content": "deleteScan",
+                          "lineHeight": 1.5466666666666666,
+                          "fontFamily": "JetBrains Mono",
+                          "fontSize": 15,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "FYrwd",
+                          "x": 318,
+                          "y": 0,
+                          "name": "Run calls",
+                          "fill": "#E2705C",
+                          "content": "calls",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "mYs0T",
+                          "x": 359,
+                          "y": 0.3200000000000003,
+                          "name": "Run createScan",
+                          "fill": "#E2705C",
+                          "content": "createScan",
+                          "lineHeight": 1.5466666666666666,
+                          "fontFamily": "JetBrains Mono",
+                          "fontSize": 15,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "shxfX",
+                          "x": 216,
+                          "y": 23.2,
+                          "name": "Run and there's no DELET",
+                          "fill": "#E2705C",
+                          "content": "and there's no DELETE request",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -16143,8 +16819,7 @@
                       "fill": "#F4F6FA",
                       "content": "make it yours",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -16285,8 +16960,7 @@
                       "fill": "#F4F6FA",
                       "content": "show the exact picture",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -16323,6 +16997,44 @@
                   "fill": "#F4F6FA",
                   "width": 22.252736000000027,
                   "height": 12.847999999999956
+                },
+                {
+                  "type": "frame",
+                  "id": "n3DMl",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "width": 700,
+                  "height": 32.5,
+                  "layout": "none",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "EzV4U",
+                      "x": 0,
+                      "y": 0,
+                      "name": "Run scan-videos",
+                      "fill": "#8CC0FA",
+                      "content": "scan-videos",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "K2hFW",
+                      "x": 153,
+                      "y": 0,
+                      "name": "Run lets you upload a vi",
+                      "fill": "#F4F6FA",
+                      "content": "lets you upload a video to get it scanned,",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    }
+                  ]
                 }
               ]
             }
@@ -19507,18 +20219,6 @@
                   ]
                 },
                 {
-                  "type": "text",
-                  "id": "twfz1",
-                  "x": 36,
-                  "y": 664,
-                  "name": "Tokens used",
-                  "fill": "#C0C8D6",
-                  "content": "3,140 tokens used on this project so far",
-                  "fontFamily": "B612",
-                  "fontSize": 16,
-                  "fontWeight": "normal"
-                },
-                {
                   "type": "path",
                   "id": "UvFPo",
                   "x": 36,
@@ -19831,8 +20531,7 @@
                       "fill": "#F4F6FA",
                       "content": "change it",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -19990,8 +20689,7 @@
                       "fill": "#F4F6FA",
                       "content": "done",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -20274,8 +20972,7 @@
                       "fill": "#F4F6FA",
                       "content": "islands",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -20416,8 +21113,7 @@
                       "fill": "#F4F6FA",
                       "content": "building",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -20471,6 +21167,46 @@
                   "fill": "#F4F6FA",
                   "width": 20.48090000000002,
                   "height": 11.769999999999982
+                },
+                {
+                  "type": "frame",
+                  "id": "uxSKa",
+                  "x": 36,
+                  "y": 664,
+                  "name": "Tokens used",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "vHMTJ",
+                      "name": "Row 1",
+                      "height": 22,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "ANh0X",
+                          "name": "Run 3,140",
+                          "fill": "#C0C8D6",
+                          "content": "3,140",
+                          "lineHeight": 1.375,
+                          "fontFamily": "B612",
+                          "fontSize": 16,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "c24Cs",
+                          "name": "Run  tokens used on this",
+                          "fill": "#C0C8D6",
+                          "content": " tokens used on this project so far",
+                          "lineHeight": 1.375,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        }
+                      ]
+                    }
+                  ]
                 }
               ]
             }
@@ -20491,18 +21227,6 @@
           "strokeWidth": 1,
           "layout": "none",
           "children": [
-            {
-              "type": "text",
-              "id": "YmMd1",
-              "x": 96,
-              "y": 80,
-              "name": "Title",
-              "fill": "#F4F6FA",
-              "content": "how und stays exact with an AI in it",
-              "fontFamily": "B612",
-              "fontSize": 40,
-              "fontWeight": "700"
-            },
             {
               "type": "frame",
               "id": "pkZkJ",
@@ -20551,17 +21275,79 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "NCqYk",
+                          "type": "frame",
+                          "id": "CqNpu",
                           "name": "Rule sentence 1",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "the files, links and requests are read from the code, AI never writes them. the AI only adds meaning on top",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "Rwa0G",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "yRKeF",
+                                  "name": "Run the files, links and req",
+                                  "fill": "#C0C8D6",
+                                  "content": "the files, links and requests are",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "CpQMc",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "zsOf7",
+                                  "name": "Run read from the code",
+                                  "fill": "#F4F6FA",
+                                  "content": "read from the code",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "l3sU93",
+                                  "name": "Run , AI never writes them. ",
+                                  "fill": "#C0C8D6",
+                                  "content": ", AI never writes them. the",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "AuzRM",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "Z6TfS",
+                                  "name": "Run AI only adds meaning on ",
+                                  "fill": "#C0C8D6",
+                                  "content": "AI only adds meaning on top",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -20605,17 +21391,69 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "w7NurR",
+                          "type": "frame",
+                          "id": "G8byR",
                           "name": "Rule sentence 2",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "each thing the AI names comes with its files and functions. und checks them and drops anything that points at nothing",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "F3TCF3",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "vclDG",
+                                  "name": "Run each thing the AI names ",
+                                  "fill": "#C0C8D6",
+                                  "content": "each thing the AI names comes with its files and functions.",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "Kwy0m",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "xv6Rl",
+                                  "name": "Run und checks them",
+                                  "fill": "#F4F6FA",
+                                  "content": "und checks them",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "b2xdnl",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "agDnk",
+                                  "name": "Run and drops anything that ",
+                                  "fill": "#C0C8D6",
+                                  "content": "and drops anything that points at nothing",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -20659,17 +21497,69 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "pwY5d",
+                          "type": "frame",
+                          "id": "q2Sya",
                           "name": "Rule sentence 3",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "the answer is saved with the project. only a file that changed gets asked again",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "X9MvY",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "lu7Ms",
+                                  "name": "Run the answer is saved with",
+                                  "fill": "#C0C8D6",
+                                  "content": "the answer is saved with the project.",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "O5FrF",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "AdjZ1",
+                                  "name": "Run only a file that changed",
+                                  "fill": "#F4F6FA",
+                                  "content": "only a file that changed",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "frame",
+                              "id": "GUtEq",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "D0Aske",
+                                  "name": "Run gets asked again",
+                                  "fill": "#C0C8D6",
+                                  "content": "gets asked again",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -20713,17 +21603,50 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "PCAsC",
+                          "type": "frame",
+                          "id": "D1PU0",
                           "name": "Rule sentence 4",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "it says which areas, shapes, order and theme colors to use, then und draws it",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "K9EtVv",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "jGum8",
+                                  "name": "Run it says which areas, sha",
+                                  "fill": "#C0C8D6",
+                                  "content": "it says which areas, shapes, order and theme colors to use, then",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "dcgFE",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "s8Rz1",
+                                  "name": "Run und draws it",
+                                  "fill": "#F4F6FA",
+                                  "content": "und draws it",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -20767,17 +21690,68 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "ijYSL",
+                          "type": "frame",
+                          "id": "xPnTg",
                           "name": "Rule sentence 5",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "a name, a grouping or a look you set stays when the AI updates",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "xEAlV",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "cEX0P",
+                                  "name": "Run a name, a grouping or a ",
+                                  "fill": "#C0C8D6",
+                                  "content": "a name, a grouping or a look you set",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "EjiOa",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "Cnojo",
+                                  "name": "Run stays",
+                                  "fill": "#F4F6FA",
+                                  "content": "stays",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "CxCWT",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "UKd5h",
+                                  "name": "Run when the AI updates",
+                                  "fill": "#C0C8D6",
+                                  "content": "when the AI updates",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -20821,17 +21795,50 @@
                           "fontWeight": "700"
                         },
                         {
-                          "type": "text",
-                          "id": "uJpMx",
+                          "type": "frame",
+                          "id": "W4mT4p",
                           "name": "Rule sentence 6",
-                          "fill": "#C0C8D6",
-                          "textGrowth": "fixed-width",
-                          "width": "fill_container",
-                          "content": "AI words carry a mark. with no agent, und still shows the exact picture",
-                          "lineHeight": 1.5,
-                          "fontFamily": "B612",
-                          "fontSize": 16,
-                          "fontWeight": "normal"
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "type": "frame",
+                              "id": "iUu0M",
+                              "name": "Run row",
+                              "height": 24,
+                              "alignItems": "center",
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "id": "YMKVv",
+                                  "name": "Run AI words carry a mark. w",
+                                  "fill": "#C0C8D6",
+                                  "content": "AI words carry a mark. with no agent, und still shows",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16
+                                },
+                                {
+                                  "type": "rectangle",
+                                  "id": "lVI60",
+                                  "name": "Word space",
+                                  "fill": "#00000000",
+                                  "width": 6,
+                                  "height": 1
+                                },
+                                {
+                                  "type": "text",
+                                  "id": "D8lFk",
+                                  "name": "Run the exact picture",
+                                  "fill": "#F4F6FA",
+                                  "content": "the exact picture",
+                                  "lineHeight": 1.5,
+                                  "fontFamily": "B612",
+                                  "fontSize": 16,
+                                  "fontWeight": "700"
+                                }
+                              ]
+                            }
+                          ]
                         }
                       ]
                     }
@@ -21462,6 +22469,74 @@
                   "fontFamily": "B612",
                   "fontSize": 16,
                   "fontWeight": "700"
+                }
+              ]
+            },
+            {
+              "type": "frame",
+              "id": "WZAvG",
+              "x": 96,
+              "y": 80,
+              "name": "Title",
+              "layout": "vertical",
+              "children": [
+                {
+                  "type": "frame",
+                  "id": "BrtYa",
+                  "name": "Run row",
+                  "height": 50,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "mG3WY",
+                      "name": "Run how",
+                      "fill": "#F4F6FA",
+                      "content": "how",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 40,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "rectangle",
+                      "id": "GhMvS",
+                      "name": "Word space",
+                      "fill": "#00000000",
+                      "width": 14,
+                      "height": 1
+                    },
+                    {
+                      "type": "text",
+                      "id": "HPE5c",
+                      "name": "Run und",
+                      "fill": "#8CC0FA",
+                      "content": "und",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 40,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "rectangle",
+                      "id": "M6E65N",
+                      "name": "Word space",
+                      "fill": "#00000000",
+                      "width": 14,
+                      "height": 1
+                    },
+                    {
+                      "type": "text",
+                      "id": "H7D8uY",
+                      "name": "Run stays exact with an AI i",
+                      "fill": "#F4F6FA",
+                      "content": "stays exact with an AI in it",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 40,
+                      "fontWeight": "700"
+                    }
+                  ]
                 }
               ]
             }
@@ -23237,7 +24312,7 @@
                   "x": 201.13,
                   "y": 440.5,
                   "name": "Ground name web app",
-                  "fill": "#C0C8D6",
+                  "fill": "#A6B4DC",
                   "content": "web app",
                   "fontFamily": "B612",
                   "fontSize": 18,
@@ -23249,7 +24324,7 @@
                   "x": 608.15,
                   "y": 675.5,
                   "name": "Ground name server",
-                  "fill": "#C0C8D6",
+                  "fill": "#D9BA92",
                   "content": "server",
                   "fontFamily": "B612",
                   "fontSize": 18,
@@ -23289,21 +24364,6 @@
                       "strokeLinecap": "round"
                     }
                   ]
-                },
-                {
-                  "type": "text",
-                  "id": "oi1OT",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "Claude Code is reading your code to see what this project does",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
-                  "fontWeight": "700"
                 },
                 {
                   "type": "path",
@@ -23565,17 +24625,118 @@
                       "fill": "#F4F6FA",
                       "content": "stop",
                       "fontFamily": "B612",
-                      "fontSize": 18,
+                      "fontSize": 18
+                    },
+                    {
+                      "type": "frame",
+                      "id": "FfmRb",
+                      "name": "Key more",
+                      "width": 302,
+                      "height": 22,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "dp1sv",
+                          "x": 0,
+                          "y": 0,
+                          "name": "Run 1,900",
+                          "fill": "#C0C8D6",
+                          "content": "1,900",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "R0JOd",
+                          "x": 59,
+                          "y": 0,
+                          "name": "Run of about",
+                          "fill": "#C0C8D6",
+                          "content": "of about",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18
+                        },
+                        {
+                          "type": "text",
+                          "id": "zbfw6",
+                          "x": 140,
+                          "y": 0,
+                          "name": "Run 3,000",
+                          "fill": "#C0C8D6",
+                          "content": "3,000",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "ycPED",
+                          "x": 199,
+                          "y": 0,
+                          "name": "Run tokens used",
+                          "fill": "#C0C8D6",
+                          "content": "tokens used",
+                          "lineHeight": 1.2222222222222223,
+                          "fontFamily": "B612",
+                          "fontSize": 18
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "MX5VN",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "width": 700,
+                  "height": 65,
+                  "layout": "none",
+                  "children": [
+                    {
+                      "type": "text",
+                      "id": "f7tQX",
+                      "x": 0,
+                      "y": 0,
+                      "name": "Run Claude Code",
+                      "fill": "#8CC0FA",
+                      "content": "Claude Code",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
                       "fontWeight": "700"
                     },
                     {
                       "type": "text",
-                      "id": "rOdEG",
-                      "name": "Key more",
-                      "fill": "#C0C8D6",
-                      "content": "1,900 of about 3,000 tokens used",
+                      "id": "w0L7n",
+                      "x": 163,
+                      "y": 0,
+                      "name": "Run is reading your code",
+                      "fill": "#F4F6FA",
+                      "content": "is reading your code to see what this",
+                      "lineHeight": 1.25,
                       "fontFamily": "B612",
-                      "fontSize": 18
+                      "fontSize": 26,
+                      "fontWeight": "700"
+                    },
+                    {
+                      "type": "text",
+                      "id": "fsexq",
+                      "x": 0,
+                      "y": 32.5,
+                      "name": "Run project does",
+                      "fill": "#F4F6FA",
+                      "content": "project does",
+                      "lineHeight": 1.25,
+                      "fontFamily": "B612",
+                      "fontSize": 26,
+                      "fontWeight": "700"
                     }
                   ]
                 }
@@ -25351,7 +26512,7 @@
                   "x": 647.4752,
                   "y": 179.60000000000002,
                   "name": "Ground name the tool",
-                  "fill": "#F4F6FA",
+                  "fill": "#A6B4DC",
                   "content": "the tool",
                   "fontFamily": "B612",
                   "fontSize": 18,
@@ -25363,25 +26524,10 @@
                   "x": 1093.7040000000002,
                   "y": 428,
                   "name": "Ground name its library",
-                  "fill": "#F4F6FA",
+                  "fill": "#D9BA92",
                   "content": "its library",
                   "fontFamily": "B612",
                   "fontSize": 18,
-                  "fontWeight": "700"
-                },
-                {
-                  "type": "text",
-                  "id": "AwZj8",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "und is a command-line tool, each white sign is a command you can type",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
                   "fontWeight": "700"
                 },
                 {
@@ -25423,17 +26569,68 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "emfeu",
+                      "type": "frame",
+                      "id": "wRsBw",
                       "name": "Callout words",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "all 6 of these open the saved map",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "R4gUdW",
+                          "name": "Run row",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "D5GR1H",
+                              "name": "Run all",
+                              "fill": "#F4F6FA",
+                              "content": "all",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "VtyuL",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "ZtrXy",
+                              "name": "Run 6",
+                              "fill": "#F4F6FA",
+                              "content": "6",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "sIbs3",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "c00wyV",
+                              "name": "Run of these open the saved ",
+                              "fill": "#F4F6FA",
+                              "content": "of these open the saved map",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -25486,17 +26683,70 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "gwaEG",
+                      "type": "frame",
+                      "id": "rHQaP",
                       "name": "Callout words",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "und diff is the odd one, its code is in impact.rs",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "c8cVt",
+                          "name": "Run row",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "j99xo",
+                              "name": "Run und diff",
+                              "fill": "#F4F6FA",
+                              "content": "und diff",
+                              "lineHeight": 1.5466666666666666,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 15,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "OYt7d",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "Z8JWCF",
+                              "name": "Run is the odd one, its code",
+                              "fill": "#F4F6FA",
+                              "content": "is the odd one, its code is in",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "tErXp",
+                          "name": "Run row",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "K0Go8c",
+                              "name": "Run impact.rs",
+                              "fill": "#D9BA92",
+                              "content": "impact.rs",
+                              "lineHeight": 1.5466666666666666,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 15,
+                              "fontWeight": "700"
+                            }
+                          ]
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -25666,6 +26916,75 @@
                       "fontFamily": "B612",
                       "fontSize": 18,
                       "fontWeight": "700"
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "OXViO",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "TowPD",
+                      "name": "Run row",
+                      "height": 32.5,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "u74lR",
+                          "name": "Run und",
+                          "fill": "#8CC0FA",
+                          "content": "und",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "rectangle",
+                          "id": "b7apbp",
+                          "name": "Word space",
+                          "fill": "#00000000",
+                          "width": 9,
+                          "height": 1
+                        },
+                        {
+                          "type": "text",
+                          "id": "QDrG5",
+                          "name": "Run is a command-line tool, ",
+                          "fill": "#F4F6FA",
+                          "content": "is a command-line tool, each white sign is a",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "md6nN",
+                      "name": "Run row",
+                      "height": 32.5,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "STANr",
+                          "name": "Run command you can type",
+                          "fill": "#F4F6FA",
+                          "content": "command you can type",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        }
+                      ]
                     }
                   ]
                 }
@@ -27610,7 +28929,7 @@
                           "type": "text",
                           "id": "D4GnI",
                           "name": "Label word web app",
-                          "fill": "#8FA3C2",
+                          "fill": "#A6B4DC",
                           "content": "web app",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -27633,7 +28952,7 @@
                           "type": "text",
                           "id": "uMHir",
                           "name": "Label word server",
-                          "fill": "#C4AC90",
+                          "fill": "#D9BA92",
                           "content": "server",
                           "fontFamily": "B612",
                           "fontSize": 18,
@@ -27642,21 +28961,6 @@
                       ]
                     }
                   ]
-                },
-                {
-                  "type": "text",
-                  "id": "Svjnw",
-                  "x": 36,
-                  "y": 32,
-                  "name": "The line",
-                  "fill": "#F4F6FA",
-                  "textGrowth": "fixed-width",
-                  "width": 700,
-                  "content": "your code changed since Claude Code explained it",
-                  "lineHeight": 1.25,
-                  "fontFamily": "B612",
-                  "fontSize": 26,
-                  "fontWeight": "700"
                 },
                 {
                   "type": "path",
@@ -27697,17 +29001,42 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "ExVm9",
+                      "type": "frame",
+                      "id": "GIOi8",
                       "name": "Callout words",
-                      "fill": "#D9A04A",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "src/api.ts changed, so this may be out of date",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "qFOYJ",
+                          "name": "Row 1",
+                          "height": 23.2,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "v2CZNN",
+                              "name": "Run src/api.ts",
+                              "fill": "#D9A04A",
+                              "content": "src/api.ts",
+                              "lineHeight": 1.5466666666666666,
+                              "fontFamily": "JetBrains Mono",
+                              "fontSize": 15,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "vlzLj",
+                              "name": "Run  changed, so this ma",
+                              "fill": "#D9A04A",
+                              "content": " changed, so this may be out of date",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -27950,13 +29279,52 @@
                       "fontWeight": "700"
                     },
                     {
-                      "type": "text",
-                      "id": "wOkRb",
+                      "type": "frame",
+                      "id": "E7QyBU",
                       "name": "Key more",
-                      "fill": "#C0C8D6",
-                      "content": "about 600 tokens",
-                      "fontFamily": "B612",
-                      "fontSize": 18
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "hgtgj",
+                          "name": "Row 1",
+                          "height": 26,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "mJLmL",
+                              "name": "Run about ",
+                              "fill": "#C0C8D6",
+                              "content": "about ",
+                              "lineHeight": 1.4444444444444444,
+                              "fontFamily": "B612",
+                              "fontSize": 18
+                            },
+                            {
+                              "type": "text",
+                              "id": "n4wRvq",
+                              "name": "Run 600",
+                              "fill": "#C0C8D6",
+                              "content": "600",
+                              "lineHeight": 1.4444444444444444,
+                              "fontFamily": "B612",
+                              "fontSize": 18,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "RcAvu",
+                              "name": "Run  tokens",
+                              "fill": "#C0C8D6",
+                              "content": " tokens",
+                              "lineHeight": 1.4444444444444444,
+                              "fontFamily": "B612",
+                              "fontSize": 18
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -28114,8 +29482,59 @@
                       "fill": "#F4F6FA",
                       "content": "later",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
+                    }
+                  ]
+                },
+                {
+                  "type": "frame",
+                  "id": "brhvg",
+                  "x": 36,
+                  "y": 32,
+                  "name": "The line",
+                  "layout": "vertical",
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "wwdsJ",
+                      "name": "Row 1",
+                      "height": 32.5,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "ywHFX",
+                          "name": "Run your code changed si",
+                          "fill": "#F4F6FA",
+                          "content": "your code changed since ",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "b4Y9s",
+                          "name": "Run Claude Code",
+                          "fill": "#8CC0FA",
+                          "content": "Claude Code",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        },
+                        {
+                          "type": "text",
+                          "id": "wlU6m",
+                          "name": "Run  explained it",
+                          "fill": "#F4F6FA",
+                          "content": " explained it",
+                          "lineHeight": 1.25,
+                          "fontFamily": "B612",
+                          "fontSize": 26,
+                          "fontWeight": "700"
+                        }
+                      ]
                     }
                   ]
                 }
@@ -29981,7 +31400,7 @@
                       "type": "text",
                       "id": "VmUV3",
                       "name": "Label word web app",
-                      "fill": "#8FA3C2",
+                      "fill": "#A6B4DC",
                       "content": "web app",
                       "fontFamily": "B612",
                       "fontSize": 18,
@@ -30004,7 +31423,7 @@
                       "type": "text",
                       "id": "fXAdk",
                       "name": "Label word server",
-                      "fill": "#C4AC90",
+                      "fill": "#D9BA92",
                       "content": "server",
                       "fontFamily": "B612",
                       "fontSize": 18,
@@ -30813,17 +32232,39 @@
                   "gap": 4,
                   "children": [
                     {
-                      "type": "text",
-                      "id": "ccNQm",
+                      "type": "frame",
+                      "id": "V69PKH",
                       "name": "Callout words",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "clicking this runs start",
-                      "lineHeight": 1.45,
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "width": 320,
+                      "height": 23.2,
+                      "layout": "none",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "Nqvqu",
+                          "x": 0,
+                          "y": 0,
+                          "name": "Run clicking this runs",
+                          "fill": "#F4F6FA",
+                          "content": "clicking this runs",
+                          "lineHeight": 1.45,
+                          "fontFamily": "B612",
+                          "fontSize": 16
+                        },
+                        {
+                          "type": "text",
+                          "id": "tTg5a",
+                          "x": 138,
+                          "y": 0.3200000000000003,
+                          "name": "Run start",
+                          "fill": "#A6B4DC",
+                          "content": "start",
+                          "lineHeight": 1.5466666666666666,
+                          "fontFamily": "JetBrains Mono",
+                          "fontSize": 15,
+                          "fontWeight": "700"
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -31228,8 +32669,7 @@
                       "fill": "#F4F6FA",
                       "content": "add a screenshot",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -31370,8 +32810,7 @@
                       "fill": "#F4F6FA",
                       "content": "show the exact picture",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -33172,7 +34611,7 @@
                       "type": "text",
                       "id": "YNEGR",
                       "name": "Ground title Web app",
-                      "fill": "#F4F6FA",
+                      "fill": "#A6B4DC",
                       "content": "web app",
                       "fontFamily": "B612",
                       "fontSize": 18,
@@ -33193,7 +34632,7 @@
                       "type": "text",
                       "id": "EEuwK",
                       "name": "Ground title Server",
-                      "fill": "#F4F6FA",
+                      "fill": "#D9BA92",
                       "content": "server",
                       "fontFamily": "B612",
                       "fontSize": 18,
@@ -33279,16 +34718,212 @@
                   "layout": "vertical",
                   "children": [
                     {
-                      "type": "text",
-                      "id": "gXLow",
+                      "type": "frame",
+                      "id": "cEOFM",
                       "name": "The paragraph, lit",
-                      "fill": "#F4F6FA",
-                      "textGrowth": "fixed-width",
-                      "width": "fill_container",
-                      "content": "scan-videos is a web app with its own server. you pick a video, the web app creates a scan and uploads the video to it. the server keeps scans in memory, so a restart loses them.",
-                      "lineHeight": 1.5,
-                      "fontFamily": "B612",
-                      "fontSize": 28
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "vwWCk",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "LYKuX",
+                              "name": "Run scan-videos is a",
+                              "fill": "#F4F6FA",
+                              "content": "scan-videos is a",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "xXn7Z",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 10,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "RAqYs",
+                              "name": "Run web app",
+                              "fill": "#A6B4DC",
+                              "content": "web app",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28,
+                              "fontWeight": "700"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "RMUO8",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "qvLar",
+                              "name": "Run with its own",
+                              "fill": "#F4F6FA",
+                              "content": "with its own",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "rF6Yn",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 10,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "j28F89",
+                              "name": "Run server",
+                              "fill": "#D9BA92",
+                              "content": "server",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "text",
+                              "id": "o7zO3",
+                              "name": "Run . you",
+                              "fill": "#F4F6FA",
+                              "content": ". you",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "e1rYD",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "m6ebmP",
+                              "name": "Run pick a video, the",
+                              "fill": "#F4F6FA",
+                              "content": "pick a video, the",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "R1ZzaF",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 10,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "BMuge",
+                              "name": "Run web app",
+                              "fill": "#A6B4DC",
+                              "content": "web app",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28,
+                              "fontWeight": "700"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "N9scUy",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "MUW8j",
+                              "name": "Run creates a scan and uploa",
+                              "fill": "#F4F6FA",
+                              "content": "creates a scan and uploads",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "nQEqe",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "A7wDJN",
+                              "name": "Run the video to it. the ser",
+                              "fill": "#F4F6FA",
+                              "content": "the video to it. the server",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "CyimD",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "S2FxI",
+                              "name": "Run keeps scans in memory, s",
+                              "fill": "#F4F6FA",
+                              "content": "keeps scans in memory, so a",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "qHV3T",
+                          "name": "Run row",
+                          "height": 42,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "At5XK",
+                              "name": "Run restart loses them.",
+                              "fill": "#F4F6FA",
+                              "content": "restart loses them.",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 28
+                            }
+                          ]
+                        }
+                      ]
                     },
                     {
                       "type": "text",
@@ -33462,13 +35097,68 @@
                       "fontWeight": "700"
                     },
                     {
-                      "type": "text",
-                      "id": "ekR8Q",
+                      "type": "frame",
+                      "id": "kxvhk",
                       "name": "Key more",
-                      "fill": "#C0C8D6",
-                      "content": "about 2 minutes",
-                      "fontFamily": "B612",
-                      "fontSize": 18
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "PWjZW",
+                          "name": "Run row",
+                          "height": 26.099999999999998,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "gmpOm",
+                              "name": "Run about",
+                              "fill": "#C0C8D6",
+                              "content": "about",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 18
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "onaw1",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 7,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "UT3ND",
+                              "name": "Run 2",
+                              "fill": "#C0C8D6",
+                              "content": "2",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 18,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "P0I0J7",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 7,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "wTJQL",
+                              "name": "Run minutes",
+                              "fill": "#C0C8D6",
+                              "content": "minutes",
+                              "lineHeight": 1.45,
+                              "fontFamily": "B612",
+                              "fontSize": 18
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -33609,8 +35299,7 @@
                       "fill": "#F4F6FA",
                       "content": "copy what i can say",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
@@ -37807,14 +39496,68 @@
                   "alignItems": "center",
                   "children": [
                     {
-                      "type": "text",
-                      "id": "H8Svb0",
-                      "name": "Row 3 words 1",
-                      "fill": "#C0C8D6",
-                      "content": "about 5 minutes",
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "type": "frame",
+                      "id": "s1XDs",
+                      "name": "Sentence about 5 minutes",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "on6xX",
+                          "name": "Run row",
+                          "height": 24,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "R1hk2",
+                              "name": "Run about",
+                              "fill": "#C0C8D6",
+                              "content": "about",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "eYAHR",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "gINLS",
+                              "name": "Run 5",
+                              "fill": "#C0C8D6",
+                              "content": "5",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 16,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "XWntL",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "oBCTC",
+                              "name": "Run minutes",
+                              "fill": "#C0C8D6",
+                              "content": "minutes",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -37829,14 +39572,50 @@
                   "alignItems": "center",
                   "children": [
                     {
-                      "type": "text",
-                      "id": "kJvZ4",
-                      "name": "Row 3 words 2",
-                      "fill": "#D9A04A",
-                      "content": "1 file changed since you last looked",
-                      "fontFamily": "B612",
-                      "fontSize": 16,
-                      "fontWeight": "normal"
+                      "type": "frame",
+                      "id": "woOpd",
+                      "name": "Sentence 1 file changed",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "g9lwh",
+                          "name": "Run row",
+                          "height": 24,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "kQ6Rq",
+                              "name": "Run 1",
+                              "fill": "#D9A04A",
+                              "content": "1",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 16,
+                              "fontWeight": "700"
+                            },
+                            {
+                              "type": "rectangle",
+                              "id": "jeLna",
+                              "name": "Word space",
+                              "fill": "#00000000",
+                              "width": 6,
+                              "height": 1
+                            },
+                            {
+                              "type": "text",
+                              "id": "XE5Ns",
+                              "name": "Run file changed since you l",
+                              "fill": "#D9A04A",
+                              "content": "file changed since you last looked",
+                              "lineHeight": 1.5,
+                              "fontFamily": "B612",
+                              "fontSize": 16
+                            }
+                          ]
+                        }
+                      ]
                     }
                   ]
                 },
@@ -38183,8 +39962,7 @@
                       "fill": "#F4F6FA",
                       "content": "just show me the map",
                       "fontFamily": "B612",
-                      "fontSize": 18,
-                      "fontWeight": "700"
+                      "fontSize": 18
                     }
                   ]
                 },
