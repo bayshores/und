@@ -83,6 +83,8 @@ impl WaysIn {
 pub(in crate::views) enum Lead {
     /// The picture, following the requests one after the other.
     Follow,
+    /// The picture by what the project does, when an agent explained it.
+    Features,
     /// The Story tab, for a project with only the building.
     Story,
     Changes,
@@ -103,7 +105,15 @@ impl ShellWindow {
                     .picture(&proj.root)
                     .is_some_and(|picture| picture.first_way().is_some())
         });
+        let explained = self.project.as_ref().is_some_and(|proj| {
+            self.parts.shows(&proj.root)
+                && self
+                    .parts
+                    .picture(&proj.root)
+                    .is_some_and(|picture| picture.features.is_some())
+        });
         match way {
+            0 if explained => Lead::Features,
             0 if follows => Lead::Follow,
             0 => Lead::Story,
             1 => Lead::Changes,
@@ -458,6 +468,9 @@ impl ShellWindow {
         match lead {
             Lead::Follow => {
                 self.parts.start_tour();
+            }
+            Lead::Features => {
+                self.parts.show_by_feature();
             }
             Lead::Story => self.select_tab(ActiveTab::Story, cx),
             Lead::Changes => self.select_tab(ActiveTab::Changes, cx),

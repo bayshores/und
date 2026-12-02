@@ -135,6 +135,8 @@ pub enum Thing {
     Stub(usize),
     /// "Claude Code wrote this", under the agent's words.
     Mark,
+    /// An agent's note under the code in the reading panel.
+    PanelNote,
     /// The check flag on a feature the agent is done with, by ground.
     Check(usize),
 }
@@ -200,6 +202,14 @@ pub enum ActionKey {
     /// On a found place, P: pins its file for the agent, or unpins it.
     Pin,
     Unpin,
+    /// On the picture by feature, Enter: walks the lead feature.
+    Walk,
+    /// On the picture by feature, E: the exact picture instead.
+    Exact,
+    /// On the exact picture shown from the picture by feature, E: back.
+    ByFeature,
+    /// While a feature is walked, G: back to the picture by feature.
+    GotIt,
 }
 
 impl ActionKey {
@@ -210,7 +220,10 @@ impl ActionKey {
             | ActionKey::FollowThis
             | ActionKey::Done
             | ActionKey::NextRequest
-            | ActionKey::OpenFound => "Enter",
+            | ActionKey::OpenFound
+            | ActionKey::Walk => "Enter",
+            ActionKey::Exact | ActionKey::ByFeature => "E",
+            ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
             ActionKey::Building => "B",
@@ -233,6 +246,10 @@ impl ActionKey {
             ActionKey::OpenFound => "show me its code",
             ActionKey::Pin => "pin it for my agent",
             ActionKey::Unpin => "unpin it",
+            ActionKey::Walk => "walk me through it",
+            ActionKey::Exact => "show the exact picture",
+            ActionKey::ByFeature => "show what it does",
+            ActionKey::GotIt => "got it",
         }
     }
 
@@ -247,6 +264,7 @@ impl ActionKey {
                 | ActionKey::Done
                 | ActionKey::NextRequest
                 | ActionKey::OpenFound
+                | ActionKey::Walk
         )
     }
 }
@@ -353,6 +371,8 @@ pub enum Names {
 pub enum Target {
     Block(BlockRef),
     Bridge(usize),
+    /// A feature's name on its strip, by ground.
+    Feature(usize),
     Word(Names),
     Key(ActionKey),
 }
@@ -998,6 +1018,11 @@ pub struct PartsMode<'a> {
     /// The picture by feature, with what an agent wrote and how far its
     /// run has come (`parts_features`).
     pub explained: Option<ExplainedMode<'a>>,
+    /// The lead feature can be walked: its name for "walk me through".
+    pub walk: Option<&'a str>,
+    /// The exact picture shows in place of the picture by feature: `E`
+    /// goes back to it.
+    pub exact_back: bool,
 }
 
 /// A painted frame.
@@ -2064,6 +2089,7 @@ fn underline_ops(
 struct KeyPlace {
     key: ActionKey,
     origin: Pt,
+    words: String,
     words_x: f32,
     words_width: f32,
 }
@@ -2228,7 +2254,12 @@ fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
     shares
 }
 
-fn key_row(keys: &[ActionKey], room: (f32, f32), measure: &dyn Measure) -> (Vec<KeyPlace>, f32) {
+fn key_row(
+    keys: &[ActionKey],
+    room: (f32, f32),
+    measure: &dyn Measure,
+    words_of: &dyn Fn(ActionKey) -> String,
+) -> (Vec<KeyPlace>, f32) {
     let row_y = room.1 - ROW_FROM_BOTTOM;
     let mut x = LEFT;
     let mut places = Vec::new();
@@ -2248,10 +2279,12 @@ fn key_row(keys: &[ActionKey], room: (f32, f32), measure: &dyn Measure) -> (Vec<
         } else {
             FontWeight::NORMAL
         };
-        let words_width = measure.width(key.words(), KEY_WORDS_SIZE, weight, false);
+        let words = words_of(key);
+        let words_width = measure.width(&words, KEY_WORDS_SIZE, weight, false);
         places.push(KeyPlace {
             key,
             origin: point(origin_x, origin_y),
+            words,
             words_x,
             words_width,
         });
@@ -2293,9 +2326,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let found = mode.found.filter(|_| following.is_none() && !bare);
     // While a request is followed or places are found, what is not on
     // them is dim, in one look (`parts_follow::faces_for`).
+    // A feature being walked keeps the picture by feature under it.
+    let walking = following
+        .as_ref()
+        .is_some_and(|following| following.way.bridge().is_none());
     let explained = mode
         .explained
-        .filter(|_| following.is_none() && found.is_none() && !bare);
+        .filter(|_| (following.is_none() || walking) && found.is_none() && !bare);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -2320,7 +2357,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
     let (line_w, mut line_h) = line.size();
     // Under the agent's words, the mark that says who wrote them.
-    let mark = explained.and_then(|ex| {
+    let mark = explained.filter(|_| following.is_none()).and_then(|ex| {
         let pieces = features::mark_pieces(&ex, colors)?;
         let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
         let origin = point(LEFT, line_origin.y + line_h + 4.0);
@@ -2345,6 +2382,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             };
             keys.extend([ActionKey::OpenFound, pin]);
         }
+        (Some(following), _) if walking => {
+            if !following.at_last() {
+                keys.push(ActionKey::Next);
+            }
+            keys.extend([ActionKey::Back, ActionKey::GotIt]);
+        }
+        (None, _) if explained.is_some() => {
+            if mode.walk.is_some() {
+                keys.push(ActionKey::Walk);
+            }
+            keys.push(ActionKey::Exact);
+        }
         (Some(following), _) if following.at_last() => {
             let enter = if mode.next_request {
                 ActionKey::NextRequest
@@ -2359,15 +2408,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
         (None, _) => {}
     }
-    if following.is_none() && found.is_none() {
+    if mode.exact_back && following.is_none() && found.is_none() && explained.is_none() {
+        keys.push(ActionKey::ByFeature);
+    }
+    if following.is_none() && found.is_none() && explained.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
-    // The keys of the picture by feature come with its screens (#204,
-    // #205).
-    if bare || explained.is_some() {
+    if bare {
         keys.clear();
     }
-    let (key_places, row_y) = key_row(&keys, room, measure);
+    let words_of = |key: ActionKey| match (key, mode.walk) {
+        (ActionKey::Walk, Some(name)) => format!("walk me through {}", name.to_lowercase()),
+        _ => key.words().to_string(),
+    };
+    let (key_places, row_y) = key_row(&keys, room, measure, &words_of);
     for place in &key_places {
         let left = place.origin.x - KEY_DEPTH * 0.866;
         hits.push(Hit {
@@ -2441,6 +2495,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         let busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
+            // While a feature is walked, the panel speaks.
+            (None, Some(_)) if walking => Vec::new(),
             (Some(found), _) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
                 .map(|n| NoteKind::Match(n as u8))
                 .collect(),
@@ -2726,7 +2782,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 area.z = far - area.depth;
                 let lit = lit_bridge(b);
                 let faces = match &following {
-                    Some(following) => faces_for(following.bridge_look(b), colors.bridge, colors),
+                    Some(following) => {
+                        faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
+                    }
                     // The places found stand on the boxes; every bridge is dim.
                     None if found.is_some() => faces_for(Look::Dim, colors.bridge, colors),
                     None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
@@ -2758,7 +2816,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // followed, one runs along its bridge once when a step crosses it.
     for (b, bridge) in scene.bridges.iter().enumerate() {
         let light = match &following {
-            Some(following) if b == following.way.bridge => following.crossing_light(rm),
+            Some(following) if following.way.bridge() == Some(b) => following.crossing_light(rm),
             Some(_) => None,
             None if found.is_some() => None,
             None => bridge_light(t, bridge_rank(b), rm),
@@ -2943,15 +3001,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     if let Some(said) = explained.and_then(|ex| ex.words) {
-        features::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
-            if rm {
-                1.0
-            } else {
-                crate::anim::ease_out_cubic(
-                    ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
-                )
-            }
-        });
+        let boxes =
+            features::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
+                if rm {
+                    1.0
+                } else {
+                    crate::anim::ease_out_cubic(
+                        ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+                    )
+                }
+            });
+        // A click on a feature's name walks it.
+        for (g, area) in boxes {
+            hits.push(Hit {
+                target: Target::Feature(g),
+                area,
+                group: 0,
+            });
+        }
     }
 
     // A tag on each bridge: its method and path, where it covers no
@@ -2989,7 +3056,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             group: 0,
         });
         let look = match (&following, found) {
-            (Some(following), _) => Some(following.bridge_look(b)),
+            (Some(following), _) => Some(following.bridge_look_on(scene, b)),
             (None, Some(_)) => Some(Look::Dim),
             // The feature being read lights its tags; a done one keeps
             // them as they are.
@@ -3076,7 +3143,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // The agent's warning on its stub, and a check on each feature done.
-    if let Some(ex) = explained {
+    if let Some(ex) = explained.filter(|_| following.is_none()) {
         if let Some(warning) = ex.warning() {
             features::stub_ops(&mut ops, scene, &view, warning, 0, colors);
         }
@@ -3289,7 +3356,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         };
         if words_in > 0.0 {
             ops.push(DrawOp::Text {
-                text: place.key.words().to_string(),
+                text: place.words.clone(),
                 at: point(place.words_x, row_y - KEY_WORDS_HEIGHT / 2.0),
                 size: KEY_WORDS_SIZE,
                 line_height: KEY_WORDS_HEIGHT,
@@ -3924,6 +3991,8 @@ mod tests {
                 next_request: false,
                 found: None,
                 explained: None,
+                walk: None,
+                exact_back: false,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -4123,12 +4192,12 @@ mod tests {
             "the stop now is lit"
         );
         let other = (0..picture.scene.bridges.len())
-            .find(|b| *b != way.bridge)
+            .find(|b| *b != way.bridge().unwrap())
             .unwrap();
         assert!(top_of(&frame, Thing::Bridge(other)).l < top_of(&normal, Thing::Bridge(other)).l);
         assert!(
-            top_of(&frame, Thing::Bridge(way.bridge)).l
-                > top_of(&normal, Thing::Bridge(way.bridge)).l
+            top_of(&frame, Thing::Bridge(way.bridge().unwrap())).l
+                > top_of(&normal, Thing::Bridge(way.bridge().unwrap())).l
         );
         assert!(!normal.notes.is_empty());
         assert!(frame.notes.is_empty(), "no notes while following");

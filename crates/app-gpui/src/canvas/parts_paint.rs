@@ -278,9 +278,10 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     let origin = point(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                     let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     let follow = memo.borrow().follow();
+                    let (scene, words) = mode.scene(&picture);
                     let input = FrameInput {
-                        scene: &picture.scene,
-                        words: &picture.words,
+                        scene,
+                        words,
                         camera,
                         colors: &colors,
                         size: room,

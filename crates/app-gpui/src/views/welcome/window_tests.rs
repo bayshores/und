@@ -756,10 +756,7 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
     assert_eq!(tab(&window, cx), ActiveTab::Map);
     let following = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
         window.read_with(cx, |window, _| {
-            window
-                .parts
-                .follow
-                .map(|follow| (follow.bridge, follow.stop))
+            window.parts.follow.map(|follow| (follow.way, follow.stop))
         })
     };
     let mut bridges = vec![following(&window, cx).unwrap().0];
@@ -769,11 +766,7 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
         };
         cx.simulate_keystrokes("enter");
         wait_for(&window, cx, "Enter goes on", |window| {
-            window
-                .parts
-                .follow
-                .map(|follow| (follow.bridge, follow.stop))
-                != Some(before)
+            window.parts.follow.map(|follow| (follow.way, follow.stop)) != Some(before)
         });
         if let Some((bridge, stop)) = following(&window, cx) {
             if bridge != before.0 {
@@ -788,6 +781,7 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
         let picture = window.parts.picture(&root).unwrap();
         (0..picture.ways.len())
             .filter(|&b| picture.ways[b].is_some())
+            .map(crate::canvas::parts::WayAt::Request)
             .collect::<Vec<_>>()
     });
     assert_eq!(bridges, ways, "every request, in order");
