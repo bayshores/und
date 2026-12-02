@@ -197,11 +197,7 @@ fn ledge(floor: &Floor) -> f32 {
 /// and the place along `z` and the depth of each, bottom floor first.
 struct Stairs {
     columns: usize,
-    /// The rows the faces may hold.
     rows: usize,
-    /// The rows the windows of the floor with the most really fill: the
-    /// right face's from the top, the left face's from the bottom.
-    used: usize,
     width: f32,
     /// `(z, depth)` of each floor; all end at the same back edge.
     floors: Vec<(f32, f32)>,
@@ -230,19 +226,9 @@ impl Stairs {
             let left = floor.windows.len() - on_right(floor);
             back = back.max(fronts[k] + face_length(left.div_ceil(rows)));
         }
-        let used = floors
-            .iter()
-            .map(|floor| {
-                let right = on_right(floor);
-                let left = floor.windows.len() - right;
-                let left_columns = left.div_ceil(rows).max(1);
-                (right.div_ceil(columns) + left.div_ceil(left_columns)).min(rows)
-            })
-            .fold(1, usize::max);
         Stairs {
             columns,
             rows,
-            used,
             width,
             floors: fronts.iter().map(|&z| (z, back - z)).collect(),
         }
@@ -257,7 +243,7 @@ impl Stairs {
             .zip(&self.floors)
             .map(|(floor, &(_, depth))| {
                 floor.windows.len() as f32 * WINDOW_LENGTH
-                    / ((self.width + depth) * self.used as f32)
+                    / ((self.width + depth) * self.rows as f32)
             })
             .fold(1.0, f32::min)
     }
@@ -274,12 +260,9 @@ impl Stairs {
 /// windows rather than standing empty.
 fn place_floors(floors: &[Floor]) -> PartsScene {
     let count = floors.len();
-    // Of the choices whose windows fill all `rows` rows (none for rows
-    // the windows cannot fill), the best covered.
     let best_for = |rows: usize| {
         (1..=MAX_BLOCKS_PER_STRIP)
             .map(|columns| Stairs::of(floors, columns, rows))
-            .filter(|stairs| stairs.used == rows)
             .reduce(|best, next| {
                 if next.covered(floors) >= best.covered(floors) - 1e-4 {
                     next
@@ -287,25 +270,22 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
                     best
                 }
             })
+            .expect("at least one choice")
     };
     // As few rows as make the building about as tall as its footprint is
-    // long; else the most the windows fill.
+    // long; else the most.
     let tall = |stairs: &Stairs| {
         let long = stairs
             .width
             .max(stairs.floors.first().map_or(0.0, |&(_, depth)| depth));
-        count as f32 * floor_height(stairs.used) / long.max(1.0)
+        count as f32 * floor_height(stairs.rows) / long.max(1.0)
     };
-    let choices: Vec<Stairs> = (1..=MAX_WINDOW_ROWS).filter_map(best_for).collect();
-    let tall_enough = choices.iter().position(|stairs| tall(stairs) >= 1.0 - 1e-4);
-    let mut choices = choices.into_iter();
-    let stairs = match tall_enough {
-        Some(at) => choices.nth(at),
-        None => choices.last(),
-    }
-    .expect("one row is always filled");
+    let stairs = (1..=MAX_WINDOW_ROWS)
+        .map(best_for)
+        .find(|stairs| tall(stairs) >= 1.0 - 1e-4)
+        .unwrap_or_else(|| best_for(MAX_WINDOW_ROWS));
     let rows = stairs.rows;
-    let height = floor_height(stairs.used);
+    let height = floor_height(rows);
 
     let mut scene = PartsScene {
         grounds: Vec::with_capacity(count),
@@ -325,9 +305,6 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
             base + height - WINDOW_SILL - (row + 1) as f32 * WINDOW_HEIGHT - row as f32 * ROW_GAP
         };
         let left_columns = left.div_ceil(rows).max(1);
-        // The left face's rows end at the bottom row, so that with the
-        // right face's rows from the top every row holds a window.
-        let first_left_row = rows - left.div_ceil(left_columns).min(rows);
         let mut slabs = Vec::with_capacity(floor.windows.len());
         for (number, (file, side, block)) in floor.windows.iter().enumerate() {
             let area = if number < left {
@@ -335,10 +312,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
                 // equal gaps.
                 let columns = left_columns as f32;
                 let gap = (depth - columns * WINDOW_LENGTH) / (columns + 1.0);
-                let (row, column) = (
-                    first_left_row + number / left_columns,
-                    number % left_columns,
-                );
+                let (row, column) = (number / left_columns, number % left_columns);
                 let step = column as f32 + 1.0;
                 Box3 {
                     x: -WINDOW_DEPTH,
@@ -856,31 +830,10 @@ mod tests {
                 .expect("a floor of whole rows");
             let tall = scene.grounds.len() as f32 * a.height;
             let long = a.width.max(a.depth);
-            // As tall as long, or as many rows as the windows fill.
             assert!(
-                tall >= long - 1e-3 || rows > 1,
+                tall >= long - 1e-3 || rows == MAX_WINDOW_ROWS,
                 "{label}: {tall} tall, {long} long"
             );
-            // No floor with as many windows as rows has an empty row.
-            for ground in &scene.grounds {
-                if ground.slabs.len() < rows {
-                    continue;
-                }
-                let base = ground.area.y;
-                for row in 0..rows {
-                    let top = base + ground.area.height
-                        - WINDOW_SILL
-                        - row as f32 * (WINDOW_HEIGHT + ROW_GAP);
-                    assert!(
-                        ground.slabs.iter().any(|slab| {
-                            let a = slab.blocks[0].area;
-                            (a.y + a.height - top).abs() < 1e-3
-                        }),
-                        "{label}: row {row} of {} is empty",
-                        ground.name
-                    );
-                }
-            }
             if scene.grounds.len() >= 8 {
                 assert_eq!(rows, 1, "{label}: eight floors keep one row");
             }
