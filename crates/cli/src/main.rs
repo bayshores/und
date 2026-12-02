@@ -13,6 +13,7 @@ use und_core::{scan, ScanOptions, ScanReport};
 
 mod agents_note;
 mod answers;
+mod explain;
 mod mcp;
 mod pins;
 mod prompt;
@@ -122,6 +123,56 @@ enum Command {
         /// Read the answer from this file.
         #[arg(long)]
         file: Option<PathBuf>,
+    },
+    /// Let your own coding agent explain the project: find its features
+    /// and the way through each one. Without a flag, shows what is stored,
+    /// which agent would run and what it would cost. Spends nothing
+    /// without --run.
+    Explain {
+        /// The project folder. Defaults to the current folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Use this map file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Run the agent. Shows the cost and asks first, unless --yes.
+        #[arg(long, conflicts_with_all = ["task", "answer", "agents"])]
+        run: bool,
+        /// The agent to run: `claude` (Claude Code) or `codex` (Codex).
+        /// Defaults to the first one found on this computer.
+        #[arg(long, conflicts_with = "command")]
+        agent: Option<String>,
+        /// Run another program as the agent, like "/full/path/agent -p".
+        /// The line is split into words as a shell would, but no shell
+        /// runs it, so pipes and `;` do nothing. The program needs its
+        /// full path, or a name found on PATH. It gets the task on
+        /// standard input and prints its answer.
+        #[arg(long)]
+        command: Option<String>,
+        /// With --run: do not ask before spending tokens.
+        #[arg(long, requires = "run")]
+        yes: bool,
+        /// Print the task for any AI (the copy-and-paste way): the list of
+        /// functions, or with --feature the code of one feature.
+        #[arg(long, conflicts_with_all = ["answer", "agents"])]
+        task: bool,
+        /// The feature for --task and --answer, by its key, like
+        /// `uploading-a-video`.
+        #[arg(long)]
+        feature: Option<String>,
+        /// Check and store an AI's answer, from the keyboard input (a
+        /// pipe) or from a file with --file.
+        #[arg(long, conflicts_with = "agents")]
+        answer: bool,
+        /// With --answer: read the answer from this file.
+        #[arg(long, requires = "answer")]
+        file: Option<PathBuf>,
+        /// List the agents und knows, and which are on this computer.
+        #[arg(long)]
+        agents: bool,
+        /// Print what is stored and the cost as JSON, for other programs.
+        #[arg(long, conflicts_with_all = ["run", "task", "answer", "agents"])]
+        json: bool,
     },
     /// Print the guided tour: a short list of stops that shows the
     /// project in a sensible order. Uses no AI.
@@ -400,6 +451,33 @@ fn main() -> ExitCode {
             json,
         } => run_enrich_plan(path, db, budget, batch, groups, json),
         Command::EnrichApply { path, db, file } => run_enrich_apply(path, db, file),
+        Command::Explain {
+            path,
+            db,
+            run,
+            agent,
+            command,
+            yes,
+            task,
+            feature,
+            answer,
+            file,
+            agents,
+            json,
+        } => explain::run(explain::Options {
+            path,
+            db,
+            run,
+            agent,
+            command,
+            yes,
+            task,
+            feature,
+            answer,
+            file,
+            agents,
+            json,
+        }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
         Command::Rehearse {
             path,
