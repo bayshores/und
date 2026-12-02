@@ -153,9 +153,19 @@ jobs:
           restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
+          installed=no
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
-            sudo dpkg -i ~/gpui-debs/*.deb
-          else
+            # The kept packages can include newer versions of packages the
+            # image already has (apt upgraded them for a library). apt, not
+            # dpkg, installs them in the order their dependencies need.
+            # (Not --no-download: apt counts copying a local file as one.)
+            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
+              installed=yes
+            else
+              echo "::warning::The kept packages did not install; downloading them instead."
+            fi
+          fi
+          if [ "$installed" = no ]; then
             # apt takes a kept package when its version is still the one
             # to install, and downloads the others.
             mkdir -p ~/gpui-debs/partial
