@@ -2,8 +2,6 @@
 //! fake agents made from the system's own tools. No test here starts or
 //! even finds a real agent: `UND_AGENT_DIRS` is empty for every run.
 
-mod common;
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,7 +99,7 @@ fn fake_agent(folder: &Path, touch: Option<&Path>) -> String {
 
 /// Runs `und explain <args>` with `input` on standard input.
 fn und(args: &[&str], input: &str) -> Output {
-    let mut child = common::und_program()
+    let mut child = crate::common::und_program()
         .arg("explain")
         .args(args)
         .env("UND_AGENT_DIRS", "")
@@ -457,7 +455,7 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
     for presses in [1, 2] {
         let folder = work_folder("ctrl-c");
         let project = folder.join("project");
-        let mut child = common::und_program()
+        let mut child = crate::common::und_program()
             .args(["explain", project.to_str().unwrap(), "--run", "--yes"])
             .args(["--command", "sh -c 'sleep 30'"])
             .env("UND_AGENT_DIRS", "")
@@ -501,7 +499,7 @@ fn hidden_features_are_named_once_and_not_listed() {
         &[path, "--answer", "--file", good.to_str().unwrap()],
         "",
     ));
-    let store = common::store_of(&project.join(".und/graph.db"));
+    let store = crate::common::store_of(&project.join(".und/graph.db"));
     store.hide_feature(KEYS[1], true).unwrap();
     let hidden = store
         .features()

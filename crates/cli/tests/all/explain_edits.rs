@@ -3,8 +3,6 @@
 //! `fixtures/webapp` with the canned answer `good.json` stored. No test
 //! here starts or even finds an agent: `UND_AGENT_DIRS` is empty.
 
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -55,7 +53,7 @@ fn project(name: &str) -> String {
 }
 
 fn und(args: &[&str]) -> Output {
-    common::und_program()
+    crate::common::und_program()
         .arg("explain")
         .args(args)
         .env("UND_AGENT_DIRS", "")

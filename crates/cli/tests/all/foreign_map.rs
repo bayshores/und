@@ -2,8 +2,6 @@
 //! Each person is a settings folder of their own (`UND_SETTINGS_DIR`), so
 //! no test reads or writes the real one.
 
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -25,7 +23,7 @@ fn copy_folder(from: &Path, to: &Path) {
 
 /// Run `und` as the person whose settings are in `person`.
 fn und(person: &Path, args: &[&str]) -> Output {
-    common::und_program()
+    crate::common::und_program()
         .args(args)
         .env("UND_SETTINGS_DIR", person)
         .env("UND_AGENT_DIRS", "")
