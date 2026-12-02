@@ -423,3 +423,78 @@ fn adopting_an_older_map_keeps_the_exact_map_and_drops_the_rest() {
     // The next scan reads every file again.
     assert!(project.scan().files.iter().all(|file| file.reparsed));
 }
+
+/// A project folder with only an empty `.und/graph.db` in it, as a
+/// project could ship it.
+fn empty_database(test: &str) -> (PathBuf, PathBuf) {
+    let work = std::env::temp_dir().join(format!("und-trust-{test}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let db = work.join("project/.und/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, "").unwrap();
+    (work, db)
+}
+
+#[test]
+fn a_shipped_empty_database_starts_its_trail_fresh() {
+    let (work, db) = empty_database("empty-trail");
+    let trail = db.with_file_name("trail.db");
+    fs::write(&trail, "someone's trail").unwrap();
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.is_mine());
+    assert!(!trail.exists(), "an empty file und did not make is not new");
+    // A database und uses holds its first page in the file itself, so an
+    // empty one never belongs to a program that has it open.
+    assert!(fs::metadata(&db).unwrap().len() > 0);
+    drop(store);
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn a_shipped_wal_next_to_an_empty_database_is_not_read() {
+    let (work, db) = empty_database("empty-wal");
+    // Someone's database whose pages are all still in its `-wal` file: it
+    // is copied while open, before SQLite writes the pages back.
+    let theirs = work.join("theirs.db");
+    let conn = Connection::open(&theirs).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE files (path TEXT PRIMARY KEY, hash TEXT NOT NULL,
+             lang TEXT NOT NULL, facts TEXT NOT NULL);
+         CREATE TABLE summaries (path TEXT PRIMARY KEY, hash TEXT NOT NULL,
+             summary TEXT NOT NULL);
+         INSERT INTO files VALUES ('src/api.ts', 'x', 'typescript', '{}');
+         INSERT INTO summaries VALUES ('src/api.ts', 'x', 'their words');
+         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta VALUES ('scanned_at', 'theirs');",
+    )
+    .unwrap();
+    let wal = |db: &Path| PathBuf::from(format!("{}-wal", db.display()));
+    fs::copy(wal(&theirs), wal(&db)).unwrap();
+
+    // SQLite itself also deletes a `-wal` file next to an empty database
+    // (pager.c, `pagerOpenWalIfPresent`); und deletes it before SQLite
+    // opens the file, so this does not depend on that.
+    drop(conn);
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.is_mine());
+    assert!(store.summaries().unwrap().is_empty());
+    assert!(store.cached_files().unwrap().is_empty());
+    let count = |table: &str| -> i64 {
+        Connection::open(&db)
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count("files"), 0);
+    assert_eq!(count("summaries"), 0);
+    // Taking over an older map keeps its `meta`; none of theirs is here.
+    assert_eq!(store.meta("scanned_at").unwrap(), None);
+    store.set_meta("scanned_at", "1").unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(&work);
+}

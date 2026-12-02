@@ -66,25 +66,43 @@ fn refuse_links(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The database file, opened (made when missing) without following a link.
-/// On systems without a way to refuse a link while opening, the check of
-/// `refuse_links` before it is what there is.
-fn open_no_link(db_path: &Path) -> Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    match options.open(db_path) {
-        Ok(file) if file.metadata()?.is_file() => Ok(file),
-        Ok(_) => Err(LinkedMap.into()),
-        Err(_) if refuse_links(db_path).is_err() => Err(LinkedMap.into()),
-        Err(error) => {
-            Err(error).with_context(|| format!("could not open the database {}", db_path.display()))
+/// The database file, opened without following a link, and whether this
+/// open made it. A file that was there, also an empty one, may come from
+/// someone else. On systems without a way to refuse a link while opening,
+/// the check of `refuse_links` before it is what there is.
+fn open_no_link(db_path: &Path) -> Result<(std::fs::File, bool)> {
+    let failed = |error: std::io::Error| -> anyhow::Error {
+        if refuse_links(db_path).is_err() {
+            LinkedMap.into()
+        } else {
+            anyhow::Error::new(error)
+                .context(format!("could not open the database {}", db_path.display()))
         }
+    };
+    // `create_new` never follows a link, also not one that points nowhere.
+    let made = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(db_path);
+    let (file, made_now) = match made {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            (options.open(db_path).map_err(failed)?, false)
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(LinkedMap.into());
     }
+    Ok((file, made_now))
 }
 
 /// True when `path`, not followed if it is a link, is the file `file`.
@@ -220,9 +238,26 @@ impl Store {
         // and SQLite must then open that same file. (SQLite's own
         // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
         // as macOS's `/var`, so it cannot be used.)
-        let file = open_no_link(db_path)?;
-        // A file und made just now holds nothing of unknown origin.
-        let made_now = file.metadata()?.len() == 0;
+        let (file, made_now) = open_no_link(db_path)?;
+        // A `-wal` file next to a database with nothing in it is not this
+        // database's: SQLite would read the pages in it as the database.
+        // (A database und uses holds its first page in the file itself.)
+        if made_now || file.metadata()?.len() == 0 {
+            for suffix in ["-wal", "-shm"] {
+                let mut path = db_path.as_os_str().to_owned();
+                path.push(suffix);
+                // `refuse_links` checked these are not links.
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("could not delete {}", PathBuf::from(&path).display())
+                        })
+                    }
+                }
+            }
+        }
         let conn = Connection::open(db_path)
             .with_context(|| format!("could not open the database {}", db_path.display()))?;
         if !same_file(&file, db_path) {

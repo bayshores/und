@@ -182,13 +182,32 @@ impl PersonKey {
             file.write_all(key.hex().as_bytes())?;
             file.sync_all()
         });
-        let linked = written.and_then(|()| fs::hard_link(&draft, &path));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&draft);
+            return Err(error)
+                .with_context(|| format!("could not write the key {}", path.display()));
+        }
+        let linked = fs::hard_link(&draft, &path);
         let _ = fs::remove_file(&draft);
         match linked {
             Ok(()) => Ok(key),
             // Another program made it first: use its key.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 read_key(&path)?.context("the key file is gone again")
+            }
+            // The draft was just written in this folder, so this refusal is
+            // the file system's: some (FAT, exFAT, some network shares) have
+            // no hard links. The standard library has no rename that never
+            // replaces a file, so there is no second way.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Err(anyhow::anyhow!(
+                    "its file system does not allow hard links, which und needs so that two programs starting at once never make two keys"
+                ))
             }
             Err(error) => {
                 Err(error).with_context(|| format!("could not write the key {}", path.display()))
