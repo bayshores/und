@@ -25,5 +25,16 @@ tree-sitter-typescript = "0.23"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Ties an agent and everything it starts to und with a Job object
+# (`agents::guard`). Already in Cargo.lock through other crates.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 roxmltree = "0.20"

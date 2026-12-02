@@ -445,8 +445,9 @@ fn escape_codes_in_file_names_are_not_printed() {
 }
 
 /// Ctrl-C during a run: once stops the agent and und ends with an
-/// error; twice ends und at once with code 130. Unix only, where a test
-/// can send the signal to one process.
+/// error; twice ends und at once with code 130. Either way the agent, the
+/// program it started, and its task folder are gone. Unix only, where a
+/// test can send the signal to one process.
 #[cfg(unix)]
 #[test]
 fn ctrl_c_stops_the_run_and_twice_ends_und() {
@@ -455,9 +456,25 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
     for presses in [1, 2] {
         let folder = work_folder("ctrl-c");
         let project = folder.join("project");
+        // The fake agent starts a program of its own, then writes where it
+        // runs and both ids, its own last.
+        let note = |name: &str| folder.join(name);
+        let script = folder.join("agent.sh");
+        fs::write(
+            &script,
+            format!(
+                "pwd -P > '{}'\nsleep 600 &\necho $! > '{}'\necho $$ > '{}.part' && mv '{}.part' '{}'\nwait\n",
+                note("cwd.txt").display(),
+                note("child.txt").display(),
+                note("agent.txt").display(),
+                note("agent.txt").display(),
+                note("agent.txt").display(),
+            ),
+        )
+        .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_und"))
             .args(["explain", project.to_str().unwrap(), "--run", "--yes"])
-            .args(["--command", "sh -c 'sleep 30'"])
+            .args(["--command", &format!("sh '{}'", script.display())])
             .env("UND_AGENT_DIRS", "")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -470,6 +487,20 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             .map_while(Result::ok)
             .any(|line| line.contains("Ctrl-C stops it"));
         assert!(started);
+        let net = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !note("agent.txt").exists() && std::time::Instant::now() < net {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let id = |name: &str| -> i32 {
+            fs::read_to_string(note(name))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let (agent, program) = (id("agent.txt"), id("child.txt"));
+        let task_folder = PathBuf::from(fs::read_to_string(note("cwd.txt")).unwrap().trim());
+        assert!(task_folder.exists());
         // Standard error is read on its own thread, so a full pipe never
         // holds und up.
         let (said_tx, said_rx) = std::sync::mpsc::channel::<String>();
@@ -523,6 +554,14 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
         } else {
             assert_eq!(status.code(), Some(130), "{said}");
         }
+        // SAFETY: signal 0 sends nothing; it only asks whether the id runs.
+        let runs = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let net = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while (runs(agent) || runs(program)) && std::time::Instant::now() < net {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!runs(agent) && !runs(program), "an agent outlived und");
+        assert!(!task_folder.exists(), "the task folder stayed");
     }
 }
 

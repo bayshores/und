@@ -754,3 +754,201 @@ fn changed_files_reports_changed_and_gone_files() {
     drop(store);
     fs::remove_dir_all(&work).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// When und ends. This test program plays und, the agent, and a program
+// the agent starts: the tests below named `plays_...` do nothing unless
+// the test that starts them set `ROLE`.
+
+/// Which part this run of the test program plays.
+const ROLE: &str = "UND_TEST_ROLE";
+/// Where the agent writes its id, its child's id and its task folder.
+const NOTES: &str = "UND_TEST_NOTES";
+
+/// This test program, set to run only the test `test`.
+fn this_program(test: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+    command
+}
+
+/// The fake agent: this test program, playing the agent.
+fn this_program_as_agent() -> AgentCommand {
+    let exe = std::env::current_exe().unwrap();
+    AgentCommand::Other(vec![
+        exe.to_str().unwrap().to_string(),
+        "--exact".into(),
+        "plays_the_agent".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+    ])
+}
+
+/// How long a test waits for something that should come at once, as a
+/// net against a test that would hang. What the tests check is that it
+/// comes, not how fast.
+const SAFETY_NET: Duration = Duration::from_secs(60);
+
+/// The agent's notes once they are written: its id, its child's id and
+/// its task folder.
+fn agent_notes(notes: &Path) -> (u32, u32, PathBuf) {
+    let net = Instant::now() + SAFETY_NET;
+    while !notes.exists() && Instant::now() < net {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let text = fs::read_to_string(notes).expect("the fake agent wrote its notes");
+    let mut lines = text.lines();
+    let mut id = || lines.next().unwrap().parse::<u32>().unwrap();
+    let (agent, child) = (id(), id());
+    let folder = PathBuf::from(text.lines().nth(2).unwrap());
+    (agent, child, folder)
+}
+
+/// Waits until none of `pids` runs, within the safety net.
+fn all_gone(pids: &[u32]) -> bool {
+    let net = Instant::now() + SAFETY_NET;
+    loop {
+        if !pids.iter().any(|pid| process_exists(*pid)) {
+            return true;
+        }
+        if Instant::now() >= net {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn plays_the_agent() {
+    let (Some(notes), Some("1")) = (
+        std::env::var_os(NOTES),
+        std::env::var("UND_TASK").ok().as_deref(),
+    ) else {
+        return;
+    };
+    if std::env::var(ROLE).as_deref() == Ok("child") {
+        return;
+    }
+    let mut child = this_program("plays_the_agents_child")
+        .env(ROLE, "child")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let here = std::env::current_dir().unwrap();
+    let notes = PathBuf::from(notes);
+    let part = notes.with_extension("part");
+    fs::write(
+        &part,
+        format!(
+            "{}\n{}\n{}\n",
+            std::process::id(),
+            child.id(),
+            here.display()
+        ),
+    )
+    .unwrap();
+    fs::rename(&part, &notes).unwrap();
+    std::thread::sleep(Duration::from_secs(600));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn plays_the_agents_child() {
+    if std::env::var(ROLE).as_deref() == Ok("child") {
+        std::thread::sleep(Duration::from_secs(600));
+    }
+}
+
+/// und, running the agent until it is killed.
+#[test]
+fn plays_und() {
+    if std::env::var(ROLE).as_deref() != Ok("und") || std::env::var_os("UND_TASK").is_some() {
+        return;
+    }
+    let cancel = AtomicBool::new(false);
+    let _ = run(
+        &this_program_as_agent(),
+        "task",
+        Limits::with_timeout(Duration::from_secs(600)),
+        &cancel,
+        |_| {},
+    );
+}
+
+#[test]
+fn when_und_is_killed_the_agent_and_its_child_end_and_the_folder_goes_next_time() {
+    let work = work_folder("killed");
+    let notes = work.join("notes.txt");
+    let mut und = this_program("plays_und")
+        .env(ROLE, "und")
+        .env(NOTES, &notes)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (agent, child, folder) = agent_notes(&notes);
+    assert!(process_exists(agent) && process_exists(child));
+    und.kill().unwrap();
+    und.wait().unwrap();
+
+    assert!(all_gone(&[agent, child]), "a program outlived und");
+    // A killed und leaves its task folder; the next und removes it (here,
+    // or already in another test of this program that made a folder).
+    und_core::agents::remove_leftovers();
+    assert!(!folder.exists(), "{}", folder.display());
+    fs::remove_dir_all(&work).unwrap();
+}
+
+/// und, stopping everything it started while the agent runs.
+#[test]
+fn plays_und_that_stops_everything() {
+    if std::env::var(ROLE).as_deref() != Ok("stopper") || std::env::var_os("UND_TASK").is_some() {
+        return;
+    }
+    let notes = PathBuf::from(std::env::var_os(NOTES).unwrap());
+    let cancel = AtomicBool::new(false);
+    let limits = || Limits::with_timeout(Duration::from_secs(600));
+    std::thread::scope(|scope| {
+        let running =
+            scope.spawn(|| run(&this_program_as_agent(), "task", limits(), &cancel, |_| {}));
+        let (agent, child, folder) = agent_notes(&notes);
+        assert!(folder.exists());
+
+        und_core::agents::stop_all();
+        assert!(!folder.exists(), "the task folder stayed");
+        let result = running.join().unwrap();
+        assert!(
+            matches!(result, Err(RunError::Cancelled { .. })),
+            "{result:?}"
+        );
+        assert!(all_gone(&[agent, child]), "a program outlived the stop");
+    });
+    // Nothing starts after it.
+    fs::remove_file(&notes).unwrap();
+    let again = run(&this_program_as_agent(), "task", limits(), &cancel, |_| {});
+    assert!(
+        matches!(again, Err(RunError::Cancelled { .. })),
+        "{again:?}"
+    );
+    assert!(!notes.exists(), "an agent started after the stop");
+}
+
+#[test]
+fn stop_all_ends_every_agent_and_removes_its_task_folder() {
+    // In a process of its own, since nothing starts after `stop_all`.
+    let work = work_folder("stop-all");
+    let output = this_program("plays_und_that_stops_everything")
+        .env(ROLE, "stopper")
+        .env(NOTES, work.join("notes.txt"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+    fs::remove_dir_all(&work).unwrap();
+}
