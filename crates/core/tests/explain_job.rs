@@ -777,6 +777,7 @@ fn one_update_that_times_out_does_not_stop_the_others() {
 fn a_stop_after_the_first_update_keeps_it_and_ends_the_agents() {
     let (folder, project) = explained("update-stop");
     add_search(&project);
+    #[cfg(unix)]
     let pids = folder.join("pids.txt");
     let hang = || {
         #[allow(unused_mut)]
