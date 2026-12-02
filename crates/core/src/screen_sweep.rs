@@ -25,6 +25,7 @@
 //! is scanned with `--fresh`, the copy's screenshots go after `WAIT_MS`.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -36,7 +37,7 @@ use crate::path_text;
 use crate::screens::Shelf;
 use crate::store::DATA_DIR;
 use crate::trust::is_map_id;
-use crate::und_folder::{is_link, read_plain, write_text};
+use crate::und_folder::{is_link, read_plain, refuse_links, write_text};
 
 /// How long after und replaced a map its images are kept.
 pub const WAIT_MS: i64 = 30 * DAY_MS;
@@ -46,6 +47,8 @@ pub const FILE_LIMIT: usize = 500;
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// `screens.json` is small; a larger one is not und's and is not read.
 const LIST_LIMIT: u64 = 4 << 20;
+/// How often the list's lock is tried before und gives up for this time.
+const LOCK_TRIES: u32 = 20;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct MapList {
@@ -92,6 +95,61 @@ fn save(shelf: &Shelf, list: &MapList) -> Result<()> {
     write_text(&list_path(shelf), &format!("{text}\n"))
 }
 
+/// The lock on `screens.json`, held from reading it to writing it, so
+/// that a note made by one und is never lost to another writing the list
+/// at the same time: a lost note could make a copy's map look gone.
+struct ListLock {
+    _file: File,
+}
+
+impl ListLock {
+    /// `None` when another und holds the lock, or it cannot be taken:
+    /// then the caller notes nothing and deletes nothing.
+    ///
+    /// The lock is tried a few times over `LOCK_TRIES` x 10 ms, never
+    /// waited for: a program und starts holds a copy of the open file
+    /// for a moment after it starts, and with it the lock.
+    fn take(shelf: &Shelf) -> Option<ListLock> {
+        let path = shelf.folder().join("screens.lock");
+        let file = open_lock_file(&path, true).or_else(|| open_lock_file(&path, false))?;
+        // Checked on the open file, so nothing can be swapped in between.
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        for _ in 0..LOCK_TRIES {
+            match file.try_lock() {
+                Ok(()) => return Some(ListLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return None,
+            }
+        }
+        None
+    }
+}
+
+/// Opens the lock file without following a link: made when it is
+/// missing (`write`), or only read, for a settings folder und cannot
+/// write.
+fn open_lock_file(path: &Path, write: bool) -> Option<File> {
+    if is_link(path) {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if write {
+        // Not truncated, and never written: the file only carries the lock.
+        options.write(true).create(true).truncate(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path).ok()
+}
+
 /// The project folder of the map at `db_path`, resolved, when the map is
 /// the usual `<project>/.und/graph.db`.
 fn project_of(db_path: &Path) -> Option<String> {
@@ -113,6 +171,9 @@ pub(crate) fn note_seen(shelf: &Shelf, map: &str, db_path: &Path, now: i64) {
     let Some(project) = project_of(db_path) else {
         return;
     };
+    let Some(_lock) = ListLock::take(shelf) else {
+        return;
+    };
     let Some(mut list) = load(shelf) else {
         return;
     };
@@ -124,7 +185,7 @@ pub(crate) fn note_seen(shelf: &Shelf, map: &str, db_path: &Path, now: i64) {
         .entry(project)
         .or_default();
     // Written at most once a day per folder, so listing stays cheap.
-    if place.retired.is_none() && place.seen > 0 && now - place.seen < DAY_MS {
+    if place.retired.is_none() && place.seen > 0 && now.saturating_sub(place.seen) < DAY_MS {
         return;
     }
     *place = Place {
@@ -138,6 +199,9 @@ pub(crate) fn note_seen(shelf: &Shelf, map: &str, db_path: &Path, now: i64) {
 /// the list already knows there is noted. Never an error.
 pub(crate) fn note_retired(shelf: &Shelf, map: &str, db_path: &Path, now: i64) {
     let Some(project) = project_of(db_path) else {
+        return;
+    };
+    let Some(_lock) = ListLock::take(shelf) else {
         return;
     };
     let Some(mut list) = load(shelf) else {
@@ -171,17 +235,22 @@ pub fn note_replaced(shelf: &Shelf, db_path: &Path, now: i64) {
     }
 }
 
-/// The id of the map at `db_path`, read without writing anything: no
-/// link is followed, and SQLite opens the file read-only. `None` when it
-/// cannot be read.
+/// The id of the map at `db_path`, read without writing or making
+/// anything in its folder: none of `.und`, the database, its `-wal` and
+/// `-shm` may be a link, and SQLite opens the file as immutable, so it
+/// takes no lock and never touches `-wal` or `-shm`. A map whose id is
+/// only in `-wal` reads as its older id or none: then it is kept. `None`
+/// when it cannot be read.
 fn map_id_read_only(db_path: &Path) -> Option<String> {
-    let data = db_path.parent()?;
-    if is_link(data) || !std::fs::symlink_metadata(db_path).ok()?.is_file() {
+    refuse_links(db_path).ok()?;
+    if !std::fs::symlink_metadata(db_path).ok()?.is_file() {
         return None;
     }
     let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        immutable_uri(db_path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
     for (setting, on) in [
@@ -196,6 +265,34 @@ fn map_id_read_only(db_path: &Path) -> Option<String> {
         row.get::<_, String>(0)
     })
     .ok()
+}
+
+/// `file:<path>?mode=ro`, with the characters a URI reads
+/// differently written as `%xx`. `None` for a path that is not text.
+fn immutable_uri(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    // Windows: `\\?\C:\a` and `C:\a` both become `/C:/a`.
+    #[cfg(windows)]
+    let text = {
+        let text = text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(text)
+            .replace('\\', "/");
+        if text.starts_with('/') {
+            text
+        } else {
+            format!("/{text}")
+        }
+    };
+    let mut uri = String::from("file:");
+    for c in text.chars() {
+        match c {
+            '%' | '?' | '#' => uri.push_str(&format!("%{:02X}", c as u32)),
+            c => uri.push(c),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Some(uri)
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -227,7 +324,7 @@ impl Swept {
     pub fn text(&self, now: i64) -> String {
         let mut out = String::new();
         for map in &self.maps {
-            let days = (now - map.retired).max(0) / DAY_MS;
+            let days = now.saturating_sub(map.retired).max(0) / DAY_MS;
             let first = map.folders.first().map_or("a project", String::as_str);
             let copies = match map.folders.len().saturating_sub(1) {
                 0 => String::new(),
@@ -257,25 +354,38 @@ fn shown(text: &str) -> String {
 
 /// `sweep` when the last one ran a day ago or more, and the list can be
 /// written; `None` otherwise.
+/// A `last_sweep` in the future (a clock set back, or a hand-edited
+/// file) counts as due.
 pub fn sweep_if_due(shelf: &Shelf, now: i64) -> Option<Swept> {
+    let _lock = ListLock::take(shelf)?;
     let mut list = load(shelf)?;
-    if list.maps.is_empty() || now - list.last_sweep < DAY_MS {
+    let since = now.saturating_sub(list.last_sweep);
+    if list.maps.is_empty() || (0..DAY_MS).contains(&since) {
         return None;
     }
     list.last_sweep = now;
     // A settings folder und cannot write gets no sweep that would only
     // fail, and none again at every scan.
     save(shelf, &list).ok()?;
-    Some(sweep(shelf, now))
+    Some(sweep_locked(shelf, list, now))
 }
 
 /// Deletes the images of every map whose replacement is proven (see the
-/// module's text), at most `FILE_LIMIT` files.
+/// module's text), at most `FILE_LIMIT` files. Nothing when another und
+/// is writing the list.
 pub fn sweep(shelf: &Shelf, now: i64) -> Swept {
-    let mut swept = Swept::default();
-    let Some(mut list) = load(shelf) else {
-        return swept;
+    let Some(_lock) = ListLock::take(shelf) else {
+        return Swept::default();
     };
+    match load(shelf) {
+        Some(list) => sweep_locked(shelf, list, now),
+        None => Swept::default(),
+    }
+}
+
+/// `sweep`, with the list's lock held and the list read.
+fn sweep_locked(shelf: &Shelf, mut list: MapList, now: i64) -> Swept {
+    let mut swept = Swept::default();
     let screens = shelf.folder().join("screens");
     // `screens` must be a plain folder whose path reads as a plain path:
     // nothing is followed out of it.
@@ -338,7 +448,7 @@ fn proven_gone(id: &str, entry: &MapEntry, now: i64) -> Option<i64> {
     let mut last = 0;
     for (project, place) in &entry.folders {
         let retired = place.retired?;
-        if now - retired < WAIT_MS || !path_text::is_plain(project) {
+        if now.saturating_sub(retired) < WAIT_MS || !path_text::is_plain(project) {
             return None;
         }
         let db = Path::new(project).join(DATA_DIR).join("graph.db");

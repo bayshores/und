@@ -390,6 +390,148 @@ fn a_list_that_is_not_unds_deletes_nothing() {
     assert!(image.is_file());
 }
 
+/// Another und that holds the lock on the list.
+fn hold_lock(work: &Work) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(work.settings.join("screens.lock"))
+        .unwrap();
+    file.try_lock().unwrap();
+    file
+}
+
+#[test]
+fn while_another_und_holds_the_lock_nothing_is_noted_or_deleted() {
+    let work = Work::new("locked");
+    let first = work.project("first");
+    let image = work.add(&first, [255, 0, 0, 255]);
+    let second = work.work.join("second");
+    copy_folder(&first, &second);
+    let start = now();
+    work.fresh(&first, start);
+    let later = start + WAIT_MS + DAY_MS;
+
+    let lock = hold_lock(&work);
+    let before = work.maps_json();
+    // The copy is listed while the lock is held: not noted.
+    assert_eq!(work.list(&second), 1);
+    assert_eq!(work.maps_json(), before);
+    // And no sweep deletes anything.
+    assert_eq!(screen_sweep::sweep(&work.shelf, later), Default::default());
+    assert!(screen_sweep::sweep_if_due(&work.shelf, later).is_none());
+    assert!(image.is_file());
+    assert_eq!(work.maps_json(), before);
+
+    drop(lock);
+    // Listed again once the lock is free, the copy keeps the images.
+    assert_eq!(work.list(&second), 1);
+    assert_eq!(screen_sweep::sweep(&work.shelf, later), Default::default());
+    assert!(image.is_file());
+}
+
+/// The name, size and change time of every file in `folder`.
+fn files_of(folder: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut files: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                meta.len(),
+                meta.modified().unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_sweep_writes_and_makes_nothing_in_a_projects_und_folder() {
+    let work = Work::new("untouched");
+    let root = work.project("project");
+    let image = work.add(&root, [255, 0, 0, 255]);
+    let start = now();
+    work.fresh(&root, start);
+    let data = root.join(".und");
+    // The map open in und, as while the app shows it: `-wal` and `-shm`
+    // are there, and a reader that uses them would write to `-shm`.
+    let open = store(&root);
+    open.meta("map_id").unwrap();
+    let before = files_of(&data);
+    assert!(
+        before.iter().any(|(name, ..)| name == "graph.db-shm"),
+        "{before:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let swept = screen_sweep::sweep(&work.shelf, start + WAIT_MS + DAY_MS);
+    assert_eq!(swept.maps.len(), 1, "{swept:?}");
+    assert!(!image.exists());
+    assert_eq!(files_of(&data), before);
+}
+
+#[test]
+fn a_last_sweep_in_the_future_counts_as_due() {
+    let work = Work::new("future");
+    let root = work.project("project");
+    let image = work.add(&root, [255, 0, 0, 255]);
+    let start = now();
+    work.fresh(&root, start);
+    let list = work.settings.join("screens.json");
+    let mut json: serde_json::Value = serde_json::from_str(&work.maps_json()).unwrap();
+    json["last_sweep"] = i64::MAX.into();
+    fs::write(&list, json.to_string()).unwrap();
+
+    let later = start + WAIT_MS + DAY_MS;
+    let swept = screen_sweep::sweep_if_due(&work.shelf, later).unwrap();
+    assert_eq!(swept.maps.len(), 1, "{swept:?}");
+    assert!(!image.exists());
+    assert!(screen_sweep::sweep_if_due(&work.shelf, later + 1).is_none());
+}
+
+#[test]
+fn times_far_out_of_range_in_a_hand_edited_list_do_not_overflow() {
+    let work = Work::new("min-time");
+    let root = work.project("project");
+    let image = work.add(&root, [255, 0, 0, 255]);
+    let id = map_id(&root);
+    let list = work.settings.join("screens.json");
+    let mut json: serde_json::Value = serde_json::from_str(&work.maps_json()).unwrap();
+    for place in json["maps"][&id]["folders"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        place["seen"] = i64::MIN.into();
+        place["retired"] = i64::MIN.into();
+    }
+    json["last_sweep"] = i64::MIN.into();
+    fs::write(&list, json.to_string()).unwrap();
+
+    // The folder still holds the map: kept, with no overflow on the way.
+    let swept = screen_sweep::sweep_if_due(&work.shelf, now()).unwrap();
+    assert_eq!(swept, Default::default());
+    assert!(image.is_file());
+    // Seen again, with a time far out of range on file.
+    assert_eq!(work.list(&root), 1);
+    let text = screen_sweep::Swept {
+        maps: vec![screen_sweep::SweptMap {
+            map: id,
+            folders: vec!["p".into()],
+            retired: i64::MIN,
+            files: 1,
+        }],
+        failed: Vec::new(),
+    }
+    .text(i64::MAX);
+    assert!(text.starts_with("und removed 1 stored screenshot of an older map of p"));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -459,6 +601,27 @@ mod unix {
         let swept = screen_sweep::sweep(&work.shelf, start + WAIT_MS + DAY_MS);
         assert_eq!(swept, Default::default());
         assert!(moved_image.is_file());
+    }
+
+    #[test]
+    fn a_planted_shm_link_keeps_the_screenshots_and_the_und_folder_as_it_is() {
+        let work = Work::new("shm-link");
+        let root = work.project("project");
+        let image = work.add(&root, [255, 0, 0, 255]);
+        let start = now();
+        work.fresh(&root, start);
+        let data = root.join(".und");
+        let _ = fs::remove_file(data.join("graph.db-shm"));
+        let outside = work.work.join("outside-shm");
+        fs::write(&outside, b"the person's file").unwrap();
+        symlink(&outside, data.join("graph.db-shm")).unwrap();
+        let before = files_of(&data);
+
+        let swept = screen_sweep::sweep(&work.shelf, start + WAIT_MS + DAY_MS);
+        assert_eq!(swept, Default::default());
+        assert!(image.is_file());
+        assert_eq!(files_of(&data), before);
+        assert_eq!(fs::read(&outside).unwrap(), b"the person's file");
     }
 
     #[test]
