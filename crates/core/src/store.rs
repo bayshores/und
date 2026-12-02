@@ -5,6 +5,12 @@
 //! - `nodes`  the graph's nodes
 //! - `edges`  the graph's edges
 //! - `meta`   small settings such as the extractor version
+//!
+//! Older tables for AI words (`summaries`, `lessons`, `group_names`) and
+//! the tables of features a coding agent found (`features`,
+//! `feature_files`, `explain_runs`, `feature_edits`; see `explain.rs`)
+//! are kept apart from the exact facts above, so a caller always knows
+//! which words an AI wrote.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -12,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
+use crate::explain::{Explained, Feature, NewFeature};
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 
@@ -114,6 +121,39 @@ impl Store {
                  key TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  about TEXT
+             );
+             CREATE TABLE IF NOT EXISTS features (
+                 key TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 about TEXT NOT NULL,
+                 place INTEGER NOT NULL,
+                 body TEXT NOT NULL,
+                 agent TEXT NOT NULL,
+                 made_at INTEGER NOT NULL,
+                 run INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS feature_files (
+                 key TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 hash TEXT NOT NULL,
+                 PRIMARY KEY (key, path)
+             );
+             CREATE TABLE IF NOT EXISTS explain_runs (
+                 run INTEGER PRIMARY KEY,
+                 agent TEXT NOT NULL,
+                 agent_version TEXT,
+                 started_at INTEGER NOT NULL,
+                 finished_at INTEGER,
+                 estimate INTEGER NOT NULL,
+                 used INTEGER,
+                 used_exact INTEGER NOT NULL DEFAULT 0,
+                 outcome TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS feature_edits (
+                 key TEXT NOT NULL,
+                 field TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (key, field)
              );",
         )?;
 
@@ -488,13 +528,296 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    // -----------------------------------------------------------------------
+    // Features a coding agent found (see `explain.rs`)
+    // -----------------------------------------------------------------------
+
+    /// Note that an agent was started for this project, and return the
+    /// number of the run. `estimate` is the number of tokens und expects
+    /// it to use. Until `finish_explain_run` the run reads as stopped, so
+    /// a run that never ends (und was closed) is counted as stopped.
+    pub fn start_explain_run(
+        &self,
+        agent: &str,
+        agent_version: Option<&str>,
+        estimate: u64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO explain_runs (agent, agent_version, started_at, estimate, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                agent,
+                agent_version,
+                now_ms(),
+                estimate as i64,
+                RunOutcome::Stopped.as_str()
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Note how a run ended, and how many tokens it used: `used_exact` is
+    /// true when the agent reported the number, false when und counted it
+    /// from the text.
+    pub fn finish_explain_run(
+        &self,
+        run: i64,
+        outcome: RunOutcome,
+        used: Option<u64>,
+        used_exact: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE explain_runs SET finished_at = ?2, outcome = ?3, used = ?4, used_exact = ?5
+             WHERE run = ?1",
+            params![
+                run,
+                now_ms(),
+                outcome.as_str(),
+                used.map(|used| used as i64),
+                used_exact
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The tokens agents used on this project so far, over all runs.
+    pub fn explain_tokens_used(&self) -> Result<u64> {
+        let used: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(used), 0) FROM explain_runs",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(used.max(0) as u64)
+    }
+
+    /// Every stored feature, in the order of the picture (`place`), with
+    /// the user's own changes (`feature_edits`) applied over the agent's
+    /// words, and the files that changed since the agent's answer was
+    /// checked in `stale_files`. A feature stays when a file changes; it
+    /// is only marked.
+    pub fn features(&self) -> Result<Vec<Feature>> {
+        let mut statement = self.conn.prepare(
+            "SELECT key, name, about, place, body, agent, made_at, run FROM features
+             ORDER BY place, key",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let body: String = row.get(4)?;
+            Ok(Feature {
+                key: row.get(0)?,
+                name: row.get(1)?,
+                about: row.get(2)?,
+                place: row.get::<_, i64>(3)?.max(0) as usize,
+                // A body und cannot read (edited by hand) counts as empty,
+                // so the feature is shown without functions, not wrongly.
+                body: serde_json::from_str(&body).unwrap_or_default(),
+                agent: row.get(5)?,
+                made_at: row.get(6)?,
+                run: row.get(7)?,
+                files: Vec::new(),
+                stale_files: Vec::new(),
+                edited: Vec::new(),
+            })
+        })?;
+        let mut features = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let by_key: HashMap<String, usize> = features
+            .iter()
+            .enumerate()
+            .map(|(at, feature)| (feature.key.clone(), at))
+            .collect();
+
+        let mut statement = self.conn.prepare(
+            "SELECT ff.key, ff.path, ff.hash, f.hash FROM feature_files ff
+             LEFT JOIN files f ON f.path = ff.path ORDER BY ff.key, ff.path",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, path, hash, now) = row?;
+            let Some(&at) = by_key.get(&key) else {
+                continue;
+            };
+            if now.as_deref() != Some(hash.as_str()) {
+                features[at].stale_files.push(path.clone());
+            }
+            features[at].files.push(path);
+        }
+
+        let mut statement = self
+            .conn
+            .prepare("SELECT key, field, value FROM feature_edits ORDER BY key, field")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, field, value) = row?;
+            let Some(&at) = by_key.get(&key) else {
+                continue;
+            };
+            let feature = &mut features[at];
+            match field.as_str() {
+                "name" => feature.name = value,
+                "about" => feature.about = value,
+                _ => continue,
+            }
+            feature.edited.push(field);
+        }
+        Ok(features)
+    }
+
+    /// Everything an agent wrote about the project, as one value, or
+    /// `None` when no feature is stored. The recipe is checked again
+    /// against the features; a missing or broken one is replaced by the
+    /// default recipe, so the picture never depends on it.
+    pub fn explained(&self) -> Result<Option<Explained>> {
+        let features = self.features()?;
+        if features.is_empty() {
+            return Ok(None);
+        }
+        let recipe = self
+            .meta("explain_recipe")?
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        let recipe = crate::explain::stored_recipe(recipe.as_ref(), &features);
+        let agent = match self.meta("explain_agent")? {
+            Some(agent) => agent,
+            None => features[0].agent.clone(),
+        };
+        Ok(Some(Explained {
+            agent,
+            summary: self.meta("explain_summary")?.unwrap_or_default(),
+            features,
+            recipe,
+        }))
+    }
+
+    /// Replace the stored features with a checked answer, in one
+    /// transaction. A feature whose words, place, body and files are the
+    /// same as stored keeps its row as it is (its `made_at` and `run`
+    /// too), so storing the same answer twice changes nothing. Features
+    /// the answer no longer has are removed; the user's own edits stay.
+    pub(crate) fn save_features(
+        &mut self,
+        run: i64,
+        agent: &str,
+        summary: &str,
+        recipe_json: &str,
+        features: &[NewFeature],
+    ) -> Result<()> {
+        let made_at = now_ms();
+        let tx = self.conn.transaction()?;
+        {
+            // What is stored now: key -> (name, about, place, body, agent),
+            // and key -> its files with their hashes.
+            type Row = (String, String, i64, String, String);
+            let mut select =
+                tx.prepare("SELECT key, name, about, place, body, agent FROM features")?;
+            let stored: HashMap<String, Row> = select
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        (
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ),
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut select = tx.prepare("SELECT key, path, hash FROM feature_files")?;
+            let mut stored_files: HashMap<String, BTreeSet<(String, String)>> = HashMap::new();
+            let rows = select.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (key, path, hash) = row?;
+                stored_files.entry(key).or_default().insert((path, hash));
+            }
+
+            let mut upsert = tx.prepare(
+                "INSERT INTO features (key, name, about, place, body, agent, made_at, run)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(key) DO UPDATE SET
+                     name = excluded.name, about = excluded.about, place = excluded.place,
+                     body = excluded.body, agent = excluded.agent,
+                     made_at = excluded.made_at, run = excluded.run",
+            )?;
+            let mut delete_files = tx.prepare("DELETE FROM feature_files WHERE key = ?1")?;
+            let mut insert_file =
+                tx.prepare("INSERT INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)")?;
+            let no_files = BTreeSet::new();
+            for feature in features {
+                let row: Row = (
+                    feature.name.clone(),
+                    feature.about.clone(),
+                    feature.place as i64,
+                    feature.body.clone(),
+                    agent.to_string(),
+                );
+                let files: BTreeSet<(String, String)> = feature.files.iter().cloned().collect();
+                if stored.get(&feature.key) == Some(&row)
+                    && stored_files.get(&feature.key).unwrap_or(&no_files) == &files
+                {
+                    continue;
+                }
+                upsert.execute(params![
+                    feature.key,
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4,
+                    made_at,
+                    run
+                ])?;
+                delete_files.execute(params![feature.key])?;
+                for (path, hash) in &files {
+                    insert_file.execute(params![feature.key, path, hash])?;
+                }
+            }
+
+            let keep: BTreeSet<&str> = features.iter().map(|f| f.key.as_str()).collect();
+            let mut delete = tx.prepare("DELETE FROM features WHERE key = ?1")?;
+            for key in stored.keys().filter(|key| !keep.contains(key.as_str())) {
+                delete.execute(params![key])?;
+            }
+            tx.execute(
+                "DELETE FROM feature_files WHERE key NOT IN (SELECT key FROM features)",
+                [],
+            )?;
+            for (key, value) in [
+                ("explain_summary", summary),
+                ("explain_recipe", recipe_json),
+                ("explain_agent", agent),
+            ] {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
     /// Tell an open map that there is something new to show.
     pub fn mark_changed(&self) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        self.set_meta("scanned_at", &now.to_string())
+        self.set_meta("scanned_at", &now_ms().to_string())
     }
 
     /// Load the whole graph into memory.
@@ -546,6 +869,38 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
         Ok((nodes as usize, edges as usize))
     }
+}
+
+/// How a run of an agent ended (`explain_runs.outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The answer was checked and stored.
+    Stored,
+    /// The answer was checked and refused as a whole; nothing was stored.
+    Refused,
+    /// The run was stopped before it answered, or und was closed.
+    Stopped,
+    /// The agent could not be run, or it ended with an error.
+    Failed,
+}
+
+impl RunOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunOutcome::Stored => "stored",
+            RunOutcome::Refused => "refused",
+            RunOutcome::Stopped => "stopped",
+            RunOutcome::Failed => "failed",
+        }
+    }
+}
+
+/// The time now, in milliseconds since 1970.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn node_kind_from(text: &str) -> NodeKind {
