@@ -56,6 +56,10 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
+        /// Delete the map first and make a new one of your own, for a
+        /// project that came with a map someone else made.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Read the project, then show its map in your web browser.
     Serve {
@@ -408,7 +412,8 @@ fn command() -> ExitCode {
             force,
             files,
             unlinked,
-        } => run_scan(path, db, force, files, unlinked),
+            fresh,
+        } => run_scan(path, db, force, files, unlinked, fresh),
         Command::Query {
             what,
             name,
@@ -523,7 +528,11 @@ fn run_scan(
     force: bool,
     list_files: bool,
     list_unlinked: bool,
+    fresh: bool,
 ) -> Result<()> {
+    if fresh {
+        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+    }
     let report = scan(&ScanOptions {
         root: path,
         db_path: db,
@@ -553,6 +562,9 @@ fn run_scan(
         println!();
     }
     print_report(&report);
+    if !Store::open(&report.db_path)?.is_mine() {
+        println!("\n{}", und_core::trust::NotYours);
+    }
     Ok(())
 }
 

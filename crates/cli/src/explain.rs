@@ -56,6 +56,9 @@ pub fn run(options: Options) -> Result<()> {
         force: false,
     })?
     .db_path;
+    if !Store::open(&db_path)?.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
     if options.edits.any() {
         return edits::apply(&db_path, &options.edits);
     }

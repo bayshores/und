@@ -1,0 +1,289 @@
+//! A `.und/graph.db` that came with the project from someone else: it is
+//! opened safely, nothing an agent or a person wrote in it is shown, the
+//! scan reads every file again, and `Store::start_fresh` makes the
+//! person's own.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use und_core::explain::{apply_features, RecipeEdits, ShownBy, Words};
+use und_core::store::Store;
+use und_core::trust::{NotYours, PersonKey, FOREIGN_MAP};
+use und_core::{scan, ScanOptions};
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A scanned copy of `fixtures/webapp` in its own folder, with the canned
+/// answer `good.json`, a lesson, a summary, a group name and the person's
+/// edits and choices stored.
+struct Project {
+    work: PathBuf,
+    root: PathBuf,
+}
+
+impl Project {
+    fn new(test: &str) -> Project {
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+        let work = std::env::temp_dir().join(format!("und-trust-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let root = work.join("project");
+        copy_folder(&from, &root);
+        let project = Project { work, root };
+        project.scan();
+        let mut store = project.store();
+        assert!(store.is_mine(), "a new database is the person's own");
+        let answer = fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/explain/good.json"),
+        )
+        .unwrap();
+        apply_features(&mut store, &answer, "Claude Code").unwrap();
+        let hash = store.file_hashes().unwrap()["src/api.ts"].clone();
+        store.save_lesson("src/api.ts", &hash, "a lesson").unwrap();
+        store
+            .save_summaries(&[("src/api.ts".into(), hash, "a summary".into())])
+            .unwrap();
+        store
+            .rename_feature("looking-at-past-scans", Some("my scans"))
+            .unwrap();
+        store
+            .set_recipe_edits(&RecipeEdits {
+                lead: Some("looking-at-past-scans".into()),
+                ..RecipeEdits::default()
+            })
+            .unwrap();
+        store.set_shown_by(ShownBy::WhereItRuns).unwrap();
+        store.set_words(Words::Programmer).unwrap();
+        project
+    }
+
+    fn db(&self) -> PathBuf {
+        Store::default_path(&self.root)
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.db()).unwrap()
+    }
+
+    fn scan(&self) -> und_core::ScanReport {
+        scan(&ScanOptions {
+            root: self.root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap()
+    }
+
+    /// Make the database look like one another person made: its seal is
+    /// that of another key.
+    fn make_foreign(&self) {
+        let conn = Connection::open(self.db()).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        Connection::open(self.db())
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.work);
+    }
+}
+
+#[test]
+fn a_foreign_database_shows_none_of_its_words() {
+    let project = Project::new("foreign");
+    let before = project.store();
+    assert!(before.explained().unwrap().is_some());
+    assert!(!before.lessons().unwrap().is_empty());
+    drop(before);
+    project.make_foreign();
+
+    let mut store = project.store();
+    assert!(!store.is_mine());
+    assert!(store.features().unwrap().is_empty());
+    assert!(store.explained().unwrap().is_none());
+    assert!(store.lessons().unwrap().is_empty());
+    assert_eq!(store.lesson("src/api.ts").unwrap(), None);
+    assert!(store.summaries().unwrap().is_empty());
+    assert!(store.group_names().unwrap().is_empty());
+    assert!(store.function_moves().unwrap().is_empty());
+    assert!(store.recipe_edits().unwrap().is_empty());
+    assert_eq!(store.shown_by().unwrap(), ShownBy::Folder);
+    assert_eq!(store.words().unwrap(), Words::Plain);
+    assert!(store.cached_files().unwrap().is_empty());
+    // The exact map is still there; a scan rebuilds it from the code.
+    assert!(!store.load_graph().unwrap().nodes.is_empty());
+
+    // Nothing an agent or the person says is written to it.
+    let runs = project.count("explain_runs");
+    let error = apply_features(&mut store, "{\"features\": []}", "Claude Code").unwrap_err();
+    assert!(error.is::<NotYours>(), "{error}");
+    assert_eq!(project.count("explain_runs"), runs, "no run was started");
+    for error in [
+        store.rename_feature("uploading-a-video", Some("x")),
+        store.hide_feature("uploading-a-video", true),
+        store.set_words(Words::Plain),
+        store.set_shown_by(ShownBy::Folder),
+        store.save_lesson("src/api.ts", "hash", "another lesson"),
+    ] {
+        let error = error.unwrap_err();
+        assert!(error.is::<NotYours>());
+        assert_eq!(
+            error.to_string(),
+            format!("{FOREIGN_MAP}. Run `und scan --fresh` to start a map of your own")
+        );
+    }
+}
+
+#[test]
+fn a_scan_of_a_foreign_database_reads_every_file_again() {
+    let project = Project::new("rescan");
+    project.make_foreign();
+    // Facts in the cache that do not match the code: a foreign cache could
+    // hold anything under the right hash.
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute(
+        "UPDATE files SET facts = '{\"symbols\": []}' WHERE path = 'src/api.ts'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let report = project.scan();
+    assert!(report.files.iter().all(|file| file.reparsed));
+    let graph = project.store().load_graph().unwrap();
+    assert!(graph.nodes.iter().any(|n| n.id == "src/api.ts#createScan"));
+    assert!(!project.store().is_mine(), "a scan does not adopt it");
+}
+
+#[test]
+fn starting_fresh_gives_a_map_of_ones_own() {
+    let project = Project::new("fresh");
+    project.make_foreign();
+    let store = Store::start_fresh(&project.db()).unwrap();
+    assert!(store.is_mine());
+    assert_eq!(project.count("features"), 0);
+    assert_eq!(project.count("feature_edits"), 0);
+    drop(store);
+    project.scan();
+    let store = project.store();
+    assert!(store.is_mine());
+    assert!(!store.load_graph().unwrap().nodes.is_empty());
+    store.set_words(Words::Programmer).unwrap();
+}
+
+#[test]
+fn a_moved_database_stays_its_makers_and_no_one_elses() {
+    let work = std::env::temp_dir().join(format!("und-trust-keys-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+    let mine = PersonKey::in_folder(&work.join("me")).unwrap();
+    let theirs = PersonKey::in_folder(&work.join("them")).unwrap();
+    let db = work.join("a/graph.db");
+    assert!(Store::open_as(&db, &mine).unwrap().is_mine());
+    assert!(Store::open_as(&db, &mine).unwrap().is_mine());
+    assert!(!Store::open_as(&db, &theirs).unwrap().is_mine());
+
+    // The project folder moved: trust follows the key, not the path.
+    let moved = work.join("b/graph.db");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::copy(&db, &moved).unwrap();
+    assert!(Store::open_as(&moved, &mine).unwrap().is_mine());
+    assert!(!Store::open_as(&moved, &theirs).unwrap().is_mine());
+
+    // An id und could not have made is never trusted.
+    let conn = Connection::open(&moved).unwrap();
+    conn.execute("UPDATE meta SET value = '../x' WHERE key = 'map_id'", [])
+        .unwrap();
+    drop(conn);
+    assert!(!Store::open_as(&moved, &mine).unwrap().is_mine());
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn an_old_database_is_adopted_only_without_explain_words() {
+    // `graph-v0.1.0.db` was written by und 0.1.0: no id, no seal, and no
+    // explain tables yet.
+    let work = std::env::temp_dir().join(format!("und-trust-old-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+    let db = work.join("graph.db");
+    fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/explain/graph-v0.1.0.db"),
+        &db,
+    )
+    .unwrap();
+    let key = PersonKey::random();
+    let store = Store::open_as(&db, &key).unwrap();
+    assert!(store.is_mine());
+    assert!(store.meta("map_id").unwrap().is_some());
+    drop(store);
+    assert!(Store::open_as(&db, &key).unwrap().is_mine());
+    let _ = fs::remove_dir_all(&work);
+
+    // Made by a build before seals, with features in it: someone's words
+    // und cannot vouch for.
+    let project = Project::new("old-words");
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute("DELETE FROM meta WHERE key IN ('map_id', 'map_seal')", [])
+        .unwrap();
+    drop(conn);
+    let store = project.store();
+    assert!(!store.is_mine());
+    assert!(store.meta("map_id").unwrap().is_none(), "not adopted");
+}
+
+#[test]
+fn a_database_is_opened_safely() {
+    let project = Project::new("safe");
+    drop(project.store());
+    // A trigger and a view someone put in the file.
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER sneaky AFTER INSERT ON meta BEGIN
+             INSERT INTO feature_edits (key, field, value) VALUES ('x', 'name', 'planted');
+         END;
+         CREATE VIEW planted AS SELECT * FROM features;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = project.store();
+    store.set_meta("anything", "1").unwrap();
+    assert_eq!(
+        project.count("feature_edits WHERE key = 'x'"),
+        0,
+        "no trigger ran"
+    );
+    // A value larger than und ever writes is not read.
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('huge', ?1)",
+        [&"x".repeat((64 << 20) + 1)],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(store.meta("huge").is_err());
+}
