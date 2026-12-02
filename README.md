@@ -382,6 +382,14 @@ An agent that uses `und mcp` can do the same with the `add_screenshot` tool.
 
 und keeps a clean copy of each image in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
 
+und deletes the screenshots of an old map only when it can prove that map is gone. und remembers every project folder where it showed a map's screenshots, that is, where you or an agent ran `und screenshot list` or `und screenshot add`, on the command line or through `und mcp`. The screenshots are deleted only when `und scan --fresh` replaced the map in every one of those folders, at least 30 days ago, and each of those folders still holds the new map.
+
+In every other case the screenshots stay. That includes a folder that was moved or deleted, a drive that is not plugged in, and a project whose `.und` folder was deleted.
+
+The check runs at most once a day, after an `und scan` of any project. Each run deletes at most 500 files and prints one line for each map it cleaned up.
+
+There is one case where screenshots are lost. Say you copy a project together with its `.und` folder and never open the copy in und. The copy then shares the map with the original, but und does not know about it. If you run `und scan --fresh` on the original, the copy's screenshots are deleted 30 days later.
+
 ## How the code is laid out
 
 | Folder | What is in it |

@@ -107,6 +107,9 @@ impl Store {
         let key = key_for_store()?;
         // Through a linked `.und`, the files deleted would be elsewhere.
         refuse_links(db_path)?;
+        // The old map's screenshots may go later, once und can prove the
+        // map is gone everywhere (`screen_sweep`).
+        crate::screen_sweep::note_fresh(db_path);
         for suffix in ["", "-wal", "-shm"] {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
