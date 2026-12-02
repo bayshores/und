@@ -18,6 +18,7 @@
 //! `enrich` is the only place AI comes in: it prepares short work lists
 //! for descriptions and stores the answers.
 
+pub mod agents;
 pub mod catchup;
 pub mod enrich;
 pub mod explain;
