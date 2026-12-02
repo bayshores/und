@@ -99,7 +99,9 @@ pub struct Job {
     /// How long each task B may take.
     pub way_timeout: Duration,
     /// A timeout for one feature's task B instead of `way_timeout`, by
-    /// key. Tests use it to let one task time out quickly.
+    /// key. For tests only, to let one task time out quickly while the
+    /// others have plenty of time.
+    #[doc(hidden)]
     pub way_timeouts: HashMap<String, Duration>,
 }
 
@@ -298,6 +300,10 @@ impl Job {
         let finished = AtomicBool::new(false);
         let (sender, receiver) = mpsc::channel::<Message>();
         std::thread::scope(|scope| -> Result<()> {
+            // First, so that also a failed spawn below ends the watcher
+            // and the worker already started.
+            let flags = [&halt, &finished];
+            let _stop = StopOnExit(&flags);
             // Copies a stop to the agents also while this thread is busy
             // storing an answer or waiting for the database.
             scope.spawn(|| {
@@ -333,8 +339,6 @@ impl Job {
                 });
             }
             drop(sender);
-            let flags = [&halt, &finished];
-            let _stop = StopOnExit(&flags);
             loop {
                 let message = match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(message) => message,

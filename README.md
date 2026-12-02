@@ -282,8 +282,6 @@ und explain my-project --run      # shows the cost, asks, then runs the agent
 und explain my-project --agents   # the agents und found on this computer
 ```
 
-**What it costs.** One call of the agent for the list of features, then one call for each feature. `und explain` prints the estimate in parts before anything is spent: the tasks und writes, the answers, and the agent's own instructions on each call. `--run` shows it again and asks before it starts; `--yes` skips the question. The estimate is rough, and it does not count the agent's own thinking.
-
 **No API key.** und holds no API key and no password. It starts the agent program you already installed, and the agent uses its own sign-in.
 
 **Agents und knows.** und runs each of them in its own read-only mode, as the agent's documentation describes, with this exact command. It starts the agent in an empty folder of its own, never inside your project, and gives it the task on standard input.

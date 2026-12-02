@@ -96,7 +96,8 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                         label += 1;
                         lines.push(format!(":wait{label}"));
                         lines.push(format!("if exist \"{}\" goto done{label}", text(file)));
-                        lines.push("ping -n 1 127.0.0.1 >nul".to_string());
+                        // About a second per look, so the wait does not spin.
+                        lines.push("ping -n 2 127.0.0.1 >nul".to_string());
                         lines.push(format!("goto wait{label}"));
                         lines.push(format!(":done{label}"));
                     }
@@ -407,7 +408,7 @@ fn at_most_two_agents_run_at_the_same_time() {
                     // them finish. A third agent would have started by now.
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while starts(&log) < WAYS && Instant::now() < deadline {
-                        std::thread::yield_now();
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     fs::write(&go, "").unwrap();
                 }
@@ -532,14 +533,14 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let read = || fs::read_to_string(&pids).unwrap_or_default();
         while read().lines().count() < 2 && Instant::now() < deadline {
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         cancel.store(true, Ordering::Relaxed);
         // This thread does not return until both are gone.
         let text = read();
         let ids: Vec<&str> = text.lines().collect();
         while ids.iter().any(|pid| alive(pid)) && Instant::now() < deadline {
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         both_gone = ids.len() == 2 && !ids.iter().any(|pid| alive(pid));
     })
