@@ -132,6 +132,15 @@ pub const NO_COMMITS_YET: &str = "this project has no commits yet";
 /// The start of the message for a computer without git.
 pub const GIT_DID_NOT_RUN: &str = "could not run git";
 
+/// The end of the messages for a commit name that is wrong.
+pub const COMMIT_EXAMPLES: &str = "Examples: HEAD, HEAD~1, main, a1b2c3d";
+
+/// Words of the message for a commit name git would read as an option.
+pub const NOT_A_COMMIT_NAME: &str = "is not a commit name";
+
+/// The start of the message for a commit name git does not know.
+pub const NO_COMMIT_CALLED: &str = "git knows no commit called";
+
 /// Run git in the project folder and return what it printed.
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     // `core.fsmonitor` in a repository's settings can name a program for
@@ -168,7 +177,7 @@ fn check_commit_name(since: &str) -> Result<()> {
         || since.starts_with('-')
         || !since.chars().all(allowed)
     {
-        bail!("`{since}` is not a commit name. Examples: HEAD, HEAD~1, main, a1b2c3d");
+        bail!("`{since}` {NOT_A_COMMIT_NAME}. {COMMIT_EXAMPLES}");
     }
     Ok(())
 }
@@ -197,7 +206,7 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     )
     .is_err()
     {
-        bail!("git knows no commit called `{since}`. Examples: HEAD, HEAD~1, main, a1b2c3d");
+        bail!("{NO_COMMIT_CALLED} `{since}`. {COMMIT_EXAMPLES}");
     }
 
     let names = git(

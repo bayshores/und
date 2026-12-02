@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::{first_sentence, shorten};
 use crate::model::{EdgeKind, NodeKind};
-use crate::parts::{spoken_description, Part, TEST_PART};
+use crate::parts::{spoken_description, Part, PartKind, TEST_PART};
 use crate::route::{Route, RouteStep};
 use crate::view::{GraphIndex, ROOT_VIEW};
 use crate::voice::Voice;
@@ -116,6 +116,18 @@ pub(crate) fn plain_name(part: &Part) -> String {
         part.name.clone()
     } else {
         lower_first(&part.name)
+    }
+}
+
+/// A part's name as the desktop app says it in a sentence: "the web
+/// app", but "backend/" for a part named after its folder, where "the"
+/// would read oddly.
+fn spoken_the(part: &Part) -> String {
+    let name = plain_name(part);
+    if name.ends_with('/') {
+        name
+    } else {
+        format!("the {name}")
     }
 }
 
@@ -267,7 +279,7 @@ impl GraphIndex {
                         format!("The {} starts in {}.", plain_name(part), join_words(&files))
                     }
                     Voice::Spoken => {
-                        format!("the {} starts in {}", plain_name(part), join_words(&files))
+                        format!("{} starts in {}", spoken_the(part), join_words(&files))
                     }
                 });
             }
@@ -311,12 +323,13 @@ impl GraphIndex {
                 .enumerate()
                 .map(|(at, (file, part))| {
                     let path = &self.nodes[*file].id;
-                    if at == 0 && voice == Voice::Written {
-                        format!("The {} starts in {path}", plain_name(part))
-                    } else if at == 0 {
-                        format!("the {} starts in {path}", plain_name(part))
-                    } else {
-                        format!("the {} in {path}", plain_name(part))
+                    match (at, voice) {
+                        (0, Voice::Written) => {
+                            format!("The {} starts in {path}", plain_name(part))
+                        }
+                        (0, Voice::Spoken) => format!("{} starts in {path}", spoken_the(part)),
+                        (_, Voice::Written) => format!("the {} in {path}", plain_name(part)),
+                        (_, Voice::Spoken) => format!("{} in {path}", spoken_the(part)),
                     }
                 })
                 .collect();
@@ -593,6 +606,9 @@ impl GraphIndex {
                     } else {
                         format!("{}, in `{}`: {line}", part.name, part.folder)
                     }
+                }
+                Voice::Spoken if part.kind == PartKind::Code && !part.folder.is_empty() => {
+                    format!("there's code in `{}`", part.folder)
                 }
                 Voice::Spoken => {
                     let line = spoken_description(part);
