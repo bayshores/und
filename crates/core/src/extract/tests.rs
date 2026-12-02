@@ -1017,6 +1017,11 @@ fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
         .map(|command| {
             let handler = match &command.handler {
                 CommandHandler::Def(def) => format!("def:{}", facts.defs[*def].name),
+                CommandHandler::Inline {
+                    def,
+                    first_line,
+                    last_line,
+                } => format!("in:{}:{first_line}-{last_line}", facts.defs[*def].name),
                 CommandHandler::Named {
                     name, qualifier, ..
                 } => match qualifier {
