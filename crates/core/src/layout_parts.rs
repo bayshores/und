@@ -62,9 +62,14 @@ pub const MEDIUM_LINES: u32 = 60;
 
 const BLOCK_GAP: f32 = 18.0;
 const SLAB_PAD: f32 = 10.0;
-const SLAB_GAP: f32 = 22.0;
+/// Between two slabs in a row: room for the second one's file name,
+/// which stands at its corner beside the first.
+const SLAB_GAP: f32 = 48.0;
 const ROW_GAP: f32 = 26.0;
-const GROUND_PAD: f32 = 24.0;
+/// The margin of a ground around what stands on it: the same on all four
+/// sides, measured from its outermost slabs, and on the sending ground
+/// also from the ends of its bridges.
+pub const GROUND_MARGIN: f32 = 24.0;
 /// Between two answering grounds that lie side by side.
 const GROUND_GAP_X: f32 = 60.0;
 /// Between two bridges that end on the same block.
@@ -180,9 +185,9 @@ impl BlockSize {
     /// How tall a block of this size stands.
     pub fn height(self) -> f32 {
         match self {
-            BlockSize::Short => 16.0,
-            BlockSize::Medium => 28.0,
-            BlockSize::Long => 40.0,
+            BlockSize::Short => 26.0,
+            BlockSize::Medium => 38.0,
+            BlockSize::Long => 50.0,
         }
     }
 }
@@ -234,7 +239,8 @@ pub struct PartsBlock {
 pub struct PartsSlab {
     /// Its node index.
     pub file: usize,
-    /// Its row on the ground: 0 is nearest the gap.
+    /// Its row on the ground: 0 is nearest the gap. Row 0 holds the files
+    /// that send or answer; short files behind it may share a row.
     pub row: usize,
     /// In order along `x`.
     pub blocks: Vec<PartsBlock>,
@@ -500,7 +506,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
     });
     let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
         .iter()
-        .map(|part| rows_of(index, &answer_drafts[part], &first_rank))
+        .map(|part| pack_rows(rows_of(index, &answer_drafts[part], &first_rank), 0.0))
         .collect();
     let gap_edge = answer_rows
         .iter()
@@ -509,7 +515,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
     let mut grounds: Vec<PartsGround> = Vec::new();
     let mut x = 0.0;
     for (part, rows) in answer_order.iter().zip(answer_rows) {
-        let width = content_width(&rows) + 2.0 * GROUND_PAD;
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
         let depth = ground_depth(rows.len());
         let ground = place_ground(
             index,
@@ -518,7 +524,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
             rows,
             (x, width),
             (gap_edge - depth, depth),
-            |row| gap_edge - GROUND_PAD - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
+            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
         );
         grounds.push(ground);
         x += width + GROUND_GAP_X;
@@ -563,7 +569,6 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
 
     // The sending ground across the gap: centered on the bridges, and wide
     // enough for every bridge to reach it.
-    let send_rows = rows_of(index, &send_draft, &first_rank);
     let lane_low = lanes
         .iter()
         .map(|lane| lane.2)
@@ -572,8 +577,11 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
         .iter()
         .map(|lane| lane.2 + BRIDGE_WIDTH)
         .fold(f32::NEG_INFINITY, f32::max);
-    let width =
-        (content_width(&send_rows) + 2.0 * GROUND_PAD).max(lane_high - lane_low + 2.0 * GROUND_PAD);
+    let send_rows = pack_rows(
+        rows_of(index, &send_draft, &first_rank),
+        lane_high - lane_low,
+    );
+    let width = content_width(&send_rows).max(lane_high - lane_low) + 2.0 * GROUND_MARGIN;
     let middle = (lane_low + lane_high) / 2.0;
     let near = gap_edge + GAP;
     let send_depth = ground_depth(send_rows.len());
@@ -584,7 +592,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
         send_rows,
         (middle - width / 2.0, width),
         (near, send_depth),
-        |row| near + GROUND_PAD + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
     );
     grounds.insert(0, send_ground);
 
@@ -625,7 +633,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
                 z: start_z,
                 width: BRIDGE_WIDTH,
                 height: BRIDGE_HEIGHT,
-                depth: near + GROUND_PAD - start_z,
+                depth: near + GROUND_MARGIN - start_z,
             },
         });
     }
@@ -664,7 +672,7 @@ fn content_width(rows: &[Vec<SlabDraft>]) -> f32 {
 
 fn ground_depth(rows: usize) -> f32 {
     let rows = rows.max(1) as f32;
-    rows * SLAB_DEPTH + (rows - 1.0) * ROW_GAP + 2.0 * GROUND_PAD
+    rows * SLAB_DEPTH + (rows - 1.0) * ROW_GAP + 2.0 * GROUND_MARGIN
 }
 
 /// The slabs of a ground that fit, row by row from the gap. In a row, the
@@ -700,6 +708,30 @@ fn rows_of(
                 .collect()
         })
         .collect()
+}
+
+/// Lets short rows share one row where that makes the ground smaller.
+/// The first row, of the files that send or answer, stays alone, so that
+/// they keep nearest the gap. Each later row joins the one before it when
+/// the ground's area, margin included, shrinks; the ground is never less
+/// wide than `min_width`, the room its bridges need. The rows keep their
+/// order, and so do the slabs in a row.
+fn pack_rows(rows: Vec<Vec<SlabDraft>>, min_width: f32) -> Vec<Vec<SlabDraft>> {
+    let area =
+        |width: f32, rows: usize| (width.max(min_width) + 2.0 * GROUND_MARGIN) * ground_depth(rows);
+    let mut packed: Vec<Vec<SlabDraft>> = Vec::new();
+    for row in rows {
+        let (count, width, added) = (packed.len(), content_width(&packed), row_width(&row));
+        if let Some(last) = packed.last_mut().filter(|_| count >= 2) {
+            let joined = row_width(last) + SLAB_GAP + added;
+            if area(width.max(joined), count) < area(width.max(added), count + 1) {
+                last.extend(row);
+                continue;
+            }
+        }
+        packed.push(row);
+    }
+    packed
 }
 
 /// Places a ground: `across` is its `x` and width, `along` its `z` and
@@ -1521,6 +1553,55 @@ mod tests {
         }
     }
 
+    /// Every ground is only as large as what stands on it, plus the same
+    /// margin on all four sides, and each row of slabs is centered on it.
+    /// On the sending ground the ends of the bridges count too.
+    fn assert_grounds_are_compact(scene: &PartsScene) {
+        for (g, ground) in scene.grounds.iter().enumerate() {
+            let mut content = ground.slabs[0].area;
+            for slab in &ground.slabs {
+                content = content.union(&slab.area);
+            }
+            if ground.side == GroundSide::Sends {
+                for bridge in &scene.bridges {
+                    let end = Box3 {
+                        z: content.z,
+                        depth: 0.0,
+                        ..bridge.area
+                    };
+                    content = content.union(&end);
+                }
+            }
+            let a = ground.area;
+            let margins = [
+                content.x - a.x,
+                a.x + a.width - (content.x + content.width),
+                content.z - a.z,
+                a.z + a.depth - (content.z + content.depth),
+            ];
+            for margin in margins {
+                assert!(
+                    (margin - margins[0]).abs() < 0.01 && margin <= GROUND_MARGIN + 0.01,
+                    "ground {g} has the margins {margins:?}"
+                );
+            }
+            let middle = a.x + a.width / 2.0;
+            let rows: BTreeSet<usize> = ground.slabs.iter().map(|slab| slab.row).collect();
+            for row in rows {
+                let slabs: Vec<&PartsSlab> =
+                    ground.slabs.iter().filter(|slab| slab.row == row).collect();
+                let left = slabs[0].area.x;
+                let last = slabs[slabs.len() - 1].area;
+                let right = last.x + last.width;
+                assert!(
+                    ((left + right) / 2.0 - middle).abs() < 0.01,
+                    "row {row} of ground {g} is not centered"
+                );
+                assert!(slabs.iter().all(|slab| slab.area.z == slabs[0].area.z));
+            }
+        }
+    }
+
     #[test]
     fn the_sample_is_a_web_app_and_a_server_with_four_bridges() {
         let (index, scene) = sample();
@@ -1538,18 +1619,22 @@ mod tests {
         // The web app lies across the gap, at the larger `z`.
         assert_eq!(web.area.z, server.area.z + server.area.depth + GAP);
 
-        // The file that sends is nearest the gap; where the part starts is
-        // farthest from it.
+        // The file that sends is nearest the gap. The two short files
+        // behind it share one row, which keeps the ground small: the file
+        // that uses the senders first, then the one where the part starts.
         assert_eq!(
             files(&index, web),
             ["web/src/api.ts", "web/src/client.ts", "web/src/main.tsx"]
         );
         assert_eq!(files(&index, server), ["server/scans.py", "server/main.py"]);
         let rows = |ground: &PartsGround| ground.slabs.iter().map(|s| s.row).collect::<Vec<_>>();
-        assert_eq!(rows(web), [0, 1, 2]);
+        assert_eq!(rows(web), [0, 1, 1]);
         assert_eq!(rows(server), [0, 1]);
-        assert!(web.slabs.windows(2).all(|w| w[0].area.z < w[1].area.z));
-        assert!(server.slabs.windows(2).all(|w| w[0].area.z > w[1].area.z));
+        assert!(web.slabs[0].area.z < web.slabs[1].area.z);
+        assert_eq!(web.slabs[1].area.z, web.slabs[2].area.z);
+        assert!(web.slabs[1].area.x < web.slabs[2].area.x);
+        assert!(server.slabs[0].area.z > server.slabs[1].area.z);
+        assert_grounds_are_compact(&scene);
 
         // The blocks, in source order along `x`.
         assert_eq!(
@@ -1998,6 +2083,7 @@ mod tests {
             .windows(2)
             .all(|w| w[0].area.x + w[0].area.width < w[1].area.x));
         assert_no_box_overlaps(&scene);
+        assert_grounds_are_compact(&scene);
     }
 
     #[test]
@@ -2068,6 +2154,7 @@ mod tests {
             .iter()
             .all(|bridge| scene.block(bridge.to_block).node != unused.node));
         assert_no_box_overlaps(&scene);
+        assert_grounds_are_compact(&scene);
     }
 
     #[test]
@@ -2077,8 +2164,11 @@ mod tests {
         assert_eq!(BlockSize::of_lines(SHORT_LINES + 1), BlockSize::Medium);
         assert_eq!(BlockSize::of_lines(MEDIUM_LINES), BlockSize::Medium);
         assert_eq!(BlockSize::of_lines(MEDIUM_LINES + 1), BlockSize::Long);
-        assert!(BlockSize::Short.height() < BlockSize::Medium.height());
-        assert!(BlockSize::Medium.height() < BlockSize::Long.height());
+        // The proportions of board A1.
+        assert_eq!(
+            [BlockSize::Short, BlockSize::Medium, BlockSize::Long].map(BlockSize::height),
+            [26.0, 38.0, 50.0]
+        );
     }
 
     #[test]
