@@ -10,6 +10,7 @@
 //! For showing the result: `parts` splits the project into its programs,
 //! found from their manifests (`manifest`), and its tests and documents.
 //! `view` cuts the graph into small pictures, `layout` places their nodes.
+//! `requests` lists the requests a web app sends to its server.
 //! `impact` lists what changed since a commit and what uses it.
 //! `pack` lists the files that matter for a task given in plain words.
 //! `trail` records what a coding agent read, searched and edited.
@@ -34,6 +35,7 @@ pub mod parts;
 pub mod pins;
 pub mod plain;
 pub mod rehearse;
+pub mod requests;
 pub mod resolve;
 pub mod route;
 pub mod scan;
