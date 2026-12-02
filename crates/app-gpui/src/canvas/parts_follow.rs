@@ -75,6 +75,9 @@ pub enum WaySource {
     Request(usize),
     /// A feature an agent explained, by key.
     Feature(String),
+    /// One command of a command-line tool, by the bridge from its block
+    /// into the library.
+    Command(usize),
 }
 
 /// The way of the request of one bridge, or through one feature.
@@ -95,8 +98,16 @@ impl Way {
     /// The bridge of a request's way.
     pub fn bridge(&self) -> Option<usize> {
         match self.source {
-            WaySource::Request(bridge) => Some(bridge),
+            WaySource::Request(bridge) | WaySource::Command(bridge) => Some(bridge),
             WaySource::Feature(_) => None,
+        }
+    }
+
+    /// The key on the last stop that follows the next way of its kind.
+    pub fn next_key(&self) -> crate::canvas::parts_frame::ActionKey {
+        match self.source {
+            WaySource::Command(_) => crate::canvas::parts_frame::ActionKey::NextCommand,
+            _ => crate::canvas::parts_frame::ActionKey::NextRequest,
         }
     }
 }
@@ -299,6 +310,13 @@ pub fn command_ways(
                         _ => Leads::Calls,
                     };
                     let (on, side) = stop_on(scene, node, place.file);
+                    // A function off the picture takes the color of the
+                    // side it belongs to: the library's for the last one.
+                    let side = side.or(Some(if n == last {
+                        GroundSide::Answers
+                    } else {
+                        GroundSide::Sends
+                    }));
                     let code = source(&path)
                         .map(|text| code_around(&text, place.line))
                         .unwrap_or_default();
@@ -317,7 +335,7 @@ pub fn command_ways(
                 })
                 .collect();
             Some(Way {
-                source: WaySource::Request(b),
+                source: WaySource::Command(b),
                 title: signs
                     .get(slab)
                     .cloned()
@@ -679,9 +697,19 @@ fn answers_a_click(name: &str) -> bool {
 const LINE_SIZE: f32 = 26.0;
 
 /// The top line while following: "following POST /scans from the click
-/// to the server", or from the first function when no click is known.
+/// to the server", or from the first function when no click is known;
+/// on a command, "what happens when you run und scan".
 pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Vec<Piece> {
     let way = following.way;
+    if let WaySource::Command(_) = way.source {
+        return vec![
+            Piece::plain("what happens when you run", colors.text, LINE_SIZE).bold(),
+            Piece::plain(&way.title, colors.bridge_word, LINE_SIZE)
+                .bold()
+                .mono()
+                .whole(),
+        ];
+    }
     if let WaySource::Feature(_) = way.source {
         // "what happens when you upload a video", or the feature's name.
         return match doing(&way.title) {
@@ -883,6 +911,9 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
     if let Some(said) = &stop.said {
         return said_pieces(said, way, colors);
     }
+    if let WaySource::Command(_) = way.source {
+        return command_sentence(way, number, colors);
+    }
     let this = name_piece(&stop.name, stop.side, colors);
     let request = || {
         Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
@@ -928,6 +959,78 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
             words_piece(", in", colors),
             this,
         ],
+    }
+}
+
+/// The sentence of stop `number` of a command's way, in the command's
+/// own words: "this is where und scan starts, in run_scan, which calls
+/// work", "work calls open_map in the library", "this is where und scan
+/// reaches the library, in open_map".
+fn command_sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Piece> {
+    let Some(stop) = way.stops.get(number) else {
+        return Vec::new();
+    };
+    let this = name_piece(&stop.name, stop.side, colors);
+    let command = || {
+        Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
+            .bold()
+            .mono()
+            .whole()
+    };
+    let library = || {
+        Piece::plain("library", colors.server, SENTENCE_SIZE)
+            .bold()
+            .whole()
+    };
+    let next = way.stops.get(number + 1);
+    let last = number + 1 == way.stops.len();
+    let mut pieces = Vec::new();
+    if number == 0 {
+        pieces.extend([words_piece("this is where", colors), command()]);
+        pieces.push(words_piece(
+            if last {
+                "starts and reaches the"
+            } else {
+                "starts, in"
+            },
+            colors,
+        ));
+        if last {
+            pieces.extend([library(), words_piece(", in", colors)]);
+        }
+        pieces.push(this);
+        if let Some(next) = next {
+            pieces.extend([
+                words_piece(", which calls", colors),
+                name_piece(&next.name, next.side, colors),
+            ]);
+            if number + 2 == way.stops.len() {
+                pieces.extend([words_piece("in the", colors), library()]);
+            }
+        }
+        return pieces;
+    }
+    match next {
+        _ if last => vec![
+            words_piece("this is where", colors),
+            command(),
+            words_piece("reaches the", colors),
+            library(),
+            words_piece(", in", colors),
+            this,
+        ],
+        Some(next) => {
+            let mut pieces = vec![
+                this,
+                words_piece("calls", colors),
+                name_piece(&next.name, next.side, colors),
+            ];
+            if number + 2 == way.stops.len() {
+                pieces.extend([words_piece("in the", colors), library()]);
+            }
+            pieces
+        }
+        None => vec![this],
     }
 }
 

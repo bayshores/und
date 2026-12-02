@@ -15,7 +15,7 @@ use und_core::{scan, ScanOptions};
 #[test]
 fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-    let db_path = std::env::temp_dir().join(format!("und-webapp-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path("webapp.db");
     let report = scan(&ScanOptions {
         root,
         db_path: Some(db_path.clone()),
@@ -168,7 +168,7 @@ fn a_web_app_s_requests_lead_to_the_server_code_that_answers_them() {
 #[test]
 fn the_scan_report_and_the_overview_count_the_same_code_files() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-    let db_path = std::env::temp_dir().join(format!("und-webapp-count-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path("webapp-count.db");
     let report = scan(&ScanOptions {
         root,
         db_path: Some(db_path.clone()),
@@ -189,7 +189,7 @@ fn the_scan_report_and_the_overview_count_the_same_code_files() {
 #[test]
 fn the_counts_of_files_add_up_to_the_files_that_were_read() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-    let db_path = std::env::temp_dir().join(format!("und-counts-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path("counts.db");
     let report = scan(&ScanOptions {
         root,
         db_path: Some(db_path.clone()),
@@ -248,7 +248,7 @@ fn the_counts_of_files_add_up_to_the_files_that_were_read() {
 #[test]
 fn the_app_s_story_is_worded_as_a_person_would_say_it() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-    let db_path = std::env::temp_dir().join(format!("und-webapp-spoken-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path("webapp-spoken.db");
     let report = scan(&ScanOptions {
         root,
         db_path: Some(db_path.clone()),
@@ -289,7 +289,7 @@ fn the_app_s_story_is_worded_as_a_person_would_say_it() {
 #[test]
 fn the_server_s_store_of_scans_is_data_with_its_readers_and_writers() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-    let db_path = std::env::temp_dir().join(format!("und-webapp-data-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path("webapp-data.db");
     let report = scan(&ScanOptions {
         root,
         db_path: Some(db_path.clone()),

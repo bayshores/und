@@ -38,12 +38,32 @@ pub fn record_from_stdin(path: Option<PathBuf>, agent: &str) -> Result<bool> {
 /// Stores the hook event in `text`. `false` when there was nothing to
 /// store. The project is `path`, else the folder Claude Code names in
 /// CLAUDE_PROJECT_DIR, else the folder the event itself names.
+/// The project an event is about: `path`, else the folder Claude Code
+/// names in CLAUDE_PROJECT_DIR (`project_dir`), else the folder the event
+/// itself names (`cwd`). That last one comes with the agent's work, so
+/// one whose text names a network place or a device is not looked at:
+/// `None` then, and nothing is done for the event.
+pub(crate) fn event_root(
+    path: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    hook: &Value,
+) -> Result<Option<PathBuf>> {
+    if let Some(root) = path.or(project_dir) {
+        return Ok(Some(root));
+    }
+    let cwd = hook
+        .get("cwd")
+        .and_then(Value::as_str)
+        .context("the event does not say which project it is about")?;
+    Ok(und_core::path_text::is_plain(cwd).then(|| PathBuf::from(cwd)))
+}
+
 pub fn record(path: Option<PathBuf>, agent: &str, text: &str) -> Result<bool> {
     let hook: Value = serde_json::from_str(text).context("the event is not JSON")?;
-    let root = path
-        .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
-        .or_else(|| hook.get("cwd").and_then(Value::as_str).map(PathBuf::from))
-        .context("the event does not say which project it is about")?;
+    let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
+    let Some(root) = event_root(path, project_dir, &hook)? else {
+        return Ok(false);
+    };
     let Some(trail) = open(&root)? else {
         return Ok(false);
     };
@@ -202,6 +222,37 @@ mod tests {
             "tool_input": { "file_path": root.join(file) },
         })
         .to_string()
+    }
+
+    /// The folder an event names is looked at only when its text names
+    /// no network place: else the event is about no project, and nothing
+    /// is recorded or added. A folder the person or Claude Code named
+    /// wins over it.
+    #[test]
+    fn an_event_in_a_network_folder_is_about_no_project() {
+        let event = |cwd: &str| serde_json::json!({ "session_id": "s", "cwd": cwd });
+        assert_eq!(
+            event_root(None, None, &event("\\\\host\\share\\app")).unwrap(),
+            None
+        );
+        assert_eq!(
+            event_root(None, None, &event("//host/share/app")).unwrap(),
+            None
+        );
+        assert_eq!(
+            event_root(None, None, &event("/work/app")).unwrap(),
+            Some(PathBuf::from("/work/app"))
+        );
+        assert_eq!(
+            event_root(
+                None,
+                Some(PathBuf::from("/work/app")),
+                &event("\\\\host\\share\\app")
+            )
+            .unwrap(),
+            Some(PathBuf::from("/work/app"))
+        );
+        assert!(event_root(None, None, &serde_json::json!({})).is_err());
     }
 
     #[test]
