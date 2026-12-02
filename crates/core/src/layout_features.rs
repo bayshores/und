@@ -49,6 +49,9 @@ pub const MAX_BLOCKS_PER_STRIP: usize = 8;
 pub const NAME_DEPTH: f32 = BLOCK_DEPTH;
 /// Between two strips side by side.
 pub const STRIP_GAP: f32 = 30.0;
+/// The gap between two answering blocks side by side on one slab: wider
+/// than between other blocks, so both names stay readable.
+pub const HANDLER_GAP: f32 = 34.0;
 
 /// One block before it is placed, with the file it is in.
 #[derive(Debug, Clone, PartialEq)]
@@ -805,7 +808,7 @@ fn handler_gap(exact: &PartsScene, a: BlockRef, b: BlockRef) -> f32 {
     {
         2.0 * SLAB_PAD + SLAB_GAP
     } else {
-        BLOCK_GAP
+        HANDLER_GAP
     }
 }
 

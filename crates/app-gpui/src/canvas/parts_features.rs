@@ -448,7 +448,7 @@ pub fn warning_pieces(
     let mut plain = String::new();
     let flush = |plain: &mut String, pieces: &mut Vec<Piece>| {
         if !plain.is_empty() {
-            pieces.push(Piece::plain(plain.trim(), colors.warning, size));
+            pieces.push(Piece::plain(plain.trim(), colors.claim, size));
             plain.clear();
         }
     };
@@ -456,10 +456,10 @@ pub fn warning_pieces(
         let bare = word.trim_end_matches([',', '.', ';', ':', '!', '?']);
         if code_names.contains(bare) {
             flush(&mut plain, &mut pieces);
-            pieces.push(Piece::plain(bare, colors.warning, size).mono().bold());
+            pieces.push(Piece::plain(bare, colors.claim, size).mono().bold());
             let rest = &word[bare.len()..];
             if !rest.is_empty() {
-                pieces.push(Piece::plain(rest, colors.warning, size));
+                pieces.push(Piece::plain(rest, colors.claim, size));
             }
         } else {
             plain.push_str(word);
@@ -608,7 +608,8 @@ pub fn stub_ops(
     };
     let low = corners(area.y);
     let high = corners(area.y + area.height);
-    let warm = colors.warning;
+    // Red: what the agent claims is wrong, apart from the facts in gold.
+    let warm = colors.claim;
     // Its two faces toward the viewer, then its top.
     for (k, shade) in [(0usize, 0.55), (1usize, 0.7)] {
         let (a, b) = (k, (k + 1) % 4);
@@ -913,12 +914,23 @@ mod tests {
         t: f32,
         reduce_motion: bool,
     ) -> Frame {
+        frame_from(scene, words, mode, t, reduce_motion, FIRST_CAMERA)
+    }
+
+    fn frame_from(
+        scene: &PartsScene,
+        words: &crate::canvas::parts_frame::PartsWords,
+        mode: ExplainedMode,
+        t: f32,
+        reduce_motion: bool,
+        camera: crate::canvas::stack::StackCamera,
+    ) -> Frame {
         let colors = PartsColors::of(&ThemeTokens::static_noir());
         build_frame(
             &FrameInput {
                 scene,
                 words,
-                camera: FIRST_CAMERA,
+                camera,
                 colors: &colors,
                 size: (1424.0, 838.0),
                 t,
@@ -1314,6 +1326,132 @@ mod tests {
                 size: gpui::size(CharMeasure.width(text, *size, *weight, *mono), 1.1 * size),
             }),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn the_agents_warning_is_red_and_its_place_is_in_the_accent_color() {
+        let picture = sample::webapp("red-warning", true, &CharMeasure);
+        let frame = shown(&picture);
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        assert_eq!(
+            colors.claim,
+            crate::canvas::parts_frame::color(0xE2705C),
+            "the default theme's red"
+        );
+        let mut words = 0;
+        let mut place = 0;
+        for op in &frame.ops {
+            match op {
+                DrawOp::Text {
+                    text,
+                    color,
+                    mono,
+                    what: Thing::Note(NoteKind::Said(_)),
+                    ..
+                } => {
+                    if *mono && text.contains(':') {
+                        place += 1;
+                        assert_eq!(color.opacity(1.0), colors.accent, "{text}");
+                    } else {
+                        words += 1;
+                        assert_eq!(color.opacity(1.0), colors.claim, "{text}");
+                    }
+                }
+                DrawOp::Line {
+                    color,
+                    what: Thing::Note(NoteKind::Said(_)),
+                    ..
+                } => assert_eq!(gpui::Hsla { a: 1.0, ..*color }, colors.claim),
+                DrawOp::Polygon {
+                    fill,
+                    what: Thing::Stub(_),
+                    ..
+                } => {
+                    assert_ne!(*fill, colors.warning);
+                    let hue = |c: gpui::Hsla| c.h;
+                    assert!((hue(*fill) - hue(colors.claim)).abs() < 0.02, "{fill:?}");
+                }
+                _ => {}
+            }
+        }
+        assert!(words > 0 && place == 1, "{words} words, {place} places");
+    }
+
+    /// The four views of a picture: the first one, and turned a quarter
+    /// at a time.
+    fn four_views() -> [crate::canvas::stack::StackCamera; 4] {
+        [0.0, 90.0, 180.0, 270.0].map(|by| crate::canvas::stack::StackCamera {
+            turn: FIRST_CAMERA.turn + by,
+            ..FIRST_CAMERA
+        })
+    }
+
+    #[test]
+    fn every_block_keeps_its_name_and_no_tag_or_name_covers_another() {
+        let warned = sample::webapp("names-warned", true, &CharMeasure);
+        let eight = sample::many(8, &CharMeasure);
+        for (label, picture) in [("webapp", &warned), ("eight", &eight)] {
+            for (view, camera) in four_views().into_iter().enumerate() {
+                let mode = ExplainedMode {
+                    agent: "Claude Code",
+                    words: Some(&picture.said),
+                    progress: Progress::Shown,
+                };
+                let frame = frame_from(&picture.scene, &picture.words, mode, 30.0, true, camera);
+                let label = format!("{label}, view {view}");
+                let blocks: BTreeSet<BlockRef> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op.what() {
+                        Thing::Block(at) => Some(at),
+                        _ => None,
+                    })
+                    .collect();
+                let names: Vec<(BlockRef, gpui::Bounds<f32>)> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op.what() {
+                        Thing::BlockName(at) => Some((at, letters_of(op)?)),
+                        _ => None,
+                    })
+                    .collect();
+                for at in &blocks {
+                    assert!(
+                        names.iter().any(|(named, _)| named == at),
+                        "{label}: {at:?} has no name"
+                    );
+                }
+                // Readable: a few pixels of room between two names.
+                let room = |b: &gpui::Bounds<f32>| gpui::Bounds {
+                    origin: gpui::point(b.origin.x - 3.0, b.origin.y - 3.0),
+                    size: gpui::size(b.size.width + 6.0, b.size.height + 6.0),
+                };
+                for (i, (a, one)) in names.iter().enumerate() {
+                    for (b, other) in &names[..i] {
+                        assert!(
+                            !room(one).intersects(other),
+                            "{label}: the names of {a:?} and {b:?} meet"
+                        );
+                    }
+                }
+                for op in &frame.ops {
+                    let DrawOp::Rect {
+                        bounds,
+                        what: Thing::Tag(t),
+                        ..
+                    } = op
+                    else {
+                        continue;
+                    };
+                    for (at, name) in &names {
+                        assert!(
+                            !bounds.intersects(name),
+                            "{label}: the tag of bridge {t} covers the name of {at:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

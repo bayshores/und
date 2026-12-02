@@ -75,6 +75,8 @@ const NOTE_WIDTH: f32 = 380.0;
 const WARNING_WIDTH: f32 = 300.0;
 /// Names on blocks, beside slabs and on bridges, in the code font.
 const BLOCK_NAME_SIZE: f32 = 11.0;
+/// How much smaller a block's name may get to fit on its roof.
+const MIN_NAME_SHRINK: f32 = 0.75;
 const FILE_NAME_SIZE: f32 = 11.0;
 const TAG_SIZE: f32 = 11.5;
 const TAG_HEIGHT: f32 = 19.0;
@@ -763,6 +765,9 @@ pub struct PartsColors {
     pub server: Hsla,
     pub bridge_word: Hsla,
     pub warning: Hsla,
+    /// What an agent claims is wrong: red, apart from the warnings und
+    /// reads from the code.
+    pub claim: Hsla,
     pub ground: Faces,
     pub slab: Faces,
     pub sends: Faces,
@@ -925,6 +930,7 @@ impl PartsColors {
             server,
             bridge_word,
             warning: color(theme.accent_warning),
+            claim: color(theme.accent_claim),
             ground: faces_of(web_app, 0.135, mode),
             slab: faces_of(web_app, 0.181, mode),
             sends: faces_of(web_app, 0.505, mode),
@@ -1592,6 +1598,8 @@ struct Busy {
     hull: Vec<Pt>,
     bounds: Bounds<f32>,
     hard: bool,
+    /// What a note's line pays for each pixel it runs across this shape.
+    line_cost: f32,
 }
 
 /// The outline around points (Andrew's monotone chain), counterclockwise
@@ -1708,33 +1716,51 @@ fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
 }
 
 /// The shapes of the picture at rest, as the first view puts them.
-fn busy_shapes(scene: &PartsScene, view: &FrameView) -> Vec<Busy> {
+fn busy_shapes(
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &PartsWords,
+    measure: &dyn Measure,
+) -> Vec<Busy> {
     let mut busy = Vec::new();
+    // Each bridge's tag, where it lies.
+    for (_, tag) in tag_shares_at_rest(scene, view, words, measure) {
+        let (o, z) = (tag.origin, tag.size);
+        let hull = hull_of(vec![
+            o,
+            point(o.x + z.width, o.y),
+            point(o.x + z.width, o.y + z.height),
+            point(o.x, o.y + z.height),
+        ]);
+        // A line through a tag's words reads as crossed out.
+        busy.push(Busy {
+            bounds: tag,
+            hull,
+            hard: true,
+            line_cost: 60.0,
+        });
+    }
+    // On the picture by feature the grounds are full of names and lanes: a
+    // note keeps off them as off a block, in the free room around them.
+    let grounds_count = features::by_feature(scene);
     for item in scene.items() {
         let hard = match item {
             PartsItem::Block(_) | PartsItem::Bridge(_) => true,
-            PartsItem::Ground(_) => false,
+            PartsItem::Ground(_) => grounds_count,
             PartsItem::Slab(_) => continue,
         };
-        let mut points: Vec<Pt> = scene
+        let points: Vec<Pt> = scene
             .area(item)
             .corners()
             .iter()
             .map(|&(x, y, z)| view.at(x, y, z))
             .collect();
-        // A bridge's tag stands above its middle.
-        if let PartsItem::Bridge(_) = item {
-            let lifted: Vec<Pt> = points
-                .iter()
-                .map(|p| point(p.x, p.y - TAG_RISE - TAG_HEIGHT / 2.0))
-                .collect();
-            points.extend(lifted);
-        }
         let hull = hull_of(points);
         busy.push(Busy {
             bounds: bounds_of(&hull),
             hull,
             hard,
+            line_cost: 12.0,
         });
     }
     busy
@@ -1784,7 +1810,7 @@ fn choose_note_place(
             // The line should not run across other blocks and bridges
             // either; it starts on its own thing.
             if shape.hard && !ring_contains(&shape.hull, anchor) {
-                cost += 12.0 * length_inside(&shape.hull, anchor, text_at);
+                cost += shape.line_cost * length_inside(&shape.hull, anchor, text_at);
             }
         }
         let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
@@ -1795,14 +1821,15 @@ fn choose_note_place(
         Some(cost)
     };
     let mut best: Option<(f32, Pt, bool)> = None;
-    let mut consider = |text_at: Pt, on_left: bool| {
+    let consider = |best: &mut Option<(f32, Pt, bool)>, text_at: Pt, on_left: bool| {
         if let Some(cost) = score(text_at, on_left) {
             if best.is_none_or(|(least, _, _)| cost < least) {
-                best = Some((cost, text_at, on_left));
+                *best = Some((cost, text_at, on_left));
             }
         }
     };
     consider(
+        &mut best,
         point(anchor.x + offset.x, anchor.y + offset.y),
         preferred_left,
     );
@@ -1811,7 +1838,17 @@ fn choose_note_place(
             let angle = step as f32 / 16.0 * std::f32::consts::TAU;
             let (dx, dy) = (radius * angle.cos(), radius * 0.75 * angle.sin());
             // The sentence is on the far side of its line from the dot.
-            consider(point(anchor.x + dx, anchor.y + dy), dx < 0.0);
+            consider(&mut best, point(anchor.x + dx, anchor.y + dy), dx < 0.0);
+        }
+    }
+    // Then near the best place, in finer steps, so a line can pass beside
+    // a tag instead of through it.
+    if let Some((_, at, on_left)) = best {
+        for kx in -6..=6 {
+            for ky in -2..=2 {
+                let moved = point(at.x + kx as f32 * 12.0, at.y + ky as f32 * 12.0);
+                consider(&mut best, moved, on_left);
+            }
         }
     }
     match best {
@@ -2031,6 +2068,155 @@ struct KeyPlace {
     words_width: f32,
 }
 
+/// Where each block's name lies on the screen when the picture is at
+/// rest: the names `build_frame` draws there, a little smaller when a
+/// roof is narrow.
+fn rest_block_names(
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &PartsWords,
+    measure: &dyn Measure,
+) -> Vec<Bounds<f32>> {
+    let by_feature = features::by_feature(scene);
+    let mut names = Vec::new();
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            for (b, block) in slab.blocks.iter().enumerate() {
+                let name = &words.blocks[g][s][b];
+                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
+                let a = block.area;
+                let top = slab.area.y + slab.area.height + a.height;
+                let roof = [
+                    view.at(a.x, top, a.z),
+                    view.at(a.x + a.width, top, a.z),
+                    view.at(a.x + a.width, top, a.z + a.depth),
+                    view.at(a.x, top, a.z + a.depth),
+                ];
+                let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+                    - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+                let shrink = ((reach - 8.0) / width).clamp(MIN_NAME_SHRINK, 1.0);
+                let fits = width * shrink + 8.0 <= reach + 0.01;
+                if !fits && !by_feature {
+                    continue;
+                }
+                let k = if fits { shrink } else { 1.0 };
+                let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+                names.push(Bounds {
+                    origin: point(middle.x - width * k / 2.0, middle.y - 9.0 * k),
+                    size: size(width * k, 18.0 * k),
+                });
+            }
+        }
+    }
+    names
+}
+
+/// Where along its bridge each tag lies, and its place on the screen when
+/// the picture is at rest: on no block's name and no other tag, as near
+/// as it can to the gap between the grounds.
+fn tag_shares_at_rest(
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &PartsWords,
+    measure: &dyn Measure,
+) -> Vec<(f32, Bounds<f32>)> {
+    let names = rest_block_names(scene, view, words, measure);
+    let mut placed: Vec<(f32, Bounds<f32>)> = Vec::new();
+    for (b, bridge) in scene.bridges.iter().enumerate() {
+        let width = measure.width(&words.tags[b], TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+        let bounds_at = |share: f32| {
+            let (x, y, z) = bridge_point(bridge.area, share);
+            let middle = view.at(x, y, z);
+            Bounds {
+                origin: point(middle.x - width / 2.0, middle.y - TAG_RISE),
+                size: size(width, TAG_HEIGHT),
+            }
+        };
+        let free = |mine: &Bounds<f32>| {
+            !names
+                .iter()
+                .chain(placed.iter().map(|(_, other)| other))
+                .any(|other| overlaps(mine, other, 2.0))
+        };
+        let share = tag_shares(scene, bridge.area)
+            .into_iter()
+            .find(|&share| free(&bounds_at(share)))
+            .unwrap_or_else(|| gap_share(scene, bridge.area));
+        placed.push((share, bounds_at(share)));
+    }
+    placed
+}
+
+/// Where ground `g`'s name starts on the screen: below the ground's
+/// front left edge. On a picture by feature, each part's name once, below
+/// the front left edge of all its strips (board B2). `None` when the
+/// ground has no name of its own.
+fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> {
+    let a = if features::by_feature(scene) {
+        features::names_side(scene, g)?
+    } else {
+        scene.grounds.get(g)?.area
+    };
+    let corners = [
+        view.at(a.x, a.y, a.z),
+        view.at(a.x + a.width, a.y, a.z),
+        view.at(a.x + a.width, a.y, a.z + a.depth),
+        view.at(a.x, a.y, a.z + a.depth),
+    ];
+    let leftmost = (0..4)
+        .min_by(|&p, &q| corners[p].x.total_cmp(&corners[q].x))
+        .unwrap_or(0);
+    // Of the two edges at the leftmost corner, the one toward the viewer
+    // (the lower one on screen).
+    let next = [(leftmost + 1) % 4, (leftmost + 3) % 4]
+        .into_iter()
+        .max_by(|&p, &q| corners[p].y.total_cmp(&corners[q].y))
+        .unwrap_or(0);
+    let middle = point(
+        (corners[leftmost].x + corners[next].x) / 2.0,
+        (corners[leftmost].y + corners[next].y) / 2.0,
+    );
+    Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
+}
+
+/// The point at `share` (0 to 1) along a bridge's length, on its top.
+fn bridge_point(a: Box3, share: f32) -> (f32, f32, f32) {
+    if a.depth >= a.width {
+        (a.x + a.width / 2.0, a.y + a.height, a.z + a.depth * share)
+    } else {
+        (a.x + a.width * share, a.y + a.height, a.z + a.depth / 2.0)
+    }
+}
+
+/// Where along a bridge the gap between the grounds is: the middle of its
+/// stretch that lies on no ground, else its middle.
+fn gap_share(scene: &PartsScene, bridge: Box3) -> f32 {
+    let free: Vec<f32> = (0..=40)
+        .map(|k| k as f32 / 40.0)
+        .filter(|&share| {
+            let (x, _, z) = bridge_point(bridge, share);
+            !scene.grounds.iter().any(|ground| {
+                let a = ground.area;
+                x >= a.x && x <= a.x + a.width && z >= a.z && z <= a.z + a.depth
+            })
+        })
+        .collect();
+    match (free.first(), free.last()) {
+        (Some(first), Some(last)) => (first + last) / 2.0,
+        _ => 0.5,
+    }
+}
+
+/// The places along a bridge to try for its tag, nearest the gap between
+/// the grounds first.
+fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
+    let gap = gap_share(scene, bridge);
+    let mut shares: Vec<f32> = (2..=38).map(|k| k as f32 / 40.0).collect();
+    shares.sort_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()));
+    shares.insert(0, gap);
+    shares
+}
+
 fn key_row(keys: &[ActionKey], room: (f32, f32), measure: &dyn Measure) -> (Vec<KeyPlace>, f32) {
     let row_y = room.1 - ROW_FROM_BOTTOM;
     let mut x = LEFT;
@@ -2211,6 +2397,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut plans: Vec<NotePlan> = Vec::new();
     if let (Some(view), None, false) = (&view, &following, bare) {
         let mut taken = vec![line_bounds, row_bounds];
+        // Nor do they cover a part's name.
+        for (g, name) in words.grounds.iter().enumerate() {
+            if let Some(at) = ground_name_at(scene, view, g) {
+                taken.push(Bounds {
+                    origin: at,
+                    size: size(
+                        measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false),
+                        26.0,
+                    ),
+                });
+            }
+        }
         // Over the found places the top line has a second line; the notes
         // keep below both, across the whole width.
         if let Some(found) = found {
@@ -2230,7 +2428,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 )));
             }
         }
-        let busy = busy_shapes(scene, view);
+        let busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
             (Some(found), _) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
                 .map(|n| NoteKind::Match(n as u8))
@@ -2586,6 +2784,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // Names on the blocks, when they fit on the roof at this zoom, and
     // always on the block under the pointer.
+    let by_feature = features::by_feature(scene);
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
             let slab_at = SlabRef { ground: g, slab: s };
@@ -2620,16 +2819,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (None, None) => explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                 };
                 let on_way = look.is_some_and(|look| look != Look::Dim);
-                if width + 8.0 > reach && !pointed_here && !on_way {
+                // A name a little wider than its roof gets a little smaller;
+                // on the picture by feature every block keeps its name.
+                let shrink = ((reach - 8.0) / width).clamp(MIN_NAME_SHRINK, 1.0);
+                let fits = width * shrink + 8.0 <= reach + 0.01;
+                if !fits && !pointed_here && !on_way && !by_feature {
                     continue;
                 }
+                let (size, width) = if fits {
+                    (BLOCK_NAME_SIZE * shrink, width * shrink)
+                } else {
+                    (BLOCK_NAME_SIZE, width)
+                };
                 let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
                 let color = look.map_or(colors.text, |look| name_color(look, colors));
                 ops.push(DrawOp::Text {
                     text: name.clone(),
-                    at: point(middle.x - width / 2.0, middle.y - 9.0),
-                    size: BLOCK_NAME_SIZE,
-                    line_height: 18.0,
+                    at: point(
+                        middle.x - width / 2.0,
+                        middle.y - size * 9.0 / BLOCK_NAME_SIZE,
+                    ),
+                    size,
+                    line_height: 18.0 * size / BLOCK_NAME_SIZE,
                     color: color.opacity(alpha),
                     weight: FontWeight::NORMAL,
                     mono: true,
@@ -2687,15 +2898,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // On a picture by feature, each part's name once, below the front
     // left edge of all its strips (board B2); the features' names lie on
     // the strips.
-    let by_feature = features::by_feature(scene);
     for (g, ground) in scene.grounds.iter().enumerate() {
-        let area = if by_feature {
-            match features::names_side(scene, g) {
-                Some(area) => area,
-                None => continue,
-            }
-        } else {
-            ground.area
+        let Some(at) = ground_name_at(scene, &view, g) else {
+            continue;
         };
         let arrive = if rm {
             1.0
@@ -2707,33 +2912,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if arrive <= 0.0 {
             continue;
         }
-        let a = area;
-        let corners = [
-            view.at(a.x, a.y, a.z),
-            view.at(a.x + a.width, a.y, a.z),
-            view.at(a.x + a.width, a.y, a.z + a.depth),
-            view.at(a.x, a.y, a.z + a.depth),
-        ];
-        let leftmost = (0..4)
-            .min_by(|&p, &q| corners[p].x.total_cmp(&corners[q].x))
-            .unwrap_or(0);
-        // Of the two edges at the leftmost corner, the one toward the
-        // viewer (the lower one on screen).
-        let next = [(leftmost + 1) % 4, (leftmost + 3) % 4]
-            .into_iter()
-            .max_by(|&p, &q| corners[p].y.total_cmp(&corners[q].y))
-            .unwrap_or(0);
-        let middle = point(
-            (corners[leftmost].x + corners[next].x) / 2.0,
-            (corners[leftmost].y + corners[next].y) / 2.0,
-        );
         let tint = colors.part_color(ground.side);
         let tint = if lit_ground(g) {
             mix(tint, colors.white, 0.5)
         } else {
             tint
         };
-        let at = point(middle.x - 150.0, middle.y + 25.0 - 13.0);
         ops.push(DrawOp::Text {
             text: words.grounds[g].clone(),
             at,
@@ -2759,7 +2943,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
-    // A tag over the middle of each bridge: its method and path.
+    // A tag on each bridge: its method and path, where it covers no
+    // block's name, as near as it can to the gap between the grounds.
+    let tag_at = tag_shares_at_rest(scene, &view, words, measure);
     for (b, bridge) in scene.bridges.iter().enumerate() {
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
@@ -2770,17 +2956,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if arrive <= 0.0 {
             continue;
         }
-        let a = bridge.area;
-        let mut middle = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
-        if lit_bridge(b) {
-            middle.y -= BRIDGE_LIFT_PX;
-        }
         let tag = &words.tags[b];
         let width = measure.width(tag, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-        let origin = point(
-            middle.x - width / 2.0,
-            middle.y - TAG_RISE + (1.0 - arrive) * 3.0,
-        );
+        let lift = if lit_bridge(b) { BRIDGE_LIFT_PX } else { 0.0 };
+        let origin_at = |share: f32| {
+            let (x, y, z) = bridge_point(bridge.area, share);
+            let middle = view.at(x, y, z);
+            point(middle.x - width / 2.0, middle.y - lift - TAG_RISE)
+        };
+        let mut origin = origin_at(tag_at[b].0);
+        origin.y += (1.0 - arrive) * 3.0;
         let lit = lit_bridge(b);
         let bounds = Bounds {
             origin,
@@ -2915,7 +3100,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 plan.anchor.y + (plan.text_at.y - plan.anchor.y) * arrival.line,
             );
             let color = match plan.kind {
-                NoteKind::Said(_) => colors.warning.opacity(0.8),
+                NoteKind::Said(_) => colors.claim.opacity(0.8),
                 _ => colors.note_line,
             };
             ops.push(DrawOp::Line {
@@ -3343,6 +3528,8 @@ mod tests {
             }
         }
         assert!(runs > 0, "the sample has a warning note");
+        // Facts read from the code are gold, not the red of an agent's claim.
+        assert_ne!(colors.warning, colors.claim);
         // Emphasis is by weight (and the code font), not by color.
         assert!(bold.contains(&"server"), "{bold:?}");
     }
