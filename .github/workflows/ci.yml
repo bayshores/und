@@ -54,13 +54,16 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --fetch-timeout 15000 || pnpm install --frozen-lockfile
           pnpm build
-      # The Windows runner's Rust also holds the 32-bit and the GNU targets,
-      # which this job never builds for. Updating Rust would download them
-      # too, so they are removed first.
-      - name: Remove unused Rust targets (Windows)
+      # Two changes for Windows only. Cargo keeps its downloads on the D:
+      # drive, next to the build, because the C: drive is much slower
+      # with many small files. And the runner's Rust also holds the 32-bit
+      # and the GNU targets, which this job never builds for; updating
+      # Rust would download them too, so they are removed first.
+      - name: Prepare Rust (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          echo 'CARGO_HOME=D:\cargo' >> "$GITHUB_ENV"
           extra=$(rustup target list --installed | grep -vx x86_64-pc-windows-msvc || true)
           if [ -n "$extra" ]; then rustup target remove $extra; fi
       - uses: dtolnay/rust-toolchain@stable
@@ -78,9 +81,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          echo "src: $(ls ~/.cargo/registry/src/*/ | wc -l) crates: $(ls ~/.cargo/registry/cache/*/ | wc -l)"
+          echo "CARGO_HOME=$CARGO_HOME"; which cargo rustc
+          echo "src: $(ls "$CARGO_HOME"/registry/src/*/ | wc -l) crates: $(ls "$CARGO_HOME"/registry/cache/*/ | wc -l)"
           time cargo metadata --all-features --format-version 1 > /dev/null
-          echo "src: $(ls ~/.cargo/registry/src/*/ | wc -l) crates: $(ls ~/.cargo/registry/cache/*/ | wc -l)"
+          echo "src: $(ls "$CARGO_HOME"/registry/src/*/ | wc -l) crates: $(ls "$CARGO_HOME"/registry/cache/*/ | wc -l)"
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
