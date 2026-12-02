@@ -1429,6 +1429,9 @@ pub struct LinesInput<'a> {
     pub reduce_motion: bool,
     /// The feature being walked, by its place in `Explained::features`.
     pub walked: Option<usize>,
+    /// The feature selected on the picture, by the same place. Its line is
+    /// lit like a walked one, unless another feature is walked.
+    pub selected: Option<usize>,
 }
 
 /// The color of a line: the lead's in the accent color, the others in the
@@ -1560,7 +1563,9 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
         t,
         reduce_motion: rm,
         walked,
+        selected,
     } = *input;
+    let lit_one = walked.or(selected);
     let (surface, placed) = place(scene, view, lines, words_of(ops, measure));
     // What each ground or floor gets drawn after it, and each block.
     let mut after: Vec<Vec<DrawOp>> = vec![Vec::new(); scene.grounds.len()];
@@ -1576,8 +1581,8 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
     let mut glows: Vec<Vec<DrawOp>> = vec![Vec::new(); scene.grounds.len()];
     for (rank, one) in placed.iter().enumerate() {
         let line = &lines[one.line];
-        let lit = walked == Some(line.feature);
-        let quiet = walked.is_some() && !lit;
+        let lit = lit_one == Some(line.feature);
+        let quiet = lit_one.is_some() && !lit;
         let mut color = line_color(line, scene, colors);
         if lit {
             color = mix(color, colors.white, 0.25);
@@ -1889,11 +1894,17 @@ pub fn add_to_frame(
         Some((WayAt::Request(_), ..)) => return,
         None => None,
     };
-    add_lines(
-        ops,
-        &lines_input(features, view, colors, t, reduce_motion, walked),
-        measure,
-    );
+    let selected = mode
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.selected.as_deref())
+        .and_then(|key| {
+            let explained = &features.said.explained;
+            explained.features.iter().position(|f| f.key == key)
+        });
+    let mut input = lines_input(features, view, colors, t, reduce_motion, walked);
+    input.selected = selected;
+    add_lines(ops, &input, measure);
 }
 
 /// The input of `add_lines` for a picture by feature.
@@ -1913,6 +1924,7 @@ pub fn lines_input<'a>(
         t,
         reduce_motion,
         walked,
+        selected: None,
     }
 }
 
@@ -1980,7 +1992,31 @@ mod tests {
         reduce_motion: bool,
         walked: Option<(usize, usize)>,
     ) -> Frame {
+        frame_selected(picture, size, t, reduce_motion, walked, None)
+    }
+
+    /// [`frame`], with feature `selected` selected on the picture, its
+    /// keys beside its name.
+    fn frame_selected(
+        picture: &FeaturePicture,
+        size: (f32, f32),
+        t: f32,
+        reduce_motion: bool,
+        walked: Option<(usize, usize)>,
+        selected: Option<usize>,
+    ) -> Frame {
         let colors = colors();
+        let edit = selected.and_then(|f| {
+            Some(crate::canvas::parts_frame::EditView {
+                ground: picture
+                    .scene
+                    .grounds
+                    .iter()
+                    .position(|ground| ground.feature == Some(f))?,
+                typing: None,
+                refused: None,
+            })
+        });
         let following = walked.map(|(f, stop)| Following {
             way: &picture.walks[f],
             stop,
@@ -2008,24 +2044,23 @@ mod tests {
                         progress: Progress::Shown,
                     }),
                     walk_view: walked.map(|(f, stop)| (&picture.walks[f], stop, 1.0)),
+                    edit,
                     ..PartsMode::default()
                 },
             },
             measure(),
         );
         let view = frame.view.expect("a view");
-        add_lines(
-            &mut frame.ops,
-            &lines_input(
-                picture,
-                &view,
-                &colors,
-                t,
-                reduce_motion,
-                walked.map(|(f, _)| f),
-            ),
-            measure(),
+        let mut input = lines_input(
+            picture,
+            &view,
+            &colors,
+            t,
+            reduce_motion,
+            walked.map(|(f, _)| f),
         );
+        input.selected = selected;
+        add_lines(&mut frame.ops, &input, measure());
         frame
     }
 
@@ -2404,6 +2439,23 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_feature_has_the_lit_line_and_the_others_go_quiet() {
+        for look in LOOKS {
+            let picture = picture(look);
+            let frame = frame_selected(picture, (1424.0, 838.0), 30.0, true, None, Some(1));
+            let lines = pieces(&frame);
+            assert!(lines.iter().any(|l| l.0 == 1), "{look}: a selected line");
+            for l in &lines {
+                if l.0 == 1 {
+                    assert!(l.3.a > 0.99, "{look}: the selected line is lit");
+                } else {
+                    assert!((l.3.a - QUIET).abs() < 0.01, "{look}: the others quiet");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn while_the_lines_are_shown_the_blocks_step_back() {
         let picture = picture("strips");
         let size = (1424.0, 838.0);
@@ -2490,6 +2542,12 @@ mod tests {
             write(
                 format!("{look}-walked"),
                 &frame(picture, size, 30.0, true, Some((0, last))),
+                size,
+            );
+            let size = (1424.0, 838.0);
+            write(
+                format!("{look}-selected"),
+                &frame_selected(picture, size, 30.0, true, None, Some(1)),
                 size,
             );
         }
