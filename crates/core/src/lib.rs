@@ -45,6 +45,7 @@ pub mod store;
 pub mod tour;
 pub mod trail;
 pub mod view;
+pub mod voice;
 pub mod walk;
 
 pub use scan::{scan, scan_with_progress, ScanOptions, ScanProgress, ScanReport};

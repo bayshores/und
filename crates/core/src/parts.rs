@@ -539,6 +539,71 @@ fn program_description(kind: PartKind, made_with: Option<&str>) -> String {
     }
 }
 
+/// The names und gives parts, as `PartKind::name` and the extra folders
+/// have them.
+const UND_PART_NAMES: &[&str] = &[
+    "Phone app",
+    "Desktop app",
+    "Web app",
+    "Server",
+    "Command-line tool",
+    "Machine learning",
+    "Library",
+    "Code",
+    "Extras",
+    "Scripts",
+    "Tests",
+    "Settings",
+    "Docs",
+    "Top-level code",
+];
+
+/// A part's name as the desktop app shows it: "web app", "server
+/// (admin)". Only the names und gives are lowercased. A part named after
+/// its folder, or by an AI, keeps its name as it is.
+pub fn spoken_part_name(name: &str) -> String {
+    let extras = EXTRA_FOLDERS.iter().map(|(_, extra, _)| *extra);
+    let given = UND_PART_NAMES.iter().copied().chain(extras).find(|given| {
+        name == *given
+            || name
+                .strip_prefix(given)
+                .is_some_and(|rest| rest.starts_with(" ("))
+    });
+    match given {
+        Some(given) => format!("{}{}", given.to_lowercase(), &name[given.len()..]),
+        None => name.to_string(),
+    }
+}
+
+/// What a part is, as the desktop app says it after its name in the tour:
+/// "there's the server, the code on a server that answers the apps, made
+/// with FastAPI". Lowercase, without a period, and a noun for every
+/// program, so it reads after "there's the ...". Other parts give the
+/// first sentence of their description.
+pub(crate) fn spoken_description(part: &Part) -> String {
+    let with = |text: &str| match part.made_with {
+        Some(name) => format!("{text}, made with {name}"),
+        None => text.to_string(),
+    };
+    match part.kind {
+        PartKind::PhoneApp => with("the app people use on their phone"),
+        PartKind::DesktopApp => with("the app people open on their computer"),
+        PartKind::WebApp => with("the screens people use in a web browser"),
+        PartKind::Server => with("the code on a server that answers the apps"),
+        PartKind::MachineLearning => with("code that trains or runs a machine-learning model"),
+        PartKind::CommandLine => with("a program you run by typing a command in a terminal"),
+        PartKind::Library => "code that other programs use".to_string(),
+        _ => {
+            let sentence = first_sentence(&part.description).trim_end_matches('.');
+            let mut letters = sentence.chars();
+            match letters.next() {
+                Some(first) => first.to_lowercase().chain(letters).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 /// The description, then the first sentence of the folder's own README.
 /// The README of the whole project is about all of it, so it is left out.
 /// Duplicate or overlapping sentences are dropped so descriptions never read
@@ -858,5 +923,35 @@ mod tests {
             parts[0].description,
             "Runs on a server and answers requests from apps, made with FastAPI."
         );
+    }
+
+    #[test]
+    fn the_app_lowercases_only_the_names_und_gives() {
+        for kind in [
+            PartKind::PhoneApp,
+            PartKind::DesktopApp,
+            PartKind::WebApp,
+            PartKind::Server,
+            PartKind::CommandLine,
+            PartKind::MachineLearning,
+            PartKind::Library,
+            PartKind::Code,
+            PartKind::Extras,
+            PartKind::Scripts,
+            PartKind::Tests,
+            PartKind::Settings,
+            PartKind::Docs,
+        ] {
+            assert_eq!(spoken_part_name(kind.name()), kind.name().to_lowercase());
+        }
+        for (_, name, _) in EXTRA_FOLDERS {
+            assert_eq!(spoken_part_name(name), name.to_lowercase());
+        }
+        assert_eq!(spoken_part_name("Web app (admin)"), "web app (admin)");
+        assert_eq!(spoken_part_name("Top-level code"), "top-level code");
+        // A folder's name and a name an AI gave stay as they are.
+        assert_eq!(spoken_part_name("Frontend/"), "Frontend/");
+        assert_eq!(spoken_part_name("Scan server"), "Scan server");
+        assert_eq!(spoken_part_name("Servers"), "Servers");
     }
 }
