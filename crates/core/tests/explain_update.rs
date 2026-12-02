@@ -680,3 +680,24 @@ fn remove_keeping_scans(project: &Project) {
     .unwrap();
     project.scan();
 }
+
+#[test]
+fn the_update_task_uses_the_words_the_person_chose() {
+    let project = Project::new("words");
+    project.change_api();
+    let plain = project.update_task(KEY);
+    assert!(plain.text.contains("for someone new to programming"));
+    project
+        .store()
+        .set_words(und_core::explain::Words::Programmer)
+        .unwrap();
+    let programmer = project.update_task(KEY);
+    assert!(!programmer.text.contains("for someone new to programming"));
+    assert_eq!(
+        programmer
+            .text
+            .matches("for a programmer who is new to this project")
+            .count(),
+        2
+    );
+}

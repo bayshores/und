@@ -18,12 +18,13 @@ use serde_json::Value;
 
 use super::task::{
     code_text, data_line, finish_task, function_line, listable, request_lines, Estimate, Task,
-    DATA_END, DATA_START, STOPS_ASSUMED, STOP_ANSWER_TOKENS,
+    DATA_END, DATA_START, PLAIN_ABOUT, PLAIN_STOP, PROGRAMMER_ABOUT, PROGRAMMER_STOP,
+    STOPS_ASSUMED, STOP_ANSWER_TOKENS,
 };
 use super::way::check_way;
 use super::{
     clean_text, cut, find_answer, Dropped, ExplainReport, Facts, Feature, FeatureBody, Refused,
-    ABOUT_LIMIT, FUNCTIONS_KEPT, QUOTE_LIMIT, REQUESTS_KEPT,
+    Words, ABOUT_LIMIT, FUNCTIONS_KEPT, QUOTE_LIMIT, REQUESTS_KEPT,
 };
 use crate::model::NodeKind;
 use crate::requests::requests_in_store;
@@ -88,7 +89,13 @@ pub fn update_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) ->
     let hashes = store.file_hashes()?;
     let listed = Listed::of(index, &feature);
 
-    let mut text = UPDATE_TASK.to_string();
+    // The words the person chose, as in task A and task B.
+    let mut text = match store.words()? {
+        Words::Plain => UPDATE_TASK.to_string(),
+        Words::Programmer => UPDATE_TASK
+            .replacen(PLAIN_ABOUT, PROGRAMMER_ABOUT, 1)
+            .replacen(PLAIN_STOP, PROGRAMMER_STOP, 1),
+    };
     text.push('\n');
     text.push_str(DATA_START);
     text.push_str("\n# Feature\n");
@@ -524,6 +531,13 @@ fn add_up_updates(tasks: &[usize], agent_overhead: usize) -> Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_update_task_has_both_sentences_that_change_with_the_words() {
+        // `update_task` swaps them for `Words::Programmer`.
+        assert_eq!(UPDATE_TASK.matches(PLAIN_ABOUT).count(), 1);
+        assert_eq!(UPDATE_TASK.matches(PLAIN_STOP).count(), 1);
+    }
 
     #[test]
     fn the_update_estimate_adds_up_its_parts() {
