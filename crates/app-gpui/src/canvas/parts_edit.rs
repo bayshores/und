@@ -1146,18 +1146,22 @@ mod frames {
     /// An areas sample with the first feature's first block carried over
     /// its last feature: the picture, the block's id, and both keys.
     fn carried_on_areas(name: &str) -> (PartsPicture, String, String, String) {
-        sample::areas_with(name, |index, root, picture| {
-            let f = features(picture);
-            let all = shown(&f.scene, &f.said);
-            let from = all.iter().find(|s| !s.blocks.is_empty()).unwrap();
-            let to = all.iter().rfind(|s| s.key != from.key).unwrap();
-            let id = from.blocks[0].clone();
-            let explained = moved(&f.said.explained, &id, &to.key);
-            let carried = picture
-                .with_features(index, &explained, name, root)
-                .unwrap();
-            (carried, id, from.key.clone(), to.key.clone())
-        })
+        sample::areas_made(
+            name,
+            |_| {},
+            |index, root, picture| {
+                let f = features(picture);
+                let all = shown(&f.scene, &f.said);
+                let from = all.iter().find(|s| !s.blocks.is_empty()).unwrap();
+                let to = all.iter().rfind(|s| s.key != from.key).unwrap();
+                let id = from.blocks[0].clone();
+                let explained = moved(&f.said.explained, &id, &to.key);
+                let carried = picture
+                    .with_features(index, &explained, name, root)
+                    .unwrap();
+                (carried, id, from.key.clone(), to.key.clone())
+            },
+        )
         .2
     }
 

@@ -50,6 +50,56 @@ pub struct FileFacts {
     /// The places where a function names such data. See `extract/data.rs`.
     #[serde(default)]
     pub data_uses: Vec<DataUse>,
+    /// The commands of a command-line tool that this file defines:
+    /// `und scan`, `git remote add`. See `extract/commands.rs`.
+    #[serde(default)]
+    pub commands: Vec<CliCommand>,
+    /// Commands this file defines whose name or whose handler the code
+    /// does not show (a name made at run time, a handler that is never
+    /// named). They are left out of `commands`, never guessed.
+    #[serde(default)]
+    pub commands_left_out: u32,
+}
+
+/// One command of a command-line tool, and the code that runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliCommand {
+    /// The words a person types after the program's name: `scan`, or
+    /// `pin add` for a command inside another one.
+    pub name: String,
+    /// Where the name is written, counted from 1.
+    pub line: u32,
+    pub handler: CommandHandler,
+}
+
+/// The code that runs a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandHandler {
+    /// A definition of this file: its index into `FileFacts::defs`. The
+    /// function itself: `@app.command() def scan()`.
+    Def(usize),
+    /// Code written right where the command is picked, in a `match` arm
+    /// with a block of code in it: lines `first_line` to `last_line` of
+    /// definition `def`.
+    Inline {
+        def: usize,
+        first_line: u32,
+        last_line: u32,
+    },
+    /// A function the code names: `run_scan(path)` in a `match` arm,
+    /// `explain::run(..)`, or `set_defaults(func=handlers.scan)`. It may
+    /// be in another file; `commands::handler_id` finds it.
+    Named {
+        /// The function's own name: `run`.
+        name: String,
+        /// The text in front of it: `explain` for `explain::run`,
+        /// `handlers` for `handlers.scan`. `None` for a plain name.
+        qualifier: Option<String>,
+        line: u32,
+        /// Index of the definition the name sits in, if any.
+        in_def: Option<usize>,
+    },
 }
 
 /// A module-level variable or constant (or a class-level static) whose
@@ -344,6 +394,12 @@ pub struct Node {
     /// Exact line count of the file or symbol span when known.
     #[serde(default)]
     pub loc: Option<u32>,
+    /// A hash of the function's or class's own lines, kept by the scan
+    /// (see `body_hash`). `None` when it is not known: a node that is not a
+    /// function or class, or a map saved before the hash existed. Not
+    /// knowing is never the same as having changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

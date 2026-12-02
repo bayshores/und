@@ -1774,14 +1774,21 @@ pub(crate) mod sample {
     /// files with one feature each (the first with ten functions, so two
     /// are counted, not shown).
     pub fn areas(name: &str) -> (PathBuf, PartsPicture) {
-        let (root, picture, ()) = areas_with(name, |_, _, _| ());
+        areas_with(name, |_| {})
+    }
+
+    /// `areas`, with `change` done to the map once the features are
+    /// stored (say, a feature hidden).
+    pub fn areas_with(name: &str, change: impl FnOnce(&mut Store)) -> (PathBuf, PartsPicture) {
+        let (root, picture, ()) = areas_made(name, change, |_, _, _| ());
         (root, picture)
     }
 
-    /// `areas`, and what `with` makes of the project's map, folder and
-    /// picture before the folder is removed.
-    pub fn areas_with<T>(
+    /// `areas_with`, and what `with` makes of the project's map, folder
+    /// and picture before the folder is removed.
+    pub fn areas_made<T>(
         name: &str,
+        change: impl FnOnce(&mut Store),
         with: impl FnOnce(&GraphIndex, &Path, &PartsPicture) -> T,
     ) -> (PathBuf, PartsPicture, T) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1845,6 +1852,7 @@ pub(crate) mod sample {
             und_core::explain::apply_way(&mut store, &stored.stored[0], &way)
                 .expect("the way is stored");
         }
+        change(&mut store);
         let index = GraphIndex::new(store.load_graph().unwrap());
         let project = if name == "eight" { "tidy" } else { name };
         let picture = PartsPicture::by_feature_from_store(&index, &store, project, &root)

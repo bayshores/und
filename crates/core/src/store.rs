@@ -148,7 +148,8 @@ impl Store {
                  exported INTEGER NOT NULL,
                  signature TEXT,
                  doc TEXT,
-                 loc INTEGER
+                 loc INTEGER,
+                 body_hash TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
@@ -203,6 +204,15 @@ impl Store {
                  used_exact INTEGER NOT NULL DEFAULT 0,
                  outcome TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS screens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 image_hash TEXT NOT NULL,
+                 function TEXT NOT NULL,
+                 file TEXT NOT NULL,
+                 file_hash TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 added_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS feature_edits (
                  key TEXT NOT NULL,
                  field TEXT NOT NULL,
@@ -234,6 +244,22 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
+        }
+
+        // Upgrade older databases that predate `nodes.body_hash`. The
+        // column is empty until the next scan, which writes every node
+        // again; an empty hash means "not known", never "changed".
+        let has_body_hash = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "body_hash")
+        };
+        if !has_body_hash {
+            store
+                .conn
+                .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
         }
 
         // Facts made by an older extractor are no longer trusted.
@@ -310,7 +336,8 @@ impl Store {
         let words: i64 = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
                   + (SELECT COUNT(*) FROM group_names)
-                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')",
+                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')
+                  + (SELECT COUNT(*) FROM screens)",
             [],
             |row| row.get(0),
         )?;
@@ -319,7 +346,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
-             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';",
+             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';
+             DELETE FROM screens;",
         )?;
         if words > 0 || files_there {
             tx.execute(
@@ -475,8 +503,8 @@ impl Store {
             tx.execute("DELETE FROM edges", [])?;
             let mut insert_node = tx.prepare(
                 "INSERT INTO nodes (id, kind, subkind, name, path, start_line, end_line,
-                                    parent, exported, signature, doc, loc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                    parent, exported, signature, doc, loc, body_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for node in &graph.nodes {
                 insert_node.execute(params![
@@ -492,6 +520,7 @@ impl Store {
                     node.signature,
                     node.doc,
                     node.loc,
+                    node.body_hash,
                 ])?;
             }
             let mut insert_edge = tx.prepare(
@@ -550,7 +579,7 @@ impl Store {
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
-                    signature, doc, loc
+                    signature, doc, loc, body_hash
              FROM nodes {where_clause}"
         );
         let mut statement = self.conn.prepare(&sql)?;
@@ -570,6 +599,7 @@ impl Store {
                 doc: row.get(10)?,
                 summary: None,
                 loc: row.get(11)?,
+                body_hash: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -601,6 +631,93 @@ impl Store {
     }
 
     /// Source file path -> the hash of its content at the last scan.
+    /// The file of the function or class `id` on the map, and the hash
+    /// that file has now. `None` when the map has no such function.
+    pub(crate) fn function_file(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT n.path, f.hash FROM nodes n JOIN files f ON f.path = n.path
+             WHERE n.id = ?1 AND n.kind IN ('function', 'class')",
+        )?;
+        let mut rows = statement.query(params![id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    }
+
+    /// Stores a screenshot's row (`screens::add`); its number.
+    pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
+        self.own()?;
+        self.conn.execute(
+            "INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                screen.image_hash,
+                screen.function,
+                screen.file,
+                screen.file_hash,
+                screen.source.as_str(),
+                screen.added_at
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.mark_changed()?;
+        Ok(id)
+    }
+
+    /// Every screenshot row, oldest first; none in a map someone else
+    /// made. Rows with a source und does not know are left out.
+    pub(crate) fn screen_rows(&self) -> Result<Vec<crate::screens::Screen>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT id, image_hash, function, file, file_hash, source, added_at
+             FROM screens ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut screens = Vec::new();
+        for row in rows {
+            let (id, image_hash, function, file, file_hash, source, added_at) = row?;
+            let Some(source) = crate::screens::Source::from_name(&source) else {
+                continue;
+            };
+            screens.push(crate::screens::Screen {
+                id,
+                image_hash,
+                function,
+                file,
+                file_hash,
+                source,
+                added_at,
+                image: PathBuf::new(),
+            });
+        }
+        Ok(screens)
+    }
+
+    /// Deletes the screenshot row `id`; `false` when there was none.
+    pub(crate) fn remove_screen(&self, id: i64) -> Result<bool> {
+        self.own()?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM screens WHERE id = ?1", params![id])?;
+        if removed > 0 {
+            self.mark_changed()?;
+        }
+        Ok(removed > 0)
+    }
+
     pub fn file_hashes(&self) -> Result<HashMap<String, String>> {
         let mut statement = self.conn.prepare("SELECT path, hash FROM files")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -1744,6 +1861,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(42),
+                    body_hash: None,
                 },
                 Node {
                     id: "src/Button.tsx".to_string(),
@@ -1759,6 +1877,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(15),
+                    body_hash: None,
                 },
             ],
             edges: vec![Edge {
