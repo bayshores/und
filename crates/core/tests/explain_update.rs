@@ -692,6 +692,16 @@ fn the_update_task_uses_the_words_the_person_chose() {
         .set_words(und_core::explain::Words::Programmer)
         .unwrap();
     let programmer = project.update_task(KEY);
+    let snapshot = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/explain/update-task-webapp-programmer.txt");
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        fs::write(&snapshot, &programmer.text).unwrap();
+    }
+    assert_eq!(
+        programmer.text,
+        fs::read_to_string(&snapshot).unwrap(),
+        "the update task in a programmer's words changed; run with UPDATE_SNAPSHOTS=1 if that was meant"
+    );
     assert!(!programmer.text.contains("for someone new to programming"));
     assert_eq!(
         programmer
