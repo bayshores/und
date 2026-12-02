@@ -24,6 +24,15 @@ use crate::requests::{requests_in_store, Requests};
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
+mod task;
+mod way;
+
+pub use task::{
+    estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
+    FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+};
+pub use way::{apply_way, apply_way_in_run};
+
 /// The longest answer that is read, in bytes. A real answer is a few
 /// thousand; anything far past that is not an answer.
 const ANSWER_LIMIT: usize = 1 << 20;
@@ -281,10 +290,12 @@ pub fn apply_features_in_run(
     let index = GraphIndex::new(store.load_graph()?);
     let requests = requests_in_store(&index, store)?;
     let hashes = store.file_hashes()?;
-    let existing: BTreeSet<String> = store.features()?.into_iter().map(|f| f.key).collect();
+    let stored = store.features()?;
+    let existing: BTreeSet<String> = stored.iter().map(|f| f.key.clone()).collect();
     let map = Facts::new(&index, &requests, &hashes);
 
-    let checked = check_answer(text, &map, &existing).map_err(Refused)?;
+    let mut checked = check_answer(text, &map, &existing).map_err(Refused)?;
+    keep_ways(&mut checked.features, &stored, &hashes)?;
     let recipe_json = serde_json::to_string(&checked.recipe)?;
     store.save_features(
         run,
@@ -296,6 +307,37 @@ pub fn apply_features_in_run(
     let mut report = checked.report;
     report.run = run;
     Ok(report)
+}
+
+/// A feature that comes back with the same functions and requests keeps
+/// the way and notes stored for it (and their files), as long as none of
+/// its files changed: they still fit the code.
+fn keep_ways(
+    features: &mut [NewFeature],
+    stored: &[Feature],
+    hashes: &HashMap<String, String>,
+) -> Result<()> {
+    for feature in features.iter_mut() {
+        let Some(old) = stored.iter().find(|old| old.key == feature.key) else {
+            continue;
+        };
+        let mut body: FeatureBody = serde_json::from_str(&feature.body)?;
+        let same = old.body.functions == body.functions && old.body.requests == body.requests;
+        if !same || old.is_stale() || (old.body.way.is_empty() && old.body.notes.is_empty()) {
+            continue;
+        }
+        body.way = old.body.way.clone();
+        body.notes = old.body.notes.clone();
+        feature.body = serde_json::to_string(&body)?;
+        for path in &old.files {
+            let known = feature.files.iter().any(|(p, _)| p == path);
+            if let (false, Some(hash)) = (known, hashes.get(path)) {
+                feature.files.push((path.clone(), hash.clone()));
+            }
+        }
+        feature.files.sort();
+    }
+    Ok(())
 }
 
 /// The reason an answer was refused as a whole.

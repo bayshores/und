@@ -815,6 +815,32 @@ impl Store {
         self.mark_changed()
     }
 
+    /// Store a feature's body with its checked way and notes, and tie it
+    /// to the files they point at. A file the feature already points at
+    /// keeps the hash it was checked with.
+    pub(crate) fn save_way(
+        &mut self,
+        key: &str,
+        body: &str,
+        files: &[(String, String)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE features SET body = ?2 WHERE key = ?1",
+            params![key, body],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)",
+            )?;
+            for (path, hash) in files {
+                insert.execute(params![key, path, hash])?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
     /// Tell an open map that there is something new to show.
     pub fn mark_changed(&self) -> Result<()> {
         self.set_meta("scanned_at", &now_ms().to_string())
