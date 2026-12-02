@@ -307,3 +307,59 @@ fn ways_default_is_off() {
         Some(r#"{"ways":"lines"}"#)
     );
 }
+
+#[test]
+fn a_gone_feature_is_not_offered_and_cannot_lead() {
+    let project = Project::new("gone");
+    // Every function of "keeping scans on the server" goes away.
+    let edit = |path: &str, from: &[(&str, &str)]| {
+        let file = project.root.join(path);
+        let mut text = fs::read_to_string(&file).unwrap();
+        for (old, new) in from {
+            text = text.replace(old, new);
+        }
+        fs::write(&file, text).unwrap();
+    };
+    edit("src/api.ts", &[("createScan", "makeScan")]);
+    edit("src/main.tsx", &[("createScan", "makeScan")]);
+    edit(
+        "backend/app/api/scans.py",
+        &[
+            ("def create_scan", "def new_scan"),
+            ("def upload_video", "def put_video"),
+        ],
+    );
+    scan(&ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let mut store = project.store();
+    let explained = store.explained().unwrap().unwrap();
+    assert_eq!(explained.gone.len(), 1, "the test makes it gone");
+
+    let task = recipe_task(&store, "start with keeping scans").unwrap();
+    assert!(!task.text.contains(KEEP), "a gone feature is not offered");
+    let said = apply_said_recipe(
+        &mut store,
+        &format!(r#"{{"recipe": {{"lead": "{KEEP}", "order": ["{KEEP}", "{UPLOAD}"]}}}}"#),
+        "Claude Code",
+    )
+    .unwrap();
+    assert_eq!(said.changed, ["order"]);
+    let dropped: Vec<&str> = said
+        .report
+        .dropped
+        .iter()
+        .map(|d| d.reason.as_str())
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            "no shown feature has this key",
+            "no shown feature has this key"
+        ]
+    );
+    assert_eq!(store.recipe_edits().unwrap().lead, None);
+}
