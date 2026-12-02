@@ -66,8 +66,8 @@ use crate::views::themes_popover::ThemesPopover;
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
 use crate::{
-    CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory, ZoomFit, ZoomIn,
-    ZoomOut,
+    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory,
+    ZoomFit, ZoomIn, ZoomOut,
 };
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
@@ -157,6 +157,8 @@ pub struct ShellWindow {
     /// "what did you come for?": shown on the Map tab once each time a
     /// project is opened, until a way is chosen or Esc is pressed.
     ways_in: Option<ways_view::WaysIn>,
+    /// The screen that chooses the agent, while it shows.
+    agent_screen: Option<agent_view::AgentScreen>,
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
@@ -251,6 +253,7 @@ impl ShellWindow {
         .detach();
 
         let themes_popover = cx.new(|_| ThemesPopover::new());
+        agent_view::look_for_agents(cx);
         let root_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
         window.focus(&root_focus);
@@ -293,6 +296,7 @@ impl ShellWindow {
             map_flat: false,
             parts: PartsState::new(),
             ways_in: None,
+            agent_screen: None,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
@@ -1471,7 +1475,7 @@ impl ShellWindow {
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
-        if self.ways_in_typing(event, cx) {
+        if self.agent_typing(event, cx) || self.ways_in_typing(event, cx) {
             return;
         }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
@@ -1480,6 +1484,9 @@ impl ShellWindow {
     /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
     fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.themes_open {
+            return;
+        }
+        if self.agent_key(key, cx) {
             return;
         }
         let Some(proj) = self.project.as_ref() else {
@@ -1525,7 +1532,7 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
-        if self.ways_in_escape(cx) {
+        if self.agent_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
         if self.parts_escape(cx) {
@@ -3339,7 +3346,10 @@ impl Render for ShellWindow {
             .unwrap_or_default();
 
         let tab_gen = self.tab_change_gen;
-        let body = if self.project.is_none() {
+        let agent_screen = self.agent_screen_element(&theme, window, cx);
+        let body = if let Some(screen) = agent_screen {
+            workspace(&theme, screen, None)
+        } else if self.project.is_none() {
             self.render_welcome(&theme, &recent_projects, window, cx)
         } else {
             let workspace = match active_tab {
@@ -3392,6 +3402,9 @@ impl Render for ShellWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                 this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ChooseAgent, _, cx| {
+                this.open_agent_screen(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.themes_open && !this.themes_closing {
@@ -4430,6 +4443,8 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
     Some(magnification.clamp(-0.18, 0.18))
 }
 
+mod agent_view;
+pub(crate) use agent_view::agent_said;
 mod parts_view;
 mod ways_view;
 

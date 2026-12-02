@@ -373,6 +373,47 @@ impl ThemesPopover {
             .into_any_element()
     }
 
+    /// "agent" and the current choice. A click opens the screen that
+    /// chooses it (`ChooseAgent`, handled by the window).
+    fn render_agent_row(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let said = crate::views::welcome::agent_said(cx);
+        div()
+            .id("agent-row")
+            .px(px(18.0))
+            .h(px(48.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_click(|_: &ClickEvent, window, cx| {
+                window.dispatch_action(Box::new(crate::ChooseAgent), cx);
+            })
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child("agent"),
+            )
+            .child(
+                div()
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .bg(rgba(theme.control_active_bg))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme.text_primary))
+                    .child(said),
+            )
+            .into_any_element()
+    }
+
     /// The tile at the end of the last row that opens a theme file.
     fn render_import_tile(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -600,5 +641,6 @@ impl Render for ThemesPopover {
                             .children(editor_buttons),
                     ),
             )
+            .child(self.render_agent_row(&theme, cx))
     }
 }
