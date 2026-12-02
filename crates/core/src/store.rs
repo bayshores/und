@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
@@ -26,7 +26,7 @@ use crate::explain::{
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
-use crate::und_folder::{make_folder, open_database, refuse_links};
+use crate::und_folder::{make_folder, open_database, refuse_links, remove};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -105,15 +105,7 @@ impl Store {
         for suffix in ["", "-wal", "-shm"] {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("could not delete {}", PathBuf::from(&path).display())
-                    })
-                }
-            }
+            remove(Path::new(&path))?;
         }
         Store::open_as(db_path, &key)
     }
@@ -290,11 +282,31 @@ impl Store {
     /// Before a database of unknown origin is sealed: keep the exact map,
     /// and drop what a scan does not check. The file cache is emptied (the
     /// next scan reads every file again), and the words of `und enrich`
-    /// (summaries, lessons, names, tour) are deleted; when there were any,
-    /// `take_dropped_words` says so once. A trail next to it (`trail.db`)
-    /// is started fresh too. (A trail next to a database und makes new is
-    /// kept: und may have written it a moment before.)
+    /// (summaries, lessons, names, tour) are deleted. So are the trail, the
+    /// pins and the marks next to it in `.und` (`trail.db`, `pins.json`,
+    /// `understood.json`): they hold no map id, so nothing tells whose
+    /// they are. When any of these was there, `take_dropped_words` says so
+    /// once. (Next to a database und makes new, the folder is left as it
+    /// is: und may have written a trail a moment before.)
     fn drop_unknown_words(&mut self) -> Result<()> {
+        const BESIDE: [&str; 5] = [
+            "trail.db",
+            "trail.db-wal",
+            "trail.db-shm",
+            "pins.json",
+            "understood.json",
+        ];
+        let beside: Vec<PathBuf> = match self
+            .path
+            .parent()
+            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
+        {
+            Some(dir) => BESIDE.iter().map(|name| dir.join(name)).collect(),
+            None => Vec::new(),
+        };
+        let files_there = beside
+            .iter()
+            .any(|path| std::fs::symlink_metadata(path).is_ok());
         let words: i64 = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
                   + (SELECT COUNT(*) FROM group_names)
@@ -309,30 +321,16 @@ impl Store {
             "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
              DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';",
         )?;
-        if words > 0 {
+        if words > 0 || files_there {
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
                 [],
             )?;
         }
         tx.commit()?;
-        if let Some(dir) = self
-            .path
-            .parent()
-            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
-        {
-            for name in ["trail.db", "trail.db-wal", "trail.db-shm"] {
-                // A link is removed itself; what it points at stays.
-                match std::fs::remove_file(dir.join(name)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("could not start {} fresh", dir.join(name).display())
-                        })
-                    }
-                }
-            }
+        for path in &beside {
+            // A link is removed itself; what it points at stays.
+            remove(path)?;
         }
         Ok(())
     }

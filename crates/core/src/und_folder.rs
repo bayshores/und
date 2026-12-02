@@ -17,7 +17,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::Connection;
@@ -199,19 +199,43 @@ pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool)> {
     Ok((conn, made_now))
 }
 
+/// The largest file `read_text` reads, in bytes: far above any pins or
+/// marks und writes.
+pub(crate) const READ_LIMIT: u64 = 8 << 20;
+
 /// The text of the file at `path` in a `.und` folder, `None` when there
-/// is none. A link is refused.
+/// is none. A link is refused, and so is anything but a plain file (a
+/// named pipe would never end) or a file larger than `READ_LIMIT`.
 pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
     if let Some(dir) = path.parent() {
         refuse_linked_folder(dir)?;
     }
-    if is_link(path) {
-        return Err(LinkedMap.into());
+    let not_plain = || {
+        anyhow!(
+            "{} is not a plain file, so und does not read it",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => return Err(LinkedMap.into()),
+        Ok(meta) if !meta.is_file() => return Err(not_plain()),
+        Ok(_) => {}
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     no_follow(&mut options);
-    let mut file = match options.open(path) {
+    // A plain file swapped for a named pipe after the check above does
+    // not make the open wait.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) if is_link(path) => return Err(LinkedMap.into()),
@@ -220,18 +244,32 @@ pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
         }
     };
     if !file.metadata()?.is_file() {
-        return Err(LinkedMap.into());
+        return Err(not_plain());
     }
     let mut text = String::new();
-    file.read_to_string(&mut text)
+    file.take(READ_LIMIT + 1)
+        .read_to_string(&mut text)
         .with_context(|| format!("could not read {}", path.display()))?;
+    if text.len() as u64 > READ_LIMIT {
+        bail!(
+            "{} is larger than und ever writes ({} MiB), so und does not read it",
+            path.display(),
+            READ_LIMIT >> 20
+        );
+    }
     Ok(Some(text))
 }
+
+/// How old a draft left by `write_text` must be before a later write of
+/// the same file deletes it: one that is younger may still be written.
+const OLD_DRAFT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Writes `text` to the file at `path` in a `.und` folder, made when
 /// missing: under a new name of its own first, then renamed into place,
 /// so a reader never sees half of it. A link at `path` or in the folder
-/// is refused, and nothing is written.
+/// is refused, and nothing is written. Drafts of the same file older than
+/// a day (left by a program that ended between the two steps) are
+/// deleted.
 pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("a file in no folder")?;
     make_folder(dir)?;
@@ -245,7 +283,21 @@ pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
         .file_name()
         .context("a file with no name")?
         .to_string_lossy();
-    let draft = dir.join(format!(".{file_name}-{hex}.new"));
+    let draft_start = format!(".{file_name}-");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `DirEntry::metadata` does not follow a link: only plain files.
+        let old = entry.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD_DRAFT))
+        });
+        if old && name.starts_with(&draft_start) && name.ends_with(".new") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let draft = dir.join(format!("{draft_start}{hex}.new"));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

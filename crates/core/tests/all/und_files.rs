@@ -245,3 +245,86 @@ fn a_project_und_was_never_used_on_has_no_trail() {
     assert!(Trail::of_project(&project.root).unwrap().is_none());
     assert!(!project.data().exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_place_of_the_pins_is_refused_at_once() {
+    let project = Project::new("fifo");
+    project.map();
+    let made = std::process::Command::new("mkfifo")
+        .arg(project.data().join("pins.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let root = project.root.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(Pins::load(&root).map(|_| ()).map_err(|e| e.to_string()));
+    });
+    let read = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("reading a named pipe must not wait");
+    assert!(read.unwrap_err().contains("is not a plain file"));
+}
+
+#[test]
+fn a_file_larger_than_und_writes_is_not_read() {
+    let project = Project::new("large");
+    project.map();
+    let big = vec![b' '; (8 << 20) + 1];
+    fs::write(project.data().join("understood.json"), big).unwrap();
+    let refused = Understood::load(&project.root).unwrap_err().to_string();
+    assert!(
+        refused.contains("is larger than und ever writes"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn old_drafts_of_a_file_are_deleted_when_it_is_written() {
+    let project = Project::new("drafts");
+    project.map();
+    let data = project.data();
+    let old = data.join(".pins.json-0011223344556677.new");
+    let young = data.join(".pins.json-8899aabbccddeeff.new");
+    let other = data.join(".understood.json-0011223344556677.new");
+    for draft in [&old, &young, &other] {
+        fs::write(draft, "{}").unwrap();
+    }
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+    for draft in [&old, &other] {
+        fs::File::options()
+            .write(true)
+            .open(draft)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+    }
+    let mut pins = Pins::default();
+    pins.add("src/a.ts");
+    pins.save(&project.root).unwrap();
+    assert!(!old.exists(), "an old draft of the pins is deleted");
+    assert!(young.exists(), "a young one may still be written");
+    assert!(other.exists(), "a draft of another file is left");
+}
+
+#[test]
+fn adopting_an_older_map_drops_its_pins_and_marks_and_says_so_once() {
+    let project = Project::new("adopt");
+    project.map();
+    // As und 0.1.0 left it: no seal, and pins and marks next to it.
+    Connection::open(Store::default_path(&project.root))
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key IN ('map_id', 'map_seal')", [])
+        .unwrap();
+    let data = project.data();
+    fs::write(data.join("pins.json"), r#"{"pins": ["src/a.ts"]}"#).unwrap();
+    fs::write(data.join("understood.json"), r#"{"seen_event": 3}"#).unwrap();
+
+    let store = Store::open(&Store::default_path(&project.root)).unwrap();
+    assert!(store.is_mine());
+    assert!(store.take_dropped_words().unwrap(), "said once");
+    assert!(!store.take_dropped_words().unwrap());
+    assert!(!data.join("pins.json").exists());
+    assert!(!data.join("understood.json").exists());
+}
