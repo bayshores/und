@@ -22,6 +22,13 @@ use crate::anim::ease_out_cubic;
 
 /// The words light up and the line under them draws, this long.
 pub const POINT_IN_MS: f32 = 80.0;
+/// A wiping fill (the wipe look) grows this long on pointing.
+pub const WIPE_IN_MS: f32 = 120.0;
+/// What happens after a release (a light sweeping over the face, a fill
+/// draining away) takes this long.
+pub const FLOURISH_MS: f32 = 180.0;
+/// A ring spreading from the pointer after a press takes this long.
+pub const RING_MS: f32 = 320.0;
 /// The light fades, this long, when the pointer leaves.
 pub const POINT_OUT_MS: f32 = 120.0;
 /// How far a pressed button goes down.
@@ -59,6 +66,11 @@ pub struct ButtonLook {
     pub flash: f32,
     /// Pressed: the line is thicker by `EDGE_PRESSED_EXTRA_PX` times this.
     pub edge: f32,
+    /// After a release, how far its flourish has come, 0 to 1 over
+    /// `FLOURISH_MS`: `None` when there is none.
+    pub flourish: Option<f32>,
+    /// After a press, how far the ring has spread, 0 to 1 over `RING_MS`.
+    pub ring: Option<f32>,
 }
 
 impl ButtonLook {
@@ -70,10 +82,35 @@ impl ButtonLook {
 
 /// The pointer is on the button since `since_ms`: how lit it is, 0 to 1.
 pub fn pointed_in(since_ms: f32, reduce_motion: bool) -> f32 {
+    pointed_in_over(since_ms, POINT_IN_MS, reduce_motion)
+}
+
+/// `pointed_in` for a look that takes `len_ms` to arrive.
+pub fn pointed_in_over(since_ms: f32, len_ms: f32, reduce_motion: bool) -> f32 {
     if reduce_motion {
         return 1.0;
     }
-    ease_out_cubic(since_ms / POINT_IN_MS)
+    ease_out_cubic(since_ms / len_ms)
+}
+
+/// What differs between looks of buttons in how they are tracked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButtonFeel {
+    /// How long the pointed-at look takes to arrive.
+    pub point_in_ms: f32,
+    /// After a release the pointed-at look is gone until the pointer has
+    /// left the button and come back: the release spent it (a fill that
+    /// drained away does not grow back under a pointer that stays).
+    pub spent_by_release: bool,
+}
+
+impl Default for ButtonFeel {
+    fn default() -> Self {
+        ButtonFeel {
+            point_in_ms: POINT_IN_MS,
+            spent_by_release: false,
+        }
+    }
 }
 
 /// The pointer left `since_ms` ago while the button was `from` lit.
@@ -113,21 +150,29 @@ pub enum ButtonEvent<K> {
 /// the look of each button for any moment.
 #[derive(Debug, Clone)]
 pub struct ButtonTracker<K> {
+    feel: ButtonFeel,
     over: Option<(K, f32)>,
     /// The button the pointer left last, when, and how lit it was.
     left: Option<(K, f32, f32)>,
     down: Option<(K, f32)>,
     /// The button that was let go last, and when.
     up: Option<(K, f32)>,
+    /// The button that was pressed last, and when (for the ring).
+    pressed_at: Option<(K, f32)>,
+    /// The button whose pointed-at look a release spent.
+    spent: Option<K>,
 }
 
 impl<K> Default for ButtonTracker<K> {
     fn default() -> Self {
         ButtonTracker {
+            feel: ButtonFeel::default(),
             over: None,
             left: None,
             down: None,
             up: None,
+            pressed_at: None,
+            spent: None,
         }
     }
 }
@@ -135,6 +180,13 @@ impl<K> Default for ButtonTracker<K> {
 impl<K: Copy + PartialEq> ButtonTracker<K> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_feel(feel: ButtonFeel) -> Self {
+        ButtonTracker {
+            feel,
+            ..Self::default()
+        }
     }
 
     /// The pointer is now on `over` (`None`: on no button) at `now_ms`.
@@ -149,8 +201,11 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
             return Vec::new();
         }
         if let Some((key, since)) = self.over.take() {
-            let lit = pointed_in(now_ms - since, reduce_motion);
+            let lit = self.lit_of(key, now_ms - since, reduce_motion);
             self.left = Some((key, now_ms, lit));
+            if self.spent == Some(key) {
+                self.spent = None;
+            }
         }
         let mut events = Vec::new();
         if let Some(key) = over {
@@ -178,6 +233,7 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
             return vec![ButtonEvent::CannotDo(key)];
         }
         self.down = Some((key, now_ms));
+        self.pressed_at = Some((key, now_ms));
         vec![ButtonEvent::Pressed(key)]
     }
 
@@ -188,6 +244,9 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
         match (down, over) {
             (Some((pressed, _)), Some(key)) if pressed == key => {
                 self.up = Some((key, now_ms));
+                if self.feel.spent_by_release {
+                    self.spent = Some(key);
+                }
                 vec![ButtonEvent::Released(key)]
             }
             (Some((pressed, _)), _) => {
@@ -199,12 +258,16 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
         }
     }
 
+    fn lit_of(&self, _key: K, since_ms: f32, reduce_motion: bool) -> f32 {
+        pointed_in_over(since_ms, self.feel.point_in_ms, reduce_motion)
+    }
+
     /// How `key` looks at `now_ms`.
     pub fn look(&self, key: K, now_ms: f32, reduce_motion: bool) -> ButtonLook {
         let mut look = ButtonLook::default();
         if let Some((over, since)) = self.over {
-            if over == key {
-                let lit = pointed_in(now_ms - since, reduce_motion);
+            if over == key && self.spent != Some(key) {
+                let lit = self.lit_of(key, now_ms - since, reduce_motion);
                 look.lit = lit;
                 look.reveal = lit;
             }
@@ -233,6 +296,14 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
                 look.flash = share;
                 look.edge = share;
                 look.dy_px = settle_dy(since, reduce_motion);
+            }
+            if up == key && now_ms - at < FLOURISH_MS && !reduce_motion {
+                look.flourish = Some((now_ms - at) / FLOURISH_MS);
+            }
+        }
+        if let Some((pressed, at)) = self.pressed_at {
+            if pressed == key && now_ms - at < RING_MS && !reduce_motion {
+                look.ring = Some((now_ms - at).max(0.0) / RING_MS);
             }
         }
         look
@@ -349,6 +420,41 @@ mod tests {
         assert_eq!(tracker.look(Id::Walk, 30.0, true).dy_px, 0.0);
         tracker.pointer_moved(None, 40.0, true);
         assert_eq!(tracker.look(Id::Walk, 40.0, true).lit, 0.0);
+    }
+
+    #[test]
+    fn a_release_has_a_flourish_and_a_press_a_ring_and_a_spent_look_stays_gone() {
+        let feel = ButtonFeel {
+            point_in_ms: WIPE_IN_MS,
+            spent_by_release: true,
+        };
+        let mut tracker = ButtonTracker::with_feel(feel);
+        tracker.pointer_moved(Some(Id::Walk), 0.0, false);
+        assert!(
+            tracker.look(Id::Walk, 60.0, false).lit < 1.0,
+            "slower to arrive"
+        );
+        assert_eq!(tracker.look(Id::Walk, WIPE_IN_MS, false).lit, 1.0);
+        tracker.mouse_down(Some(Id::Walk), 200.0, |_| true);
+        assert_eq!(tracker.look(Id::Walk, 200.0, false).ring, Some(0.0));
+        assert_eq!(tracker.look(Id::Walk, 200.0, false).flourish, None);
+        tracker.mouse_up(Some(Id::Walk), 300.0);
+        let drain = tracker.look(Id::Walk, 300.0 + FLOURISH_MS / 2.0, false);
+        assert_eq!(drain.flourish, Some(0.5));
+        assert!(drain.ring.is_some_and(|ring| ring > 0.0 && ring < 1.0));
+        // Spent: not lit under a pointer that stays, lit again after it
+        // left and came back.
+        assert_eq!(tracker.look(Id::Walk, 600.0, false).lit, 0.0);
+        assert_eq!(tracker.look(Id::Walk, 600.0, false).flourish, None);
+        tracker.pointer_moved(None, 700.0, false);
+        tracker.pointer_moved(Some(Id::Walk), 800.0, false);
+        assert_eq!(tracker.look(Id::Walk, 800.0 + WIPE_IN_MS, false).lit, 1.0);
+        // Motion: Less has neither.
+        let mut tracker = ButtonTracker::new();
+        tracker.mouse_down(Some(Id::Walk), 0.0, |_| true);
+        tracker.mouse_up(Some(Id::Walk), 10.0);
+        let look = tracker.look(Id::Walk, 20.0, true);
+        assert_eq!((look.flourish, look.ring), (None, None));
     }
 
     #[test]

@@ -1697,8 +1697,12 @@ mod tests {
         look: &dyn Fn(ActionKey) -> crate::anim::button::ButtonLook,
         colors: &PartsColors,
         measure: &dyn Measure,
+        pointer: Option<Pt>,
     ) -> (String, Vec<Placed>) {
         use crate::canvas::parts_frame::mix;
+        if matches!(variant, 'D' | 'E' | 'F') {
+            return button_svg(variant, actions, look, colors, measure, pointer);
+        }
         const KEY_SIZE: f32 = 16.0;
         const WORDS_SIZE: f32 = 18.0;
         let mut svg = String::new();
@@ -1829,6 +1833,359 @@ mod tests {
         (svg, placed)
     }
 
+    /// The bodies of round 2 of #311: `D` a slab, `E` a wipe, `F` a tile
+    /// on the ground. Words at 20, keys at 16, buttons 40 high.
+    fn button_svg(
+        variant: char,
+        actions: &[RowAction],
+        look: &dyn Fn(ActionKey) -> crate::anim::button::ButtonLook,
+        colors: &PartsColors,
+        measure: &dyn Measure,
+        pointer: Option<Pt>,
+    ) -> (String, Vec<Placed>) {
+        use crate::anim::button::FLOURISH_MS;
+        use crate::canvas::parts_frame::mix;
+        const KEY_SIZE: f32 = 16.0;
+        const WORDS_SIZE: f32 = 20.0;
+        const HEIGHT: f32 = 40.0;
+        let black: Hsla = gpui::black();
+        let mut svg = String::new();
+        let mut placed = Vec::new();
+        let mut clips = 0;
+        let text = |svg: &mut String,
+                    x: f32,
+                    base: f32,
+                    mono: bool,
+                    bold: bool,
+                    color: Hsla,
+                    text: &str,
+                    clip: Option<&str>| {
+            let (family, size) = if mono {
+                ("'JetBrains Mono'", KEY_SIZE)
+            } else {
+                ("B612", WORDS_SIZE)
+            };
+            let clip = clip.map_or(String::new(), |id| format!(" clip-path=\"url(#{id})\""));
+            let _ = writeln!(
+                svg,
+                "<text x=\"{x:.2}\" y=\"{base:.2}\" font-family=\"{family}\" font-size=\"{size}\" font-weight=\"{}\" fill=\"{}\" xml:space=\"preserve\"{clip}>{}</text>",
+                if bold { 700 } else { 400 },
+                css(color),
+                escape(text)
+            );
+        };
+        let mut rows: Vec<f32> = Vec::new();
+        for action in actions {
+            if !rows.iter().any(|m| (m - action.middle).abs() < 1.0) {
+                rows.push(action.middle);
+            }
+        }
+        for middle in rows {
+            let row: Vec<&RowAction> = actions
+                .iter()
+                .filter(|a| (a.middle - middle).abs() < 1.0)
+                .collect();
+            let mut x = match variant {
+                'E' => row[0].left - 14.0,
+                _ => row[0].left,
+            };
+            for action in row {
+                let look = look(action.key);
+                let key = action.key.label();
+                let main = action.main;
+                let key_w = measure.width(key, KEY_SIZE, FontWeight::NORMAL, true);
+                let words_w = measure.width(
+                    &action.words,
+                    WORDS_SIZE,
+                    if main {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    false,
+                );
+                let top = middle - HEIGHT / 2.0;
+                let ink = colors.canvas;
+                match variant {
+                    'D' => {
+                        let width = 16.0 + words_w + 14.0 + key_w + 16.0;
+                        let (rest, hot, edge_rest, edge_hot) = if main {
+                            (
+                                colors.accent,
+                                mix(colors.accent, colors.white, 0.15),
+                                mix(colors.accent, colors.white, 0.3),
+                                mix(colors.accent, colors.white, 0.6),
+                            )
+                        } else {
+                            (
+                                mix(colors.canvas, colors.white, 0.09),
+                                mix(colors.canvas, colors.white, 0.15),
+                                mix(colors.canvas, colors.white, 0.2),
+                                mix(colors.canvas, colors.white, 0.5),
+                            )
+                        };
+                        let fill = mix(mix(rest, hot, look.lit), black, 0.35 * look.flash);
+                        let edge = mix(edge_rest, edge_hot, look.lit);
+                        let base_color = mix(rest, black, 0.6);
+                        // The dark edge below: the base, which the face
+                        // covers when it is pressed down.
+                        let _ = writeln!(
+                            svg,
+                            "<rect x=\"{x:.2}\" y=\"{top:.2}\" width=\"{width:.2}\" height=\"{HEIGHT}\" rx=\"3\" fill=\"{}\"/>",
+                            css(base_color)
+                        );
+                        let face_y = top + look.dy_px;
+                        let _ = writeln!(
+                            svg,
+                            "<rect x=\"{x:.2}\" y=\"{face_y:.2}\" width=\"{width:.2}\" height=\"{}\" rx=\"3\" fill=\"{}\"/>",
+                            HEIGHT - 2.0,
+                            css(fill)
+                        );
+                        let _ = writeln!(
+                            svg,
+                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"1\"/>",
+                            x + 3.0,
+                            face_y + 0.5,
+                            x + width - 3.0,
+                            face_y + 0.5,
+                            css(edge)
+                        );
+                        if let Some(p) = look.flourish {
+                            clips += 1;
+                            let id = format!("sweep{clips}");
+                            let _ = writeln!(
+                                svg,
+                                "<clipPath id=\"{id}\"><rect x=\"{x:.2}\" y=\"{face_y:.2}\" width=\"{width:.2}\" height=\"{}\" rx=\"3\"/></clipPath>\n<rect x=\"{:.2}\" y=\"{face_y:.2}\" width=\"46\" height=\"{}\" fill=\"#ffffff\" fill-opacity=\"{:.3}\" clip-path=\"url(#{id})\"/>",
+                                HEIGHT - 2.0,
+                                x - 46.0 + p * (width + 46.0),
+                                HEIGHT - 2.0,
+                                0.22 * (1.0 - (2.0 * p - 1.0).abs())
+                            );
+                        }
+                        let _ = FLOURISH_MS;
+                        let base = face_y + (HEIGHT - 2.0) / 2.0 + 7.0;
+                        let (words_color, key_color) = if main {
+                            (ink, mix(ink, colors.accent, 0.4))
+                        } else {
+                            (mix(colors.text, colors.white, look.lit), colors.text_quiet)
+                        };
+                        text(
+                            &mut svg,
+                            x + 16.0,
+                            base,
+                            false,
+                            main,
+                            words_color,
+                            &action.words,
+                            None,
+                        );
+                        text(
+                            &mut svg,
+                            x + 16.0 + words_w + 14.0,
+                            base,
+                            true,
+                            false,
+                            key_color,
+                            key,
+                            None,
+                        );
+                        placed.push(Placed {
+                            key: action.key,
+                            left: x,
+                            right: x + width,
+                            middle,
+                        });
+                        x += width + 16.0;
+                    }
+                    'E' => {
+                        let width = 14.0 + words_w + 12.0 + key_w + 14.0;
+                        let base = middle + 7.0;
+                        let words_x = x + 14.0;
+                        let key_x = words_x + words_w + 12.0;
+                        let quiet = colors.text_quiet;
+                        let words_color = colors.text;
+                        // The block: the bar of the main action at rest, the
+                        // grown block when pointed at, drained to the right
+                        // after a release.
+                        let grown = if main {
+                            3.0 + (width - 3.0) * look.reveal
+                        } else {
+                            width * look.reveal
+                        };
+                        let (block_x, block_w) = match look.flourish {
+                            Some(p) => (x + width * p, width * (1.0 - p)),
+                            None => (x, grown),
+                        };
+                        let squeeze = look.dy_px;
+                        let fill = mix(colors.accent, colors.white, 0.25 * look.flash);
+                        if block_w > 0.5 {
+                            let _ = writeln!(
+                                svg,
+                                "<rect x=\"{block_x:.2}\" y=\"{:.2}\" width=\"{block_w:.2}\" height=\"{:.2}\" fill=\"{}\"/>",
+                                top + squeeze / 2.0,
+                                HEIGHT - squeeze,
+                                css(fill)
+                            );
+                        } else if main && look.flourish.is_none() {
+                            let _ = writeln!(
+                                svg,
+                                "<rect x=\"{x:.2}\" y=\"{top:.2}\" width=\"3\" height=\"{HEIGHT}\" fill=\"{}\"/>",
+                                css(colors.accent)
+                            );
+                        }
+                        let dy = squeeze / 2.0;
+                        text(
+                            &mut svg,
+                            words_x,
+                            base + dy,
+                            false,
+                            main,
+                            words_color,
+                            &action.words,
+                            None,
+                        );
+                        text(&mut svg, key_x, base + dy, true, false, quiet, key, None);
+                        if block_w > 0.5 {
+                            clips += 1;
+                            let id = format!("block{clips}");
+                            let _ = writeln!(
+                                svg,
+                                "<clipPath id=\"{id}\"><rect x=\"{block_x:.2}\" y=\"{top:.2}\" width=\"{block_w:.2}\" height=\"{HEIGHT}\"/></clipPath>"
+                            );
+                            text(
+                                &mut svg,
+                                words_x,
+                                base + dy,
+                                false,
+                                main,
+                                ink,
+                                &action.words,
+                                Some(&id),
+                            );
+                            text(
+                                &mut svg,
+                                key_x,
+                                base + dy,
+                                true,
+                                false,
+                                mix(ink, colors.accent, 0.4),
+                                key,
+                                Some(&id),
+                            );
+                        }
+                        placed.push(Placed {
+                            key: action.key,
+                            left: x,
+                            right: x + width,
+                            middle,
+                        });
+                        x += width + 16.0;
+                    }
+                    _ => {
+                        // F: a flat tile on the ground angle of the picture.
+                        // A square lying on the ground: its side is as long
+                        // as the key's print needs, so the print fits
+                        // inside the slanted tile.
+                        let side = ((key_w + 6.0) / 1.732 + 11.0).max(26.0);
+                        let (depth, along) = (side, side);
+                        let tile_w = 0.866 * (along + depth);
+                        let tile_h = 0.5 * (along + depth);
+                        let words_x = x;
+                        let tile_x = words_x + words_w + 14.0;
+                        let origin = Pt {
+                            x: tile_x + 0.866 * depth,
+                            y: middle - tile_h / 2.0 + look.dy_px * 0.0,
+                        };
+                        let corners = [
+                            origin,
+                            Pt {
+                                x: origin.x + 0.866 * along,
+                                y: origin.y + 0.5 * along,
+                            },
+                            Pt {
+                                x: origin.x + 0.866 * (along - depth),
+                                y: origin.y + 0.5 * (along + depth),
+                            },
+                            Pt {
+                                x: origin.x - 0.866 * depth,
+                                y: origin.y + 0.5 * depth,
+                            },
+                        ];
+                        let (rest, edge_rest) = if main {
+                            (colors.accent, mix(colors.accent, colors.white, 0.3))
+                        } else {
+                            (
+                                mix(colors.canvas, colors.white, 0.08),
+                                mix(colors.canvas, colors.white, 0.22),
+                            )
+                        };
+                        let fill = mix(
+                            mix(rest, colors.white, 0.08 * look.lit),
+                            black,
+                            0.4 * look.flash,
+                        );
+                        let edge = mix(edge_rest, mix(colors.white, colors.accent, 0.35), look.lit);
+                        let _ = writeln!(
+                            svg,
+                            "<polygon points=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linejoin=\"round\"/>",
+                            points(&corners),
+                            css(fill),
+                            css(edge),
+                            1.0 + 0.8 * look.lit
+                        );
+                        if let Some(p) = look.ring {
+                            let centre = pointer.unwrap_or(Pt {
+                                x: tile_x + tile_w / 2.0,
+                                y: middle,
+                            });
+                            let r = 6.0 + 52.0 * crate::anim::ease_out_cubic(p);
+                            let _ = writeln!(
+                                svg,
+                                "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{r:.2}\" ry=\"{:.2}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-opacity=\"{:.3}\"/>",
+                                centre.x,
+                                centre.y,
+                                r * 0.577,
+                                css(colors.accent),
+                                1.0 - p
+                            );
+                        }
+                        let base = middle + 7.0;
+                        let words_color = mix(colors.text, colors.white, look.lit);
+                        text(
+                            &mut svg,
+                            words_x,
+                            base,
+                            false,
+                            main,
+                            words_color,
+                            &action.words,
+                            None,
+                        );
+                        let key_color = if main { ink } else { colors.text_quiet };
+                        text(
+                            &mut svg,
+                            tile_x + (tile_w - key_w) / 2.0,
+                            middle + 5.5,
+                            true,
+                            false,
+                            key_color,
+                            key,
+                            None,
+                        );
+                        placed.push(Placed {
+                            key: action.key,
+                            left: x,
+                            right: tile_x + tile_w,
+                            middle,
+                        });
+                        x = tile_x + tile_w + 40.0;
+                    }
+                }
+            }
+        }
+        (svg, placed)
+    }
+
     /// The picture by feature in the three ways to draw an action, into
     /// `UND_PARTS_OUT/variants`: screen `b3` (nothing selected) and
     /// `sel` (the first feature selected), each idle, pointed at and
@@ -1884,7 +2241,8 @@ mod tests {
             } else {
                 ActionKey::Rename
             };
-            for variant in ['N', 'A', 'B', 'C'] {
+            let wanted = std::env::var("UND_PARTS_VARIANTS").unwrap_or("NABC".to_string());
+            for variant in wanted.chars() {
                 for status in ["idle", "pointed", "pressed"] {
                     if variant == 'N' && status != "idle" {
                         continue;
@@ -1907,6 +2265,8 @@ mod tests {
                                 flash: 1.0,
                                 edge: 1.0,
                                 dy_px: PRESS_DEPTH_PX,
+                                flourish: None,
+                                ring: Some(0.4),
                             },
                             _ => ButtonLook::default(),
                         }
@@ -1915,7 +2275,7 @@ mod tests {
                         ops = frame.ops.clone();
                         String::new()
                     } else {
-                        variant_svg(variant, &actions, &look, &colors, &measure).0
+                        variant_svg(variant, &actions, &look, &colors, &measure, None).0
                     };
                     let svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts)
                         .replace("</svg>\n", &format!("{extra}</svg>\n"));
@@ -1937,7 +2297,7 @@ mod tests {
     #[test]
     #[ignore]
     fn parts_svg_writes_the_press_clips() {
-        use crate::anim::button::{ButtonEvent, ButtonTracker};
+        use crate::anim::button::{ButtonEvent, ButtonFeel, ButtonTracker, WIPE_IN_MS};
         use crate::anim::{ease_out_cubic, CAMERA_GLIDE_MS};
         use crate::canvas::parts::WayAt;
         use crate::canvas::parts::{sample, ModeNow, PartsState};
@@ -1960,21 +2320,30 @@ mod tests {
         // go; then goes to the second, presses, lets go.
         let (move1, down1, up1) = (0.15_f32, 0.95_f32, 1.07_f32);
         let (move2, down2, up2) = (1.85_f32, 2.55_f32, 2.67_f32);
-        let total = (3.6 * FPS) as usize;
+        let total = (4.0 * FPS) as usize;
         let ease = |a: f32| {
             let a = a.clamp(0.0, 1.0);
             a * a * (3.0 - 2.0 * a)
         };
         let once = |t: f32, at: f32| (t * FPS).round() == (at * FPS).round();
 
-        for variant in ['A', 'B', 'C'] {
+        let wanted = std::env::var("UND_PARTS_VARIANTS").unwrap_or("ABC".to_string());
+        for variant in wanted.chars() {
             let frames_dir = PathBuf::from(&out).join(format!("press-{variant}"));
             let _ = std::fs::remove_dir_all(&frames_dir);
             std::fs::create_dir_all(&frames_dir).unwrap();
             let mut state = PartsState::new();
             state.open(&root, Some(picture.clone()));
             assert!(state.show_by_feature());
-            let mut tracker: ButtonTracker<ActionKey> = ButtonTracker::new();
+            let mut tracker: ButtonTracker<ActionKey> =
+                ButtonTracker::with_feel(if variant == 'E' {
+                    ButtonFeel {
+                        point_in_ms: WIPE_IN_MS,
+                        spent_by_release: true,
+                    }
+                } else {
+                    ButtonFeel::default()
+                });
             let mut placed: Vec<Placed> = Vec::new();
             let mut pointer: Pt = point(window.0 * 0.66, window.1 * 0.52);
             let mut from = pointer;
@@ -2091,6 +2460,7 @@ mod tests {
                     &|key| tracker.look(key, now_ms, false),
                     &colors,
                     &measure,
+                    Some(pointer),
                 );
                 placed = now_placed;
                 let mut svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts);
@@ -2112,8 +2482,14 @@ mod tests {
                         crate::canvas::parts_frame::color(theme.surface_sheet),
                     );
                 }
+                // The pointer is a hand over a button and only there.
+                let cursor = if over.is_some() {
+                    "M-1 -1 C-1 -3 1 -3 1 -1 L1 6 L1 4 C1 2.5 3.5 2.5 3.5 4 L3.5 5 C3.5 3.5 6 3.5 6 5 L6 6 C6 4.6 8.5 4.6 8.5 6 L8.5 14 C8.5 17.5 6.5 19.5 3.5 19.5 L1 19.5 C-1.5 19.5 -2.6 18 -3.6 16 L-6.5 10.5 C-7.2 9 -5.6 8.2 -4.6 9.2 L-1 12.5 Z"
+                } else {
+                    "M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z"
+                };
                 let arrow = format!(
-                    "<g transform=\"translate({:.1} {:.1}) scale(1.1)\"><path d=\"M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></g>\n",
+                    "<g transform=\"translate({:.1} {:.1}) scale(1.1)\"><path d=\"{cursor}\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></g>\n",
                     pointer.x, pointer.y
                 );
                 let end = svg.rfind("</svg>").unwrap();
