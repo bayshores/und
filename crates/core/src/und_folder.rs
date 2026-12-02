@@ -212,7 +212,7 @@ pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
     }
     let not_plain = || {
         anyhow!(
-            "{} is not a plain file, so und does not read it",
+            "{} is not an ordinary file, so und did not read it. Delete it and try again",
             path.display()
         )
     };
@@ -252,7 +252,7 @@ pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("could not read {}", path.display()))?;
     if text.len() as u64 > READ_LIMIT {
         bail!(
-            "{} is larger than und ever writes ({} MiB), so und does not read it",
+            "{} is over {} MiB, far more than und ever writes there, so und did not read it. Delete it and try again",
             path.display(),
             READ_LIMIT >> 20
         );

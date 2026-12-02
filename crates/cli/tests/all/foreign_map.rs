@@ -75,7 +75,8 @@ fn a_map_from_someone_else_is_not_shown_until_started_fresh() {
     );
 
     // To this person, none of it is shown, and nothing can be added.
-    let fresh = format!("{FOREIGN_MAP}. Run `und scan --fresh` to start a map of your own");
+    let fresh =
+        format!("{FOREIGN_MAP}. Run `und scan --fresh` to replace it with a map of your own");
     for args in [
         vec!["explain", path],
         vec!["explain", path, "--task"],
@@ -144,7 +145,7 @@ fn without_a_usable_key_und_stops_and_deletes_nothing() {
             let output = und(person, &args);
             assert!(!output.status.success(), "{args:?}");
             let said = text(&output);
-            assert!(said.contains("und cannot use its key in "), "{said}");
+            assert!(said.contains("und keeps a key in "), "{said}");
             assert!(said.contains(person.to_str().unwrap()), "{said}");
             assert!(!said.contains(FOREIGN_MAP), "{said}");
         }
