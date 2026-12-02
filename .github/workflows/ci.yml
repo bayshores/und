@@ -103,6 +103,18 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
+      - name: Time each test (measuring aid)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUSTC_BOOTSTRAP: 1
+        run: |
+          echo "processors: $NUMBER_OF_PROCESSORS"
+          powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
+          for exe in $(cargo test --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable'); do
+            echo "== $exe"
+            "$exe" --test-threads=1 -Z unstable-options --report-time 2>&1 | grep -E '<[0-9.]+s>' | sed -E 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/T \2 \1/'
+          done
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
