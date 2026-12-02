@@ -597,7 +597,7 @@ mod frames {
     }
 
     /// The box of every block face drawn at full strength, on the screen.
-    /// A block under the keys may step back (`UNDER_KEYS`).
+    /// The tops of the blocks drawn in full.
     fn block_tops(frame: &Frame) -> Vec<Bounds<f32>> {
         frame
             .ops
@@ -656,10 +656,10 @@ mod frames {
             beside.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
         );
-        // Their words sit on the name's line, right of it, one after the
-        // other, in plain lowercase words.
-        let middle = name.1.origin.y + name.1.size.height / 2.0;
-        let mut x = name.1.origin.x + name.1.size.width;
+        // Their words come in reading order, one after the other, in plain
+        // lowercase words: on the name's line where it has room, else on
+        // the name's side or in the key row (`beside_name_ops`).
+        let mut last: Option<Bounds<f32>> = None;
         for (key, words) in [
             (ActionKey::WalkThis, "walk me through it"),
             (ActionKey::Rename, "rename it"),
@@ -667,10 +667,15 @@ mod frames {
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
-            let own = said.1.origin.y + said.1.size.height / 2.0;
-            assert!((own - middle).abs() < 0.5, "{words} is on the name's line");
-            assert!(said.1.origin.x > x, "{words} comes after");
-            x = said.1.origin.x + said.1.size.width;
+            if let Some(last) = last {
+                let same_line = (said.1.origin.y - last.origin.y).abs() < 0.5;
+                assert!(
+                    (same_line && said.1.origin.x > last.origin.x + last.size.width)
+                        || said.1.origin.y > last.origin.y + 0.5,
+                    "{words} comes after"
+                );
+            }
+            last = Some(said.1);
         }
         // The walk key left the bottom row; `E` stays.
         let row: Vec<ActionKey> = keys(&frame).into_iter().map(|(key, _)| key).collect();
