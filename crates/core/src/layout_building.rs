@@ -12,15 +12,22 @@
 //! the corner, then along the right face from the corner on, so they read
 //! from left to right on the screen.
 //!
-//! Each floor stands on the one below and is set back from it on every
-//! side, so a ledge runs around it; the floor's name lies on the ledge in
-//! front of the floor above it (the top floor's name on its roof). A floor
-//! is as large as its own windows, its name and the floors above it need,
-//! so the building is a stepped pyramid that every floor fits on. This file
-//! places the boxes and draws nothing.
+//! The building is a staircase: every floor is as wide as the others and
+//! stands on the one below, flush with it at the left and at the back, and
+//! set back from it in front by a ledge. So the right faces of all floors
+//! are equally long, and their windows stand in columns, one above the
+//! other; the left faces form one wall with a stepped edge.
+//!
+//! A floor's name can stand beside the building, at the left of its floor,
+//! as the Stack names its floors; then every ledge is `GROUND_MARGIN` deep
+//! and the left faces stay short. Or it can lie on the ledge in front of
+//! the floor above (the top floor's name on its roof); then the caller's
+//! `name_depth` makes each ledge deeper, and the lower floors' left faces
+//! grow by every ledge above them. This file places the boxes and draws
+//! nothing.
 
 use crate::explain::{Explained, Feature};
-use crate::layout_features::{feature_blocks, NAME_DEPTH};
+use crate::layout_features::{feature_blocks, MAX_BLOCKS_PER_STRIP};
 use crate::layout_parts::{
     lines_of, BlockRole, BlockSize, Box3, DoesNotFit, GroundSide, PartsBlock, PartsGround,
     PartsScene, PartsSlab, BLOCK_DEPTH, BLOCK_GAP, GROUND_MARGIN,
@@ -43,56 +50,6 @@ pub const WINDOW_LENGTH: f32 = BLOCK_DEPTH;
 const WINDOW_SILL: f32 = 9.0;
 /// The least room between two windows of a face, and at each end of it.
 pub const WINDOW_GAP: f32 = BLOCK_GAP;
-/// How far a floor is set back from the floor below, on every side: the
-/// margin of a ground. In front, more: the ledge there holds the name of
-/// the floor below.
-pub const SETBACK: f32 = GROUND_MARGIN;
-
-/// One floor before it is placed.
-struct Floor {
-    feature: usize,
-    part: usize,
-    kind: PartKind,
-    name: String,
-    /// The functions, in order, as blocks with their file.
-    windows: Vec<(usize, PartsBlock)>,
-    left_out_functions: usize,
-    name_depth: f32,
-}
-
-impl Floor {
-    /// The fewest windows the left face must hold so that the floor is as
-    /// small as it can be: half, the odd one on the left.
-    fn least_on_left(&self) -> usize {
-        self.windows.len().div_ceil(2)
-    }
-}
-
-/// How many of `windows` windows go on the left face of a floor whose left
-/// face is `depth` long and right face `width` long: the share that leaves
-/// the gaps on the two faces most alike, so a long face does not stand
-/// empty. Of two equal shares, the one with more on the left.
-fn on_left(windows: usize, width: f32, depth: f32) -> usize {
-    let gap =
-        |length: f32, count: usize| (length - count as f32 * WINDOW_LENGTH) / (count as f32 + 1.0);
-    (0..=windows)
-        .filter(|&left| {
-            face_length(left) <= depth + 1e-3 && face_length(windows - left) <= width + 1e-3
-        })
-        .min_by(|&a, &b| {
-            let unlike = |left: usize| (gap(depth, left) - gap(width, windows - left)).abs();
-            unlike(a).total_cmp(&unlike(b)).then(b.cmp(&a))
-        })
-        .unwrap_or(windows.div_ceil(2))
-}
-
-/// The least length of a face that holds `windows` windows: at least one
-/// window's room, so a floor without windows still has a face.
-fn face_length(windows: usize) -> f32 {
-    let windows = windows.max(1) as f32;
-    windows * WINDOW_LENGTH + (windows + 1.0) * WINDOW_GAP
-}
-
 /// Lays out the project in `index` by the features in `explained` as a
 /// building, one floor per feature, at most `MAX_STRIPS`, the others
 /// counted in `left_out_features`.
@@ -109,9 +66,12 @@ fn face_length(windows: usize) -> f32 {
 /// - Each window stands on its own undrawn slab, which keeps its file.
 /// - No bridges.
 ///
-/// `name_depth` is the room a feature's name needs, as for strips: here
-/// it is the depth of the ledge in front of the floor above (or of the
-/// roof of the top floor). This never fails; a project with no feature
+/// `name_depth` is the room a feature's name needs on the ledge in front
+/// of the floor above (or on the top floor's roof), as for strips; each
+/// ledge is `GROUND_MARGIN` deeper. For names that stand beside the
+/// building, as the Stack's, pass 0: the ledges are then `GROUND_MARGIN`
+/// deep, and the windows cover at least about a third of every floor's
+/// front faces on the samples the tests measure. This never fails; a project with no feature
 /// gives a scene with no floors. The same input gives the same scene
 /// every time.
 pub fn build_feature_building(
@@ -164,7 +124,7 @@ pub fn build_feature_building(
                     })
                     .collect(),
                 left_out_functions: chosen.left_out_functions,
-                name_depth: name_depth(&explained.features[chosen.feature]).max(NAME_DEPTH),
+                name_depth: name_depth(&explained.features[chosen.feature]).max(0.0),
             }
         })
         .collect();
@@ -173,46 +133,102 @@ pub fn build_feature_building(
     Ok(scene)
 }
 
-/// The room in front of the floor above floor `k`: the ledge its name
-/// lies on.
-fn front_ledge(floor: &Floor) -> f32 {
-    SETBACK.max(GROUND_MARGIN + floor.name_depth)
+/// One floor before it is placed.
+struct Floor {
+    feature: usize,
+    part: usize,
+    kind: PartKind,
+    name: String,
+    /// The functions, in order, as blocks with their file.
+    windows: Vec<(usize, PartsBlock)>,
+    left_out_functions: usize,
+    name_depth: f32,
+}
+
+/// The least length of a face that holds `windows` windows: at least one
+/// window's room, so a floor without windows still has a face.
+fn face_length(windows: usize) -> f32 {
+    let windows = windows.max(1) as f32;
+    windows * WINDOW_LENGTH + (windows + 1.0) * WINDOW_GAP
+}
+
+/// The ledge in front of the floor above `floor`, which holds its name.
+fn ledge(floor: &Floor) -> f32 {
+    GROUND_MARGIN + floor.name_depth
+}
+
+/// The sizes of a staircase whose right faces hold at most `columns`
+/// windows: the width of every floor, and the place along `z` and the
+/// depth of each, bottom floor first.
+struct Stairs {
+    columns: usize,
+    width: f32,
+    /// `(z, depth)` of each floor; all end at the same back edge.
+    floors: Vec<(f32, f32)>,
+}
+
+impl Stairs {
+    fn of(floors: &[Floor], columns: usize) -> Stairs {
+        let on_right = |floor: &Floor| floor.windows.len().min(columns);
+        let width = floors
+            .iter()
+            .map(|floor| face_length(on_right(floor)))
+            .fold(face_length(1), f32::max);
+        let mut fronts = Vec::with_capacity(floors.len());
+        let mut z = 0.0;
+        for floor in floors {
+            fronts.push(z);
+            z += ledge(floor);
+        }
+        // The back edge: far enough for the top floor's name on its roof
+        // and for the windows on every floor's left face.
+        let top = floors.len().saturating_sub(1);
+        let mut back = floors.last().map_or(0.0, |floor| {
+            fronts[top] + (2.0 * GROUND_MARGIN + floor.name_depth).max(face_length(1))
+        });
+        for (k, floor) in floors.iter().enumerate() {
+            back = back.max(fronts[k] + face_length(floor.windows.len() - on_right(floor)));
+        }
+        Stairs {
+            columns,
+            width,
+            floors: fronts.iter().map(|&z| (z, back - z)).collect(),
+        }
+    }
+
+    /// The smallest share of the two front faces of a floor that its
+    /// windows cover.
+    fn covered(&self, floors: &[Floor]) -> f32 {
+        floors
+            .iter()
+            .zip(&self.floors)
+            .map(|(floor, &(_, depth))| {
+                floor.windows.len() as f32 * WINDOW_LENGTH / (self.width + depth)
+            })
+            .fold(1.0, f32::min)
+    }
 }
 
 /// Places the floors, bottom floor first, and their windows.
+///
+/// A floor's windows go on its right face first, at most `columns` of
+/// them, and the others on its left face. `columns` is chosen so that the
+/// floor whose windows cover the least of its front faces covers as much
+/// as it can (of two equal choices, more columns): the building is only
+/// as wide as the floors' windows need, and a long left face holds
+/// windows rather than standing empty.
 fn place_floors(floors: &[Floor]) -> PartsScene {
     let count = floors.len();
-    // The size of each floor, from the top down: its own windows, and room
-    // for the floor above with the ledges around it.
-    let mut sizes = vec![(0.0f32, 0.0f32); count];
-    for k in (0..count).rev() {
-        let floor = &floors[k];
-        let left = floor.least_on_left();
-        let right = floor.windows.len() - left;
-        // Along `x` the right face, along `z` the left face.
-        let mut width = face_length(right);
-        let mut depth = face_length(left);
-        if k + 1 < count {
-            let (above_width, above_depth) = sizes[k + 1];
-            width = width.max(above_width + 2.0 * SETBACK);
-            depth = depth.max(above_depth + SETBACK + front_ledge(floor));
-        } else {
-            // The top floor's name lies on its roof, at the far edge.
-            depth = depth.max(2.0 * GROUND_MARGIN + floor.name_depth);
-        }
-        sizes[k] = (width, depth);
-    }
-    // The corner of each floor, from the bottom up: centered along `x`;
-    // along `z`, the ledge in front and any room left over shared evenly.
-    let mut corners = vec![(0.0f32, 0.0f32); count];
-    for k in 1..count {
-        let (x, z) = corners[k - 1];
-        let (width, depth) = sizes[k - 1];
-        let (above_width, above_depth) = sizes[k];
-        let front = front_ledge(&floors[k - 1]);
-        let spare = depth - above_depth - SETBACK - front;
-        corners[k] = (x + (width - above_width) / 2.0, z + front + spare / 2.0);
-    }
+    let stairs = (1..=MAX_BLOCKS_PER_STRIP)
+        .map(|columns| Stairs::of(floors, columns))
+        .reduce(|best, next| {
+            if next.covered(floors) >= best.covered(floors) - 1e-4 {
+                next
+            } else {
+                best
+            }
+        })
+        .expect("at least one choice");
 
     let mut scene = PartsScene {
         grounds: Vec::with_capacity(count),
@@ -222,22 +238,21 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
         left_out_features: 0,
     };
     for (k, floor) in floors.iter().enumerate() {
-        let (x, z) = corners[k];
-        let (width, depth) = sizes[k];
+        let (z, depth) = stairs.floors[k];
+        let width = stairs.width;
         let base = k as f32 * FLOOR_HEIGHT;
-        let left = on_left(floor.windows.len(), width, depth);
+        let right = floor.windows.len().min(stairs.columns);
+        let left = floor.windows.len() - right;
         let window_y = base + WINDOW_SILL;
-        let spread = |length: f32, windows: usize| {
-            (length - windows as f32 * WINDOW_LENGTH) / (windows as f32 + 1.0)
-        };
         let mut slabs = Vec::with_capacity(floor.windows.len());
         for (number, (file, block)) in floor.windows.iter().enumerate() {
             let area = if number < left {
-                // The left face, from its far end toward the corner.
-                let gap = spread(depth, left);
+                // The left face, from its far end toward the corner, with
+                // equal gaps.
+                let gap = (depth - left as f32 * WINDOW_LENGTH) / (left as f32 + 1.0);
                 let step = number as f32 + 1.0;
                 Box3 {
-                    x: x - WINDOW_DEPTH,
+                    x: -WINDOW_DEPTH,
                     y: window_y,
                     z: z + depth - step * (gap + WINDOW_LENGTH),
                     width: WINDOW_DEPTH,
@@ -245,12 +260,11 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
                     depth: WINDOW_LENGTH,
                 }
             } else {
-                // The right face, from the corner on.
-                let on_right = floor.windows.len() - left;
-                let gap = spread(width, on_right);
+                // The right face, from the corner on, in the columns that
+                // every floor shares.
                 let at = (number - left) as f32;
                 Box3 {
-                    x: x + gap * (at + 1.0) + WINDOW_LENGTH * at,
+                    x: WINDOW_GAP + at * (WINDOW_LENGTH + WINDOW_GAP),
                     y: window_y,
                     z: z - WINDOW_DEPTH,
                     width: WINDOW_LENGTH,
@@ -282,7 +296,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
             left_out_functions: floor.left_out_functions,
             feature: Some(floor.feature),
             area: Box3 {
-                x,
+                x: 0.0,
                 y: base,
                 z,
                 width,
@@ -306,10 +320,17 @@ mod tests {
 
     use super::*;
     use crate::layout_features::tests::{explained, feature, fixture, many, picture, plan, webapp};
-    use crate::layout_features::{MAX_BLOCKS_PER_STRIP, MAX_STRIPS};
+    use crate::layout_features::{MAX_BLOCKS_PER_STRIP, MAX_STRIPS, NAME_DEPTH};
     use crate::layout_parts::tests::{assert_no_box_overlaps, owned, project, SAMPLE};
     use crate::layout_parts::{BlockRef, PartsItem};
     use crate::layout_stack::StackProjection;
+
+    /// Between a name beside the building and the building.
+    const NAME_BESIDE_GAP: f32 = 16.0;
+
+    fn beside(_: &Feature) -> f32 {
+        0.0
+    }
 
     fn least(_: &Feature) -> f32 {
         NAME_DEPTH
@@ -320,6 +341,154 @@ mod tests {
             .slabs
             .iter()
             .map(|slab| slab.blocks[0].area)
+            .collect()
+    }
+
+    /// The room the app gives a feature's name (`name_depth` of the app's
+    /// `parts_features`, with its wide estimate of a bold name): the name
+    /// is 24 units tall on a 1.3 line and 0.62 of its size wide a letter,
+    /// and runs to the right on the screen.
+    fn app_depth(feature: &Feature) -> f32 {
+        let (width, height) = name_size(&feature.name);
+        let (right, up) = name_steps();
+        let tallest = BlockSize::Long.height() * 35.264f32.to_radians().cos() * up.1;
+        6.0 + height * up.1 - width * right.1 + tallest + 16.0 - GROUND_MARGIN
+    }
+
+    fn name_size(name: &str) -> (f32, f32) {
+        (
+            name.to_lowercase().chars().count() as f32 * 24.0 * 0.62,
+            24.0 * 1.3,
+        )
+    }
+
+    fn name_steps() -> ((f32, f32), (f32, f32)) {
+        let (sin_turn, cos_turn) = 45f32.to_radians().sin_cos();
+        let sin_tilt = 35.264f32.to_radians().sin();
+        (
+            (cos_turn, -sin_turn),
+            (sin_turn / sin_tilt, cos_turn / sin_tilt),
+        )
+    }
+
+    /// Where each floor's name is drawn at the first camera, as the app
+    /// draws a strip's name at its far edge: here the far edge of the
+    /// ledge in front of the floor above, or of the top floor's roof. The
+    /// left, top, right and bottom of the name on the screen.
+    fn name_boxes(scene: &PartsScene, explained: &Explained, beside: bool) -> Vec<[f32; 4]> {
+        let projection = StackProjection::new(45.0, 35.264);
+        let (middle_x, middle_z) = scene.middle();
+        let (_, up) = name_steps();
+        (0..scene.grounds.len())
+            .map(|k| {
+                let a = scene.grounds[k].area;
+                if beside {
+                    // Beside the building, as the Stack names its floors:
+                    // ending a gap left of the floor's back left corner,
+                    // in the middle of the floor's height.
+                    let name = &explained.features[scene.grounds[k].feature.unwrap()].name;
+                    let (width, height) = name_size(name);
+                    let (x, y) = projection.project(
+                        a.x - WINDOW_DEPTH - middle_x,
+                        a.y + a.height / 2.0,
+                        a.z + a.depth - middle_z,
+                    );
+                    let right = x - NAME_BESIDE_GAP;
+                    return [right - width, y - height / 2.0, right, y + height / 2.0];
+                }
+                let far = match scene.grounds.get(k + 1) {
+                    Some(above) => above.area.z,
+                    None => a.z + a.depth,
+                };
+                let name = &explained.features[scene.grounds[k].feature.unwrap()].name;
+                let (width, height) = name_size(name);
+                let (x, y) = projection.project(
+                    a.x + 6.0 + height * up.0 - middle_x,
+                    a.y + a.height,
+                    far - 6.0 - middle_z,
+                );
+                [x, y, x + width, y + height]
+            })
+            .collect()
+    }
+
+    /// The outline of a box on the screen at the first camera.
+    fn screen_shape(scene: &PartsScene, a: Box3) -> Vec<(f32, f32)> {
+        let projection = StackProjection::new(45.0, 35.264);
+        let (middle_x, middle_z) = scene.middle();
+        let mut points: Vec<(f32, f32)> = Vec::new();
+        for x in [a.x, a.x + a.width] {
+            for y in [a.y, a.y + a.height] {
+                for z in [a.z, a.z + a.depth] {
+                    points.push(projection.project(x - middle_x, y, z - middle_z));
+                }
+            }
+        }
+        points
+    }
+
+    /// Whether a rectangle on the screen and the hull of some points meet,
+    /// by the axes of the rectangle and of every pair of points.
+    fn meets(rect: [f32; 4], points: &[(f32, f32)]) -> bool {
+        let corners = [
+            (rect[0], rect[1]),
+            (rect[2], rect[1]),
+            (rect[2], rect[3]),
+            (rect[0], rect[3]),
+        ];
+        let mut axes = vec![(1.0, 0.0), (0.0, 1.0)];
+        for (i, p) in points.iter().enumerate() {
+            for q in &points[i + 1..] {
+                axes.push((q.1 - p.1, p.0 - q.0));
+            }
+        }
+        axes.iter().all(|&(ax, ay)| {
+            let span = |set: &[(f32, f32)]| {
+                set.iter()
+                    .fold((f32::MAX, f32::MIN), |(low, high), &(x, y)| {
+                        let d = x * ax + y * ay;
+                        (low.min(d), high.max(d))
+                    })
+            };
+            let (a0, a1) = span(&corners);
+            let (b0, b1) = span(points);
+            // Only an axis that really separates the two counts; with all
+            // pairs of points tried, the hull's own edges are among them.
+            !(a1 <= b0 + 1e-3 || b1 <= a0 + 1e-3)
+        })
+    }
+
+    /// No floor's name lies over a window or over another name.
+    fn assert_names_clear(scene: &PartsScene, explained: &Explained, beside: bool, label: &str) {
+        let names = name_boxes(scene, explained, beside);
+        for (k, name) in names.iter().enumerate() {
+            for (j, other) in names.iter().enumerate().skip(k + 1) {
+                let apart = name[2] <= other[0]
+                    || other[2] <= name[0]
+                    || name[3] <= other[1]
+                    || other[3] <= name[1];
+                assert!(apart, "{label}: the names of floors {k} and {j} meet");
+            }
+            for g in 0..scene.grounds.len() {
+                for (slab, w) in windows(scene, g).into_iter().enumerate() {
+                    assert!(
+                        !meets(*name, &screen_shape(scene, w)),
+                        "{label}: the name of floor {k} lies over window {slab} of floor {g}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The share of the two front faces of each floor its windows cover.
+    fn covered(scene: &PartsScene) -> Vec<f32> {
+        scene
+            .grounds
+            .iter()
+            .map(|ground| {
+                let a = ground.area;
+                ground.slabs.len() as f32 * WINDOW_LENGTH / (a.width + a.depth)
+            })
             .collect()
     }
 
@@ -337,18 +506,23 @@ mod tests {
             );
             assert_eq!(a.height, FLOOR_HEIGHT);
             if k > 0 {
-                // Set back on every side, smaller or equal.
+                // As wide as the floor below, flush with it at the left and
+                // at the back, set back in front by at least the margin.
                 let b = scene.grounds[k - 1].area;
-                assert!(a.x - b.x >= SETBACK - 0.01, "{label}: floor {k} left");
+                assert_eq!((a.x, a.width), (b.x, b.width), "{label}: floor {k}");
                 assert!(
-                    b.x + b.width - (a.x + a.width) >= SETBACK - 0.01,
-                    "{label}: floor {k} right"
-                );
-                assert!(a.z - b.z >= SETBACK - 0.01, "{label}: floor {k} front");
-                assert!(
-                    b.z + b.depth - (a.z + a.depth) >= SETBACK - 0.01,
+                    (a.z + a.depth - (b.z + b.depth)).abs() < 0.01,
                     "{label}: floor {k} back"
                 );
+                assert!(
+                    a.z - b.z >= GROUND_MARGIN - 0.01,
+                    "{label}: floor {k} front"
+                );
+            }
+            // The windows of the right face stand in the shared columns.
+            for w in windows(scene, k).iter().filter(|w| w.width > w.depth) {
+                let column = (w.x - a.x - WINDOW_GAP) / (WINDOW_LENGTH + WINDOW_GAP);
+                assert!((column - column.round()).abs() < 1e-3, "{label}: floor {k}");
             }
             for slab in &ground.slabs {
                 assert!(!slab.drawn && slab.area.height == 0.0 && slab.blocks.len() == 1);
@@ -561,6 +735,100 @@ mod tests {
         }
     }
 
+    /// The samples the covering is measured on: both fixtures and 1, 3
+    /// and 8 features.
+    fn samples(test: &str) -> Vec<(String, GraphIndex, Explained)> {
+        let mut cases: Vec<(String, GraphIndex, Explained)> = Vec::new();
+        let (index, _, e) = webapp(&format!("{test}-webapp"));
+        cases.push(("webapp".into(), index, e));
+        let (index, _, e) = fixture("typescript", "typescript-areas.json", &format!("{test}-ts"));
+        cases.push(("typescript".into(), index, e));
+        for count in [1, 3, 8] {
+            let (index, _, e) = many(count);
+            cases.push((format!("{count} features"), index, e));
+        }
+        cases
+    }
+
+    #[test]
+    fn with_names_beside_windows_cover_a_third_of_the_front_faces() {
+        for (label, index, explained) in samples("building-beside") {
+            let scene = build_feature_building(&index, &explained, &beside).unwrap();
+            for (k, share) in covered(&scene).into_iter().enumerate() {
+                assert!(share >= 0.35, "{label}: floor {k} is {share:.2} covered");
+            }
+            assert_names_clear(&scene, &explained, true, &label);
+            assert_tidy(&scene, &label);
+        }
+    }
+
+    #[test]
+    fn names_on_the_ledges_lie_over_no_window_and_no_name() {
+        for (label, index, explained) in samples("building-ledges") {
+            let scene = build_feature_building(&index, &explained, &app_depth).unwrap();
+            assert_names_clear(&scene, &explained, false, &label);
+            assert_tidy(&scene, &label);
+        }
+    }
+
+    /// A picture of the building with each name where the app draws it.
+    fn building_picture(
+        index: &GraphIndex,
+        scene: &PartsScene,
+        explained: &Explained,
+        beside: bool,
+    ) -> String {
+        let blank = vec![String::new(); explained.features.len()];
+        let svg = picture(index, scene, &blank);
+        let names: String = name_boxes(scene, explained, beside)
+            .iter()
+            .zip(&scene.grounds)
+            .map(|(name, ground)| {
+                let text = explained.features[ground.feature.unwrap()].name.to_lowercase();
+                format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"24\" fill=\"#f2f2f2\" font-family=\"sans-serif\" font-weight=\"bold\" text-anchor=\"{}\">{text}</text>",
+                    if beside { name[2] } else { name[0] },
+                    name[1] + 24.0,
+                    if beside { "end" } else { "start" }
+                )
+            })
+            .collect();
+        // The names may reach past the boxes: widen the view to the left.
+        let svg = svg.replace("</svg>", &format!("{names}</svg>"));
+        let left = name_boxes(scene, explained, beside)
+            .iter()
+            .map(|name| name[0])
+            .fold(f32::MAX, f32::min);
+        widen(&svg, left - 20.0)
+    }
+
+    /// Moves the left edge of an SVG's view to `left` when that is further
+    /// left, keeping its right edge.
+    fn widen(svg: &str, left: f32) -> String {
+        let start = svg.find("viewBox=\"").unwrap() + 9;
+        let end = start + svg[start..].find('"').unwrap();
+        let numbers: Vec<f32> = svg[start..end]
+            .split(' ')
+            .map(|n| n.parse().unwrap())
+            .collect();
+        if left >= numbers[0] {
+            return svg.to_string();
+        }
+        let width = numbers[2] + numbers[0] - left;
+        let view = format!("{left:.1} {:.1} {width:.1} {:.1}", numbers[1], numbers[3]);
+        let svg = format!("{}{}{}", &svg[..start], view, &svg[end..]);
+        svg.replacen(
+            &format!("width=\"{:.0}\"", numbers[2] * 1.5),
+            &format!("width=\"{:.0}\"", width * 1.5),
+            1,
+        )
+        .replacen(
+            &format!("<rect x=\"{:.1}\"", numbers[0]),
+            &format!("<rect x=\"{left:.1}\""),
+            1,
+        )
+    }
+
     /// Writes SVG pictures of the building when `UND_FEATURE_SVG` names a
     /// folder; without it, the test does nothing.
     #[test]
@@ -570,29 +838,24 @@ mod tests {
         };
         let folder = PathBuf::from(folder);
         fs::create_dir_all(&folder).unwrap();
-        let write = |name: &str, index: &GraphIndex, scene: &PartsScene, explained: &Explained| {
-            let names: Vec<String> = explained.features.iter().map(|f| f.name.clone()).collect();
-            fs::write(
-                folder.join(format!("{name}.svg")),
-                picture(index, scene, &names),
-            )
-            .unwrap();
-            fs::write(folder.join(format!("{name}-plan.svg")), plan(index, scene)).unwrap();
-        };
-        let (index, _, explained) = webapp("building-pictures");
-        let scene = build_feature_building(&index, &explained, &least).unwrap();
-        write("building-webapp", &index, &scene, &explained);
-        let (index, _, explained) = fixture(
-            "typescript",
-            "typescript-areas.json",
-            "building-pictures-ts",
-        );
-        let scene = build_feature_building(&index, &explained, &least).unwrap();
-        write("building-typescript", &index, &scene, &explained);
-        for count in [1, 3, 8] {
-            let (index, _, explained) = many(count);
-            let scene = build_feature_building(&index, &explained, &least).unwrap();
-            write(&format!("building-{count}"), &index, &scene, &explained);
+        for (label, index, explained) in samples("building-pictures") {
+            let file = label.replace(" features", "");
+            for (how, depth, beside_names) in [
+                ("beside", beside as fn(&Feature) -> f32, true),
+                ("ledges", app_depth as fn(&Feature) -> f32, false),
+            ] {
+                let scene = build_feature_building(&index, &explained, &depth).unwrap();
+                fs::write(
+                    folder.join(format!("building-{file}-{how}.svg")),
+                    building_picture(&index, &scene, &explained, beside_names),
+                )
+                .unwrap();
+                fs::write(
+                    folder.join(format!("building-{file}-{how}-plan.svg")),
+                    plan(&index, &scene),
+                )
+                .unwrap();
+            }
         }
     }
 }
