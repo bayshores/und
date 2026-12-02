@@ -15,6 +15,7 @@
 mod body_hash;
 mod busy_writer;
 mod cli_words;
+mod commands;
 mod enrich;
 mod explain;
 mod explain_choices;
