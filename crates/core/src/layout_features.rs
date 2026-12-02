@@ -412,15 +412,17 @@ fn reach_order(calls: &BTreeMap<usize, Vec<usize>>, nodes: &[usize]) -> Vec<usiz
 /// `METHOD /path` with each part that changes as `*`, as `explain` stores
 /// it.
 pub(crate) fn covers_request(feature: &Feature, bridge: &PartsBridge) -> bool {
+    lists_request(feature, bridge.method.as_deref(), &bridge.path)
+}
+
+/// `covers_request` for a request given by its method (`None` when the
+/// code does not say) and its address as the route writes it.
+pub(crate) fn lists_request(feature: &Feature, method: Option<&str>, path_in_route: &str) -> bool {
     feature.body.requests.iter().any(|request| {
-        let Some((method, path)) = request.split_once(' ') else {
+        let Some((listed, path)) = request.split_once(' ') else {
             return false;
         };
-        path == bridge.path
-            && bridge
-                .method
-                .as_deref()
-                .is_none_or(|own| own.eq_ignore_ascii_case(method))
+        path == path_in_route && method.is_none_or(|own| own.eq_ignore_ascii_case(listed))
     })
 }
 

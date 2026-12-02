@@ -26,6 +26,7 @@ mod explain_update;
 mod export;
 mod fixtures;
 mod impact;
+mod lights;
 mod rehearse;
 mod trust;
 mod und_files;

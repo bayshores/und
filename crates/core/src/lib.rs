@@ -35,6 +35,7 @@ pub mod layout_islands;
 pub mod layout_parts;
 pub mod layout_stack;
 pub mod layout_territory;
+pub mod lights;
 pub mod manifest;
 pub mod model;
 pub mod name_match;
