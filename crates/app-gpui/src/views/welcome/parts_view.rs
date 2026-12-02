@@ -312,8 +312,9 @@ impl ShellWindow {
         {
             match key {
                 "enter" if at_last => {
+                    let next = self.parts.way().map(|way| way.next_key());
                     let enter = if self.parts.next_request().is_some() {
-                        ActionKey::NextRequest
+                        next.unwrap_or(ActionKey::NextRequest)
                     } else {
                         ActionKey::Done
                     };
@@ -656,7 +657,7 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
-            ActionKey::NextRequest => {
+            ActionKey::NextRequest | ActionKey::NextCommand => {
                 if self.parts.go_to_next_request() {
                     cx.notify();
                 }

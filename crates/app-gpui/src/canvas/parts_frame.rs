@@ -238,6 +238,8 @@ pub enum ActionKey {
     /// On the last stop of a request while the requests are followed one
     /// after the other, Enter: the next request.
     NextRequest,
+    /// On the last stop of a command, Enter: follows the next command.
+    NextCommand,
     /// On a found place, Enter: opens its code.
     OpenFound,
     /// On a found place, P: pins its file for the agent, or unpins it.
@@ -285,6 +287,7 @@ impl ActionKey {
             | ActionKey::FollowThis
             | ActionKey::Done
             | ActionKey::NextRequest
+            | ActionKey::NextCommand
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::WalkThis
@@ -318,6 +321,7 @@ impl ActionKey {
             ActionKey::Back => "back",
             ActionKey::Done => "done",
             ActionKey::NextRequest => "next request",
+            ActionKey::NextCommand => "follow the next command",
             ActionKey::OpenFound => "show me its code",
             ActionKey::Pin => "pin it for my agent",
             ActionKey::Unpin => "unpin it",
@@ -350,6 +354,7 @@ impl ActionKey {
                 | ActionKey::Next
                 | ActionKey::Done
                 | ActionKey::NextRequest
+                | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
                 | ActionKey::WalkThis
@@ -3168,7 +3173,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         (Some(following), _) if following.at_last() => {
             let enter = if mode.next_request {
-                ActionKey::NextRequest
+                following.way.next_key()
             } else {
                 ActionKey::Done
             };
@@ -3296,6 +3301,29 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     left: middle.x - (middle.x - view.left) * grow,
                     top: middle.y - (middle.y - view.top) * grow,
                     scale: view.scale * grow,
+                    ..view
+                })
+            }
+            // The names of the grounds stand left of them: when one would
+            // leave the window, the picture is drawn smaller about its
+            // middle until it is in.
+            Some(view) if !bare => {
+                let width = mode.fit_width.unwrap_or(room.0);
+                let middle = width / 2.0;
+                let leftmost = (0..scene.grounds.len())
+                    .filter_map(|g| ground_name_at(scene, &view, g))
+                    .map(|at| at.x)
+                    .fold(f32::MAX, f32::min);
+                if leftmost >= NAME_ROOM_SIDE || leftmost >= middle {
+                    return Some(view);
+                }
+                let k = (middle - NAME_ROOM_SIDE) / (middle - leftmost);
+                let top = picture_top.unwrap_or(PICTURE_TOP);
+                let center_y = (top + room.1 - PICTURE_BOTTOM) / 2.0;
+                Some(FrameView {
+                    left: middle - (middle - view.left) * k,
+                    top: center_y - (center_y - view.top) * k,
+                    scale: view.scale * k,
                     ..view
                 })
             }
