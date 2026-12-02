@@ -528,8 +528,9 @@ fn shows_parts(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool
 }
 
 /// A project with a web app and a server opens on the new picture; `B`
-/// goes to the building and back, Enter opens the code where it starts,
-/// and Q goes to the quiz.
+/// goes to the building and back, the arrow keys choose a block and Enter
+/// opens its code, Enter follows one request stop by stop, and Q goes to
+/// the quiz.
 fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
     let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
@@ -551,14 +552,14 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
         window.shows_parts()
     });
 
-    // The arrow keys do not walk the building's blocks behind it.
+    // An arrow key chooses the block where the web app starts, not a file
+    // of the building behind the picture; Enter opens its code. (In a
+    // test no editor is started: `platform::open_in_editor`.)
     cx.simulate_keystrokes("right");
     assert_eq!(selected(&window, cx), None);
-
-    // Enter opens the code where the web app starts. (In a test no
-    // editor is started: `platform::open_in_editor`.)
+    assert!(window.read_with(cx, |window, _| window.parts.selected.is_some()));
     cx.simulate_keystrokes("enter");
-    wait_for(&window, cx, "Enter opens where it starts", |window| {
+    wait_for(&window, cx, "Enter opens the chosen block", |window| {
         window
             .project
             .as_ref()
@@ -568,6 +569,63 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
             .is_some_and(|notice| notice.starts_with("opened src/main.tsx:3"))
     });
     assert!(shows_parts(&window, cx), "the picture stays");
+    cx.simulate_keystrokes("escape");
+    assert!(window.read_with(cx, |window, _| window.parts.selected.is_none()));
+
+    // Enter: follow the first request. The arrow key walks its stops, and
+    // the reading panel shows each stop's file and line.
+    let theme = ThemeTokens::static_noir();
+    let reading_is = |window: &Entity<ShellWindow>,
+                      cx: &mut VisualTestContext,
+                      what: &str,
+                      want: Option<(&str, u32)>| {
+        let want = want.map(|(path, line)| (path.to_string(), line));
+        wait_for(window, cx, what, |window| window.parts.reading() == want);
+    };
+    let panel = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts_panel_element(&theme).is_some())
+    };
+    assert!(!panel(&window, cx), "no reading panel before following");
+    let stops = [
+        ("src/main.tsx", 4),
+        ("src/api.ts", 4),
+        ("src/client.ts", 7),
+        ("backend/app/scans.py", 6),
+    ];
+    cx.simulate_keystrokes("enter");
+    for (k, &(path, line)) in stops.iter().enumerate() {
+        if k > 0 {
+            cx.simulate_keystrokes("right");
+        }
+        reading_is(&window, cx, &format!("stop {}", k + 1), Some((path, line)));
+        assert!(
+            panel(&window, cx),
+            "the reading panel shows at stop {}",
+            k + 1
+        );
+    }
+    // On the last stop the arrow key goes no further; the left one goes
+    // back.
+    cx.simulate_keystrokes("right");
+    step(cx);
+    reading_is(&window, cx, "no stop after the last", Some(stops[3]));
+    cx.simulate_keystrokes("left");
+    reading_is(&window, cx, "back one stop", Some(stops[2]));
+    // Esc leaves, and the picture is as it was.
+    cx.simulate_keystrokes("escape");
+    reading_is(&window, cx, "Esc stops following", None);
+    assert!(!panel(&window, cx));
+    assert!(shows_parts(&window, cx));
+    assert_eq!(tab(&window, cx), ActiveTab::Map, "Esc only stops following");
+    // Enter walks too, and on the last stop it is "done".
+    cx.simulate_keystrokes("enter");
+    reading_is(&window, cx, "Enter follows again", Some(stops[0]));
+    for &stop in &stops[1..] {
+        cx.simulate_keystrokes("enter");
+        reading_is(&window, cx, "Enter goes on", Some(stop));
+    }
+    cx.simulate_keystrokes("enter");
+    reading_is(&window, cx, "Enter on the last stop is done", None);
 
     // Q: the quiz.
     cx.simulate_keystrokes("q");

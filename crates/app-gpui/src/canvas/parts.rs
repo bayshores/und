@@ -12,16 +12,17 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{point, Bounds, Pixels, Point, Subscription};
-use und_core::layout_parts::{build_parts, PartsScene};
+use und_core::layout_parts::{build_parts, BlockRef, PartsScene, SlabRef};
 use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
-use crate::anim::motion::{Spring, SPRING_NOTE_FOLLOW};
+use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_follow::{glide_width, ways_of, Following, Way};
 use crate::canvas::parts_frame::{
-    frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsWords, Target, FIRST_CAMERA,
+    frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsMode, PartsWords, Target, FIRST_CAMERA,
 };
 use crate::canvas::stack::StackCamera;
 
@@ -31,28 +32,100 @@ const CLICK_SLACK: f32 = 3.0;
 /// `motion::keycap_press`.
 pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
-/// The picture of one project: its layout and its words.
+/// The picture of one project: its layout, its words, and the way of
+/// each bridge's request.
 #[derive(Debug, Clone)]
 pub struct PartsPicture {
     pub scene: PartsScene,
     pub words: PartsWords,
+    /// By bridge: the way of its request, `None` when it cannot be
+    /// followed.
+    pub ways: Vec<Option<Way>>,
 }
 
 impl PartsPicture {
     /// The picture of a project, from its requests. `None` when the
-    /// project does not fit it.
-    pub fn of(index: &GraphIndex, requests: &Requests, project: &str) -> Option<Self> {
+    /// project does not fit it. `root` is the project's folder, to read
+    /// the code the reading panel shows.
+    pub fn of(
+        index: &GraphIndex,
+        requests: &Requests,
+        project: &str,
+        root: Option<&Path>,
+    ) -> Option<Self> {
         let scene = build_parts(index, requests).ok()?;
         let words = PartsWords::of(index, &scene, project);
-        Some(Self { scene, words })
+        let ways = ways_of(index, &scene, requests, root);
+        Some(Self { scene, words, ways })
     }
 
     /// The picture of a scanned project, from the requests its store
     /// keeps.
-    pub fn from_store(index: &GraphIndex, store: &Store, project: &str) -> Option<Self> {
+    pub fn from_store(
+        index: &GraphIndex,
+        store: &Store,
+        project: &str,
+        root: &Path,
+    ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
-        Self::of(index, &requests, project)
+        Self::of(index, &requests, project, Some(root))
     }
+
+    /// The first bridge whose request can be followed.
+    pub fn first_way(&self) -> Option<usize> {
+        self.ways.iter().position(Option::is_some)
+    }
+}
+
+/// What is chosen on the picture at one moment (`PartsState::mode_now`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModeNow {
+    pub selected: Option<Target>,
+    /// The followed bridge, the stop, seconds since the step, and the
+    /// stop before.
+    pub follow: Option<(usize, usize, f32, Option<usize>)>,
+    /// The width the picture glides from, and how far it is.
+    pub reframe: Option<(f32, f32)>,
+}
+
+impl ModeNow {
+    /// The frame's view of it, for `picture` at `width`.
+    pub fn with<'a>(
+        &self,
+        picture: &'a PartsPicture,
+        width: f32,
+        reduce_motion: bool,
+    ) -> PartsMode<'a> {
+        let following = self.follow.and_then(|(bridge, stop, since, came_from)| {
+            Some(Following {
+                way: picture.ways.get(bridge)?.as_ref()?,
+                stop,
+                since,
+                came_from,
+            })
+        });
+        PartsMode {
+            can_follow: picture.first_way().is_some(),
+            selected: self.selected,
+            following,
+            fit_width: self
+                .reframe
+                .filter(|_| !reduce_motion)
+                .map(|(from, share)| glide_width(from, width, share)),
+        }
+    }
+}
+
+/// A request being followed.
+#[derive(Debug, Clone, Copy)]
+pub struct FollowState {
+    pub bridge: usize,
+    pub stop: usize,
+    /// When the reader came to `stop`.
+    step_at: Instant,
+    came_from: Option<usize>,
+    /// The camera before following began, to go back to.
+    camera_before: StackCamera,
 }
 
 /// A note's text following its dot.
@@ -74,6 +147,8 @@ pub struct PartsMemo {
     last_paint: Option<Instant>,
     /// The notes still move toward their dots.
     pub following: bool,
+    /// The size of the picture in the last frame.
+    pub room: Option<(f32, f32)>,
 }
 
 impl PartsMemo {
@@ -92,7 +167,9 @@ impl PartsMemo {
         notes: Vec<NoteOut>,
         origin: Pt,
         reduce_motion: bool,
+        room: (f32, f32),
     ) {
+        self.room = Some(room);
         let now = Instant::now();
         let dt = self
             .last_paint
@@ -154,6 +231,13 @@ pub struct PartsState {
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
     activation: Option<Subscription>,
+    /// The request being followed.
+    pub follow: Option<FollowState>,
+    /// The block or bridge chosen with the keyboard.
+    pub selected: Option<Target>,
+    /// The picture's width before the reading panel came or went, and
+    /// when: the picture glides to its new width.
+    reframe: Option<(f32, Instant)>,
 }
 
 impl Default for PartsState {
@@ -177,6 +261,9 @@ impl PartsState {
             memo: Rc::new(RefCell::new(PartsMemo::default())),
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
+            follow: None,
+            selected: None,
+            reframe: None,
         }
     }
 
@@ -197,6 +284,9 @@ impl PartsState {
         self.pointer = None;
         self.pointed = None;
         self.press = None;
+        self.follow = None;
+        self.selected = None;
+        self.reframe = None;
         self.memo.borrow_mut().reset();
     }
 
@@ -209,6 +299,9 @@ impl PartsState {
             self.shown_since.set(None);
         }
         self.pointed = None;
+        // The ways may have changed with the code.
+        self.follow = None;
+        self.selected = None;
     }
 
     /// The picture of `root`, when it has one.
@@ -236,6 +329,9 @@ impl PartsState {
         self.drag = None;
         self.pointed = None;
         self.press = None;
+        self.follow = None;
+        self.selected = None;
+        self.reframe = None;
         true
     }
 
@@ -269,7 +365,210 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
-        build || idle || press || self.glide_running() || self.memo.borrow().following
+        let step = self.follow.is_some_and(|follow| {
+            !reduce_motion
+                && follow.came_from.is_some()
+                && follow.step_at.elapsed().as_secs_f32() < LIGHT_TRIP + 0.1
+        });
+        build
+            || idle
+            || press
+            || step
+            || self.reframe_share().is_some()
+            || self.glide_running()
+            || self.memo.borrow().following
+    }
+
+    /// How far the picture has glided to its new width, while it does.
+    fn reframe_share(&self) -> Option<(f32, f32)> {
+        let (from, began) = self.reframe?;
+        let share = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        (share < 1.0).then_some((from, share))
+    }
+
+    /// The reading panel comes or goes: the picture glides from the width
+    /// it has now.
+    fn start_reframe(&mut self) {
+        if let Some((width, _)) = self.memo.borrow().room {
+            self.reframe = Some((width, Instant::now()));
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Following a request
+    // -----------------------------------------------------------------
+
+    /// Starts following the request of `bridge`. `false` when it has no
+    /// way.
+    pub fn start_following(&mut self, bridge: usize) -> bool {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return false;
+        };
+        if picture.ways.get(bridge).is_none_or(Option::is_none) {
+            return false;
+        }
+        let camera_before = self
+            .follow
+            .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
+        if self.follow.is_none() {
+            self.start_reframe();
+        }
+        self.follow = Some(FollowState {
+            bridge,
+            stop: 0,
+            step_at: Instant::now(),
+            came_from: None,
+            camera_before,
+        });
+        self.selected = None;
+        self.pointed = None;
+        true
+    }
+
+    /// One stop on (`1`) or back (`-1`). `false` when there is none.
+    pub fn step(&mut self, by: isize) -> bool {
+        let Some(count) = self.way().map(|way| way.stops.len()) else {
+            return false;
+        };
+        let Some(follow) = self.follow.as_mut() else {
+            return false;
+        };
+        let next = follow.stop as isize + by;
+        if next < 0 || next >= count as isize {
+            return false;
+        }
+        follow.came_from = Some(follow.stop);
+        follow.stop = next as usize;
+        follow.step_at = Instant::now();
+        true
+    }
+
+    /// Stops following: the picture is as it was before.
+    pub fn leave(&mut self, glides: bool) -> bool {
+        let Some(follow) = self.follow.take() else {
+            return false;
+        };
+        self.start_reframe();
+        self.move_camera(follow.camera_before, glides);
+        true
+    }
+
+    /// The way being followed.
+    pub fn way(&self) -> Option<&Way> {
+        let follow = self.follow?;
+        let (_, picture) = self.picture.as_ref()?;
+        picture.ways.get(follow.bridge)?.as_ref()
+    }
+
+    /// The file and the lit line the reading panel shows.
+    #[cfg(test)]
+    pub fn reading(&self) -> Option<(String, u32)> {
+        let follow = self.follow?;
+        let stop = self.way()?.stops.get(follow.stop)?;
+        Some((stop.path.clone(), stop.line))
+    }
+
+    // -----------------------------------------------------------------
+    // The keyboard's choice of a block or a bridge
+    // -----------------------------------------------------------------
+
+    /// The arrow keys: `dx` along a slab, `dy` from slab to slab, the
+    /// slabs of the web app first, then those across the gap. With
+    /// nothing chosen, the block where the web app starts is chosen.
+    pub fn select_step(&mut self, dx: isize, dy: isize) -> bool {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return false;
+        };
+        let scene = &picture.scene;
+        let slabs: Vec<SlabRef> = scene
+            .grounds
+            .iter()
+            .enumerate()
+            .flat_map(|(g, ground)| {
+                (0..ground.slabs.len()).map(move |s| SlabRef { ground: g, slab: s })
+            })
+            .filter(|at| !scene.slab(*at).blocks.is_empty())
+            .collect();
+        if slabs.is_empty() {
+            return false;
+        }
+        let first = || {
+            picture
+                .words
+                .start
+                .as_ref()
+                .map(|spot| spot.block)
+                .unwrap_or(BlockRef {
+                    ground: slabs[0].ground,
+                    slab: slabs[0].slab,
+                    block: 0,
+                })
+        };
+        let now = match self.selected {
+            Some(Target::Block(at)) => at,
+            _ => {
+                self.selected = Some(Target::Block(first()));
+                return true;
+            }
+        };
+        let blocks = |at: SlabRef| scene.slab(at).blocks.len() as isize;
+        let here = SlabRef {
+            ground: now.ground,
+            slab: now.slab,
+        };
+        let next = if dy != 0 {
+            let place = slabs.iter().position(|at| *at == here).unwrap_or(0) as isize;
+            let goal = (place + dy).clamp(0, slabs.len() as isize - 1) as usize;
+            let slab = slabs[goal];
+            BlockRef {
+                ground: slab.ground,
+                slab: slab.slab,
+                block: (now.block as isize).clamp(0, blocks(slab) - 1) as usize,
+            }
+        } else {
+            BlockRef {
+                block: (now.block as isize + dx).clamp(0, blocks(here) - 1) as usize,
+                ..now
+            }
+        };
+        self.selected = Some(Target::Block(next));
+        true
+    }
+
+    /// Tab: the next bridge (`back`: the one before).
+    pub fn select_bridge(&mut self, back: bool) -> bool {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return false;
+        };
+        let count = picture.scene.bridges.len();
+        if count == 0 {
+            return false;
+        }
+        let next = match (self.selected, back) {
+            (Some(Target::Bridge(b)), false) => (b + 1) % count,
+            (Some(Target::Bridge(b)), true) => (b + count - 1) % count,
+            (_, false) => 0,
+            (_, true) => count - 1,
+        };
+        self.selected = Some(Target::Bridge(next));
+        true
+    }
+
+    /// What is chosen now, for the painter: it holds no borrow, so it can
+    /// go into the paint step.
+    pub fn mode_now(&self) -> ModeNow {
+        ModeNow {
+            selected: self.selected,
+            follow: self.follow.map(|follow| {
+                (
+                    follow.bridge,
+                    follow.stop,
+                    follow.step_at.elapsed().as_secs_f32(),
+                    follow.came_from,
+                )
+            }),
+            reframe: self.reframe_share(),
+        }
     }
 
     fn glide_running(&self) -> bool {
@@ -499,8 +798,8 @@ pub(crate) mod sample {
         .expect("the sample scans");
         let store = Store::open(&report.db_path).unwrap();
         let index = GraphIndex::new(store.load_graph().unwrap());
-        let picture =
-            PartsPicture::from_store(&index, &store, "scan-videos").expect("the sample fits");
+        let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
+            .expect("the sample fits");
         let _ = std::fs::remove_dir_all(&root);
         (root, picture)
     }
@@ -545,5 +844,59 @@ mod tests {
         let mut state = PartsState::new();
         assert!(state.key_down(ActionKey::Main));
         assert!(!state.key_down(ActionKey::Main));
+    }
+
+    #[test]
+    fn tab_chooses_a_bridge_and_following_it_gives_the_camera_back() {
+        let (root, picture) = sample::picture("follow");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.select_bridge(false));
+        assert_eq!(state.selected, Some(Target::Bridge(0)));
+        assert!(state.select_bridge(true));
+        assert!(state.select_bridge(true));
+        assert_eq!(
+            state.selected,
+            Some(Target::Bridge(2)),
+            "Shift-Tab goes back"
+        );
+
+        state.turn_by(90.0, false);
+        let turned = state.camera_now();
+        let first = state.picture(&root).unwrap().first_way().unwrap();
+        assert!(state.start_following(first));
+        assert_eq!(state.selected, None);
+        assert!(!state.step(-1), "nothing before the first stop");
+        assert!(state.step(1));
+        assert_eq!(state.follow.unwrap().stop, 1);
+        state.turn_by(90.0, false);
+        assert!(state.leave(false));
+        assert!(state.follow.is_none());
+        assert_eq!(state.camera_now(), turned, "the camera is as it was");
+        assert!(!state.leave(false));
+    }
+
+    #[test]
+    fn the_arrow_keys_walk_the_blocks_from_the_start() {
+        let (root, picture) = sample::picture("select");
+        let start = picture.words.start.as_ref().unwrap().block;
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.select_step(1, 0));
+        assert_eq!(
+            state.selected,
+            Some(Target::Block(start)),
+            "first the start"
+        );
+        state.select_step(0, 1);
+        let Some(Target::Block(below)) = state.selected else {
+            panic!("a block")
+        };
+        assert_ne!((below.ground, below.slab), (start.ground, start.slab));
+        state.select_step(0, -1);
+        let Some(Target::Block(back)) = state.selected else {
+            panic!("a block")
+        };
+        assert_eq!((back.ground, back.slab), (start.ground, start.slab));
     }
 }

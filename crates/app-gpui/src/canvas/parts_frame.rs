@@ -31,6 +31,7 @@ use crate::canvas::draw::key::{
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn};
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
 
@@ -115,6 +116,14 @@ pub enum Thing {
     TopLine,
     Key(ActionKey),
     KeyWords(ActionKey),
+    /// The numbered flag on stop number `n` of a followed request.
+    Flag(usize),
+    /// The reading panel: its sentence, the file's place, the code and
+    /// the band behind the lit line.
+    PanelSentence,
+    PanelPlace,
+    PanelCode,
+    PanelBand,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,29 +151,58 @@ impl NoteKind {
 /// The keys of the action row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionKey {
-    /// Enter: opens the code of the block where the web app starts.
+    /// Enter: follows the first request.
     Main,
+    /// Enter on a selected block: opens its code.
+    Open,
+    /// Enter on a selected bridge: follows its request.
+    FollowThis,
     /// Q: goes to the quiz.
     Quiz,
     /// B: shows the building instead.
     Building,
+    /// While following, the right arrow (or Enter): the next stop.
+    Next,
+    /// While following, the left arrow: the stop before.
+    Back,
+    /// On the last stop, Enter: stops following.
+    Done,
 }
 
 impl ActionKey {
     pub fn label(self) -> &'static str {
         match self {
-            ActionKey::Main => "Enter",
+            ActionKey::Main | ActionKey::Open | ActionKey::FollowThis | ActionKey::Done => "Enter",
             ActionKey::Quiz => "Q",
             ActionKey::Building => "B",
+            ActionKey::Next => "→",
+            ActionKey::Back => "←",
         }
     }
 
     pub fn words(self) -> &'static str {
         match self {
-            ActionKey::Main => "show me where it starts",
+            ActionKey::Main => "follow one request",
+            ActionKey::Open => "show me its code",
+            ActionKey::FollowThis => "follow this request",
             ActionKey::Quiz => "quiz me",
             ActionKey::Building => "show the building",
+            ActionKey::Next => "next",
+            ActionKey::Back => "back",
+            ActionKey::Done => "done",
         }
+    }
+
+    /// The key of the row that is bold and breathes.
+    pub fn is_main(self) -> bool {
+        matches!(
+            self,
+            ActionKey::Main
+                | ActionKey::Open
+                | ActionKey::FollowThis
+                | ActionKey::Next
+                | ActionKey::Done
+        )
     }
 }
 
@@ -425,7 +463,7 @@ pub fn kind_name(kind: PartKind) -> String {
 }
 
 /// "POST /scans", or the path alone when the method is not known.
-fn request_words(method: Option<&str>, path: &str) -> String {
+pub(crate) fn request_words(method: Option<&str>, path: &str) -> String {
     match method {
         Some(method) => format!("{} {path}", method.to_uppercase()),
         None => path.to_string(),
@@ -589,10 +627,12 @@ pub struct PartsColors {
     pub note_line: Hsla,
     pub light: Hsla,
     pub white: Hsla,
+    /// A stop already passed while following a request.
+    pub success: Hsla,
     pub keys: KeyPalette,
 }
 
-fn color(value: u32) -> Hsla {
+pub(crate) fn color(value: u32) -> Hsla {
     gpui::rgb(value).into()
 }
 
@@ -653,7 +693,7 @@ pub fn faces_of(base: Hsla, lift: f32, mode: ThemeMode) -> Faces {
 }
 
 /// Faces mixed toward white by `share`, the edge kept.
-fn brighten(faces: Faces, share: f32) -> Faces {
+pub(crate) fn brighten(faces: Faces, share: f32) -> Faces {
     if share <= 0.0 {
         return faces;
     }
@@ -666,7 +706,7 @@ fn brighten(faces: Faces, share: f32) -> Faces {
     }
 }
 
-fn faded(faces: Faces, alpha: f32) -> Faces {
+pub(crate) fn faded(faces: Faces, alpha: f32) -> Faces {
     Faces {
         top: faces.top.opacity(alpha),
         left: faces.left.opacity(alpha),
@@ -749,11 +789,12 @@ impl PartsColors {
             note_line: text.opacity(0.333),
             light: mix(bridge_word, white, 0.7),
             white,
+            success: color(theme.accent_success),
             keys,
         }
     }
 
-    fn part_color(&self, side: GroundSide) -> Hsla {
+    pub(crate) fn part_color(&self, side: GroundSide) -> Hsla {
         match side {
             GroundSide::Sends => self.web_app,
             GroundSide::Answers => self.server,
@@ -779,6 +820,21 @@ pub struct FrameInput<'a> {
     /// Where each note's text follows its dot to (by `NoteKind::index`):
     /// the dot's place eased by a spring. `None` is the dot's place now.
     pub follow: [Option<Pt>; 3],
+    pub mode: PartsMode<'a>,
+}
+
+/// What the keyboard and the reader have chosen on the picture.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PartsMode<'a> {
+    /// A request can be followed: the main key is shown.
+    pub can_follow: bool,
+    /// The block or bridge chosen with the keyboard.
+    pub selected: Option<Target>,
+    /// The request being followed.
+    pub following: Option<Following<'a>>,
+    /// While the picture glides to a new width (the reading panel came or
+    /// went), the width it is fitted to.
+    pub fit_width: Option<f32>,
 }
 
 /// A painted frame.
@@ -798,7 +854,7 @@ pub struct Frame {
 
 /// A run of a sentence with one look.
 #[derive(Clone, Debug)]
-struct Piece {
+pub(crate) struct Piece {
     text: String,
     color: Hsla,
     bold: bool,
@@ -812,7 +868,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn plain(text: &str, color: Hsla, size: f32) -> Self {
+    pub(crate) fn plain(text: &str, color: Hsla, size: f32) -> Self {
         Self {
             text: text.to_string(),
             color,
@@ -825,12 +881,12 @@ impl Piece {
         }
     }
 
-    fn bold(mut self) -> Self {
+    pub(crate) fn bold(mut self) -> Self {
         self.bold = true;
         self
     }
 
-    fn mono(mut self) -> Self {
+    pub(crate) fn mono(mut self) -> Self {
         self.mono = true;
         self
     }
@@ -845,7 +901,7 @@ impl Piece {
         self
     }
 
-    fn whole(mut self) -> Self {
+    pub(crate) fn whole(mut self) -> Self {
         self.whole = true;
         self
     }
@@ -861,7 +917,7 @@ impl Piece {
 
 /// A word where it landed, relative to the sentence's top left.
 #[derive(Clone, Debug)]
-struct Placed {
+pub(crate) struct Placed {
     piece: usize,
     text: String,
     x: f32,
@@ -872,7 +928,7 @@ struct Placed {
     group: usize,
 }
 
-struct Laid {
+pub(crate) struct Laid {
     words: Vec<Placed>,
     rows: usize,
     row_widths: Vec<f32>,
@@ -881,7 +937,7 @@ struct Laid {
 }
 
 impl Laid {
-    fn size(&self) -> (f32, f32) {
+    pub(crate) fn size(&self) -> (f32, f32) {
         (self.width, self.rows as f32 * self.line_height)
     }
 
@@ -896,7 +952,12 @@ impl Laid {
 /// Characters that stick to the word before them (as in `draw::text`).
 const NO_SPACE_BEFORE: &[char] = &[',', '.', ';', ':', '!', '?', ')'];
 
-fn lay_out(pieces: &[Piece], max_width: f32, line_height: f32, measure: &dyn Measure) -> Laid {
+pub(crate) fn lay_out(
+    pieces: &[Piece],
+    max_width: f32,
+    line_height: f32,
+    measure: &dyn Measure,
+) -> Laid {
     let mut words: Vec<Placed> = Vec::new();
     let mut row_widths: Vec<f32> = Vec::new();
     let mut first_row = 0;
@@ -1571,7 +1632,7 @@ fn box_ops(ops: &mut Vec<DrawOp>, view: &FrameView, shown: &Shown, what: Thing) 
 }
 
 /// The text ops of a laid out sentence with its top left at `origin`.
-fn text_ops(
+pub(crate) fn text_ops(
     ops: &mut Vec<DrawOp>,
     laid: &Laid,
     pieces: &[Piece],
@@ -1666,7 +1727,7 @@ fn key_row(keys: &[ActionKey], room: (f32, f32), measure: &dyn Measure) -> (Vec<
                 / 2.0;
         x = origin_x + width * 0.866;
         let words_x = x + 14.0;
-        let weight = if key == ActionKey::Main {
+        let weight = if key.is_main() {
             FontWeight::BOLD
         } else {
             FontWeight::NORMAL
@@ -1704,13 +1765,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         pointer,
         press,
         follow,
+        mode,
     } = *input;
+    let following = mode.following;
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let mut group = 0usize;
 
     // The top line.
-    let line_pieces = top_line_pieces(words, scene, colors);
+    let line_pieces = match &following {
+        Some(following) => crate::canvas::parts_follow::top_line_pieces(following, colors),
+        None => top_line_pieces(words, scene, colors),
+    };
     let line = lay_out(
         &line_pieces,
         LINE_WIDTH.min(room.0 - 2.0 * LEFT),
@@ -1727,10 +1793,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // The key row.
     let mut keys = Vec::new();
-    if words.start.is_some() {
-        keys.push(ActionKey::Main);
+    match (&following, mode.selected) {
+        (Some(following), _) if following.at_last() => {
+            keys.extend([ActionKey::Done, ActionKey::Back]);
+        }
+        (Some(_), _) => keys.extend([ActionKey::Next, ActionKey::Back]),
+        (None, Some(Target::Block(_))) => keys.push(ActionKey::Open),
+        (None, Some(Target::Bridge(_))) if mode.can_follow => keys.push(ActionKey::FollowThis),
+        (None, _) if mode.can_follow => keys.push(ActionKey::Main),
+        (None, _) => {}
     }
-    keys.extend([ActionKey::Quiz, ActionKey::Building]);
+    if following.is_none() {
+        keys.extend([ActionKey::Quiz, ActionKey::Building]);
+    }
     let (key_places, row_y) = key_row(&keys, room, measure);
     for place in &key_places {
         let left = place.origin.x - KEY_DEPTH * 0.866;
@@ -1748,9 +1823,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         size: size(room.0, room.1 - (row_y - 34.0)),
     };
 
-    let view = FrameView::new(scene, camera, room);
+    let view = FrameView::new(scene, camera, (mode.fit_width.unwrap_or(room.0), room.1));
 
-    // The notes: their dots, sentences and places.
+    // The notes: their dots, sentences and places. While a request is
+    // followed the reading panel speaks instead.
     struct NotePlan {
         kind: NoteKind,
         anchor: Pt,
@@ -1761,7 +1837,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         goal: Pt,
     }
     let mut plans: Vec<NotePlan> = Vec::new();
-    if let Some(view) = &view {
+    if let (Some(view), None) = (&view, &following) {
         let mut taken = vec![line_bounds, row_bounds];
         let busy = busy_shapes(scene, view);
         for kind in NoteKind::ALL {
@@ -1845,7 +1921,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
         _ => false,
     };
-    let lit_bridge = |b: usize| bridge_lit(pointed, b);
+    let chosen = |target: Target| pointed == Some(target) || mode.selected == Some(target);
+    let lit_bridge = |b: usize| bridge_lit(pointed, b) || mode.selected == Some(Target::Bridge(b));
 
     let Some(view) = view else {
         return Frame {
@@ -1918,9 +1995,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 let mut area = scene.slab(at).area;
                 area.height *= grow;
+                let faces = match &following {
+                    Some(following) => following.faces(StopOn::Slab(at), colors.slab, colors, rm).0,
+                    None => colors.slab,
+                };
                 let shown = Shown {
                     area,
-                    faces: colors.slab,
+                    faces,
                     alpha: (raw * 5.0).min(1.0),
                     lift_px: 0.0,
                 };
@@ -1944,10 +2025,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     GroundSide::Sends => colors.sends,
                     GroundSide::Answers => colors.answers,
                 };
-                let lit = pointed == Some(Target::Block(at));
+                let lit = chosen(Target::Block(at));
+                let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
+                let faces = match &following {
+                    Some(following) => following.faces(StopOn::Block(at), faces, colors, rm).0,
+                    None => faces,
+                };
                 let shown = Shown {
                     area,
-                    faces: brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    faces,
                     alpha: (raw * 5.0).min(1.0),
                     lift_px: 0.0,
                 };
@@ -1964,9 +2050,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 area.depth *= grow;
                 area.z = far - area.depth;
                 let lit = lit_bridge(b);
+                let faces = match &following {
+                    Some(following) => faces_for(following.bridge_look(b), colors.bridge, colors),
+                    None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                };
                 let shown = Shown {
                     area,
-                    faces: brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    faces,
                     alpha: (grow * 4.0).min(1.0),
                     lift_px: if lit { BRIDGE_LIFT_PX } else { 0.0 },
                 };
@@ -1975,9 +2065,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
-    // A light travels along each bridge while idle.
+    // A light travels along each bridge while idle. While a request is
+    // followed, one runs along its bridge once when a step crosses it.
     for (b, bridge) in scene.bridges.iter().enumerate() {
-        let Some(light) = bridge_light(t, bridge_rank(b), rm) else {
+        let light = match &following {
+            Some(following) if b == following.way.bridge => following.crossing_light(rm),
+            Some(_) => None,
+            None => bridge_light(t, bridge_rank(b), rm),
+        };
+        let Some(light) = light else {
             continue;
         };
         let a = bridge.area;
@@ -2036,17 +2132,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 ];
                 let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
                     - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
-                let pointed_here = pointed == Some(Target::Block(at));
-                if width + 8.0 > reach && !pointed_here {
+                let pointed_here = chosen(Target::Block(at));
+                let look = following.as_ref().map(|following| following.block_look(at));
+                let on_way = look.is_some_and(|look| look != Look::Dim);
+                if width + 8.0 > reach && !pointed_here && !on_way {
                     continue;
                 }
                 let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+                let color = look.map_or(colors.text, |look| name_color(look, colors));
                 ops.push(DrawOp::Text {
                     text: name.clone(),
                     at: point(middle.x - width / 2.0, middle.y - 9.0),
                     size: BLOCK_NAME_SIZE,
                     line_height: 18.0,
-                    color: colors.text.opacity(alpha),
+                    color: color.opacity(alpha),
                     weight: FontWeight::NORMAL,
                     mono: true,
                     halo: pointed_here.then_some(colors.canvas.opacity(0.9 * alpha)),
@@ -2097,7 +2196,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 line_height: 18.0,
                 // A step quieter than the names on the blocks, as on
                 // board A1.
-                color: mix(colors.text_quiet, colors.canvas, 0.25).opacity(alpha),
+                color: mix(colors.text_quiet, colors.canvas, 0.25)
+                    .opacity(alpha * if following.is_some() { 0.45 } else { 1.0 }),
                 weight: FontWeight::NORMAL,
                 mono: true,
                 halo: Some(colors.canvas.opacity(0.9 * alpha)),
@@ -2180,18 +2280,36 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             middle.y - TAG_RISE + (1.0 - arrive) * 3.0,
         );
         let lit = lit_bridge(b);
+        let bounds = Bounds {
+            origin,
+            size: size(width, TAG_HEIGHT),
+        };
+        // A click on a tag follows its request.
+        hits.push(Hit {
+            target: Target::Bridge(b),
+            area: bounds,
+            group: 0,
+        });
+        let look = following.as_ref().map(|following| following.bridge_look(b));
+        let (fill, border, words_color) = match look {
+            Some(Look::Lit) => (colors.bridge_word, None, colors.canvas),
+            Some(_) => (
+                colors.tag_fill,
+                Some(colors.tag_edge.opacity(0.5)),
+                colors.text_quiet.opacity(0.45),
+            ),
+            None if lit => (
+                colors.tag_fill,
+                Some(colors.bridge_word.opacity(0.8)),
+                colors.text,
+            ),
+            None => (colors.tag_fill, Some(colors.tag_edge), colors.text_quiet),
+        };
         ops.push(DrawOp::Rect {
-            bounds: Bounds {
-                origin,
-                size: size(width, TAG_HEIGHT),
-            },
+            bounds,
             radius: TAG_HEIGHT / 2.0,
-            fill: colors.tag_fill.opacity(arrive),
-            border: Some(if lit {
-                colors.bridge_word.opacity(0.8 * arrive)
-            } else {
-                colors.tag_edge.opacity(arrive)
-            }),
+            fill: fill.opacity(arrive),
+            border: border.map(|border| border.opacity(arrive)),
             what: Thing::Tag(b),
         });
         ops.push(DrawOp::Text {
@@ -2199,12 +2317,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             at: point(origin.x + 9.0, origin.y),
             size: TAG_SIZE,
             line_height: TAG_HEIGHT,
-            color: if lit { colors.text } else { colors.text_quiet }.opacity(arrive),
+            color: words_color.opacity(arrive),
             weight: FontWeight::NORMAL,
             mono: true,
             halo: None,
             what: Thing::Tag(b),
         });
+    }
+
+    // The numbered flags on the stops of a followed request.
+    if let Some(following) = &following {
+        for (number, stop) in following.way.stops.iter().enumerate() {
+            let roof = match stop.on {
+                StopOn::Block(at) => {
+                    let a = scene.block(at).area;
+                    view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0)
+                }
+                StopOn::Slab(at) => {
+                    let a = scene.slab(at).area;
+                    view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0)
+                }
+                StopOn::Nowhere => continue,
+            };
+            flag_ops(&mut ops, following, number, roof, colors, measure, rm);
+        }
     }
 
     // The notes.
@@ -2342,7 +2478,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             line_height: LINE_HEIGHT,
             color: piece.color.opacity(arrival.opacity),
             weight: piece.weight(),
-            mono: false,
+            mono: piece.mono,
             halo: None,
             what: Thing::TopLine,
         });
@@ -2366,7 +2502,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if drop.opacity <= 0.0 {
             continue;
         }
-        let main = place.key == ActionKey::Main;
+        let main = place.key.is_main();
         let pressed = match press {
             Some((key, since)) if key == place.key => keycap_press(since, 0.0, rm),
             _ => 0.0,
@@ -2507,6 +2643,10 @@ mod tests {
             pointer,
             press: None,
             follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                ..PartsMode::default()
+            },
         };
         build_frame(&input, &CharMeasure)
     }
@@ -2717,7 +2857,7 @@ mod tests {
         assert_eq!(
             words,
             [
-                ("show me where it starts".to_string(), FontWeight::BOLD),
+                ("follow one request".to_string(), FontWeight::BOLD),
                 ("quiz me".to_string(), FontWeight::NORMAL),
                 ("show the building".to_string(), FontWeight::NORMAL),
             ]
@@ -2836,6 +2976,10 @@ mod tests {
             pointer: None,
             press: None,
             follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                ..PartsMode::default()
+            },
         };
         let rest = build_frame(&input, &CharMeasure);
         // The text lags far behind its dot: it is still kept inside.
@@ -2983,5 +3127,295 @@ mod tests {
         let each = started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
         eprintln!("one frame of the sample: {each:.3} ms");
         assert!(each < 16.0, "{each} ms");
+    }
+
+    // -----------------------------------------------------------------
+    // Following one request
+    // -----------------------------------------------------------------
+
+    /// The frame while the first request is followed, at stop `stop`.
+    fn following_frame(picture: &PartsPicture, stop: usize, room: (f32, f32)) -> Frame {
+        let colors = colors();
+        let bridge = picture.first_way().expect("a way");
+        let input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: None,
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                selected: None,
+                following: Some(Following {
+                    way: picture.ways[bridge].as_ref().unwrap(),
+                    stop,
+                    since: 5.0,
+                    came_from: stop.checked_sub(1),
+                }),
+                fit_width: None,
+            },
+        };
+        build_frame(&input, &CharMeasure)
+    }
+
+    fn way_said(picture: &PartsPicture) -> Vec<String> {
+        let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+        way.stops
+            .iter()
+            .map(|stop| format!("{} {}:{} {:?}", stop.name, stop.path, stop.line, stop.leads))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_request_is_followed_from_the_start_to_the_server() {
+        let picture = picture();
+        let bridge = picture.first_way().unwrap();
+        assert_eq!(picture.scene.bridges[bridge].path, "/scans");
+        assert_eq!(
+            way_said(&picture),
+            [
+                "start src/main.tsx:4 Calls",
+                "createScan src/api.ts:4 Hands",
+                "postJson src/client.ts:7 Sends",
+                "create_scan backend/app/scans.py:6 Answers",
+            ]
+        );
+        let way = picture.ways[bridge].as_ref().unwrap();
+        assert!(way.from_start);
+        for stop in &way.stops {
+            assert!(stop.on != StopOn::Nowhere, "{} stands somewhere", stop.name);
+            assert!(
+                stop.code.iter().any(|(number, _)| *number == stop.line),
+                "the code of {} shows its line",
+                stop.name
+            );
+        }
+    }
+
+    /// The fill of flag `n`'s disc, and whether it has a ring.
+    fn flag_of(frame: &Frame, n: usize) -> (Hsla, bool) {
+        let fill = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Ellipse { color, what, .. } if *what == Thing::Flag(n) => Some(*color),
+                _ => None,
+            })
+            .expect("the flag has a disc");
+        let ring = frame
+            .ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Ring { what, .. } if *what == Thing::Flag(n)));
+        (fill, ring)
+    }
+
+    #[test]
+    fn while_following_the_flags_tell_done_now_and_later() {
+        let picture = picture();
+        let colors = colors();
+        let count = way_said(&picture).len();
+        for at in 0..count {
+            let frame = following_frame(&picture, at, (1000.0, 838.0));
+            for n in 0..count {
+                let (fill, ring) = flag_of(&frame, n);
+                match n.cmp(&at) {
+                    std::cmp::Ordering::Less => {
+                        assert_eq!(fill, colors.success, "flag {n} at stop {at} is done");
+                        assert!(!ring);
+                    }
+                    std::cmp::Ordering::Equal => {
+                        assert_eq!(fill, colors.white, "flag {n} is now");
+                        assert!(!ring);
+                    }
+                    std::cmp::Ordering::Greater => assert!(ring, "flag {n} is later"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_flag_stands_on_its_own_block() {
+        let picture = picture();
+        let frame = following_frame(&picture, 1, (1000.0, 838.0));
+        let view = frame.view.expect("a view");
+        let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+        for (n, stop) in way.stops.iter().enumerate() {
+            let a = match stop.on {
+                StopOn::Block(at) => picture.scene.block(at).area,
+                StopOn::Slab(at) => picture.scene.slab(at).area,
+                StopOn::Nowhere => unreachable!(),
+            };
+            let roof = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+            let foot = frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Line { from, to, what, .. } if *what == Thing::Flag(n) => {
+                        Some((*from, *to))
+                    }
+                    _ => None,
+                })
+                .expect("the flag has a pole");
+            assert!((foot.0.x - roof.x).abs() < 0.5 && (foot.0.y - roof.y).abs() < 0.5);
+            assert!(foot.1.y < foot.0.y, "the disc is above the roof");
+        }
+    }
+
+    /// The top face of `what`.
+    fn top_of(frame: &Frame, what: Thing) -> Hsla {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Polygon { fill, what: w, .. } if *w == what => Some(*fill),
+                _ => None,
+            })
+            .max_by(|a, b| a.l.total_cmp(&b.l))
+            .expect("drawn")
+    }
+
+    #[test]
+    fn while_following_what_is_off_the_way_is_dim_and_the_notes_are_hidden() {
+        let picture = picture();
+        let normal = idle(&picture);
+        let frame = following_frame(&picture, 0, (1424.0, 838.0));
+        let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+        let on_way: Vec<StopOn> = way.stops.iter().map(|stop| stop.on).collect();
+        // A block off the way: listScans.
+        let off = picture
+            .scene
+            .grounds
+            .iter()
+            .enumerate()
+            .flat_map(|(g, ground)| {
+                ground.slabs.iter().enumerate().flat_map(move |(s, slab)| {
+                    (0..slab.blocks.len()).map(move |b| BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    })
+                })
+            })
+            .find(|at| !on_way.contains(&StopOn::Block(*at)))
+            .expect("a block off the way");
+        assert!(
+            top_of(&frame, Thing::Block(off)).l < top_of(&normal, Thing::Block(off)).l,
+            "a block off the way is dim"
+        );
+        let StopOn::Block(first) = way.stops[0].on else {
+            panic!("the start is a block")
+        };
+        assert!(
+            top_of(&frame, Thing::Block(first)).l > top_of(&normal, Thing::Block(first)).l,
+            "the stop now is lit"
+        );
+        let other = (0..picture.scene.bridges.len())
+            .find(|b| *b != way.bridge)
+            .unwrap();
+        assert!(top_of(&frame, Thing::Bridge(other)).l < top_of(&normal, Thing::Bridge(other)).l);
+        assert!(
+            top_of(&frame, Thing::Bridge(way.bridge)).l
+                > top_of(&normal, Thing::Bridge(way.bridge)).l
+        );
+        assert!(!normal.notes.is_empty());
+        assert!(frame.notes.is_empty(), "no notes while following");
+        assert!(texts(&frame, |what| matches!(what, Thing::Note(_))).is_empty());
+    }
+
+    #[test]
+    fn while_following_the_top_line_and_the_keys_change() {
+        let picture = picture();
+        let count = way_said(&picture).len();
+        for at in 0..count {
+            let frame = following_frame(&picture, at, (1000.0, 838.0));
+            assert_eq!(
+                texts(&frame, |what| what == Thing::TopLine).join(" "),
+                "following POST /scans from start to the server"
+            );
+            let words = texts(&frame, |what| matches!(what, Thing::KeyWords(_)));
+            if at + 1 < count {
+                assert_eq!(words, ["next", "back"]);
+            } else {
+                assert_eq!(words, ["done", "back"]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_reading_panel_shows_each_stop_s_file_and_lights_its_line() {
+        use crate::canvas::parts_follow::{build_panel, PanelInput};
+        let picture = picture();
+        let colors = colors();
+        let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+        let sentences: Vec<String> = (0..way.stops.len())
+            .map(|at| {
+                let following = Following {
+                    way,
+                    stop: at,
+                    since: 5.0,
+                    came_from: None,
+                };
+                let (ops, out) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (440.0, 838.0),
+                        reduce_motion: true,
+                    },
+                    &CharMeasure,
+                );
+                let frame = Frame {
+                    ops,
+                    hits: Vec::new(),
+                    notes: Vec::new(),
+                    view: None,
+                    pointed: None,
+                };
+                let stop = &way.stops[at];
+                assert_eq!(
+                    texts(&frame, |what| what == Thing::PanelPlace),
+                    std::slice::from_ref(&stop.path)
+                );
+                // The band covers the number of the stop's line.
+                let band = out.band.expect("a lit line");
+                let number = frame
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        DrawOp::Text { text, at, what, .. }
+                            if *what == Thing::PanelCode && *text == stop.line.to_string() =>
+                        {
+                            Some(*at)
+                        }
+                        _ => None,
+                    })
+                    .expect("the line's number is shown");
+                assert!(number.y >= band.origin.y && number.y < band.origin.y + band.size.height);
+                // Everything stays inside the panel.
+                for op in &frame.ops {
+                    if let DrawOp::Text { at, .. } = op {
+                        assert!(at.x >= 0.0 && at.x < 440.0, "{op:?}");
+                    }
+                }
+                // The comma is drawn on its own, right after its word.
+                texts(&frame, |what| what == Thing::PanelSentence)
+                    .join(" ")
+                    .replace(" ,", ",")
+            })
+            .collect();
+        assert_eq!(
+            sentences,
+            [
+                "start calls createScan",
+                "createScan writes the request POST /scans",
+                "createScan hands the request to postJson, which sends it",
+                "this is where the server answers POST /scans, in create_scan",
+            ]
+        );
     }
 }

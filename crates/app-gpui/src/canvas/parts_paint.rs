@@ -15,7 +15,8 @@ use gpui::{
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::draw::key::paint_key;
 use crate::canvas::draw::shape::{fill_polygon, stroke_line, stroke_rings, Pt};
-use crate::canvas::parts::{PartsMemo, PartsPicture};
+use crate::canvas::parts::{ModeNow, PartsMemo, PartsPicture};
+use crate::canvas::parts_follow::{build_panel, PanelInput};
 use crate::canvas::parts_frame::{
     build_frame, ActionKey, DrawOp, FrameInput, Measure, PartsColors,
 };
@@ -207,6 +208,7 @@ pub struct PartsCanvasProps {
     pub reduce_motion: bool,
     pub pointer: Option<Point<Pixels>>,
     pub press: Option<(ActionKey, f32)>,
+    pub mode: ModeNow,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub actions: PartsActions,
@@ -222,6 +224,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         reduce_motion,
         pointer,
         press,
+        mode,
         memo,
         painted_at,
         actions,
@@ -287,6 +290,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                             .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y)),
                         press,
                         follow,
+                        mode: mode.with(&picture, room.0, reduce_motion),
                     };
                     let frame = build_frame(&input, &WindowMeasure { window });
                     paint_ops(&frame.ops, origin, window, cx);
@@ -296,7 +300,48 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         frame.notes,
                         origin,
                         reduce_motion,
+                        room,
                     );
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+/// The reading panel while a request is followed: its sentence, the
+/// file's place and the code, painted from `parts_follow::build_panel`.
+pub fn render_parts_panel(
+    picture: Rc<PartsPicture>,
+    mode: ModeNow,
+    colors: PartsColors,
+    reduce_motion: bool,
+) -> AnyElement {
+    div()
+        .id("parts-reading")
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let Some(following) = mode.with(&picture, 0.0, true).following else {
+                        return;
+                    };
+                    let origin = point(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let (ops, _) = build_panel(
+                        &PanelInput {
+                            following,
+                            colors: &colors,
+                            size: room,
+                            reduce_motion,
+                        },
+                        &WindowMeasure { window },
+                    );
+                    paint_ops(&ops, origin, window, cx);
                 },
             )
             .absolute()

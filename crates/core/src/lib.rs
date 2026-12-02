@@ -37,6 +37,7 @@ pub mod parts;
 pub mod pins;
 pub mod plain;
 pub mod rehearse;
+pub mod request_chain;
 pub mod requests;
 pub mod resolve;
 pub mod route;
