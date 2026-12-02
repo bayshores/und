@@ -1,8 +1,10 @@
 //! Keeps a program und started from outliving und.
 //!
 //! Every program `agents` starts (an agent, or an agent's `--version`)
-//! goes through `spawn`, which ties it to und as far as the system
-//! allows, and lists it until its run ends, so `stop_all` can stop it.
+//! goes through `spawn`, which ties it to und, and lists it until its
+//! run ends, so `stop_all` can stop it. When the tie cannot be made, the
+//! program does not run: an agent that outlives und keeps spending the
+//! person's tokens with no one to stop it.
 //!
 //! What holds when und itself ends without stopping the program first
 //! (it is killed, it crashes, or it exits from a signal handler):
@@ -10,33 +12,36 @@
 //! - Windows: the program is started suspended, put into a Job object
 //!   that kills everything in it when its last handle closes, and only
 //!   then let run, so everything it starts is in the Job too. und holds
-//!   the only handle, and the system closes it when und ends in any way.
-//!   The Job is also closed at the end of each run, so nothing the
-//!   program left behind outlives the run.
+//!   the only handles, and the system closes them when und ends in any
+//!   way.
 //! - Linux: the program gets the parent-death signal (SIGKILL), set
 //!   between `fork` and `exec`; when und was already gone by then, the
 //!   program does not start. The signal follows the thread that started
 //!   the program, which in und waits for it until the run ends. It reaches
 //!   only the program itself, so the watchdog below is used as well.
-//! - Linux and macOS: a small watchdog (`/bin/sh`, in a process group of
-//!   its own) reads a pipe that only und holds open. When und ends in any
-//!   way the pipe closes, and the watchdog kills the program's whole
-//!   process group, which holds everything it started that did not leave
-//!   the group on purpose.
+//! - Linux and macOS: a small watchdog (`/bin/sh`) starts first and leads
+//!   a new process group, and the program is started inside that group.
+//!   The watchdog reads a pipe that only und holds open. When und ends in
+//!   any way the pipe closes, and the watchdog kills its group: the
+//!   program and everything it started that did not leave the group on
+//!   purpose. There is no moment with a program and no watchdog.
+//!
+//! At the end of each run the program's Job or group is ended too, so
+//! nothing it left behind outlives the run.
 //!
 //! The limits, on Linux and macOS: a program that moves itself into a
-//! new process group or session (a daemon, `setsid`) is not reached by
-//! the watchdog. A kill of the watchdog itself (`kill -9` on it, or on
-//! every process of the user) leaves the program running when und ends
-//! later. On macOS, which has no parent-death signal, a program started
-//! in the moment between its own start and the watchdog's has no
-//! watchdog yet. On Windows, a program that breaks away from the Job is
-//! refused, since the Job does not allow it.
+//! new process group or session (a daemon, `setsid`) is not reached. A
+//! kill of the watchdog itself (`kill -9` on it, or on every process of
+//! the user) leaves the program running when und ends later. Task folders
+//! are told apart by process id, so two und in different process id
+//! namespaces (containers) that share one cache folder may remove each
+//! other's folders. On Windows, a program that breaks away from the Job
+//! is refused, since the Job does not allow it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Set by `stop_all`: no program starts after it.
@@ -47,15 +52,17 @@ static RUNNING: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 struct Entry {
     id: u64,
-    /// The program's process id, and on Unix its process group.
-    pid: u32,
+    tie: Arc<Tie>,
     folder: PathBuf,
     /// The run is ending: its `Guard` is ending the program and removing
-    /// the folder, and may have closed the Job already.
+    /// the folder.
     done: bool,
-    /// The Job's handle, as a number, while the `Guard` holds it open.
-    #[cfg(windows)]
-    job: Option<usize>,
+}
+
+fn running() -> MutexGuard<'static, Vec<Entry>> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Removes `folder`, trying again for up to `patience`: on Windows a
@@ -72,12 +79,6 @@ fn remove_folder(folder: &Path, patience: Duration) {
     }
 }
 
-fn running() -> MutexGuard<'static, Vec<Entry>> {
-    RUNNING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Whether `stop_all` was called in this process.
 pub(super) fn stopped() -> bool {
     STOPPED.load(Ordering::SeqCst)
@@ -91,100 +92,146 @@ pub(super) fn stopped() -> bool {
 /// It does not wait for the runs to return; it waits up to five seconds
 /// for the task folders to go (on Windows, the programs must end first).
 pub fn stop_all() {
-    let running = running();
-    STOPPED.store(true, Ordering::SeqCst);
-    for entry in running.iter().filter(|entry| !entry.done) {
-        #[cfg(windows)]
-        match entry.job {
-            // SAFETY: the `Guard` that owns the handle marks its entry
-            // done, under this same lock, before it closes the handle, and
-            // done entries are skipped here.
-            Some(job) => unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(job as _, 1);
-            },
-            None => taskkill(entry.pid),
-        }
-        #[cfg(unix)]
-        kill_group(entry.pid);
+    // Taken under the lock, ended outside it. A `Tie` that is held here
+    // stays valid (its group id or Job handle) even if its run ends now.
+    let (to_end, folders): (Vec<Arc<Tie>>, Vec<PathBuf>) = {
+        let running = running();
+        STOPPED.store(true, Ordering::SeqCst);
+        let to_end = running
+            .iter()
+            .filter(|entry| !entry.done)
+            .map(|entry| entry.tie.clone())
+            .collect();
+        let folders = running.iter().map(|entry| entry.folder.clone()).collect();
+        (to_end, folders)
+    };
+    for tie in &to_end {
+        tie.end_all();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    for entry in running.iter() {
-        remove_folder(
-            &entry.folder,
-            deadline.saturating_duration_since(Instant::now()),
-        );
+    for folder in &folders {
+        remove_folder(folder, deadline.saturating_duration_since(Instant::now()));
     }
 }
 
-/// What ties one started program to und; ends the tie when dropped.
-pub(super) struct Guard {
-    id: u64,
-    pid: u32,
-    folder: PathBuf,
+/// What reaches a program and everything it started: its watchdog's
+/// process group (Unix) or its Job (Windows). Ended when the last holder
+/// drops it, which keeps the group id from being reused while it is held.
+struct Tie {
+    /// The watchdog, whose process id is the group's id.
     #[cfg(unix)]
-    watchdog: Option<Child>,
+    watchdog: Child,
     #[cfg(windows)]
-    job: Option<Job>,
+    job: Job,
 }
 
-/// Starts `command` (already given its folder and process group by
-/// `isolate`) for a run whose task folder is `folder`.
-pub(super) fn spawn(command: &mut Command, folder: &Path) -> std::io::Result<(Child, Guard)> {
+impl Tie {
+    fn new() -> std::io::Result<Tie> {
+        Ok(Tie {
+            #[cfg(unix)]
+            watchdog: watchdog()?,
+            #[cfg(windows)]
+            job: Job::new()?,
+        })
+    }
+
+    /// Kills everything in the group or the Job.
+    fn end_all(&self) {
+        #[cfg(unix)]
+        if let Ok(group) = i32::try_from(self.watchdog.id()) {
+            // SAFETY: `kill` only sends a signal; a negative id names the
+            // watchdog's process group. The watchdog is not yet reaped
+            // (only `Drop` does that), so the id is still this group's.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+}
+
+impl Drop for Tie {
+    fn drop(&mut self) {
+        // The watchdog goes with its group; its pipe closes after that.
+        // The Job's handle closes with `job`, which kills what is left.
+        self.end_all();
+        #[cfg(unix)]
+        let _ = self.watchdog.wait();
+    }
+}
+
+/// A started program, tied to und. Ends the program when dropped, if it
+/// still runs (a run that ended early, with a panic say), then everything
+/// it left behind, then removes the task folder.
+pub(super) struct Guard {
+    id: u64,
+    pub(super) child: Child,
+    tie: Arc<Tie>,
+    folder: PathBuf,
+}
+
+/// Starts `command` (already given its folder by `isolate`) for a run
+/// whose task folder is `folder`.
+pub(super) fn spawn(command: &mut Command, folder: &Path) -> std::io::Result<Guard> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if stopped() {
         return Err(stopping());
     }
+    let tie = Tie::new().map_err(|error| {
+        std::io::Error::other(format!(
+            "und could not make sure it would stop with und ({error})"
+        ))
+    })?;
     #[cfg(target_os = "linux")]
     die_with_parent(command);
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
+        command.process_group(tie.watchdog.id() as i32);
+        command.spawn()?
+    };
     #[cfg(windows)]
-    let (mut child, job) = {
+    let child = {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // No Job (a system that refuses one): `kill` falls back to
-        // `taskkill`, and nothing holds when und is killed.
-        let job = Job::new().ok();
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         let mut child = command.spawn()?;
-        let job = job.filter(|job| job.assign(&child));
-        if let Err(error) = resume(child.id()) {
-            if let Some(job) = &job {
-                job.terminate();
-            }
+        let tied = if tie.job.assign(&child) {
+            resume(child.id())
+        } else {
+            Err(std::io::Error::other(
+                "und could not make sure it would stop with und (the system refused a Job object)",
+            ))
+        };
+        if let Err(error) = tied {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
         }
-        (child, job)
+        child
     };
-    #[cfg(not(windows))]
-    let mut child = command.spawn()?;
-    let guard = Guard {
+    let mut guard = Guard {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
-        pid: child.id(),
+        child,
+        tie: Arc::new(tie),
         folder: folder.to_path_buf(),
-        #[cfg(unix)]
-        watchdog: watchdog(child.id()).ok(),
-        #[cfg(windows)]
-        job,
     };
     let mut list = running();
     // `stop_all` ran while the program started: it ends at once.
     if stopped() {
         drop(list);
-        guard.kill(&mut child);
-        let _ = child.wait();
+        guard.kill();
         return Err(stopping());
     }
     list.push(Entry {
         id: guard.id,
-        pid: guard.pid,
-        folder: folder.to_path_buf(),
+        tie: guard.tie.clone(),
+        folder: guard.folder.clone(),
         done: false,
-        #[cfg(windows)]
-        job: guard.job.as_ref().map(|job| job.0 as usize),
     });
-    Ok((child, guard))
+    Ok(guard)
 }
 
 fn stopping() -> std::io::Error {
@@ -192,62 +239,38 @@ fn stopping() -> std::io::Error {
 }
 
 impl Guard {
-    /// Kills the running program and everything it started.
-    pub(super) fn kill(&self, child: &mut Child) {
-        #[cfg(windows)]
-        match &self.job {
-            Some(job) => job.terminate(),
-            None => taskkill(self.pid),
-        }
-        #[cfg(unix)]
-        kill_group(self.pid);
-        let _ = child.kill();
+    /// Kills the running program and everything it started, and reaps
+    /// it.
+    pub(super) fn kill(&mut self) {
+        self.tie.end_all();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
-    /// Kills what the program left behind after it ended: its process
-    /// group on Unix, its Job on Windows (nothing without one).
+    /// Kills what the program left behind after it ended.
     pub(super) fn kill_leftovers(&self) {
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-        #[cfg(unix)]
-        kill_group(self.pid);
+        self.tie.end_all();
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // Marked first, so `stop_all` leaves the program (and the Job's
-        // handle) alone from here on; taken off the list only once the
-        // task folder is gone, so an exit in between still removes it.
+        // Marked first, so `stop_all` leaves the program alone from here
+        // on; taken off the list only once the task folder is gone, so an
+        // exit in between still removes it.
         if let Some(entry) = running().iter_mut().find(|entry| entry.id == self.id) {
             entry.done = true;
         }
-        #[cfg(unix)]
-        if let Some(mut watchdog) = self.watchdog.take() {
-            // Killed before its pipe closes, so it never acts.
-            let _ = watchdog.kill();
-            let _ = watchdog.wait();
+        // A run that ended before it waited for the program (a panic):
+        // the program still runs.
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
         }
-        // The Job closes here, and with it whatever is still in it.
-        #[cfg(windows)]
-        drop(self.job.take());
+        // Whatever is left in the group or the Job, the program included.
+        self.tie.end_all();
+        let _ = self.child.wait();
         remove_folder(&self.folder, Duration::from_secs(2));
         running().retain(|entry| entry.id != self.id);
-    }
-}
-
-/// Kills the process group the program leads (Unix). The group was made
-/// at start (`isolate`), so this reaches the programs it started too.
-#[cfg(unix)]
-pub(super) fn kill_group(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: `kill` only sends a signal; a negative id names the
-        // process group, which is the one und made for this program.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
     }
 }
 
@@ -302,29 +325,32 @@ fn die_with_parent(command: &mut Command) {
             }
             // und ended before the signal was set: it will never come.
             if libc::getppid() != parent {
-                return Err(std::io::Error::other("und has ended"));
+                // No allocation here: this runs after `fork` in a process
+                // with many threads.
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())
         });
     }
 }
 
-/// Unix: starts the watchdog of the process group `group`. It waits for
-/// its standard input to close, which happens when und ends (the pipe's
-/// other end is und's alone, and is not passed to any program), and then
-/// kills the group. Its own process group keeps a Ctrl-C in the terminal
-/// from reaching it.
+/// Unix: starts the watchdog, the leader of a new process group that
+/// the program then joins. It waits for its standard input to close,
+/// which happens when und ends (the pipe's other end is und's alone, and
+/// is not passed to any program), and then kills its whole group: the
+/// program, everything the program started, and itself. Its own group
+/// keeps a Ctrl-C in the terminal from reaching it; it needs nothing from
+/// the environment.
 #[cfg(unix)]
-fn watchdog(group: u32) -> std::io::Result<Child> {
+fn watchdog() -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     Command::new("/bin/sh")
         .args([
             "-c",
-            "trap '' HUP INT TERM; while read -r line; do :; done; kill -9 -\"$1\" 2>/dev/null",
-            "und-watchdog",
-            &group.to_string(),
+            "trap '' HUP INT TERM; while read -r line; do :; done; kill -9 0",
         ])
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -333,39 +359,16 @@ fn watchdog(group: u32) -> std::io::Result<Child> {
         .spawn()
 }
 
-/// Windows without a Job: `taskkill /T` follows the parent links down
-/// from the program. Its full path, so a `taskkill` in the project cannot
-/// stand in.
-#[cfg(windows)]
-fn taskkill(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let taskkill = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
-        .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-    let started = Command::new(taskkill)
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    // A stuck `taskkill` must not hang a stop: it gets 5 seconds.
-    if let Ok(mut taskkill) = started {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while matches!(taskkill.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = taskkill.kill();
-        let _ = taskkill.wait();
-    }
-}
-
 /// A Job object that kills every process in it when its handle closes.
 #[cfg(windows)]
 struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a Job handle may be used from any thread; it is closed only in
+// `Drop`, when no thread holds the `Job` any more.
+#[cfg(windows)]
+unsafe impl Send for Job {}
+#[cfg(windows)]
+unsafe impl Sync for Job {}
 
 #[cfg(windows)]
 impl Job {

@@ -44,7 +44,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -348,8 +348,8 @@ fn read_version(path: &Path) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     isolate(&mut command, &folder.path);
-    let (mut child, guard) = guard::spawn(&mut command, &folder.path).ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut guard = guard::spawn(&mut command, &folder.path).ok()?;
+    let mut stdout = guard.child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -358,12 +358,11 @@ fn read_version(path: &Path) -> Option<String> {
     });
     let deadline = Instant::now().checked_add(VERSION_TIMEOUT)?;
     let status = loop {
-        match child.try_wait() {
+        match guard.child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                guard.kill(&mut child);
-                let _ = child.wait();
+                guard.kill();
                 return None;
             }
         }
@@ -667,7 +666,7 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     isolate(&mut command, &folder.path);
-    let (mut child, guard) = guard::spawn(&mut command, &folder.path).map_err(|e| {
+    let mut guard = guard::spawn(&mut command, &folder.path).map_err(|e| {
         if guard::stopped() {
             RunError::Cancelled {
                 agent: agent.clone(),
@@ -683,11 +682,13 @@ pub fn run(
             }
         }
     })?;
-    progress(RunEvent::Started { pid: child.id() });
+    progress(RunEvent::Started {
+        pid: guard.child.id(),
+    });
 
     // The task is written from its own thread: a program that does not
     // read its input must not block the run. Dropping the pipe closes it.
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = guard.child.stdin.take() {
         let bytes = task.as_bytes().to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
@@ -697,7 +698,7 @@ pub fn run(
     let (sender, receiver) = mpsc::channel();
     let stdout = Arc::new(Mutex::new(Capture::default()));
     let stderr = Arc::new(Mutex::new(Capture::default()));
-    if let Some(pipe) = child.stdout.take() {
+    if let Some(pipe) = guard.child.stdout.take() {
         capture(
             pipe,
             stdout.clone(),
@@ -706,18 +707,11 @@ pub fn run(
             sender.clone(),
         );
     }
-    if let Some(pipe) = child.stderr.take() {
+    if let Some(pipe) = guard.child.stderr.take() {
         capture(pipe, stderr.clone(), STDERR_KEPT, false, sender);
     }
 
-    let outcome = supervise(
-        &mut child,
-        &guard,
-        &receiver,
-        limits.timeout,
-        cancel,
-        &mut progress,
-    );
+    let outcome = supervise(&mut guard, &receiver, limits.timeout, cancel, &mut progress);
     progress(RunEvent::Finished);
     let status = match outcome {
         Supervised::Exited(status) => status,
@@ -1181,8 +1175,7 @@ enum Supervised {
 /// Waits for the program and its output, checking the clock and the stop
 /// flag every tick.
 fn supervise(
-    child: &mut Child,
-    guard: &guard::Guard,
+    guard: &mut guard::Guard,
     news: &mpsc::Receiver<PipeNews>,
     timeout: Duration,
     cancel: &AtomicBool,
@@ -1198,20 +1191,20 @@ fn supervise(
     loop {
         // A stop of this run, or of everything und started.
         if cancel.load(Ordering::Relaxed) || guard::stopped() {
-            stop(child, guard, status.is_none());
+            stop(guard, status.is_none());
             return Supervised::Cancelled;
         }
         let now = Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
-            stop(child, guard, status.is_none());
+            stop(guard, status.is_none());
             return Supervised::TimedOut;
         }
         if status.is_none() {
-            match child.try_wait() {
+            match guard.child.try_wait() {
                 Ok(Some(exit)) => status = Some((exit, now)),
                 Ok(None) => {}
                 Err(e) => {
-                    stop(child, guard, true);
+                    stop(guard, true);
                     return Supervised::Lost(e);
                 }
             }
@@ -1221,10 +1214,9 @@ fn supervise(
                 return Supervised::Exited(exit);
             }
             // The program ended but something it started still holds its
-            // output open. Those programs share its process group (Unix,
-            // which still exists while they live) or its Job (Windows), so
-            // stop them. Without a Job, stop waiting and keep what came so
-            // far.
+            // output open. Those programs share its process group (Unix)
+            // or its Job (Windows), so stop them. If the output still
+            // stays open, stop waiting and keep what came so far.
             if now - exited_at >= LEFTOVER_GRACE {
                 if !leftovers_killed {
                     guard.kill_leftovers();
@@ -1252,27 +1244,22 @@ fn supervise(
 }
 
 /// Kills the program and everything it started, then reaps it.
-fn stop(child: &mut Child, guard: &guard::Guard, running: bool) {
+fn stop(guard: &mut guard::Guard, running: bool) {
     if running {
-        guard.kill(child);
+        guard.kill();
     } else {
         guard.kill_leftovers();
+        let _ = guard.child.wait();
     }
-    let _ = child.wait();
 }
 
-/// Starts the program in `folder`, in a process group of its own (Unix),
-/// so the whole group can be killed at once, and without a console window
-/// (Windows). On Windows `NoDefaultCurrentDirectoryInExePath` stops
-/// `cmd.exe` (which runs npm's `.cmd` files) from looking for programs
-/// such as `node` in the working folder first.
+/// Starts the program in `folder`, without a console window (Windows).
+/// Its process group (Unix) and Job (Windows) come from `guard::spawn`.
+/// On Windows `NoDefaultCurrentDirectoryInExePath` stops `cmd.exe` (which
+/// runs npm's `.cmd` files) from looking for programs such as `node` in
+/// the working folder first.
 fn isolate(command: &mut Command, folder: &Path) {
     command.current_dir(folder);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

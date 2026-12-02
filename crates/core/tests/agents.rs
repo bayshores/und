@@ -804,7 +804,9 @@ fn agent_notes(notes: &Path) -> (u32, u32, PathBuf) {
     (agent, child, folder)
 }
 
-/// Waits until none of `pids` runs, within the safety net.
+/// Waits until none of `pids` runs, within the safety net. An id the
+/// system gave to a new process in the meantime would read as running;
+/// within these few seconds that is not expected.
 fn all_gone(pids: &[u32]) -> bool {
     let net = Instant::now() + SAFETY_NET;
     loop {
@@ -935,6 +937,52 @@ fn plays_und_that_stops_everything() {
         "{again:?}"
     );
     assert!(!notes.exists(), "an agent started after the stop");
+}
+
+/// und, whose progress callback panics while the agent runs.
+#[test]
+fn plays_und_whose_callback_panics() {
+    if std::env::var(ROLE).as_deref() != Ok("panicker") || std::env::var_os("UND_TASK").is_some() {
+        return;
+    }
+    let notes = PathBuf::from(std::env::var_os(NOTES).unwrap());
+    let cancel = AtomicBool::new(false);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(
+            &this_program_as_agent(),
+            "task",
+            Limits::with_timeout(Duration::from_secs(600)),
+            &cancel,
+            |_| {
+                if notes.exists() {
+                    panic!("the callback broke");
+                }
+            },
+        )
+    }));
+    assert!(panicked.is_err());
+    let (agent, child, folder) = agent_notes(&notes);
+    assert!(all_gone(&[agent, child]), "a program outlived the panic");
+    assert!(!folder.exists(), "the task folder stayed");
+}
+
+#[test]
+fn a_panic_in_the_callback_ends_the_agent_and_its_child() {
+    let work = work_folder("panic");
+    let output = this_program("plays_und_whose_callback_panics")
+        .env(ROLE, "panicker")
+        .env(NOTES, work.join("notes.txt"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+    fs::remove_dir_all(&work).unwrap();
 }
 
 #[test]
