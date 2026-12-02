@@ -42,6 +42,7 @@ pub mod pack;
 pub mod parts;
 pub mod pins;
 pub mod plain;
+pub mod project_file;
 pub mod rehearse;
 pub mod request_chain;
 pub mod requests;

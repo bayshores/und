@@ -29,7 +29,7 @@ use crate::trust::{LinkedMap, NotYours};
 /// any source file und reads.
 const VALUE_LIMIT: i32 = 64 << 20;
 
-fn is_link(path: &Path) -> bool {
+pub(crate) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
@@ -121,7 +121,7 @@ fn open_no_link(db_path: &Path) -> Result<(std::fs::File, bool)> {
     Ok((file, made_now))
 }
 
-fn no_follow(options: &mut std::fs::OpenOptions) {
+pub(crate) fn no_follow(options: &mut std::fs::OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -228,6 +228,20 @@ pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// A name for a draft of the file at `path`, in the same folder, that no
+/// other file has: a random one.
+pub(crate) fn draft_path(path: &Path) -> Result<std::path::PathBuf> {
+    let dir = path.parent().context("a file in no folder")?;
+    let mut name = [0u8; 8];
+    getrandom::fill(&mut name).expect("the system gives random bytes");
+    let hex: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .context("a file with no name")?
+        .to_string_lossy();
+    Ok(dir.join(format!(".{file_name}-{hex}.new")))
+}
+
 /// Writes `text` to the file at `path` in a `.und` folder, made when
 /// missing: under a new name of its own first, then renamed into place,
 /// so a reader never sees half of it. A link at `path` or in the folder
@@ -238,14 +252,7 @@ pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     if is_link(path) {
         return Err(LinkedMap.into());
     }
-    let mut name = [0u8; 8];
-    getrandom::fill(&mut name).expect("the system gives random bytes");
-    let hex: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
-    let file_name = path
-        .file_name()
-        .context("a file with no name")?
-        .to_string_lossy();
-    let draft = dir.join(format!(".{file_name}-{hex}.new"));
+    let draft = draft_path(path)?;
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
