@@ -167,12 +167,19 @@ pub enum ActionKey {
     Back,
     /// On the last stop, Enter: stops following.
     Done,
+    /// On the last stop of a request while the requests are followed one
+    /// after the other, Enter: the next request.
+    NextRequest,
 }
 
 impl ActionKey {
     pub fn label(self) -> &'static str {
         match self {
-            ActionKey::Main | ActionKey::Open | ActionKey::FollowThis | ActionKey::Done => "Enter",
+            ActionKey::Main
+            | ActionKey::Open
+            | ActionKey::FollowThis
+            | ActionKey::Done
+            | ActionKey::NextRequest => "Enter",
             ActionKey::Quiz => "Q",
             ActionKey::Building => "B",
             ActionKey::Next => "→",
@@ -190,6 +197,7 @@ impl ActionKey {
             ActionKey::Next => "next",
             ActionKey::Back => "back",
             ActionKey::Done => "done",
+            ActionKey::NextRequest => "next request",
         }
     }
 
@@ -202,6 +210,7 @@ impl ActionKey {
                 | ActionKey::FollowThis
                 | ActionKey::Next
                 | ActionKey::Done
+                | ActionKey::NextRequest
         )
     }
 }
@@ -849,6 +858,9 @@ pub struct PartsMode<'a> {
     /// Only the boxes, fitted to the whole room: no words, keys, notes,
     /// lights or flags. The small pictures of the first screen.
     pub bare: bool,
+    /// On the last stop of a request, Enter goes on to the next request
+    /// instead of being done.
+    pub next_request: bool,
 }
 
 /// A painted frame.
@@ -1963,7 +1975,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut keys = Vec::new();
     match (&following, mode.selected) {
         (Some(following), _) if following.at_last() => {
-            keys.extend([ActionKey::Done, ActionKey::Back]);
+            let enter = if mode.next_request {
+                ActionKey::NextRequest
+            } else {
+                ActionKey::Done
+            };
+            keys.extend([enter, ActionKey::Back]);
         }
         (Some(_), _) => keys.extend([ActionKey::Next, ActionKey::Back]),
         (None, Some(Target::Block(_))) => keys.push(ActionKey::Open),
@@ -3340,6 +3357,7 @@ mod tests {
                 }),
                 fit_width: None,
                 bare: false,
+                next_request: false,
             },
         };
         build_frame(&input, &CharMeasure)

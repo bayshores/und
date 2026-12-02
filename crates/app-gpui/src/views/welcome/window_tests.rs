@@ -745,13 +745,52 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
     assert!(!asks(&window, cx));
     assert!(shows_parts(&window, cx));
 
-    // `1`: the picture follows the first request.
+    // `1`: the picture follows the requests one after the other. Enter
+    // walks the stops; on the last stop of a request it goes on to the
+    // next request, and after the last one it is done.
     open_again(&project, &window, cx);
     cx.simulate_keystrokes("1");
     wait_for(&window, cx, "way 1 follows a request", |window| {
         window.ways_in.is_none() && window.parts.follow.is_some()
     });
     assert_eq!(tab(&window, cx), ActiveTab::Map);
+    let following = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window
+                .parts
+                .follow
+                .map(|follow| (follow.bridge, follow.stop))
+        })
+    };
+    let mut bridges = vec![following(&window, cx).unwrap().0];
+    for _ in 0..60 {
+        let Some(before) = following(&window, cx) else {
+            break;
+        };
+        cx.simulate_keystrokes("enter");
+        wait_for(&window, cx, "Enter goes on", |window| {
+            window
+                .parts
+                .follow
+                .map(|follow| (follow.bridge, follow.stop))
+                != Some(before)
+        });
+        if let Some((bridge, stop)) = following(&window, cx) {
+            if bridge != before.0 {
+                assert_eq!(stop, 0, "the next request from its start");
+                bridges.push(bridge);
+            }
+        }
+    }
+    assert!(following(&window, cx).is_none(), "done after the last");
+    let ways = window.read_with(cx, |window, _| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        let picture = window.parts.picture(&root).unwrap();
+        (0..picture.ways.len())
+            .filter(|&b| picture.ways[b].is_some())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(bridges, ways, "every request, in order");
 
     // `3`: for now the normal picture, as Esc.
     open_again(&project, &window, cx);

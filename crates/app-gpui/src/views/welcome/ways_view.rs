@@ -404,15 +404,9 @@ impl ShellWindow {
             WayKey::Map => Lead::Map,
             _ => self.lead_of(ways.chosen),
         };
-        let root = self.project.as_ref().map(|proj| proj.root.clone());
         match lead {
             Lead::Follow => {
-                let first = root
-                    .and_then(|root| self.parts.picture(&root))
-                    .and_then(|picture| picture.first_way());
-                if let Some(bridge) = first {
-                    self.parts.start_following(bridge);
-                }
+                self.parts.start_tour();
             }
             Lead::Story => self.select_tab(ActiveTab::Story, cx),
             Lead::Changes => self.select_tab(ActiveTab::Changes, cx),
