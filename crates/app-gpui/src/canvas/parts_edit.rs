@@ -709,6 +709,46 @@ mod frames {
     }
 
     #[test]
+    fn areas_of_a_project_with_no_server_work_the_same() {
+        for name in ["typescript", "rust", "eight"] {
+            let (_, picture) = sample::areas(name);
+            let f = features(&picture);
+            let all = shown(&f.scene, &f.said.explained);
+            assert!(!all.is_empty(), "{name}");
+            for feature in &all {
+                let g = ground(&picture, &feature.key);
+                let frame = frame(&Moment {
+                    edit: selected(&picture, &feature.key),
+                    ..Moment::of(&picture)
+                });
+                assert!(has_rim(&frame, g), "{name} {}", feature.key);
+                let tops = block_tops(&frame);
+                for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
+                    let said = text_of(&frame, Thing::KeyWords(key));
+                    let said = &said.first().expect("the keys are drawn").1;
+                    assert!(said.origin.x + said.size.width < ROOM.0, "{name}");
+                    for top in &tops {
+                        assert!(!overlap(said, top), "{name} {} {key:?}", feature.key);
+                    }
+                }
+                let typed = frame_typed(&picture, g);
+                assert_eq!(text_of(&typed, Thing::FeatureName(g))[0].0, "a new name");
+            }
+        }
+    }
+
+    fn frame_typed(picture: &PartsPicture, g: usize) -> Frame {
+        frame(&Moment {
+            edit: Some(EditView {
+                ground: g,
+                typing: Some("a new name"),
+                refused: None,
+            }),
+            ..Moment::of(picture)
+        })
+    }
+
+    #[test]
     fn a_typed_name_lies_where_the_name_was_with_a_cursor() {
         let picture = plain();
         let g = ground(picture, PAST);
@@ -989,6 +1029,17 @@ mod frames {
             ("hidden", Moment::of(hidden())),
         ] {
             write(&folder, name, &frame(&moment));
+        }
+        // Areas of a project with no server: each one's last feature.
+        for name in ["typescript", "rust"] {
+            let (_, picture) = sample::areas(name);
+            let f = features(&picture);
+            let last = shown(&f.scene, &f.said.explained).pop().unwrap();
+            let moment = Moment {
+                edit: selected(&picture, &last.key),
+                ..Moment::of(&picture)
+            };
+            write(&folder, &format!("areas-{name}"), &frame(&moment));
         }
     }
 

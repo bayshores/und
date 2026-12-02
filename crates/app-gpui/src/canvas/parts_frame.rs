@@ -4773,8 +4773,15 @@ fn beside_name_ops(
     // name and what they lie over steps back (the bands returned).
     let mut covered = Vec::new();
     if at - BESIDE_KEY_GAP > room - 12.0 {
+        // Right after the name; on a name near the window's right edge,
+        // ending just before the name instead.
+        let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len() - 1) as f32;
+        let mut at = if x + total > room - 12.0 {
+            (name.origin.x - BESIDE_GAP - total).max(12.0)
+        } else {
+            x
+        };
         places.clear();
-        let mut at = x;
         for &width in &pieces {
             places.push(at);
             covered.push(band(at, width));
