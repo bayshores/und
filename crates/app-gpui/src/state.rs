@@ -32,10 +32,10 @@ impl ActiveTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Map => "Map",
-            Self::Story => "Story",
-            Self::Quiz => "Quiz",
-            Self::Changes => "Changes",
+            Self::Map => "map",
+            Self::Story => "story",
+            Self::Quiz => "quiz",
+            Self::Changes => "changes",
         }
     }
 

@@ -9,6 +9,7 @@ use crate::manifest::{first_sentence, is_readme};
 use crate::model::NodeKind;
 use crate::parts::PartKind;
 use crate::view::GraphIndex;
+use crate::voice::Voice;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Overview {
@@ -73,25 +74,26 @@ fn count(number: usize, one: &str) -> String {
     format!("{} {one}{more}", with_commas(number))
 }
 
-/// How many files were read, and how many of them are code:
-/// "278 files: 252 code files, 26 other files (documents and settings)".
-/// Every screen that names these numbers takes the words from here, so
-/// "files" is always every file and "code files" is always the code.
+/// How many files were read, and how many of them are code, as the
+/// desktop app says it: "278 files in all, 252 of them code and 26
+/// documents or settings". Every screen that names these numbers takes
+/// the words from here, so "files" is always every file and "code" is
+/// always the code.
 pub fn files_line(code_files: usize, other_files: usize) -> String {
     let all = count(code_files + other_files, "file");
     match (code_files, other_files) {
         (0, 0) => all,
-        (1, 0) => format!("{all}, a code file"),
-        (_, 0) => format!("{all}, all of them code files"),
+        (1, 0) => "1 file in all, and it's code".to_string(),
+        (_, 0) => format!("{all} in all, all of them code"),
+        (0, _) => format!("{all} in all, all of them documents or settings"),
+        (_, 1) => format!(
+            "{all} in all, {} of them code and 1 document or settings file",
+            with_commas(code_files)
+        ),
         _ => format!(
-            "{all}: {}, {} ({})",
-            count(code_files, "code file"),
-            count(other_files, "other file"),
-            if other_files == 1 {
-                "a document or a settings file"
-            } else {
-                "documents and settings"
-            }
+            "{all} in all, {} of them code and {} documents or settings",
+            with_commas(code_files),
+            with_commas(other_files)
         ),
     }
 }
@@ -174,6 +176,12 @@ impl GraphIndex {
     /// "It holds a web app made with React, a server made with FastAPI and
     /// machine-learning code made with PyTorch."
     pub(crate) fn summary(&self) -> String {
+        self.summary_in(Voice::Written)
+    }
+
+    /// `summary` in the given voice: "it has a web app made with React
+    /// and a server made with FastAPI" for the desktop app.
+    pub fn summary_in(&self, voice: Voice) -> String {
         let programs: Vec<String> = self
             .parts
             .iter()
@@ -195,10 +203,21 @@ impl GraphIndex {
                 }
             })
             .collect();
-        match programs.as_slice() {
-            [] => "It holds no code that und reads, only documents and settings.".to_string(),
-            [one] => format!("It holds {one}."),
-            [first @ .., last] => format!("It holds {} and {last}.", first.join(", ")),
+        match (voice, programs.as_slice()) {
+            (Voice::Written, []) => {
+                "It holds no code that und reads, only documents and settings.".to_string()
+            }
+            (Voice::Written, [one]) => format!("It holds {one}."),
+            (Voice::Written, [first @ .., last]) => {
+                format!("It holds {} and {last}.", first.join(", "))
+            }
+            (Voice::Spoken, []) => {
+                "there's no code here that und can read, only documents and settings".to_string()
+            }
+            (Voice::Spoken, [one]) => format!("it has {one}"),
+            (Voice::Spoken, [first @ .., last]) => {
+                format!("it has {} and {last}", first.join(", "))
+            }
         }
     }
 }
@@ -211,19 +230,19 @@ mod tests {
     fn the_count_of_files_names_the_code_and_the_rest_once() {
         assert_eq!(
             files_line(252, 26),
-            "278 files: 252 code files, 26 other files (documents and settings)"
+            "278 files in all, 252 of them code and 26 documents or settings"
         );
         assert_eq!(
             files_line(1_100, 1),
-            "1,101 files: 1,100 code files, 1 other file (a document or a settings file)"
+            "1,101 files in all, 1,100 of them code and 1 document or settings file"
         );
         assert_eq!(
             files_line(0, 3),
-            "3 files: 0 code files, 3 other files (documents and settings)"
+            "3 files in all, all of them documents or settings"
         );
         // Nothing but code: there is no rest to name.
-        assert_eq!(files_line(40, 0), "40 files, all of them code files");
-        assert_eq!(files_line(1, 0), "1 file, a code file");
+        assert_eq!(files_line(40, 0), "40 files in all, all of them code");
+        assert_eq!(files_line(1, 0), "1 file in all, and it's code");
         assert_eq!(files_line(0, 0), "0 files");
     }
 }

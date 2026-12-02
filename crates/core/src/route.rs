@@ -76,12 +76,12 @@ impl Reach {
     /// The name of its band on the Stack.
     pub fn label(self) -> String {
         match self {
-            Reach::Steps(0) => "Start".to_string(),
+            Reach::Steps(0) => "start".to_string(),
             Reach::Steps(1) => "1 step".to_string(),
             Reach::Steps(count) => format!("{count} steps"),
-            Reach::OtherWayIn => "Other way in".to_string(),
-            Reach::FurtherIn => "Further in".to_string(),
-            Reach::NoLinks => "No links found".to_string(),
+            Reach::OtherWayIn => "other way in".to_string(),
+            Reach::FurtherIn => "further in".to_string(),
+            Reach::NoLinks => "not linked".to_string(),
         }
     }
 }

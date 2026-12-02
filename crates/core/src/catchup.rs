@@ -5,7 +5,7 @@
 //! A person who lets an agent work comes back to code they no longer
 //! know. Watching a replay does not change that; answering questions
 //! about the changed code does. So the catch-up ends with questions, and
-//! a right answer marks the file "You know this".
+//! a right answer marks the file "you know this".
 //!
 //! The mark is exact. With it und keeps the content hash of the file.
 //! When the file changes, the hash differs, and the mark says "Changed
@@ -66,8 +66,8 @@ pub enum Knows {
 impl Knows {
     pub fn words(self) -> &'static str {
         match self {
-            Knows::Now => "You know this",
-            Knows::Changed => "Changed since you understood it",
+            Knows::Now => "you know this",
+            Knows::Changed => "changed since you learned it",
         }
     }
 }
@@ -87,7 +87,7 @@ impl Understood {
                 return Ok(Understood::default())
             }
             Err(err) => {
-                return Err(err).with_context(|| format!("could not read {}", path.display()))
+                return Err(err).with_context(|| format!("couldn't read {}", path.display()))
             }
         };
         serde_json::from_str(&text).with_context(|| format!("{} cannot be read", path.display()))
@@ -99,7 +99,7 @@ impl Understood {
         let path = Understood::default_path(root);
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)
-                .with_context(|| format!("could not make {}", folder.display()))?;
+                .with_context(|| format!("couldn't make {}", folder.display()))?;
             // Keep our data out of the user's git history, as the map does.
             let ignore_file = folder.join(".gitignore");
             if !ignore_file.exists() {
@@ -108,9 +108,9 @@ impl Understood {
         }
         let beside = path.with_extension("json.new");
         std::fs::write(&beside, serde_json::to_string_pretty(self)? + "\n")
-            .with_context(|| format!("could not write {}", beside.display()))?;
+            .with_context(|| format!("couldn't write {}", beside.display()))?;
         std::fs::rename(&beside, &path)
-            .with_context(|| format!("could not write {}", path.display()))
+            .with_context(|| format!("couldn't write {}", path.display()))
     }
 
     /// The person answered a question about `path` right, while the
@@ -176,12 +176,12 @@ pub struct CatchUp {
     pub up_to_event: i64,
 }
 
-/// "1 other file uses it."
+/// "1 other file uses it"
 fn users_text(users: usize) -> String {
     match users {
-        0 => "No other file uses it.".to_string(),
-        1 => "1 other file uses it.".to_string(),
-        n => format!("{n} other files use it."),
+        0 => "no other file uses it".to_string(),
+        1 => "1 other file uses it".to_string(),
+        n => format!("{n} other files use it"),
     }
 }
 
@@ -232,18 +232,18 @@ fn stop_text(facts: &StopFacts) -> String {
             format!("changed {} in {file}", named(&facts.changed))
         };
         if facts.read_before.is_empty() {
-            format!("The agent {did}.")
+            format!("the agent {did}")
         } else {
-            format!("The agent read {}, then {did}.", named(&facts.read_before))
+            format!("the agent read {}, then {did}", named(&facts.read_before))
         }
     } else if facts.new {
-        format!("{file} is new.")
+        format!("{file} is new")
     } else if facts.changed.is_empty() {
-        format!("{file} changed too.")
+        format!("{file} changed too")
     } else {
-        format!("{file} changed too: {}.", named(&facts.changed))
+        format!("{} in {file} changed too", named(&facts.changed))
     };
-    format!("{first} {}", users_text(facts.users))
+    format!("{first}. {}", users_text(facts.users))
 }
 
 impl GraphIndex {
@@ -530,13 +530,13 @@ mod tests {
         assert_eq!(files, ["src/auth/login.ts", "src/cart/total.ts"]);
         assert_eq!(
             catch_up.stops[0].text,
-            "The agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 2 other files use it."
+            "the agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 2 other files use it"
         );
         // Without git the changed functions are not known: the line is
         // shorter, and still true.
         assert_eq!(
             catch_up.stops[1].text,
-            "The agent changed `total.ts`. 2 other files use it."
+            "the agent changed `total.ts`. 2 other files use it"
         );
         assert_eq!(catch_up.up_to_event, 5);
         assert_eq!(catch_up.changed_files, 2);
@@ -566,8 +566,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "The agent changed `log()` in `log.ts`. 1 other file uses it.",
-                "`coupon.ts` is new. No other file uses it.",
+                "the agent changed `log()` in `log.ts`. 1 other file uses it",
+                "`coupon.ts` is new. no other file uses it",
             ]
         );
     }
@@ -623,12 +623,12 @@ mod tests {
 
         understood.know("src/a.ts", "h1");
         assert_eq!(understood.mark("src/a.ts", &hashes), Some(Knows::Now));
-        assert_eq!(Knows::Now.words(), "You know this");
+        assert_eq!(Knows::Now.words(), "you know this");
 
         // The file is edited: the same mark now says so.
         hashes.insert("src/a.ts".to_string(), "h2".to_string());
         assert_eq!(understood.mark("src/a.ts", &hashes), Some(Knows::Changed));
-        assert_eq!(Knows::Changed.words(), "Changed since you understood it");
+        assert_eq!(Knows::Changed.words(), "changed since you learned it");
         assert_eq!(
             understood.marks(&hashes),
             [("src/a.ts".to_string(), Knows::Changed)]
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(list(&["a", "b"]), "`a` and `b`");
         assert_eq!(list(&["a", "b", "c"]), "`a`, `b` and `c`");
         assert_eq!(list(&["a", "b", "c", "d"]), "`a`, `b` and 2 more");
-        assert_eq!(users_text(0), "No other file uses it.");
-        assert_eq!(users_text(1), "1 other file uses it.");
+        assert_eq!(users_text(0), "no other file uses it");
+        assert_eq!(users_text(1), "1 other file uses it");
     }
 }

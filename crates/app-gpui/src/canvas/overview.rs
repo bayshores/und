@@ -7,8 +7,11 @@ use std::rc::Rc;
 use gpui::Window;
 use und_core::model::{EdgeKind, NodeKind};
 use und_core::overview::{Overview, OverviewPart};
+use und_core::parts::spoken_part_name;
 use und_core::plain::{humanize_words, plain_role_for_file};
+use und_core::tour::{RELIED_STOP_TITLE, REQUEST_STOP_TITLE};
 use und_core::view::{GraphIndex, ROOT_VIEW};
+use und_core::voice::Voice;
 
 use crate::assets::icon_path_for_file;
 
@@ -100,7 +103,7 @@ impl StoryState {
         elapsed_ms: u128,
     ) -> Self {
         let clean_project_name = sanitize_plain_text(project_name);
-        let tour = index.tour(None);
+        let tour = index.tour_in(None, Voice::Spoken);
 
         // Map every code file to its owning part id (`layer:<slug>`) and incoming user count.
         let entry_set: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
@@ -288,11 +291,11 @@ fn file_outgoing_counts(index: &GraphIndex) -> Vec<usize> {
 /// title has both) and no timing.
 fn link_words(has_request: bool, code_links: usize) -> String {
     if has_request {
-        "With web requests".to_string()
+        "with web requests".to_string()
     } else if code_links == 1 {
-        "Through 1 code link".to_string()
+        "1 place in the code connects them".to_string()
     } else {
-        format!("Through {code_links} code links")
+        format!("{code_links} places in the code connect them")
     }
 }
 
@@ -433,7 +436,7 @@ fn clean_distinct_part_titles(parts: &[&OverviewPart]) -> Vec<String> {
     let base_names: Vec<String> = parts
         .iter()
         .map(|part| {
-            let stripped = strip_trailing_parens(&part.name);
+            let stripped = strip_trailing_parens(&shown_part_name(part));
             sanitize_plain_text(&stripped)
         })
         .collect();
@@ -471,6 +474,25 @@ fn clean_distinct_part_titles(parts: &[&OverviewPart]) -> Vec<String> {
             base.clone()
         })
         .collect()
+}
+
+/// A part's name as the app shows it: "web app". A name an AI gave
+/// stays as it wrote it.
+/// "the web app", but "backend/" for a part named after its folder.
+fn with_the(name: &str) -> String {
+    if name.ends_with('/') {
+        name.to_string()
+    } else {
+        format!("the {name}")
+    }
+}
+
+pub(crate) fn shown_part_name(part: &OverviewPart) -> String {
+    if part.named_by_ai {
+        part.name.clone()
+    } else {
+        spoken_part_name(&part.name)
+    }
 }
 
 fn strip_trailing_parens(text: &str) -> String {
@@ -563,7 +585,9 @@ fn build_six_stops(
     links: &[OverviewLink],
     entry_set: &BTreeSet<usize>,
     incoming: &[usize],
-    elapsed_ms: u128,
+    // Two wordings of the link page once differed by it; they say the
+    // same now.
+    _elapsed_ms: u128,
 ) -> Vec<StoryStop> {
     let part_names_list: String = parts
         .iter()
@@ -577,38 +601,35 @@ fn build_six_stops(
     // Stop 1: What this project is.
     let step1_text = find_page("about")
         .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| sanitize_plain_text(&overview.summary));
+        .unwrap_or_else(|| sanitize_plain_text(&index.summary_in(Voice::Spoken)));
     let step1_files = collect_entry_key_files(index, overview, 2);
     let stop1 = StoryStop {
         index: 0,
-        title: "What this project is".to_string(),
-        short_subtitle: "Plain overview before any map".to_string(),
+        title: "what this project is".to_string(),
+        short_subtitle: "before you see the map".to_string(),
         explanation: concise_two_sentences(&step1_text),
         highlighted_files: Vec::new(),
         key_files: step1_files,
     };
 
     // Stop 2: Its N parts.
-    let parts_heading = if parts.len() == 1 {
-        "Its main part".to_string()
-    } else {
-        format!("Its {} parts", parts.len())
-    };
+    // The list of the parts' names under it says how many there are.
+    let parts_heading = "what it's made of".to_string();
     let step2_text = find_page("parts")
         .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| format!("{project_name} is organized into {part_names_list}."));
+        .unwrap_or_else(|| format!("{project_name} has {part_names_list}"));
     let stop2 = StoryStop {
         index: 1,
         title: parts_heading,
         short_subtitle: if part_names_list.is_empty() {
-            "How the project is organized".to_string()
+            "how it's split up".to_string()
         } else {
             part_names_list.clone()
         },
         // The Map's panel says how many of these files it shows. Both
         // take the words for the numbers from `und_core`.
         explanation: format!(
-            "{} In all, {}.",
+            "{}. there are {}",
             concise_two_sentences(&step2_text),
             overview.files_line()
         )
@@ -622,8 +643,7 @@ fn build_six_stops(
     let step3_text = find_page("starts")
         .map(|s| sanitize_plain_text(&s.text))
         .unwrap_or_else(|| {
-            "A starting file is the first place code runs when you launch a part of the project."
-                .to_string()
+            "a starting file is where the code begins when you launch that part".to_string()
         });
     let start_files = collect_entry_key_files(index, overview, 3);
     let start_file_ids: Vec<String> = parts
@@ -637,8 +657,8 @@ fn build_six_stops(
         .collect();
     let stop3 = StoryStop {
         index: 2,
-        title: "Where each part starts".to_string(),
-        short_subtitle: "First files that run when it starts".to_string(),
+        title: "where each part starts".to_string(),
+        short_subtitle: "the first file to read".to_string(),
         explanation: concise_two_sentences(&step3_text),
         highlighted_files: start_file_ids,
         key_files: start_files,
@@ -646,75 +666,73 @@ fn build_six_stops(
 
     // Stop 4: How the main parts talk to each other.
     let primary_link = links.first();
-    let (step4_title, step4_sub, step4_text, step4_files, step4_keys) = if let Some(link) =
-        primary_link
-    {
-        let src_card = parts.iter().find(|p| p.id == link.src_part_id);
-        let dst_card = parts.iter().find(|p| p.id == link.dst_part_id);
-        let src_name = src_card.map(|p| p.name.as_str()).unwrap_or("App");
-        let dst_name = dst_card.map(|p| p.name.as_str()).unwrap_or("Core");
+    let (step4_title, step4_sub, step4_text, step4_files, step4_keys) =
+        if let Some(link) = primary_link {
+            let src_card = parts.iter().find(|p| p.id == link.src_part_id);
+            let dst_card = parts.iter().find(|p| p.id == link.dst_part_id);
+            let src_name = src_card.map(|p| p.name.as_str()).unwrap_or("app");
+            let dst_name = dst_card.map(|p| p.name.as_str()).unwrap_or("core");
 
-        let title = format!("How {src_name} talks to {dst_name}");
-        let sub = link.label.clone();
-        let flow_step = tour
-            .steps
-            .iter()
-            .find(|s| s.page.is_none() && s.title.starts_with("From the "));
-        let explanation = flow_step
+            let title = format!("how {} talks to {}", with_the(src_name), with_the(dst_name));
+            let sub = link.label.clone();
+            let flow_step = tour
+                .steps
+                .iter()
+                .find(|s| s.page.is_none() && s.title.starts_with(REQUEST_STOP_TITLE));
+            let explanation = flow_step
                 .map(|s| concise_two_sentences(&sanitize_plain_text(&s.text)))
-                .unwrap_or_else(|| {
-                    if elapsed_ms > 0 {
-                        format!(
-                            "When you open {project_name}, {src_name} reads from {dst_name} across {} real code links so every screen stays grounded in source files.",
-                            link.edge_count
-                        )
-                    } else {
-                        format!(
-                            "{src_name} reads directly from {dst_name} across {} real code links so every interaction traces back to proven files.",
-                            link.edge_count
-                        )
-                    }
+                .unwrap_or_else(|| match link.edge_count {
+                    1 => format!(
+                        "{} uses {} in 1 place",
+                        with_the(src_name),
+                        with_the(dst_name)
+                    ),
+                    count => format!(
+                        "{} uses {} in {count} places",
+                        with_the(src_name),
+                        with_the(dst_name)
+                    ),
                 });
 
-        let mut hi_files = Vec::new();
-        let mut key_files = Vec::new();
-        for card in [src_card, dst_card].into_iter().flatten() {
-            for f in card.preview_files.iter().take(2) {
-                hi_files.push(f.file_id.clone());
-                if key_files.len() < 3 {
-                    key_files.push(StoryKeyFile {
-                        id: f.file_id.clone(),
-                        plain_role: f.plain_role.clone(),
-                        file_name: f.file_name.clone(),
-                        part_name: card.name.clone(),
-                        icon_path: f.icon_path,
-                    });
+            let mut hi_files = Vec::new();
+            let mut key_files = Vec::new();
+            for card in [src_card, dst_card].into_iter().flatten() {
+                for f in card.preview_files.iter().take(2) {
+                    hi_files.push(f.file_id.clone());
+                    if key_files.len() < 3 {
+                        key_files.push(StoryKeyFile {
+                            id: f.file_id.clone(),
+                            plain_role: f.plain_role.clone(),
+                            file_name: f.file_name.clone(),
+                            part_name: card.name.clone(),
+                            icon_path: f.icon_path,
+                        });
+                    }
                 }
             }
-        }
 
-        (title, sub, explanation, hi_files, key_files)
-    } else {
-        let title = "What happens when it runs".to_string();
-        let sub = "How files work together when the program runs".to_string();
-        let text = tour
+            (title, sub, explanation, hi_files, key_files)
+        } else {
+            let title = "what happens when it runs".to_string();
+            let sub = "the way most of the work goes".to_string();
+            let text = tour
                 .steps
                 .iter()
                 .find(|s| s.page.is_none())
                 .map(|s| concise_two_sentences(&sanitize_plain_text(&s.text)))
                 .unwrap_or_else(|| {
                     format!(
-                        "{project_name} runs from its starting files and calls into shared helpers as you use it."
-                    )
+                    "{project_name} begins in its starting files and calls shared code from there"
+                )
                 });
-        (
-            title,
-            sub,
-            text,
-            Vec::new(),
-            collect_entry_key_files(index, overview, 3),
-        )
-    };
+            (
+                title,
+                sub,
+                text,
+                Vec::new(),
+                collect_entry_key_files(index, overview, 3),
+            )
+        };
 
     let stop4 = StoryStop {
         index: 3,
@@ -731,25 +749,25 @@ fn build_six_stops(
     let relied_tour_step = tour
         .steps
         .iter()
-        .find(|s| s.title.starts_with("What most of the code relies on"));
+        .find(|s| s.title.starts_with(RELIED_STOP_TITLE));
     let step5_text = relied_tour_step
         .map(|s| concise_two_sentences(&sanitize_plain_text(&s.text)))
         .unwrap_or_else(|| {
             if let Some(first) = hub_files.first() {
                 format!(
-                    "{} is one of the shared pieces used most widely across {project_name}. Changing a shared hub reaches every screen that depends on it.",
+                    "most of {project_name} uses {}. a change to it reaches every file that uses it",
                     first.plain_role
                 )
             } else {
                 format!(
-                    "Shared modules hold data shapes and helpers reused across {project_name}."
+                    "a few shared files hold the data and helpers the rest of {project_name} uses"
                 )
             }
         });
     let stop5 = StoryStop {
         index: 4,
-        title: "What most code relies on".to_string(),
-        short_subtitle: "Shared pieces used across the project".to_string(),
+        title: "what most of the code uses".to_string(),
+        short_subtitle: "a change here reaches far".to_string(),
         explanation: step5_text,
         highlighted_files: hub_file_ids,
         key_files: hub_files,
@@ -758,10 +776,10 @@ fn build_six_stops(
     // Stop 6: Explain it in 30 seconds.
     let stop6 = StoryStop {
         index: 5,
-        title: "Explain it in 30 seconds".to_string(),
-        short_subtitle: "One short summary you can say out loud".to_string(),
+        title: "explain it in 30 seconds".to_string(),
+        short_subtitle: "something you can say out loud".to_string(),
         explanation: format!(
-            "Here is {project_name} in plain English. Copy this summary anytime you need to explain how the project fits together."
+            "this is {project_name} in plain words. copy it when someone asks what it does"
         ),
         highlighted_files: Vec::new(),
         key_files: Vec::new(),
@@ -822,8 +840,11 @@ fn build_30s_summary(
 
     let bullet1 = sentences.first().cloned().unwrap_or_else(|| {
         format!(
-            "{project_name} has {} in {}.",
-            overview.files_line(),
+            "{project_name} has {} in {}",
+            match overview.files {
+                1 => "1 file".to_string(),
+                more => format!("{more} files"),
+            },
             match parts.len() {
                 0 | 1 => "1 part".to_string(),
                 more => format!("{more} parts"),
@@ -840,27 +861,29 @@ fn build_30s_summary(
         if names.is_empty() {
             sanitize_plain_text(&overview.summary)
         } else {
-            format!("Its main parts are {names}.")
+            format!("its main parts are {names}")
         }
     });
 
     let bullet3 = sentences.get(2).cloned().unwrap_or_else(|| {
         if let Some(first_start) = overview.starts.first() {
             format!(
-                "Execution starts in {} inside {}.",
+                "it starts in {}, in {}",
                 sanitize_plain_text(&first_start.id),
-                sanitize_plain_text(&strip_trailing_parens(&first_start.part))
+                with_the(&sanitize_plain_text(&strip_trailing_parens(
+                    &spoken_part_name(&first_start.part)
+                )))
             )
         } else {
-            format!(
-                "Every file and connection in {project_name} is mapped directly from local source code."
-            )
+            "every file and link here is read from the code".to_string()
         }
     });
 
-    let bullets = [bullet1, bullet2, bullet3];
+    // Each line ends without a period, as every text of the app.
+    let bullets =
+        [bullet1, bullet2, bullet3].map(|bullet| bullet.trim_end_matches('.').to_string());
     let clipboard_text = format!(
-        "{project_name} in 30 seconds:\n- {}\n- {}\n- {}",
+        "{project_name} in 30 seconds\n- {}\n- {}\n- {}",
         bullets[0], bullets[1], bullets[2]
     );
     StorySummary {
@@ -887,7 +910,9 @@ fn collect_entry_key_files(
                 id: start.id.clone(),
                 plain_role,
                 file_name: start.name.clone(),
-                part_name: sanitize_plain_text(&strip_trailing_parens(&start.part)),
+                part_name: sanitize_plain_text(&strip_trailing_parens(&spoken_part_name(
+                    &start.part,
+                ))),
                 icon_path: icon_path_for_file(&start.id),
             }
         })
@@ -946,7 +971,7 @@ fn collect_most_relied_files(
             let part_name = part_names
                 .get(pid.as_str())
                 .copied()
-                .unwrap_or("Project")
+                .unwrap_or("top folder")
                 .to_string();
             let path = node.path.as_deref().unwrap_or(&node.id);
             StoryKeyFile {
@@ -979,11 +1004,7 @@ fn split_clean_sentences(text: &str) -> Vec<String> {
     }
     let tail = current.trim();
     if !tail.is_empty() {
-        if tail.ends_with(['.', '!', '?']) {
-            out.push(tail.to_string());
-        } else {
-            out.push(format!("{tail}."));
-        }
+        out.push(tail.to_string());
     }
     out
 }
@@ -993,16 +1014,18 @@ fn concise_two_sentences(text: &str) -> String {
     if sentences.is_empty() {
         return text.trim().to_string();
     }
+    // The app's texts end without a period: the last sentence of the two
+    // may still have the one that stood between it and the next.
     let joined = sentences.into_iter().take(2).collect::<Vec<_>>().join(" ");
+    let joined = joined.trim_end_matches('.');
     if joined.chars().count() <= 240 {
-        joined
+        joined.to_string()
     } else {
         let mut clipped: String = joined.chars().take(236).collect();
         if let Some(space) = clipped.rfind(' ') {
             clipped.truncate(space);
         }
-        clipped.push('.');
-        clipped
+        clipped.trim_end_matches([',', '.']).to_string()
     }
 }
 
@@ -1134,11 +1157,11 @@ mod tests {
         // The rest is named once, at the end of what the stop says.
         assert!(
             parts.ends_with(
-                " In all, 8 files: 5 code files, 3 other files (documents and settings)."
+                ". there are 8 files in all, 5 of them code and 3 documents or settings"
             ),
             "{parts}"
         );
-        assert_eq!(parts.matches("code files").count(), 1, "{parts}");
+        assert_eq!(parts.matches("of them code").count(), 1, "{parts}");
     }
 
     #[test]
@@ -1184,9 +1207,9 @@ mod tests {
 
     #[test]
     fn the_line_of_a_link_says_how_two_parts_are_linked_and_holds_no_timing() {
-        assert_eq!(link_words(true, 4), "With web requests");
-        assert_eq!(link_words(false, 1), "Through 1 code link");
-        assert_eq!(link_words(false, 12), "Through 12 code links");
+        assert_eq!(link_words(true, 4), "with web requests");
+        assert_eq!(link_words(false, 1), "1 place in the code connects them");
+        assert_eq!(link_words(false, 12), "12 places in the code connect them");
     }
 
     #[test]
@@ -1237,7 +1260,7 @@ mod tests {
             assert!(!bullet.contains('\u{00B7}'));
         }
         let formatted = state.format_30s_summary();
-        assert!(formatted.starts_with("UnderstandAnything in 30 seconds:\n- "));
+        assert!(formatted.starts_with("UnderstandAnything in 30 seconds\n- "));
         assert_eq!(formatted.matches("\n- ").count(), 3);
     }
 

@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::lang::is_test_path;
 use crate::model::{Confidence, EdgeKind, NodeKind};
 use crate::view::GraphIndex;
+use crate::voice::Voice;
 
 /// Choices per question: the right one and up to three wrong ones.
 const CHOICES: usize = 4;
@@ -34,6 +35,10 @@ pub struct RehearseOptions {
     /// When true, all choices map to distinct files on the Territory Map and
     /// none collides with the subject's own file.
     pub distinct_files: bool,
+    /// How the questions are worded. The map-click questions are the
+    /// desktop app's, so `rehearse_distinct_files` and `rehearse_about`
+    /// word them as it speaks.
+    pub voice: Voice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +174,7 @@ struct Maker<'a> {
     files: Vec<usize>,
     /// When true, all choices map to distinct files on the Territory Map.
     distinct_files: bool,
+    voice: Voice,
 }
 
 impl Maker<'_> {
@@ -201,6 +207,20 @@ impl Maker<'_> {
 
     fn where_is(&self, node: usize) -> String {
         self.index.nodes[node].path.clone().unwrap_or_default()
+    }
+
+    /// "`run` calls `load` on line 9 of src/app.ts": the fact behind a
+    /// question about a call.
+    fn call_fact(&self, src: usize, dst: usize, on_line: &str) -> String {
+        let (caller, called, place) = (
+            label_of(self.id(src)),
+            label_of(self.id(dst)),
+            self.where_is(src),
+        );
+        match self.voice {
+            Voice::Written => format!("`{caller}` calls `{called}`{on_line} of {place}."),
+            Voice::Spoken => format!("`{caller}` calls `{called}`{on_line} of {place}"),
+        }
     }
 
     /// Put the right choice among the wrong ones, in a random order.
@@ -323,19 +343,21 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "calls",
-                prompt: format!(
-                    "Which of these does `{}` (in {}) call?",
-                    label_of(self.id(src)),
-                    self.where_is(src)
-                ),
+                prompt: match self.voice {
+                    Voice::Written => format!(
+                        "Which of these does `{}` (in {}) call?",
+                        label_of(self.id(src)),
+                        self.where_is(src)
+                    ),
+                    Voice::Spoken => format!(
+                        "which of these does `{}` in {} call?",
+                        label_of(self.id(src)),
+                        self.where_is(src)
+                    ),
+                },
                 right: dst,
                 wrong,
-                explanation: format!(
-                    "`{}` calls `{}`{on_line} of {}.",
-                    label_of(self.id(src)),
-                    label_of(self.id(dst)),
-                    self.where_is(src)
-                ),
+                explanation: self.call_fact(src, dst, &on_line),
                 subject: src,
             },
         )
@@ -364,19 +386,21 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "called_by",
-                prompt: format!(
-                    "Which of these calls `{}` (from {})?",
-                    label_of(self.id(dst)),
-                    self.where_is(dst)
-                ),
+                prompt: match self.voice {
+                    Voice::Written => format!(
+                        "Which of these calls `{}` (from {})?",
+                        label_of(self.id(dst)),
+                        self.where_is(dst)
+                    ),
+                    Voice::Spoken => format!(
+                        "which of these calls `{}` from {}?",
+                        label_of(self.id(dst)),
+                        self.where_is(dst)
+                    ),
+                },
                 right: src,
                 wrong,
-                explanation: format!(
-                    "`{}` calls `{}`{on_line} of {}.",
-                    label_of(self.id(src)),
-                    label_of(self.id(dst)),
-                    self.where_is(src)
-                ),
+                explanation: self.call_fact(src, dst, &on_line),
                 subject: dst,
             },
         )
@@ -411,10 +435,16 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "defined_in",
-                prompt: format!("Which file holds `{label}`?"),
+                prompt: match self.voice {
+                    Voice::Written => format!("Which file holds `{label}`?"),
+                    Voice::Spoken => format!("which file is `{label}` in?"),
+                },
                 right: file,
                 wrong,
-                explanation: format!("`{label}` is written in {}{lines}.", self.id(file)),
+                explanation: match self.voice {
+                    Voice::Written => format!("`{label}` is written in {}{lines}.", self.id(file)),
+                    Voice::Spoken => format!("`{label}` is in {}{lines}", self.id(file)),
+                },
                 subject: node,
             },
         )
@@ -439,14 +469,22 @@ impl Maker<'_> {
             rng,
             Draft {
                 kind: "imports",
-                prompt: format!(
-                    "Which of these files does `{}` load with {}?",
-                    self.id(src),
-                    import_line_of(self.id(src))
-                ),
+                prompt: match self.voice {
+                    Voice::Written => format!(
+                        "Which of these files does `{}` load with {}?",
+                        self.id(src),
+                        import_line_of(self.id(src))
+                    ),
+                    Voice::Spoken => {
+                        format!("which of these files does `{}` load?", self.id(src))
+                    }
+                },
                 right: dst,
                 wrong,
-                explanation: format!("{} loads {}{on_line}.", self.id(src), self.id(dst)),
+                explanation: match self.voice {
+                    Voice::Written => format!("{} loads {}{on_line}.", self.id(src), self.id(dst)),
+                    Voice::Spoken => format!("{} loads {}{on_line}", self.id(src), self.id(dst)),
+                },
                 subject: src,
             },
         )
@@ -469,25 +507,44 @@ impl Maker<'_> {
                 && self.file_text(d).is_some_and(|text| !mentions(&text, name))
         });
         let on_line = line
-            .map(|line| format!(" (line {line})"))
+            .map(|line| match self.voice {
+                Voice::Written => format!(" (line {line})"),
+                Voice::Spoken => format!(" on line {line}"),
+            })
             .unwrap_or_default();
         self.finish(
             rng,
             Draft {
                 kind: "affected",
-                prompt: format!(
-                    "You change `{}` in {}. Which of these files uses it, so it could break?",
-                    label_of(self.id(dst)),
-                    self.id(home)
-                ),
+                prompt: match self.voice {
+                    Voice::Written => format!(
+                        "You change `{}` in {}. Which of these files uses it, so it could break?",
+                        label_of(self.id(dst)),
+                        self.id(home)
+                    ),
+                    Voice::Spoken => format!(
+                        "you change `{}` in {}. which of these files could break?",
+                        label_of(self.id(dst)),
+                        self.id(home)
+                    ),
+                },
                 right: user,
                 wrong,
-                explanation: format!(
-                    "`{}` in {} calls `{}`{on_line}, so a change to it can break that file.",
-                    label_of(self.id(src)),
-                    self.id(user),
-                    label_of(self.id(dst))
-                ),
+                explanation: match self.voice {
+                    Voice::Written => format!(
+                        "`{}` in {} calls `{}`{on_line}, so a change to it can break that file.",
+                        label_of(self.id(src)),
+                        self.id(user),
+                        label_of(self.id(dst))
+                    ),
+                    Voice::Spoken => format!(
+                        "`{}` in {} calls `{}`{on_line}, so changing `{}` can break it",
+                        label_of(self.id(src)),
+                        self.id(user),
+                        label_of(self.id(dst)),
+                        label_of(self.id(dst))
+                    ),
+                },
                 subject: dst,
             },
         )
@@ -537,6 +594,7 @@ impl GraphIndex {
             seed,
             RehearseOptions {
                 distinct_files: true,
+                voice: Voice::Spoken,
             },
             read,
         )
@@ -570,6 +628,7 @@ impl GraphIndex {
             .collect();
         let options = RehearseOptions {
             distinct_files: true,
+            voice: Voice::Spoken,
         };
         let file_in = |id: &str| {
             let file = self.file_of[*self.by_id.get(id)?]?;
@@ -656,6 +715,7 @@ impl GraphIndex {
                 .filter(|&node| is_file(node) && outside_tests(node))
                 .collect(),
             distinct_files: options.distinct_files,
+            voice: options.voice,
         };
 
         let mut rng = Rng::new(seed);

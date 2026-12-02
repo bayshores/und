@@ -1,0 +1,768 @@
+summary: It holds a web app made with React and a server made with FastAPI.
+
+{
+  "source": "generated",
+  "steps": [
+    {
+      "title": "What this project is",
+      "text": "A small web app that uploads videos of scans to its server, which stores them and lists them again. It holds a web app made with React and a server made with FastAPI.",
+      "node": null,
+      "view": "root",
+      "page": "about"
+    },
+    {
+      "title": "Its parts",
+      "text": "Web app, in `src/`: the screens people use in a web browser, made with React. Server, in `backend/`: runs on a server and answers requests from apps, made with FastAPI. Beside them: Tests (2 files), Settings (2 files) and Docs (1 file). An arrow from one box to another means the first uses the second.",
+      "node": null,
+      "view": "root",
+      "page": "parts"
+    },
+    {
+      "title": "Where it starts",
+      "text": "The web app starts in `src/main.tsx`. The server starts in `backend/app/main.py`. A start is a good first file to read: the rest of the program is reached from there.",
+      "node": null,
+      "view": "root",
+      "page": "starts"
+    },
+    {
+      "title": "From the web app to the server",
+      "text": "`main.tsx` starts the web app and leads to `api.ts`. There `createScan` sends a request to the server, and `create_scan` in `scans.py` answers it. The highlighted dashed line on the map is that request: the two are linked by the web address they share. \"From the start\" below lists every file on the way.",
+      "node": "backend/app/api/scans.py#create_scan",
+      "view": "root"
+    },
+    {
+      "title": "How it is checked",
+      "text": "2 test files check the code. A test is code that runs other code and checks the result. They are in 2 folders: `backend/` checks the server (1 file) and `src/` checks the web app (1 file). Zoom into a folder to see its tests.",
+      "node": null,
+      "view": "layer:test"
+    }
+  ],
+  "explain": "A small web app that uploads videos of scans to its server, which stores them and lists them again. It holds a web app made with React and a server made with FastAPI. The web app starts in src/main.tsx and the server in backend/app/main.py. When someone uses the web app, createScan in api.ts sends a request to the server, and create_scan in scans.py answers it. 2 test files check it."
+}
+
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `getScan` (in src/api.ts) call?",
+    "choices": [
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`getScan` calls `getJson` on line 17 of src/api.ts.",
+    "node": "src/api.ts#getScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `get_scan`?",
+    "choices": [
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "backend/app/main.py",
+        "id": "backend/app/main.py",
+        "file": "backend/app/main.py"
+      },
+      {
+        "label": "src/client.ts",
+        "id": "src/client.ts",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`get_scan` is written in backend/app/api/scans.py, lines 23 to 24.",
+    "node": "backend/app/api/scans.py#get_scan",
+    "view": "backend/app/api/scans.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `uploadVideo` (from src/api.ts)?",
+    "choices": [
+      {
+        "label": "getScan",
+        "id": "src/api.ts#getScan",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`start` calls `uploadVideo` on line 5 of src/main.tsx.",
+    "node": "src/api.ts#uploadVideo",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "imports",
+    "prompt": "Which of these files does `backend/app/main.py` load with an `import` line?",
+    "choices": [
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
+      },
+      {
+        "label": "backend/app/__init__.py",
+        "id": "backend/app/__init__.py",
+        "file": "backend/app/__init__.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "backend/app/main.py loads backend/app/api/scans.py on line 5.",
+    "node": "backend/app/main.py",
+    "view": "layer:server"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `postJson` in src/client.ts. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
+      },
+      {
+        "label": "backend/app/__init__.py",
+        "id": "backend/app/__init__.py",
+        "file": "backend/app/__init__.py"
+      },
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`createScan` in src/api.ts calls `postJson` (line 6), so a change to it can break that file.",
+    "node": "src/client.ts#postJson",
+    "view": "src/client.ts"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `start` (in src/main.tsx) call?",
+    "choices": [
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "get_scan",
+        "id": "backend/app/api/scans.py#get_scan",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "createScan",
+        "id": "src/api.ts#createScan",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`start` calls `createScan` on line 4 of src/main.tsx.",
+    "node": "src/main.tsx#start",
+    "view": "src/main.tsx"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `upload_video`?",
+    "choices": [
+      {
+        "label": "backend/app/__init__.py",
+        "id": "backend/app/__init__.py",
+        "file": "backend/app/__init__.py"
+      },
+      {
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "src/client.ts",
+        "id": "src/client.ts",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`upload_video` is written in backend/app/api/scans.py, lines 17 to 19.",
+    "node": "backend/app/api/scans.py#upload_video",
+    "view": "backend/app/api/scans.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `getJson` (from src/client.ts)?",
+    "choices": [
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`listScans` calls `getJson` on line 21 of src/api.ts.",
+    "node": "src/client.ts#getJson",
+    "view": "src/client.ts"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `start` (in src/main.tsx) call?",
+    "choices": [
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "uploadVideo",
+        "id": "src/api.ts#uploadVideo",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`start` calls `uploadVideo` on line 5 of src/main.tsx.",
+    "node": "src/main.tsx#start",
+    "view": "src/main.tsx"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `getScan`?",
+    "choices": [
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "src/client.ts",
+        "id": "src/client.ts",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`getScan` is written in src/api.ts, lines 16 to 18.",
+    "node": "src/api.ts#getScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `getJson` (from src/client.ts)?",
+    "choices": [
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`listScans` calls `getJson` on line 21 of src/api.ts.",
+    "node": "src/client.ts#getJson",
+    "view": "src/client.ts"
+  },
+  {
+    "kind": "imports",
+    "prompt": "Which of these files does `backend/app/main.py` load with an `import` line?",
+    "choices": [
+      {
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      },
+      {
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 3,
+    "explanation": "backend/app/main.py loads backend/app/api/scans.py on line 5.",
+    "node": "backend/app/main.py",
+    "view": "layer:server"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `postJson` in src/client.ts. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`createScan` in src/api.ts calls `postJson` (line 6), so a change to it can break that file.",
+    "node": "src/client.ts#postJson",
+    "view": "src/client.ts"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `getScan` (in src/api.ts) call?",
+    "choices": [
+      {
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`getScan` calls `getJson` on line 17 of src/api.ts.",
+    "node": "src/api.ts#getScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `createScan`?",
+    "choices": [
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      },
+      {
+        "label": "src/client.ts",
+        "id": "src/client.ts",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`createScan` is written in src/api.ts, lines 5 to 8.",
+    "node": "src/api.ts#createScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `createScan` (from src/api.ts)?",
+    "choices": [
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "getScan",
+        "id": "src/api.ts#getScan",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`start` calls `createScan` on line 4 of src/main.tsx.",
+    "node": "src/api.ts#createScan",
+    "view": "src/api.ts"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `createScan` (in src/api.ts) call?",
+    "choices": [
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "uploadVideo",
+        "id": "src/api.ts#uploadVideo",
+        "file": "src/api.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`createScan` calls `postJson` on line 6 of src/api.ts.",
+    "node": "src/api.ts#createScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `create_scan`?",
+    "choices": [
+      {
+        "label": "backend/app/__init__.py",
+        "id": "backend/app/__init__.py",
+        "file": "backend/app/__init__.py"
+      },
+      {
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`create_scan` is written in backend/app/api/scans.py, lines 10 to 13.",
+    "node": "backend/app/api/scans.py#create_scan",
+    "view": "backend/app/api/scans.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `uploadVideo` (from src/api.ts)?",
+    "choices": [
+      {
+        "label": "createScan",
+        "id": "src/api.ts#createScan",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`start` calls `uploadVideo` on line 5 of src/main.tsx.",
+    "node": "src/api.ts#uploadVideo",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "imports",
+    "prompt": "Which of these files does `src/main.tsx` load with an `import` line?",
+    "choices": [
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      },
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "src/main.tsx loads src/api.ts on line 1.",
+    "node": "src/main.tsx",
+    "view": "layer:web-app"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `getJson` in src/client.ts. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/api.ts",
+        "id": "src/api.ts",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "backend/app/__init__.py",
+        "id": "backend/app/__init__.py",
+        "file": "backend/app/__init__.py"
+      },
+      {
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`listScans` in src/api.ts calls `getJson` (line 21), so a change to it can break that file.",
+    "node": "src/client.ts#getJson",
+    "view": "src/client.ts"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `getScan` (in src/api.ts) call?",
+    "choices": [
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`getScan` calls `getJson` on line 17 of src/api.ts.",
+    "node": "src/api.ts#getScan",
+    "view": "src/api.ts"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `start`?",
+    "choices": [
+      {
+        "label": "backend/app/main.py",
+        "id": "backend/app/main.py",
+        "file": "backend/app/main.py"
+      },
+      {
+        "label": "src/client.ts",
+        "id": "src/client.ts",
+        "file": "src/client.ts"
+      },
+      {
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "backend/app/api/scans.py",
+        "id": "backend/app/api/scans.py",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`start` is written in src/main.tsx, lines 3 to 6.",
+    "node": "src/main.tsx#start",
+    "view": "src/main.tsx"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `createScan` (from src/api.ts)?",
+    "choices": [
+      {
+        "label": "get_scan",
+        "id": "backend/app/api/scans.py#get_scan",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
+      },
+      {
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`start` calls `createScan` on line 4 of src/main.tsx.",
+    "node": "src/api.ts#createScan",
+    "view": "src/api.ts"
+  }
+]

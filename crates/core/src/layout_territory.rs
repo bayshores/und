@@ -48,10 +48,10 @@ pub enum ShelfKind {
 impl ShelfKind {
     pub fn title(self) -> &'static str {
         match self {
-            ShelfKind::StartsAndShell => "Starts & Shell",
-            ShelfKind::Screens => "Screens",
-            ShelfKind::SharedPieces => "Shared Pieces",
-            ShelfKind::DataAndHelpers => "Data & Helpers",
+            ShelfKind::StartsAndShell => "starts & shell",
+            ShelfKind::Screens => "screens",
+            ShelfKind::SharedPieces => "shared pieces",
+            ShelfKind::DataAndHelpers => "data & helpers",
         }
     }
 
@@ -59,10 +59,10 @@ impl ShelfKind {
     /// from the code, the same one `shelf_from_facts` checks.
     pub fn means(self) -> &'static str {
         match self {
-            ShelfKind::StartsAndShell => "The program starts here, or it is not code",
-            ShelfKind::Screens => "Shows other files, and no file but a start shows it",
-            ShelfKind::SharedPieces => "Shown by a file, or used by several and uses others",
-            ShelfKind::DataAndHelpers => "All other code",
+            ShelfKind::StartsAndShell => "the program starts here, or it is not code",
+            ShelfKind::Screens => "shows other files, and no file but a start shows it",
+            ShelfKind::SharedPieces => "shown by a file, or used by several and uses others",
+            ShelfKind::DataAndHelpers => "all other code",
         }
     }
 
@@ -639,8 +639,8 @@ fn cluster_flat_overflow(
             let (id, label, plain, opens) = if folder.is_empty() {
                 (
                     format!("cluster:{}|root", view.id),
-                    format!("{} top-level files", members.len()),
-                    "Top-Level Files".to_string(),
+                    format!("{} files in the top folder", members.len()),
+                    "files in the top folder".to_string(),
                     Some(view.id.clone()),
                 )
             } else {
@@ -1080,7 +1080,7 @@ fn make_bus(sel: &TerritoryCard, req: &RouteRequest, mut sel_to_peer: Vec<(f32, 
 }
 
 /// Turns raw clustered group titles like `"Coded.tsx + 1"` or `"store.rs + 2"`
-/// into clean beginner plain English (`"Coded & 1 more"`, `"Store & 2 more"`)
+/// into clean beginner plain English (`"coded and 1 more"`, `"Store & 2 more"`)
 /// without extension jargon.
 fn humanize_group_label(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -1099,12 +1099,12 @@ fn humanize_group_label(raw: &str) -> String {
             clean_head
         };
         if let Ok(extra) = tail.trim().parse::<usize>() {
-            return format!("{label_head} & {extra} more");
+            return format!("{label_head} and {extra} more");
         }
-        return format!("{label_head} & {}", tail.trim());
+        return format!("{label_head} and {}", tail.trim());
     }
     if trimmed.contains(' ') {
-        return trimmed.to_string();
+        return crate::parts::spoken_part_name(trimmed);
     }
     let clean = crate::plain::humanize_words(trimmed);
     if clean.is_empty() {
@@ -1459,10 +1459,13 @@ mod tests {
 
     #[test]
     fn group_labels_strip_extensions_into_plain_english() {
-        assert_eq!(humanize_group_label("Coded.tsx + 1"), "Coded & 1 more");
-        assert_eq!(humanize_group_label("StepBar.tsx + 2"), "Step Bar & 2 more");
-        assert_eq!(humanize_group_label("store.rs + 1"), "Store & 1 more");
-        assert_eq!(humanize_group_label("Web app"), "Web app");
+        assert_eq!(humanize_group_label("Coded.tsx + 1"), "coded and 1 more");
+        assert_eq!(
+            humanize_group_label("StepBar.tsx + 2"),
+            "step bar and 2 more"
+        );
+        assert_eq!(humanize_group_label("store.rs + 1"), "store and 1 more");
+        assert_eq!(humanize_group_label("Web app"), "web app");
     }
 
     // --- A measurement, not a check (issue #131) ---

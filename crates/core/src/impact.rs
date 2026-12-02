@@ -120,6 +120,27 @@ pub struct Impact {
     pub tests: Vec<String>,
 }
 
+/// Words in the message `changes_since` gives for a folder that is not
+/// in git. The desktop app finds this case by them and shows its own
+/// words for it.
+pub const NOT_A_GIT_PROJECT: &str = "is not a git project";
+
+/// The start of the message `changes_since` gives for a git project
+/// without a commit. The desktop app finds this case by it.
+pub const NO_COMMITS_YET: &str = "this project has no commits yet";
+
+/// The start of the message for a computer without git.
+pub const GIT_DID_NOT_RUN: &str = "could not run git";
+
+/// The end of the messages for a commit name that is wrong.
+pub const COMMIT_EXAMPLES: &str = "Examples: HEAD, HEAD~1, main, a1b2c3d";
+
+/// Words of the message for a commit name git would read as an option.
+pub const NOT_A_COMMIT_NAME: &str = "is not a commit name";
+
+/// The start of the message for a commit name git does not know.
+pub const NO_COMMIT_CALLED: &str = "git knows no commit called";
+
 /// Run git in the project folder and return what it printed.
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     // `core.fsmonitor` in a repository's settings can name a program for
@@ -132,7 +153,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         .output()
     {
         Ok(output) => output,
-        Err(error) => bail!("could not run git ({error}). Is git installed?"),
+        Err(error) => bail!("{GIT_DID_NOT_RUN} ({error}). Is git installed?"),
     };
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
@@ -156,7 +177,7 @@ fn check_commit_name(since: &str) -> Result<()> {
         || since.starts_with('-')
         || !since.chars().all(allowed)
     {
-        bail!("`{since}` is not a commit name. Examples: HEAD, HEAD~1, main, a1b2c3d");
+        bail!("`{since}` {NOT_A_COMMIT_NAME}. {COMMIT_EXAMPLES}");
     }
     Ok(())
 }
@@ -167,12 +188,12 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     check_commit_name(since)?;
     if git(root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
         bail!(
-            "{} is not a git project, so there is no earlier version to compare with. To start using git, run `git init` in that folder and make a first commit",
+            "{} {NOT_A_GIT_PROJECT}, so there is no earlier version to compare with. To start using git, run `git init` in that folder and make a first commit",
             root.display()
         );
     }
     if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
-        bail!("this project has no commits yet. Make a first commit, then changes after it can be shown");
+        bail!("{NO_COMMITS_YET}. Make a first commit, then changes after it can be shown");
     }
     if git(
         root,
@@ -185,7 +206,7 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     )
     .is_err()
     {
-        bail!("git knows no commit called `{since}`. Examples: HEAD, HEAD~1, main, a1b2c3d");
+        bail!("{NO_COMMIT_CALLED} `{since}`. {COMMIT_EXAMPLES}");
     }
 
     let names = git(

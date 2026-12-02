@@ -12,14 +12,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::{first_sentence, shorten};
 use crate::model::{EdgeKind, NodeKind};
-use crate::parts::{Part, TEST_PART};
+use crate::parts::{spoken_description, Part, PartKind, TEST_PART};
 use crate::route::{Route, RouteStep};
 use crate::view::{GraphIndex, ROOT_VIEW};
+use crate::voice::Voice;
 
 /// The most stops a tour has. More than this is a manual, not a tour.
 pub const MAX_STEPS: usize = 12;
 pub const TITLE_LIMIT: usize = 80;
 pub const TEXT_LIMIT: usize = 600;
+
+/// How the title of the stop about the way from an app to its server
+/// starts: "From the web app to the server". The desktop app finds that
+/// stop by it.
+pub const REQUEST_STOP_TITLE: &str = "From the ";
+
+/// How the title of the stop about the files most of the code uses
+/// starts. The desktop app finds that stop by it.
+pub const RELIED_STOP_TITLE: &str = "What most of the code relies on";
 
 /// File names that usually hold the start of a program.
 pub(crate) const ENTRY_NAMES: &[&str] = &[
@@ -109,6 +119,18 @@ pub(crate) fn plain_name(part: &Part) -> String {
     }
 }
 
+/// A part's name as the desktop app says it in a sentence: "the web
+/// app", but "backend/" for a part named after its folder, where "the"
+/// would read oddly.
+fn spoken_the(part: &Part) -> String {
+    let name = plain_name(part);
+    if name.ends_with('/') {
+        name
+    } else {
+        format!("the {name}")
+    }
+}
+
 pub(crate) type FileLinks = BTreeMap<usize, BTreeSet<usize>>;
 
 impl GraphIndex {
@@ -181,6 +203,12 @@ impl GraphIndex {
     /// is, its parts, where each program starts, what happens when someone
     /// uses it, what most of the code relies on, and how it is checked.
     pub fn generated_tour(&self) -> Tour {
+        self.generated_tour_in(Voice::Written)
+    }
+
+    /// `generated_tour` in the given voice. The titles are the same in
+    /// both voices; the texts differ.
+    pub fn generated_tour_in(&self, voice: Voice) -> Tour {
         let (_, uses) = self.file_links();
         let sources: Vec<usize> = (0..self.nodes.len())
             .filter(|&index| {
@@ -191,7 +219,7 @@ impl GraphIndex {
             .collect();
         let programs = self.program_parts();
         let about = self.readmes.get("");
-        let summary = self.summary();
+        let summary = self.summary_in(voice);
         // The paragraph at the end of the tour, built along the way.
         let mut explain: Vec<String> = Vec::new();
         if let Some(about) = about {
@@ -223,7 +251,11 @@ impl GraphIndex {
         // 2. Its parts.
         if !self.parts.is_empty() {
             steps.push(page(
-                self.step_for("Its parts".to_string(), self.parts_text(&programs), None),
+                self.step_for(
+                    "Its parts".to_string(),
+                    self.parts_text(&programs, voice),
+                    None,
+                ),
                 "parts",
             ));
         }
@@ -242,17 +274,32 @@ impl GraphIndex {
                 })
                 .collect();
             if !files.is_empty() {
-                where_text.push(format!(
-                    "The {} starts in {}.",
-                    plain_name(part),
-                    join_words(&files)
-                ));
+                where_text.push(match voice {
+                    Voice::Written => {
+                        format!("The {} starts in {}.", plain_name(part), join_words(&files))
+                    }
+                    Voice::Spoken => {
+                        format!("{} starts in {}", spoken_the(part), join_words(&files))
+                    }
+                });
             }
         }
         if !where_text.is_empty() {
-            where_text.push("A start is a good first file to read: the rest of the program is reached from there.".to_string());
+            let text = match voice {
+                Voice::Written => {
+                    where_text.push("A start is a good first file to read: the rest of the program is reached from there.".to_string());
+                    where_text.join(" ")
+                }
+                Voice::Spoken => {
+                    where_text.push(
+                        "a start is the best first file to read, everything else runs from there"
+                            .to_string(),
+                    );
+                    where_text.join(". ")
+                }
+            };
             steps.push(page(
-                self.step_for("Where it starts".to_string(), where_text.join(" "), None),
+                self.step_for("Where it starts".to_string(), text, None),
                 "starts",
             ));
         }
@@ -276,18 +323,24 @@ impl GraphIndex {
                 .enumerate()
                 .map(|(at, (file, part))| {
                     let path = &self.nodes[*file].id;
-                    if at == 0 {
-                        format!("The {} starts in {path}", plain_name(part))
-                    } else {
-                        format!("the {} in {path}", plain_name(part))
+                    match (at, voice) {
+                        (0, Voice::Written) => {
+                            format!("The {} starts in {path}", plain_name(part))
+                        }
+                        (0, Voice::Spoken) => format!("{} starts in {path}", spoken_the(part)),
+                        (_, Voice::Written) => format!("the {} in {path}", plain_name(part)),
+                        (_, Voice::Spoken) => format!("{} in {path}", spoken_the(part)),
                     }
                 })
                 .collect();
-            explain.push(format!("{}.", said.join(" and ")));
+            explain.push(match voice {
+                Voice::Written => format!("{}.", said.join(" and ")),
+                Voice::Spoken => said.join(" and "),
+            });
         }
 
         // 4. What happens when someone uses it.
-        if let Some((step, sentence)) = self.story() {
+        if let Some((step, sentence)) = self.story(voice) {
             if let Some(id) = &step.node {
                 if let Some(&node) = self.by_id.get(id) {
                     visited.insert(node);
@@ -319,48 +372,73 @@ impl GraphIndex {
         if let Some(&first) = relied.first() {
             let listed: Vec<String> = relied
                 .iter()
-                .map(|&file| format!("`{}` (used by {})", self.nodes[file].name, listed[file]))
+                .map(|&file| match voice {
+                    Voice::Written => {
+                        format!("`{}` (used by {})", self.nodes[file].name, listed[file])
+                    }
+                    Voice::Spoken => {
+                        format!(
+                            "`{}` ({})",
+                            self.nodes[file].name,
+                            count(listed[file], "file")
+                        )
+                    }
+                })
                 .collect();
             let names: Vec<&str> = relied
                 .iter()
                 .map(|&file| self.nodes[file].name.as_str())
                 .collect();
-            let why = format!(
-                "The files the most code uses: {}. A change in one of them reaches every file that uses it.",
-                join_words(&listed)
-            );
-            let mut step = self.step_for(
-                format!(
-                    "What most of the code relies on: {}",
-                    self.nodes[first].name
+            let why = match voice {
+                Voice::Written => format!(
+                    "The files the most code uses: {}. A change in one of them reaches every file that uses it.",
+                    join_words(&listed)
                 ),
+                Voice::Spoken => format!(
+                    "most of the code uses {}. a change to one of them reaches every file that uses it",
+                    join_words(&listed)
+                ),
+            };
+            let mut step = self.step_for(
+                format!("{RELIED_STOP_TITLE}: {}", self.nodes[first].name),
                 why.clone(),
                 Some(first),
             );
             step.why = why;
             steps.push(step);
-            explain.push(format!(
-                "Much of the code relies on {}.",
-                join_words(&names)
-            ));
+            explain.push(match voice {
+                Voice::Written => format!("Much of the code relies on {}.", join_words(&names)),
+                Voice::Spoken => format!("much of the code uses {}", join_words(&names)),
+            });
             visited.extend(relied.iter().copied());
         }
 
         // 6. How it is checked.
-        if let Some((step, checks)) = self.tests_stop(&uses) {
+        if let Some((step, checks)) = self.tests_stop(&uses, voice) {
             steps.push(step);
-            explain.push(format!("{checks} it."));
+            explain.push(match voice {
+                Voice::Written => format!("{checks} it."),
+                Voice::Spoken => format!("{checks} it"),
+            });
         }
 
         steps.truncate(MAX_STEPS);
         Tour {
             source: "generated",
             steps,
-            explain: explain.join(" ").replace('`', ""),
+            explain: match voice {
+                Voice::Written => explain.join(" "),
+                Voice::Spoken => explain
+                    .iter()
+                    .map(|sentence| sentence.trim_end_matches('.'))
+                    .collect::<Vec<_>>()
+                    .join(". "),
+            }
+            .replace('`', ""),
         }
     }
 
-    fn tests_stop(&self, uses: &FileLinks) -> Option<(TourStep, String)> {
+    fn tests_stop(&self, uses: &FileLinks, voice: Voice) -> Option<(TourStep, String)> {
         let layer = self.part_by_id(TEST_PART)?;
         let tests = self.files_in_layer(layer);
         let checks = if tests.len() == 1 {
@@ -368,9 +446,14 @@ impl GraphIndex {
         } else {
             format!("{} check", count(tests.len(), "test file"))
         };
-        let intro = format!(
-            "{checks} the code. A test is code that runs other code and checks the result."
-        );
+        let intro = match voice {
+            Voice::Written => format!(
+                "{checks} the code. A test is code that runs other code and checks the result."
+            ),
+            Voice::Spoken => format!(
+                "{checks} the code. a test is code that runs other code and checks the result"
+            ),
+        };
         let title = "How it is checked".to_string();
         let view_id = format!("layer:{TEST_PART}");
         let mut files_by_box: HashMap<String, Vec<usize>> = HashMap::new();
@@ -394,7 +477,7 @@ impl GraphIndex {
             });
             let folders = boxes.iter().all(|(node, _)| node.kind == "folder");
             let place = if folders { "folder" } else { "place" };
-            let zoom = if folders {
+            let zoom = if folders && voice == Voice::Written {
                 " Zoom into a folder to see its tests."
             } else {
                 ""
@@ -410,19 +493,36 @@ impl GraphIndex {
                     format!("{name} ({})", count(files.len(), "file"))
                 })
                 .collect();
-            let mut text = format!(
-                "{intro} They are in {places}: {}.{zoom}",
-                join_words(&listed)
-            );
+            let in_places = |listed: &[String], more: Option<String>| match (voice, more) {
+                (Voice::Written, None) if listed.is_empty() => {
+                    format!("{intro} They are in {places}.")
+                }
+                (Voice::Written, None) => format!(
+                    "{intro} They are in {places}: {}.{zoom}",
+                    join_words(listed)
+                ),
+                (Voice::Written, Some(more)) => format!(
+                    "{intro} They are in {places}: {} and {more}.",
+                    listed.join(", ")
+                ),
+                (Voice::Spoken, None) if listed.is_empty() => {
+                    format!("{intro}. they're in {places}")
+                }
+                (Voice::Spoken, None) => {
+                    format!("{intro}. they're in {places}. {}", join_words(listed))
+                }
+                (Voice::Spoken, Some(more)) => format!(
+                    "{intro}. they're in {places}. {} and {more}",
+                    listed.join(", ")
+                ),
+            };
+            let mut text = in_places(&listed, None);
             while text.chars().count() >= TEXT_LIMIT && listed.pop().is_some() {
                 let more = count(boxes.len() - listed.len(), &format!("more {place}"));
                 text = if listed.is_empty() {
-                    format!("{intro} They are in {places}.")
+                    in_places(&listed, None)
                 } else {
-                    format!(
-                        "{intro} They are in {places}: {} and {more}.",
-                        listed.join(", ")
-                    )
+                    in_places(&listed, Some(more))
                 };
             }
             let mut step = self.step_for(title, text, None);
@@ -437,27 +537,53 @@ impl GraphIndex {
             )
         })?;
         let test = &self.nodes[biggest_test];
-        let location = if layer.folder.is_empty() {
-            match test.id.rfind('/') {
-                Some(end) => format!("This test is in `{}`.", &test.id[..=end]),
-                None => "This test is in the project's top folder.".to_string(),
+        let location = match (voice, layer.folder.is_empty(), test.id.rfind('/')) {
+            (Voice::Written, true, Some(end)) => format!("This test is in `{}`.", &test.id[..=end]),
+            (Voice::Written, true, None) => "This test is in the project's top folder.".to_string(),
+            (Voice::Written, false, _) => {
+                let subject = if tests.len() == 1 {
+                    "It is"
+                } else {
+                    "They are all"
+                };
+                format!("{subject} in `{}`.", layer.folder)
             }
-        } else {
-            let subject = if tests.len() == 1 {
-                "It is"
-            } else {
-                "They are all"
-            };
-            format!("{subject} in `{}`.", layer.folder)
+            (Voice::Spoken, true, Some(end)) => format!("this test is in `{}`", &test.id[..=end]),
+            (Voice::Spoken, true, None) => "this test is in the project's top folder".to_string(),
+            (Voice::Spoken, false, _) => {
+                let subject = if tests.len() == 1 {
+                    "it's"
+                } else {
+                    "they're all"
+                };
+                format!("{subject} in `{}`", layer.folder)
+            }
         };
-        let mut text = format!(
-            "{intro} `{}` is the one that reaches the most files. {location}",
-            test.name
-        );
+        let mut text = match voice {
+            Voice::Written => format!(
+                "{intro} `{}` is the one that reaches the most files. {location}",
+                test.name
+            ),
+            Voice::Spoken => format!(
+                "{intro}. `{}` is the one that reaches the most files. {location}",
+                test.name
+            ),
+        };
         if text.chars().count() >= TEXT_LIMIT {
-            text = format!("{intro} The map shows the test that reaches the most files.");
-            if text.chars().count() + 1 + location.chars().count() < TEXT_LIMIT {
-                text.push(' ');
+            text = match voice {
+                Voice::Written => {
+                    format!("{intro} The map shows the test that reaches the most files.")
+                }
+                Voice::Spoken => {
+                    format!("{intro}. the map shows the test that reaches the most files")
+                }
+            };
+            let between = match voice {
+                Voice::Written => " ",
+                Voice::Spoken => ". ",
+            };
+            if text.chars().count() + between.len() + location.chars().count() < TEXT_LIMIT {
+                text.push_str(between);
                 text.push_str(&location);
             }
         }
@@ -466,15 +592,35 @@ impl GraphIndex {
 
     /// "Web app, in `src/`: the screens people use in a web browser, made
     /// with React. ... Beside them: Tests (28 files) and Docs (12 files)."
-    fn parts_text(&self, programs: &[&Part]) -> String {
+    /// The desktop app says: "in `src/` there's the web app, the screens
+    /// people use in a web browser, made with React. ... next to them are
+    /// tests (28 files) and docs (12 files)".
+    fn parts_text(&self, programs: &[&Part], voice: Voice) -> String {
         let mut text: Vec<String> = programs
             .iter()
-            .map(|part| {
-                let line = lower_first(first_sentence(&part.description));
-                if part.folder.is_empty() {
-                    format!("{}: {line}", part.name)
-                } else {
-                    format!("{}, in `{}`: {line}", part.name, part.folder)
+            .map(|part| match voice {
+                Voice::Written => {
+                    let line = lower_first(first_sentence(&part.description));
+                    if part.folder.is_empty() {
+                        format!("{}: {line}", part.name)
+                    } else {
+                        format!("{}, in `{}`: {line}", part.name, part.folder)
+                    }
+                }
+                Voice::Spoken if part.kind == PartKind::Code && !part.folder.is_empty() => {
+                    format!("there's code in `{}`", part.folder)
+                }
+                Voice::Spoken => {
+                    let line = spoken_description(part);
+                    if part.folder.is_empty() {
+                        format!("there's the {}, {line}", plain_name(part))
+                    } else {
+                        format!(
+                            "in `{}` there's the {}, {line}",
+                            part.folder,
+                            plain_name(part)
+                        )
+                    }
                 }
             })
             .collect();
@@ -484,22 +630,42 @@ impl GraphIndex {
             .filter(|part| !part.kind.is_program())
             .filter_map(|part| {
                 let files = self.files_in_layer(part).len();
-                (files > 0).then(|| format!("{} ({})", part.name, count(files, "file")))
+                let name = match voice {
+                    Voice::Written => part.name.clone(),
+                    Voice::Spoken => plain_name(part),
+                };
+                (files > 0).then(|| format!("{name} ({})", count(files, "file")))
             })
             .collect();
-        if !others.is_empty() {
-            let beside = if programs.len() == 1 { "it" } else { "them" };
-            text.push(format!("Beside {beside}: {}.", join_words(&others)));
+        match voice {
+            Voice::Written => {
+                if !others.is_empty() {
+                    let beside = if programs.len() == 1 { "it" } else { "them" };
+                    text.push(format!("Beside {beside}: {}.", join_words(&others)));
+                }
+                text.push(
+                    "An arrow from one box to another means the first uses the second.".to_string(),
+                );
+                text.join(" ")
+            }
+            Voice::Spoken => {
+                if !others.is_empty() {
+                    let beside = if programs.len() == 1 { "it" } else { "them" };
+                    text.push(format!("next to {beside} are {}", join_words(&others)));
+                }
+                text.push(
+                    "a line from one block to another means the first uses the second".to_string(),
+                );
+                text.join(". ")
+            }
         }
-        text.push("An arrow from one box to another means the first uses the second.".to_string());
-        text.join(" ")
     }
 
     /// The stop that follows what happens when someone uses the project:
     /// from an app's start, through a request, to the server code that
     /// answers it. Without a server: from the start to the file most of
     /// the code uses. Also gives the sentence about it for the end.
-    fn story(&self) -> Option<(TourStep, String)> {
+    fn story(&self, voice: Voice) -> Option<(TourStep, String)> {
         // Requests from one program to another, by the code that answers.
         let mut answers: Vec<(usize, usize)> = Vec::new();
         for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
@@ -575,15 +741,21 @@ impl GraphIndex {
             }
         }
         if let Some((_, request, answer, route)) = best {
-            return Some(self.request_story(request, answer, &route));
+            return Some(self.request_story(request, answer, &route, voice));
         }
-        self.run_story()
+        self.run_story(voice)
     }
 
     /// "Follow the numbered boxes. `main.tsx` starts the web app and leads
     /// through ... to `scans.ts`. There `createScan` sends a request to the
     /// server, and `create_scan` in `scans.py` answers it."
-    fn request_story(&self, request: usize, answer: usize, route: &Route) -> (TourStep, String) {
+    fn request_story(
+        &self,
+        request: usize,
+        answer: usize,
+        route: &Route,
+        voice: Voice,
+    ) -> (TourStep, String) {
         let file_steps: Vec<&RouteStep> = route
             .steps
             .iter()
@@ -616,35 +788,52 @@ impl GraphIndex {
         let request_file_name = &self.nodes[request_file].name;
         let answer_name = &self.nodes[answer].name;
         let answer_file_name = &self.nodes[answer_file].name;
+        let (in_start, there) = match voice {
+            Voice::Written => ("In", "There"),
+            Voice::Spoken => ("in", "there"),
+        };
         let way = if start == request_file_name {
-            format!("In `{start}`, which starts the {app},")
+            format!("{in_start} `{start}`, which starts the {app},")
         } else if between.is_empty() {
-            format!("`{start}` starts the {app} and leads to `{request_file_name}`. There")
+            format!("`{start}` starts the {app} and leads to `{request_file_name}`. {there}")
         } else {
             format!(
-                "`{start}` starts the {app} and leads through {} to `{request_file_name}`. There",
+                "`{start}` starts the {app} and leads through {} to `{request_file_name}`. {there}",
                 join_words(&shortened(between, 3))
             )
         };
-        let text = format!(
-            "{way} `{request_name}` sends a request to the {server}, and `{answer_name}` in `{answer_file_name}` answers it. The highlighted dashed line on the map is that request: the two are linked by the web address they share. \"From the start\" below lists every file on the way."
-        );
+        // The desktop app's map shows no dashed line and has no list
+        // called "From the start" beside this text: its words stop at the
+        // answer.
+        let text = match voice {
+            Voice::Written => format!(
+                "{way} `{request_name}` sends a request to the {server}, and `{answer_name}` in `{answer_file_name}` answers it. The highlighted dashed line on the map is that request: the two are linked by the web address they share. \"From the start\" below lists every file on the way."
+            ),
+            Voice::Spoken => format!(
+                "{way} `{request_name}` sends a request to the {server}, and `{answer_name}` in `{answer_file_name}` answers it"
+            ),
+        };
         let mut step = self.step_for(
-            format!("From the {app} to the {server}"),
+            format!("{REQUEST_STOP_TITLE}{app} to the {server}"),
             text,
             Some(answer),
         );
         // The top view shows both programs and the way between them.
         step.view = ROOT_VIEW.to_string();
-        let sentence = format!(
-            "When someone uses the {app}, {request_name} in {request_file_name} sends a request to the {server}, and {answer_name} in {answer_file_name} answers it."
-        );
+        let sentence = match voice {
+            Voice::Written => format!(
+                "When someone uses the {app}, {request_name} in {request_file_name} sends a request to the {server}, and {answer_name} in {answer_file_name} answers it."
+            ),
+            Voice::Spoken => format!(
+                "when someone uses the {app}, {request_name} in {request_file_name} sends a request to the {server}, and {answer_name} in {answer_file_name} answers it"
+            ),
+        };
         (step, sentence)
     }
 
     /// Without a server: the way from the start to the file most of the
     /// code uses.
-    fn run_story(&self) -> Option<(TourStep, String)> {
+    fn run_story(&self, voice: Voice) -> Option<(TourStep, String)> {
         let start = *self.entry_files().first()?;
         let listed = &self.users;
         let mut targets: Vec<usize> = (0..self.nodes.len())
@@ -680,16 +869,30 @@ impl GraphIndex {
                 .and_then(|&node| self.layer_of(node))
                 .filter(|_| self.program_parts().len() > 1)
                 .map_or("it".to_string(), |part| format!("the {}", plain_name(part)));
-            let text = format!(
-                "When {program} runs, {first} leads through {} to {last} (used by {}). This is the way most of the work goes. The numbered boxes on the map show it in order.",
-                join_words(&between),
-                listed[target]
-            );
+            // The desktop app's map numbers no blocks, so its words leave
+            // the numbered boxes out.
+            let text = match voice {
+                Voice::Written => format!(
+                    "When {program} runs, {first} leads through {} to {last} (used by {}). This is the way most of the work goes. The numbered boxes on the map show it in order.",
+                    join_words(&between),
+                    listed[target]
+                ),
+                Voice::Spoken => format!(
+                    "when {program} runs, {first} leads through {} to {last}. most of the work goes this way",
+                    join_words(&between)
+                ),
+            };
             let step = self.step_for("What happens when it runs".to_string(), text, Some(target));
-            let sentence = format!(
-                "When {program} runs, {first} leads through {} to {last}.",
-                join_words(&between)
-            )
+            let sentence = match voice {
+                Voice::Written => format!(
+                    "When {program} runs, {first} leads through {} to {last}.",
+                    join_words(&between)
+                ),
+                Voice::Spoken => format!(
+                    "when {program} runs, {first} leads through {} to {last}",
+                    join_words(&between)
+                ),
+            }
             .replace('`', "");
             return Some((step, sentence));
         }
@@ -699,6 +902,12 @@ impl GraphIndex {
     /// The tour to show: the one an AI worded (`stored`, as JSON) if it
     /// still fits the graph, else the generated one.
     pub fn tour(&self, stored: Option<&str>) -> Tour {
+        self.tour_in(stored, Voice::Written)
+    }
+
+    /// `tour` in the given voice. A tour an AI worded stays as it wrote
+    /// it; only the generated one has a voice.
+    pub fn tour_in(&self, stored: Option<&str>, voice: Voice) -> Tour {
         let stored: Vec<TourStep> = stored
             .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default();
@@ -713,7 +922,7 @@ impl GraphIndex {
                 Some(step)
             })
             .collect();
-        let generated = self.generated_tour();
+        let generated = self.generated_tour_in(voice);
         if steps.len() >= 2 {
             Tour {
                 source: "ai",

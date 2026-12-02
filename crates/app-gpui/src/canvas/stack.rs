@@ -589,14 +589,14 @@ impl StackState {
 /// (`outline_title`), so it is not said here again.
 fn stack_hints(scene: &StackScene, click_hint: &str) -> Vec<String> {
     let mut hints = vec![
-        "Drag to turn".to_string(),
-        "Scroll to move".to_string(),
+        "drag to turn".to_string(),
+        "scroll to move".to_string(),
         click_hint.to_string(),
     ];
     hints.retain(|hint| !hint.is_empty());
     if scene.grouped {
         hints.truncate(2);
-        hints.push("Click a folder to open, or use the arrow keys and Enter".to_string());
+        hints.push("click a folder to open it, or use the arrows and Enter".to_string());
     }
     hints.extend(scene.no_start_of_these_note());
     hints
@@ -965,13 +965,13 @@ impl FlagSign {
     /// so that the sign is told apart without its color or shape.
     pub fn words(self) -> Option<&'static str> {
         match self {
-            Self::AgentRead => Some("Agent read this"),
-            Self::AgentSearched => Some("Agent searched here"),
-            Self::AgentEdited => Some("Agent edited this"),
-            Self::EditedNow => Some("Being edited now"),
-            Self::Pinned => Some("Start here"),
-            Self::Known => Some("You know this"),
-            Self::KnownChanged => Some("Changed since you understood it"),
+            Self::AgentRead => Some("the agent read this"),
+            Self::AgentSearched => Some("the agent searched here"),
+            Self::AgentEdited => Some("the agent changed this"),
+            Self::EditedNow => Some("someone is changing this now"),
+            Self::Pinned => Some("start here"),
+            Self::Known => Some("you know this"),
+            Self::KnownChanged => Some("changed since you learned it"),
             _ => None,
         }
     }
@@ -980,6 +980,16 @@ impl FlagSign {
     /// not in its place: the name is what the person looks for.
     fn keeps_name(self) -> bool {
         matches!(self, Self::Known | Self::KnownChanged)
+    }
+
+    /// The name tag of a sign that keeps the file's name, as one
+    /// sentence: "you know cart store".
+    fn words_with_name(self, name: &str) -> Option<String> {
+        match self {
+            Self::Known => Some(format!("you know {name}")),
+            Self::KnownChanged => Some(format!("{name} changed since you learned it")),
+            _ => None,
+        }
     }
 
     fn letter(self) -> Option<char> {
@@ -996,13 +1006,13 @@ impl FlagSign {
     /// Changes tab lists its files under the same three names.
     fn legend_words(self) -> Option<(u8, &'static str)> {
         match self {
-            Self::Asked => Some((0, "The question is about this")),
-            Self::Right(_) => Some((1, "Right answer")),
-            Self::Wrong(_) => Some((2, "Wrong answer")),
-            Self::Stop => Some((3, "Part of this stop")),
-            Self::Edited => Some((4, "Edited")),
-            Self::New => Some((5, "New")),
-            Self::Affected => Some((6, "Might be affected")),
+            Self::Asked => Some((0, "the question is about this")),
+            Self::Right(_) => Some((1, "right answer")),
+            Self::Wrong(_) => Some((2, "wrong answer")),
+            Self::Stop => Some((3, "on this page of the story")),
+            Self::Edited => Some((4, "changed")),
+            Self::New => Some((5, "new")),
+            Self::Affected => Some((6, "might be affected")),
             // A known file gets no name tag: there can be many.
             Self::Known => self.words().map(|words| (7, words)),
             Self::Choice(_)
@@ -1048,7 +1058,7 @@ pub fn legend_entries(marks: &StackMarks) -> Vec<LegendEntry> {
         }
     };
     if marks.selected.is_some() {
-        add(LegendSample::SelectedRoof, "Selected");
+        add(LegendSample::SelectedRoof, "the one you picked");
         if !marks.used_by.is_empty() {
             add(LegendSample::UsedByLine, USED_BY_WORDS);
         }
@@ -1057,7 +1067,7 @@ pub fn legend_entries(marks: &StackMarks) -> Vec<LegendEntry> {
         }
     }
     if !marks.way.is_empty() {
-        add(LegendSample::UsesLine, "Way from the start");
+        add(LegendSample::UsesLine, "the way here from the start");
     }
     // The signs in one fixed order, whatever block comes first.
     let mut signs: Vec<(u8, &'static str, FlagSign)> = marks
@@ -1090,10 +1100,10 @@ enum Mark {
     Flag(FlagSign),
 }
 
-/// What the name tag of the block says behind its name, while the pointer
+/// What the name tag of the block says before its name, while the pointer
 /// is on a line of code that leads to it. With the corners drawn on its
 /// roof, this tells the mark apart without its color.
-pub const POINTED_WORDS: &str = "This line uses it";
+pub const POINTED_WORDS: &str = "this line uses";
 
 impl StackMarks {
     /// How much of the sign of this block is left to see, from 0 to 1.
@@ -1306,7 +1316,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
         })
         .when_some(folder.filter(|_| labels), |el, folder| {
             let name = folder.trim_end_matches('/');
-            let name = if name.is_empty() { "Top folder" } else { name };
+            let name = if name.is_empty() { "top folder" } else { name };
             el.child(
                 div()
                     .id("stack-back")
@@ -1333,7 +1343,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                         div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
-                            .child("Back"),
+                            .child("back"),
                     )
                     .child(
                         div()
@@ -1400,12 +1410,12 @@ fn render_legend(
                     div()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.text_secondary))
-                        .child("Colors and marks"),
+                        .child("what the colors mean"),
                 )
                 .child(div().text_color(rgb(theme.text_muted)).child(if open {
-                    "Hide"
+                    "hide"
                 } else {
-                    "Show"
+                    "show"
                 })),
         )
         .into_any_element()
@@ -1494,7 +1504,7 @@ pub fn render_view_switch(flat: bool, theme: &ThemeTokens, on_pick: PickAction) 
         .border_1()
         .border_color(rgba(theme.border_subtle))
         .child(option("3D", false))
-        .child(option("Flat", true))
+        .child(option("flat", true))
         .into_any_element()
 }
 
@@ -1881,12 +1891,12 @@ fn paint_stack(
         let words = sign.and_then(FlagSign::words);
         let name = match (letter, words) {
             _ if marks.pointed.as_deref() == Some(id) => {
-                format!("{}: {POINTED_WORDS}", block.plain_label)
+                format!("{POINTED_WORDS} {}", block.plain_label)
             }
             (Some(letter), _) => format!("{letter}   {}", block.plain_label),
-            (None, Some(words)) if sign.is_some_and(FlagSign::keeps_name) => {
-                format!("{}: {words}", block.plain_label)
-            }
+            (None, Some(_)) if sign.is_some_and(FlagSign::keeps_name) => sign
+                .and_then(|sign| sign.words_with_name(&block.plain_label))
+                .unwrap_or_else(|| block.plain_label.clone()),
             (None, Some(words)) => words.to_string(),
             (None, None) => block.plain_label.clone(),
         };
@@ -2446,22 +2456,32 @@ mod tests {
         assert_eq!(
             words,
             [
-                "Agent read this",
-                "Agent searched here",
-                "Agent edited this"
+                "the agent read this",
+                "the agent searched here",
+                "the agent changed this"
             ]
         );
         // The signs of the tabs keep the name of the file on their tag.
         assert_eq!(FlagSign::Edited.words(), None);
         // A pin says what it is for, and no more than that.
-        assert_eq!(FlagSign::Pinned.words(), Some("Start here"));
+        assert_eq!(FlagSign::Pinned.words(), Some("start here"));
         // The two marks of the understood map are told apart by words.
-        assert_eq!(FlagSign::Known.words(), Some("You know this"));
+        assert_eq!(FlagSign::Known.words(), Some("you know this"));
         assert_eq!(
             FlagSign::KnownChanged.words(),
-            Some("Changed since you understood it")
+            Some("changed since you learned it")
         );
         assert!(FlagSign::Known.keeps_name() && !FlagSign::Pinned.keeps_name());
+        assert_eq!(
+            FlagSign::Known.words_with_name("cart store").as_deref(),
+            Some("you know cart store")
+        );
+        assert_eq!(
+            FlagSign::KnownChanged
+                .words_with_name("cart store")
+                .as_deref(),
+            Some("cart store changed since you learned it")
+        );
 
         let marks = StackMarks {
             flags: vec![StackFlag {
@@ -2649,19 +2669,19 @@ mod tests {
             [
                 LegendEntry {
                     sample: LegendSample::SelectedRoof,
-                    words: "Selected",
+                    words: "the one you picked",
                 },
                 LegendEntry {
                     sample: LegendSample::UsedByLine,
-                    words: "Used by",
+                    words: "files that use it",
                 },
                 LegendEntry {
                     sample: LegendSample::UsesLine,
-                    words: "Uses",
+                    words: "files it uses",
                 },
                 LegendEntry {
                     sample: LegendSample::SignRoof(FlagSign::Known),
-                    words: "You know this",
+                    words: "you know this",
                 },
             ]
         );
@@ -2672,7 +2692,10 @@ mod tests {
             uses: vec!["c".to_string()],
             ..StackMarks::default()
         };
-        assert_eq!(legend_words(&alone), ["Selected", "Uses"]);
+        assert_eq!(
+            legend_words(&alone),
+            ["the one you picked", "files it uses"]
+        );
 
         // Story: the files of the stop and the way to them.
         let story = StackMarks {
@@ -2682,7 +2705,7 @@ mod tests {
         };
         assert_eq!(
             legend_words(&story),
-            ["Way from the start", "Part of this stop"]
+            ["the way here from the start", "on this page of the story"]
         );
     }
 
@@ -2701,7 +2724,7 @@ mod tests {
         };
         assert_eq!(
             legend_words(&changes),
-            ["Edited", "New", "Might be affected"]
+            ["changed", "new", "might be affected"]
         );
 
         // Quiz, after an answer. The choices show their letters.
@@ -2716,7 +2739,7 @@ mod tests {
         };
         assert_eq!(
             legend_words(&quiz),
-            ["The question is about this", "Right answer", "Wrong answer"]
+            ["the question is about this", "right answer", "wrong answer"]
         );
     }
 
@@ -2742,7 +2765,7 @@ mod tests {
             flags: vec![flag("a", FlagSign::Known)],
             ..StackMarks::default()
         };
-        assert_eq!(legend_words(&hidden), ["Selected"]);
+        assert_eq!(legend_words(&hidden), ["the one you picked"]);
         // Every entry has words: no mark is explained by a color alone.
         let all = [
             FlagSign::Asked,
@@ -2784,7 +2807,7 @@ mod tests {
             assert_eq!(scene.grouped, most == 3);
             // A library: no start leads to most of its files.
             scene.no_start = scene.files;
-            let hints = stack_hints(&scene, "Click a block to see its code");
+            let hints = stack_hints(&scene, "click a block to see its code");
             let count = format!("{} files", scene.files);
             assert!(scene.files_title().contains(&count));
             for hint in &hints {

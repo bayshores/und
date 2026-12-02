@@ -130,7 +130,7 @@ pub fn render_territory_canvas(
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(14.0))
                     .text_color(rgb(theme.text_secondary))
-                    .child("This folder has no mapped files yet."),
+                    .child("nothing in this folder is on the map yet"),
             )
             .into_any_element();
     };
@@ -156,7 +156,7 @@ pub fn render_territory_canvas(
 
     let parent_view = props.active_view_id.split_once('|').map(|(head, _)| {
         let parent_name = active_part
-            .map(|p| p.name.clone())
+            .map(crate::canvas::overview::shown_part_name)
             .unwrap_or_else(|| "all files".to_string());
         (head.to_string(), parent_name)
     });
@@ -406,7 +406,11 @@ fn render_neighbor_districts(
         .filter(|part| part.id != active_base && part.files > 0)
         .take(3)
         .collect();
-    let names: Vec<&str> = neighbors.iter().map(|part| part.name.as_str()).collect();
+    let names: Vec<String> = neighbors
+        .iter()
+        .map(|part| crate::canvas::overview::shown_part_name(part))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let titles = neighbor_titles(&names, NEIGHBOR_TITLE_CHARS);
 
     let cards = neighbors
@@ -419,7 +423,7 @@ fn render_neighbor_districts(
             let icon = sample_icon_for_part(index, part);
             let preview_files = preview_roles_for_part(index, part, 4);
             let folder_display = if part.folder.is_empty() {
-                "project root".to_string()
+                "top folder".to_string()
             } else {
                 part.folder.trim_end_matches('/').to_string()
             };
@@ -1122,7 +1126,7 @@ fn render_district_header(
                 cx.stop_propagation();
                 cb(pid.clone(), window, cx);
             })
-            .child(format!("All of {parent_name}"))
+            .child(format!("all of {parent_name}"))
     });
 
     let toggle = div()
@@ -1139,14 +1143,14 @@ fn render_district_header(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(render_mode_pill(
             "label-mode-plain",
-            "Plain English",
+            "plain words",
             label_mode == LabelMode::PlainEnglish,
             theme,
             move |w, cx| cb_plain(LabelMode::PlainEnglish, w, cx),
         ))
         .child(render_mode_pill(
             "label-mode-files",
-            "File names",
+            "file names",
             label_mode == LabelMode::FileNames,
             theme,
             move |w, cx| cb_files(LabelMode::FileNames, w, cx),
@@ -1411,8 +1415,8 @@ fn render_fiber_legend(theme: &ThemeTokens) -> AnyElement {
 
 /// The names of the two kinds of lines, in the legend of the Flat map
 /// and in the legend of the Stack.
-pub(crate) const USED_BY_WORDS: &str = "Used by";
-pub(crate) const USES_WORDS: &str = "Uses";
+pub(crate) const USED_BY_WORDS: &str = "files that use it";
+pub(crate) const USES_WORDS: &str = "files it uses";
 
 /// Bottom-right zoom and Fit control capsule (`- 100% + Fit`).
 fn render_zoom_capsule(
@@ -1517,7 +1521,7 @@ fn render_zoom_capsule(
                     cx.stop_propagation();
                     on_fit(window, cx);
                 })
-                .child("Fit"),
+                .child("fit"),
         )
         .into_any_element()
 }

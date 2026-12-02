@@ -108,8 +108,11 @@ pub fn plain_role_for_file_with_override(node: &Node, ai_override: Option<&str>)
     )
 }
 
-/// One-sentence plain-English description of a file, yielding to AI summary
-/// first, then top-of-file comment (`node.doc`), then a deterministic fallback.
+/// What a file is, in one line shown under its plain name
+/// (`plain_role_for_file`). An AI summary comes first, then the comment at
+/// the top of the file (`node.doc`), each as written. Without either, und
+/// says what kind of file it is, without the name again: "written in
+/// Rust", "settings for this project".
 pub fn plain_summary_for_file(node: &Node) -> String {
     if let Some(summary) = node
         .summary
@@ -122,21 +125,23 @@ pub fn plain_summary_for_file(node: &Node) -> String {
     if let Some(doc) = node.doc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return first_sentence(doc).to_string();
     }
-    let role = deterministic_role_for_path(
-        node.path.as_deref().unwrap_or(&node.name),
-        &node.name,
-        node.kind,
-    );
     match node.kind {
-        NodeKind::Document => format!("{role} documentation for this project."),
-        NodeKind::Config => format!("{role} configuration for this project."),
-        NodeKind::Module => format!("Folder holding {role} files."),
+        NodeKind::Document => "a document about this project".to_string(),
+        NodeKind::Config => "settings for this project".to_string(),
+        NodeKind::Module => {
+            let role = deterministic_role_for_path(
+                node.path.as_deref().unwrap_or(&node.name),
+                &node.name,
+                node.kind,
+            );
+            format!("a folder of {role} files")
+        }
         _ => match node.subkind.as_deref() {
-            Some("css") => format!("{role} styling rules for the app."),
-            Some("html") => format!("{role} markup loaded by the browser."),
-            Some("shell") => format!("{role} helper script for running project tasks."),
-            Some(lang) => format!("{role} written in {}.", plain_language_name(lang)),
-            None => format!("{role} file in this project."),
+            Some("css") => "styles for the app".to_string(),
+            Some("html") => "the page the browser loads".to_string(),
+            Some("shell") => "a script that runs project tasks".to_string(),
+            Some(lang) => format!("written in {}", plain_language_name(lang)),
+            None => "a file in this project".to_string(),
         },
     }
 }
@@ -235,7 +240,11 @@ pub fn line_glosses(index: &GraphIndex, file_idx: usize, source: &str) -> Vec<Li
                 EdgeKind::Requests => (0, GlossKind::Request, format!("asks {}", dst_node.name)),
                 EdgeKind::Renders => (1, GlossKind::Render, format!("shows {}", dst_node.name)),
                 EdgeKind::Calls => (2, GlossKind::Call, format!("uses {}", dst_node.name)),
-                EdgeKind::Inherits => (3, GlossKind::Inherit, format!("extends {}", dst_node.name)),
+                EdgeKind::Inherits => (
+                    3,
+                    GlossKind::Inherit,
+                    format!("builds on {}", dst_node.name),
+                ),
                 EdgeKind::Implements => {
                     (3, GlossKind::Inherit, format!("follows {}", dst_node.name))
                 }
@@ -266,14 +275,14 @@ pub fn line_glosses(index: &GraphIndex, file_idx: usize, source: &str) -> Vec<Li
             continue;
         };
         let text = if child.name == "main" {
-            "starts program".to_string()
+            "the program starts here".to_string()
         } else if child.exported
             && child.kind == NodeKind::Function
             && child.name.starts_with(|c: char| c.is_uppercase())
         {
-            format!("starts {}", child.name)
+            format!("makes {}", child.name)
         } else {
-            format!("defines {}", child.name)
+            format!("here's {}", child.name)
         };
         offer(
             line,
@@ -327,37 +336,37 @@ fn deterministic_role_for_path(path: &str, file_name: &str, kind: NodeKind) -> S
 
     // Exact well-known files.
     match lower_name.as_str() {
-        "index.html" | "app.html" => return "Page Shell".to_string(),
+        "index.html" | "app.html" => return "page shell".to_string(),
         "styles.css" | "style.css" | "global.css" | "globals.css" | "app.css" | "main.css"
-        | "index.css" | "theme.css" | "tokens.css" => return "Visual Theme".to_string(),
-        "readme.md" | "readme.txt" | "readme.rst" | "readme" => return "Project Guide".to_string(),
+        | "index.css" | "theme.css" | "tokens.css" => return "visual theme".to_string(),
+        "readme.md" | "readme.txt" | "readme.rst" | "readme" => return "project guide".to_string(),
         "package.json" | "cargo.toml" | "pyproject.toml" | "go.mod" => {
-            return "Project Manifest".to_string();
+            return "project manifest".to_string();
         }
         "tsconfig.json" | "vite.config.ts" | "vite.config.js" | "webpack.config.js"
         | "next.config.js" | "next.config.mjs" | "next.config.ts" => {
-            return "Build Setup".to_string();
+            return "build setup".to_string();
         }
         "dockerfile" | "docker-compose.yml" | "docker-compose.yaml" => {
-            return "Container Setup".to_string();
+            return "container setup".to_string();
         }
         "main.tsx" | "main.ts" | "main.jsx" | "main.js" | "main.rs" | "main.py" | "main.go"
-        | "__main__.py" => return "App Entry".to_string(),
-        "lib.rs" => return "Library Entry".to_string(),
+        | "__main__.py" => return "app entry".to_string(),
+        "lib.rs" => return "library entry".to_string(),
         "app.tsx" | "app.jsx" | "app.ts" | "app.js" | "app.py" | "app.vue" | "app.svelte" => {
-            return "App Home".to_string();
+            return "app home".to_string();
         }
         "api.ts" | "api.js" | "api.py" | "api.rs" | "api.go" | "client.ts" | "client.js"
-        | "client.py" => return "Data Loader".to_string(),
+        | "client.py" => return "data loader".to_string(),
         "store.ts" | "store.js" | "store.rs" | "store.go" | "db.ts" | "db.py" | "db.rs"
-        | "database.py" => return "Data Store".to_string(),
+        | "database.py" => return "data store".to_string(),
         "router.ts" | "router.tsx" | "routes.ts" | "routes.py" | "routes.rs" | "routes.go" => {
-            return "Route Map".to_string();
+            return "route map".to_string();
         }
         "config.ts" | "config.js" | "config.rs" | "config.py" | "settings.ts" | "settings.py"
-        | "settings.rs" => return "App Settings".to_string(),
+        | "settings.rs" => return "app settings".to_string(),
         "theme.ts" | "theme.tsx" | "theme.rs" | "tokens.ts" => {
-            return "Visual Theme".to_string();
+            return "visual theme".to_string();
         }
         _ => {}
     }
@@ -375,13 +384,13 @@ fn deterministic_role_for_path(path: &str, file_name: &str, kind: NodeKind) -> S
         if !GENERIC_FOLDERS.contains(&parent_folder.to_ascii_lowercase().as_str()) {
             let folder_label = humanize_words(parent_folder);
             if !folder_label.is_empty() {
-                return format!("{folder_label} Entry");
+                return format!("{folder_label} entry");
             }
         }
         return if kind == NodeKind::File {
-            "Package Entry".to_string()
+            "package entry".to_string()
         } else {
-            "Folder Index".to_string()
+            "folder index".to_string()
         };
     }
 
@@ -405,21 +414,21 @@ fn split_stem_and_tag(file_name: &str) -> (&str, Option<&'static str>) {
     let lower = file_name.to_ascii_lowercase();
     for marker in [".test.", ".spec."] {
         if let Some(pos) = lower.find(marker) {
-            return (&file_name[..pos], Some("Tests"));
+            return (&file_name[..pos], Some("tests"));
         }
     }
     if lower.ends_with(".d.ts") {
-        return (&file_name[..file_name.len() - 5], Some("Types"));
+        return (&file_name[..file_name.len() - 5], Some("types"));
     }
     if let Some(pos) = file_name.rfind('.') {
         if pos > 0 {
             let stem = &file_name[..pos];
             if lower.starts_with("test_") && stem.len() > 5 {
-                return (&stem[5..], Some("Tests"));
+                return (&stem[5..], Some("tests"));
             }
             if lower.ends_with("_test.go") || lower.ends_with("_test.rs") {
                 if let Some(clean) = stem.strip_suffix("_test") {
-                    return (clean, Some("Tests"));
+                    return (clean, Some("tests"));
                 }
             }
             return (stem, None);
@@ -428,8 +437,8 @@ fn split_stem_and_tag(file_name: &str) -> (&str, Option<&'static str>) {
     (file_name, None)
 }
 
-/// Split camelCase, PascalCase, snake_case, and kebab-case into title-cased
-/// plain-English words.
+/// Split camelCase, PascalCase, snake_case, and kebab-case into lowercase
+/// plain-English words. Acronyms keep their capitals: "API client".
 pub fn humanize_words(raw: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -471,28 +480,24 @@ pub fn humanize_words(raw: &str) -> String {
 fn format_word(word: &str) -> String {
     let lower = word.to_ascii_lowercase();
     match lower.as_str() {
-        "util" | "utils" => return "Helpers".to_string(),
-        "cfg" | "conf" => return "Settings".to_string(),
-        "nav" => return "Navigation".to_string(),
-        "btn" => return "Button".to_string(),
-        "dlg" => return "Dialog".to_string(),
-        "err" | "errs" => return "Errors".to_string(),
-        "req" => return "Request".to_string(),
-        "res" | "resp" => return "Response".to_string(),
-        "pkg" => return "Package".to_string(),
-        "cmd" => return "Command".to_string(),
-        "srv" => return "Server".to_string(),
-        "ctx" => return "Context".to_string(),
+        "util" | "utils" => return "helpers".to_string(),
+        "cfg" | "conf" => return "settings".to_string(),
+        "nav" => return "navigation".to_string(),
+        "btn" => return "button".to_string(),
+        "dlg" => return "dialog".to_string(),
+        "err" | "errs" => return "errors".to_string(),
+        "req" => return "request".to_string(),
+        "res" | "resp" => return "response".to_string(),
+        "pkg" => return "package".to_string(),
+        "cmd" => return "command".to_string(),
+        "srv" => return "server".to_string(),
+        "ctx" => return "context".to_string(),
         _ => {}
     }
     if ACRONYMS.contains(&lower.as_str()) {
         return lower.to_ascii_uppercase();
     }
-    let mut chars = lower.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+    lower
 }
 
 fn plain_language_name(lang: &str) -> &str {
@@ -504,7 +509,7 @@ fn plain_language_name(lang: &str) -> &str {
         "go" => "Go",
         "html" => "HTML",
         "css" => "CSS",
-        "shell" => "Shell",
+        "shell" => "shell",
         other => other,
     }
 }
@@ -570,43 +575,43 @@ mod tests {
     fn humanizes_common_and_custom_filenames() {
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/RehearsePanel.tsx", None)),
-            "Rehearse Panel"
+            "rehearse panel"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/TourPanel.tsx", None)),
-            "Tour Panel"
+            "tour panel"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/index.html", None)),
-            "Page Shell"
+            "page shell"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/styles.css", None)),
-            "Visual Theme"
+            "visual theme"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/main.tsx", None)),
-            "App Entry"
+            "app entry"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/App.tsx", None)),
-            "App Home"
+            "app home"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("ui/src/api.ts", None)),
-            "Data Loader"
+            "data loader"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("crates/core/src/resolve/mod.rs", None)),
-            "Resolve Entry"
+            "resolve entry"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("src/http_client.ts", None)),
-            "HTTP Client"
+            "HTTP client"
         );
         assert_eq!(
             plain_role_for_file(&dummy_file_node("src/format.test.ts", None)),
-            "Format Tests"
+            "format tests"
         );
     }
 
@@ -661,7 +666,7 @@ mod tests {
             glosses.iter().map(|g| (g.line, g.text.as_str())).collect();
         assert_eq!(by_line.get(&1).copied(), Some("loads from api.ts"));
         assert_eq!(by_line.get(&2).copied(), Some("loads from Dock.tsx"));
-        assert_eq!(by_line.get(&3).copied(), Some("starts RehearsePanel"));
+        assert_eq!(by_line.get(&3).copied(), Some("makes RehearsePanel"));
         assert_eq!(by_line.get(&4).copied(), Some("uses fetchQuiz"));
         assert_eq!(by_line.get(&5).copied(), Some("shows Dock"));
     }

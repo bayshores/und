@@ -58,7 +58,7 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
             .iter()
             .find(|p| !p.folder.is_empty() && path.starts_with(&p.folder))
             .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Project".to_string())
+            .unwrap_or_else(|| "top folder".to_string())
     };
 
     if trimmed.is_empty() {
@@ -74,7 +74,7 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
                         plain_role: plain_role_for_file(node),
                         relative_path: node.path.clone().unwrap_or_else(|| node.id.clone()),
                         part_name: start.part.clone(),
-                        subtitle: Some("Starting file".to_string()),
+                        subtitle: Some("the program starts here".to_string()),
                     });
                 }
             }
@@ -173,7 +173,7 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
                 plain_role: plain_role_for_file(file_node),
                 part_name: part_for_path(&rel),
                 relative_path: rel,
-                subtitle: Some(format!("Defines {}", hit.name)),
+                subtitle: Some(format!("has {}", hit.name)),
             },
         ));
     }
@@ -260,7 +260,7 @@ pub struct SearchModalProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
-/// A key drawn as a small rounded chip, such as "esc" or "↵".
+/// A key drawn as a small rounded chip, such as "Esc" or "↵".
 fn key_chip(label: &'static str, theme: &ThemeTokens) -> gpui::Div {
     div()
         .h(px(20.0))
@@ -297,9 +297,9 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
 
     let rows: Vec<AnyElement> = if props.matches.is_empty() {
         let message = if props.query.is_empty() {
-            "This project has no files to find.".to_string()
+            "there are no files here to find".to_string()
         } else {
-            format!("No file matches \u{201c}{}\u{201d}", props.query)
+            format!("nothing matches \u{201c}{}\u{201d}", props.query)
         };
         vec![div()
             .h(px(96.0))
@@ -423,7 +423,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                 div()
                     .ml(px(2.0))
                     .text_color(rgb(theme.text_muted))
-                    .child("Find a file by its name or by what it does"),
+                    .child("find a file by its name or what it does"),
             )
     } else {
         div()
@@ -502,7 +502,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                         .gap(px(12.0))
                         .child(div().min_w_0().flex_1().child(query_display))
                         .child(
-                            key_chip("esc", theme)
+                            key_chip("Esc", theme)
                                 .id("search-modal-close-btn")
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(rgb(theme.text_primary)))
@@ -598,7 +598,7 @@ mod tests {
         ]);
 
         // Search by plain-English role ("Data Loader" matches ui/src/api.ts).
-        let by_role = search_project_files(&index, "Data Loader", 8);
+        let by_role = search_project_files(&index, "data loader", 8);
         assert_eq!(
             by_role.first().map(|m| m.file_id.as_str()),
             Some("ui/src/api.ts")
@@ -688,7 +688,7 @@ mod tests {
             listed,
             vec![
                 ("app/src/router.ts", None),
-                ("app/src/links.ts", Some("Defines rooter")),
+                ("app/src/links.ts", Some("has rooter")),
             ]
         );
     }

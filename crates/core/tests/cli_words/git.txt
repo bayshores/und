@@ -1,0 +1,3 @@
+this project has no commits yet. Make a first commit, then changes after it can be shown
+`--all` is not a commit name. Examples: HEAD, HEAD~1, main, a1b2c3d
+git knows no commit called `nope`. Examples: HEAD, HEAD~1, main, a1b2c3d

@@ -64,7 +64,7 @@ impl CachedCodeProof {
                     map_match_lines: BTreeSet::new(),
                     map_match_targets: BTreeMap::new(),
                     first_proof_line: None,
-                    read_error: Some(format!("Could not read file: {err}")),
+                    read_error: Some(format!("couldn't read this file. {err}")),
                 };
             }
         };
@@ -167,11 +167,8 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
     let node = &props.detail.node;
     let rel_path = node.path.as_deref().unwrap_or(&node.id);
     let plain_title = plain_role_for_file(node);
-    let has_own_words = [node.summary.as_deref(), node.doc.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|words| !words.trim().is_empty());
-    let summary = sentence_under_title(&plain_summary_for_file(node), &plain_title, !has_own_words);
+    // Core writes the line under the title without the title in it.
+    let summary = plain_summary_for_file(node);
     let icon_kind = node
         .subkind
         .as_deref()
@@ -209,9 +206,9 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
     let on_pin = Rc::clone(&actions.on_toggle_pin);
     // What the button does, not what a pin promises: see `PIN_NOTICE`.
     let pin_label = if props.pinned {
-        "Unpin"
+        "unpin"
     } else {
-        "Pin: start here"
+        "pin for my agent"
     };
 
     div()
@@ -306,7 +303,7 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                                 .on_click(move |_: &ClickEvent, window, cx| {
                                                     on_close(window, cx);
                                                 })
-                                                .child("Close"),
+                                                .child("close"),
                                         ),
                                 ),
                         )
@@ -397,19 +394,19 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                 .child(
                     actions_row()
                         .child(
-                            main_pill("code-sheet-open-editor-btn", "Open in editor", theme)
+                            main_pill("code-sheet-open-editor-btn", "open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_open(open_path.clone(), open_line, window, cx);
                                 }),
                         )
                         .child(
-                            quiet_pill("code-sheet-practice-quiz-btn", "Quiz me on this", theme)
+                            quiet_pill("code-sheet-practice-quiz-btn", "quiz me on this", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_quiz(window, cx);
                                 }),
                         )
                         .child(
-                            quiet_pill("code-sheet-copy-summary-btn", "Copy summary", theme)
+                            quiet_pill("code-sheet-copy-summary-btn", "copy what it does", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_copy(clipboard_summary.clone(), window, cx);
                                 }),
@@ -477,14 +474,14 @@ fn neighbor_list(
 ) -> AnyElement {
     let (label, nothing, color, key) = match tab {
         NeighborListTab::UsedBy => (
-            "Used by",
-            "No other file of this project uses it.",
+            "these use it",
+            "no other file uses it",
             theme.accent_incoming,
             "used-by",
         ),
         NeighborListTab::Uses => (
-            "Uses",
-            "It uses no other file of this project.",
+            "it uses these",
+            "it doesn't use any other file",
             theme.accent_outgoing,
             "uses",
         ),
@@ -558,9 +555,9 @@ fn neighbor_list(
                 on_toggle(tab, window, cx);
             })
             .child(if open {
-                "Show fewer".to_string()
+                "show fewer".to_string()
             } else {
-                format!("Show all {}", items.len())
+                format!("show all {}", items.len())
             })
     });
 
@@ -596,24 +593,6 @@ fn neighbors_shown(total: usize, open: bool) -> usize {
     }
 }
 
-/// The sentence under the panel's title. A sentence that und makes itself
-/// (`made_by_und`) starts with the title: "App Entry written in
-/// TypeScript." under the title "App Entry". The title stands right above
-/// it, so it is taken off: "Written in TypeScript." A sentence from the
-/// file's own comment is left as it is, also when it starts with the same
-/// word by chance.
-fn sentence_under_title(summary: &str, title: &str, made_by_und: bool) -> String {
-    let rest = match summary.strip_prefix(title) {
-        Some(rest) if made_by_und && !title.is_empty() && rest.starts_with(' ') => rest.trim(),
-        _ => return summary.to_string(),
-    };
-    let mut letters = rest.chars();
-    match letters.next() {
-        Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => summary.to_string(),
-    }
-}
-
 /// `true` when the way from the start to the open file is that file alone:
 /// it is a start. A list of one name, the name in the panel's title, would
 /// say nothing new.
@@ -632,7 +611,7 @@ fn render_starts_here(theme: &ThemeTokens) -> AnyElement {
         .into_any_element()
 }
 
-const STARTS_HERE_WORDS: &str = "The way from the start begins here.";
+const STARTS_HERE_WORDS: &str = "it starts here";
 
 /// Renders the clickable `From the start` breadcrumb trace.
 fn render_from_start_trace(
@@ -708,7 +687,7 @@ fn render_from_start_trace(
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_muted))
-                .child("From the start"),
+                .child("from the start"),
         )
         .children(items)
         .into_any_element()
@@ -743,9 +722,9 @@ fn render_code_proof_block(
     };
 
     let match_caption = if match_count == 1 {
-        "1 highlighted line matches map".to_string()
+        "the highlighted line is on the map".to_string()
     } else if match_count > 1 {
-        format!("{match_count} highlighted lines match map")
+        format!("{match_count} highlighted lines are on the map")
     } else {
         format_line_count(total_lines as u32)
     };
@@ -772,7 +751,7 @@ fn render_code_proof_block(
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .text_color(rgb(theme.text_muted))
-            .child("This file is empty.")
+            .child("this file is empty")
             .into_any_element()]
     } else {
         proof.document.lines[start_idx..end_idx]
@@ -874,7 +853,7 @@ fn render_code_proof_block(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("Code proof"),
+                        .child("its code"),
                 )
                 .child(
                     div()
@@ -910,7 +889,7 @@ fn render_code_proof_block(
                                     .on_click(move |_: &ClickEvent, window, cx| {
                                         copy_cb(snippet.clone(), window, cx);
                                     })
-                                    .child("Copy"),
+                                    .child("copy"),
                             )
                         })
                         .when(can_expand, |row| {
@@ -934,9 +913,9 @@ fn render_code_proof_block(
                                         on_toggle_full_file(window, cx);
                                     })
                                     .child(if show_full_file {
-                                        "Key lines"
+                                        "key lines"
                                     } else {
-                                        "Full file"
+                                        "whole file"
                                     }),
                             )
                         }),
@@ -1000,7 +979,7 @@ fn build_plain_clipboard_summary(
     uses_count: usize,
 ) -> String {
     format!(
-        "{plain_title} ({rel_path})\n{summary}\nUsed by: {used_by_count} files\nUses: {uses_count} files"
+        "{plain_title} ({rel_path})\n{summary}\nused by {used_by_count} files\nuses {uses_count} files"
     )
 }
 
@@ -1015,40 +994,6 @@ fn format_line_count(loc: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_sentence_does_not_start_with_the_title_over_it() {
-        assert_eq!(
-            sentence_under_title("App Entry written in TypeScript.", "App Entry", true),
-            "Written in TypeScript."
-        );
-        assert_eq!(
-            sentence_under_title("Theme styling rules for the app.", "Theme", true),
-            "Styling rules for the app."
-        );
-        // A sentence that does not start with the title stays.
-        assert_eq!(
-            sentence_under_title("Folder holding Scans files.", "Scans", true),
-            "Folder holding Scans files."
-        );
-        // The title must be whole words, and something must be left.
-        assert_eq!(
-            sentence_under_title("Scanshot written in Go.", "Scans", true),
-            "Scanshot written in Go."
-        );
-        assert_eq!(
-            sentence_under_title("App Entry", "App Entry", true),
-            "App Entry"
-        );
-    }
-
-    #[test]
-    fn a_sentence_from_the_files_own_comment_is_left_as_it_is() {
-        assert_eq!(
-            sentence_under_title("Scans a folder for videos.", "Scans", false),
-            "Scans a folder for videos."
-        );
-    }
 
     #[test]
     fn a_start_file_is_not_listed_as_its_own_way_from_the_start() {

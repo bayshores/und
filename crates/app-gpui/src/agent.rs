@@ -335,13 +335,13 @@ struct Shown {
 fn row_of(event: &TrailEvent) -> Option<AgentRow> {
     let detail = event.detail.as_deref().unwrap_or("");
     let words = match event.kind {
-        TrailKind::Read => "Read".to_string(),
-        TrailKind::Edit => "Edited".to_string(),
-        TrailKind::Search if detail.is_empty() => "Searched".to_string(),
-        TrailKind::Search => format!("Searched for \"{detail}\""),
-        TrailKind::Ask => format!("Asked the map: {detail}"),
-        TrailKind::Prompt => "You sent a prompt".to_string(),
-        TrailKind::Stop => "Finished its answer".to_string(),
+        TrailKind::Read => "read".to_string(),
+        TrailKind::Edit => "changed".to_string(),
+        TrailKind::Search if detail.is_empty() => "searched".to_string(),
+        TrailKind::Search => format!("searched for \"{detail}\""),
+        TrailKind::Ask => format!("asked und \"{detail}\""),
+        TrailKind::Prompt => "you asked it something".to_string(),
+        TrailKind::Stop => "finished answering".to_string(),
         TrailKind::Start | TrailKind::End => return None,
     };
     Some(AgentRow {
@@ -616,7 +616,7 @@ mod tests {
         );
         let rows = trail.rows(500);
         let words: Vec<&str> = rows.iter().map(|row| row.words.as_str()).collect();
-        assert_eq!(words, ["Searched for \"cart\"", "Read"]);
+        assert_eq!(words, ["searched for \"cart\"", "read"]);
         assert_eq!(rows[1].path.as_deref(), Some("src/a.ts"));
         // Long after the last step the list is empty again.
         assert!(trail.rows(400 + LIST_MS + 1).is_empty());

@@ -141,9 +141,9 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     } else {
         match second_try {
             Some(QuizSecondTry::Offered(_)) => render_feedback_body(
-                format!("Not quite. {wrong_role} is not the answer."),
+                format!("not quite, it isn't {wrong_role}"),
                 false,
-                "You have one more try.",
+                "you get one more try",
                 None,
                 theme,
             ),
@@ -157,7 +157,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                         .text_size(px(12.5))
                         .line_height(px(18.5))
                         .text_color(rgb(theme.text_secondary))
-                        .child(format!("Second try. {wrong_role} is left out.")),
+                        .child(format!("try again, without {wrong_role}")),
                 )
                 .child(render_choices_body_without(
                     props.index,
@@ -189,23 +189,23 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 main_pill(
                     "quiz-next-question-btn",
                     if is_last {
-                        "See results"
+                        "see how I did"
                     } else {
-                        "Next question"
+                        "next question"
                     },
                     theme,
                 )
                 .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx)),
             )
             .child(
-                quiet_pill("quiz-open-map-btn", "Open in Map", theme).on_click(
+                quiet_pill("quiz-open-map-btn", "show it on the map", theme).on_click(
                     move |_: &ClickEvent, window, cx| {
                         on_open_map(open_target.clone(), window, cx);
                     },
                 ),
             )
             .child(
-                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
     } else if let Some(second_try) = second_try {
@@ -213,25 +213,25 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         // "Skip": both leave the question, and this one says what it does.
         actions_row()
             .children(matches!(second_try, QuizSecondTry::Offered(_)).then(|| {
-                main_pill("quiz-try-again-btn", "Try again", theme)
+                main_pill("quiz-try-again-btn", "try again", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_try_again(window, cx))
             }))
             .child(
-                quiet_pill("quiz-show-answer-btn", "Show the answer", theme)
+                quiet_pill("quiz-show-answer-btn", "show me the answer", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_show_answer(window, cx)),
             )
             .child(
-                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
     } else {
         actions_row()
             .child(
-                quiet_pill("quiz-skip-btn", "Skip", theme)
+                quiet_pill("quiz-skip-btn", "skip", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
             )
             .child(
-                quiet_pill("quiz-new-round-btn", "New 5 questions", theme)
+                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
             )
     }
@@ -347,11 +347,11 @@ fn choices_shown(choice_count: usize, left_out: Option<usize>) -> Vec<usize> {
 /// The line over the explanation once a question is answered.
 fn answer_headline(outcome: Option<QuizQuestionOutcome>, right_role: &str) -> String {
     match outcome {
-        Some(QuizQuestionOutcome::Correct(_)) => format!("Correct. {right_role} is right."),
+        Some(QuizQuestionOutcome::Correct(_)) => format!("right, it's {right_role}"),
         Some(QuizQuestionOutcome::SecondTry(_)) => {
-            format!("Correct on the second try. {right_role} is right.")
+            format!("right on the second try, it's {right_role}")
         }
-        _ => format!("Not quite. The right answer is {right_role}."),
+        _ => format!("not quite, it's {right_role}"),
     }
 }
 
@@ -360,25 +360,25 @@ fn answer_headline(outcome: Option<QuizQuestionOutcome>, right_role: &str) -> St
 fn second_try_note(second_try_count: usize) -> Option<String> {
     match second_try_count {
         0 => None,
-        1 => Some("1 more answer was right on the second try.".to_string()),
-        more => Some(format!("{more} more answers were right on the second try.")),
+        1 => Some("1 more on the second try".to_string()),
+        more => Some(format!("{more} more on the second try")),
     }
 }
 
 /// The big line of the end screen: how many answers were right the first
 /// time. The note under it says how many more were right the second time.
 fn summary_headline(first_try_right: usize, questions: usize) -> String {
-    format!("{first_try_right} of {questions} right on the first try")
+    format!("{first_try_right} of {questions} right the first time")
 }
 
 /// The sentence under the big line of the end screen, in plain words.
 fn summary_note(first_try_right: usize, questions: usize) -> &'static str {
     if first_try_right == questions {
-        "You picked the right file every time. Each answer was checked against your code."
+        "you picked the right file every time"
     } else if first_try_right * 2 >= questions {
-        "Most of your answers were right. Click a row below to see that file and its links on the Map."
+        "most were right. click a row to see that file on the map"
     } else {
-        "Each answer showed you the line in your code that proves it. Another round helps you learn more of the project."
+        "each answer showed you the line that proves it. another round teaches you more"
     }
 }
 
@@ -694,7 +694,7 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
                         .text_size(px(13.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("Proof in your code"),
+                        .child("the line that proves it"),
                 )
                 .child(
                     div()
@@ -845,7 +845,7 @@ fn render_summary_quiz_sheet(
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_muted))
-                                .child("Round complete"),
+                                .child("that's the round"),
                         )
                         .child(
                             div()
@@ -894,11 +894,11 @@ fn render_summary_quiz_sheet(
                 .border_t_1()
                 .border_color(rgba(theme.border_subtle))
                 .child(
-                    main_pill("quiz-play-again-btn", "Play again", theme)
+                    main_pill("quiz-play-again-btn", "again", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
                 )
                 .child(
-                    quiet_pill("quiz-back-map-btn", "Explore the Map", theme)
+                    quiet_pill("quiz-back-map-btn", "go to the map", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx)),
                 ),
         )
@@ -926,7 +926,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                         .text_size(px(18.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("Not enough linked files for a quiz yet"),
+                        .child("there aren't enough linked files for a quiz yet"),
                 )
                 .child(
                     div()
@@ -935,7 +935,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                         .line_height(px(20.0))
                         .text_color(rgb(theme.text_secondary))
                         .child(
-                            "A quiz needs at least 4 files that are linked to each other, so that each question has a line of your code as proof and fair choices.",
+                            "a quiz needs at least 4 files that use each other, so every question has a real line of code behind it",
                         ),
                 ),
         )
@@ -957,7 +957,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.primary_cta_text))
                 .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
-                .child("Back to Map"),
+                .child("back to the map"),
         )
         .into_any_element()
 }
@@ -1160,6 +1160,44 @@ mod tests {
         assert_eq!(extract_line_number("No line mentioned here."), None);
     }
 
+    /// The quiz finds the line that proves an answer by reading it out of
+    /// the explanation core writes. This fails if core words it so that
+    /// the line can no longer be found.
+    #[test]
+    fn finds_the_line_in_every_explanation_core_writes_for_the_app() {
+        use std::path::PathBuf;
+        use und_core::store::Store;
+        use und_core::{scan, ScanOptions};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
+        let db_path = std::env::temp_dir().join(format!("und-quiz-line-{}.db", std::process::id()));
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: Some(db_path.clone()),
+            force: true,
+        })
+        .unwrap();
+        let graph = Store::open(&db_path).unwrap().load_graph().unwrap();
+        let _ = std::fs::remove_file(&db_path);
+        let index = GraphIndex::new(graph);
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+        let questions = index.rehearse_distinct_files(12, 3, &read);
+        assert!(!questions.is_empty());
+        let mut found = 0;
+        for question in &questions {
+            let says_a_line =
+                question.explanation.contains(" line ") || question.explanation.contains(" lines ");
+            if says_a_line {
+                assert!(
+                    extract_line_number(&question.explanation).is_some(),
+                    "{}",
+                    question.explanation
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no explanation names a line");
+    }
+
     #[test]
     fn try_again_leaves_out_the_wrong_choice_and_keeps_the_letters() {
         // Before a pick: all four, A to D.
@@ -1173,16 +1211,16 @@ mod tests {
     #[test]
     fn the_headline_says_when_an_answer_needed_a_second_try() {
         assert_eq!(
-            answer_headline(Some(QuizQuestionOutcome::Correct(1)), "Data Loader"),
-            "Correct. Data Loader is right."
+            answer_headline(Some(QuizQuestionOutcome::Correct(1)), "data loader"),
+            "right, it's data loader"
         );
         assert_eq!(
-            answer_headline(Some(QuizQuestionOutcome::SecondTry(1)), "Data Loader"),
-            "Correct on the second try. Data Loader is right."
+            answer_headline(Some(QuizQuestionOutcome::SecondTry(1)), "data loader"),
+            "right on the second try, it's data loader"
         );
         assert_eq!(
-            answer_headline(Some(QuizQuestionOutcome::Wrong(2)), "Data Loader"),
-            "Not quite. The right answer is Data Loader."
+            answer_headline(Some(QuizQuestionOutcome::Wrong(2)), "data loader"),
+            "not quite, it's data loader"
         );
     }
 
@@ -1191,17 +1229,17 @@ mod tests {
         assert_eq!(second_try_note(0), None);
         assert_eq!(
             second_try_note(1).as_deref(),
-            Some("1 more answer was right on the second try.")
+            Some("1 more on the second try")
         );
         assert_eq!(
             second_try_note(3).as_deref(),
-            Some("3 more answers were right on the second try.")
+            Some("3 more on the second try")
         );
     }
 
     #[test]
     fn the_end_screen_uses_plain_words() {
-        assert_eq!(summary_headline(3, 5), "3 of 5 right on the first try");
+        assert_eq!(summary_headline(3, 5), "3 of 5 right the first time");
         let notes = [summary_note(5, 5), summary_note(3, 5), summary_note(1, 5)];
         assert_ne!(notes[0], notes[1]);
         assert_ne!(notes[1], notes[2]);

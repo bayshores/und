@@ -135,7 +135,7 @@ fn register_menus(cx: &mut App) {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Window", OpenNewWindow),
-                MenuItem::action("Open Folder...", OpenFolder),
+                MenuItem::action("Open Folder…", OpenFolder),
             ],
         },
         Menu {
@@ -145,7 +145,7 @@ fn register_menus(cx: &mut App) {
                 MenuItem::action("Story", TabStory),
                 MenuItem::action("Quiz", TabQuiz),
                 MenuItem::action("Changes", TabChanges),
-                MenuItem::action("Find a file", OpenSearch),
+                MenuItem::action("Find a File", OpenSearch),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Fit Map", ZoomFit),

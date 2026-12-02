@@ -1,0 +1,1 @@
+<folder> is not a git project, so there is no earlier version to compare with. To start using git, run `git init` in that folder and make a first commit

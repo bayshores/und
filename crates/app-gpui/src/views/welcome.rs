@@ -549,7 +549,7 @@ impl ShellWindow {
         self.error_message = None;
         self.scanning = Some(ScanState {
             folder_name: folder_name.clone(),
-            stage_label: "Finding files in folder".to_string(),
+            stage_label: "looking for files".to_string(),
             fraction: 0.05,
         });
         cx.notify();
@@ -678,7 +678,7 @@ impl ShellWindow {
                         view.refresh_catch_up(cx);
                     }
                     Err(err) => {
-                        view.error_message = Some(format!("Could not read project: {err}"));
+                        view.error_message = Some(format!("couldn't read this project. {err}"));
                     }
                 }
                 cx.notify();
@@ -1054,7 +1054,7 @@ impl ShellWindow {
             return;
         };
         if let Err(err) = self.understood.save(&proj.root) {
-            proj.notice_message = Some(format!("Could not save what you know: {err}"));
+            proj.notice_message = Some(format!("couldn't save what you know. {err}"));
         }
     }
 
@@ -1232,14 +1232,14 @@ impl ShellWindow {
         match platform::open_in_editor(&full_path, Some(line.max(1)), pref) {
             Ok(cmd) => {
                 proj.notice_message = Some(format!(
-                    "Opened {}:{} in {}",
+                    "opened {}:{} in {}",
                     relative_path,
                     line.max(1),
                     cmd.editor_label
                 ));
             }
             Err(err) => {
-                proj.notice_message = Some(format!("Could not open editor: {err}"));
+                proj.notice_message = Some(format!("couldn't open your editor. {err}"));
             }
         }
         cx.notify();
@@ -1654,8 +1654,8 @@ impl ShellWindow {
         };
         proj.notice_message = Some(match self.pins.save(&proj.root) {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
-            Ok(()) => "Unpinned.".to_string(),
-            Err(err) => format!("Could not save the pin: {err}"),
+            Ok(()) => "unpinned".to_string(),
+            Err(err) => format!("couldn't save the pin. {err}"),
         });
         cx.notify();
     }
@@ -1908,7 +1908,7 @@ impl ShellWindow {
             .text_size(px(19.0))
             .line_height(px(27.0))
             .text_color(rgb(theme.text_secondary))
-            .child("An exact map of your codebase, read from the code itself.");
+            .child("an exact map of your codebase, read from the code itself");
 
         let shortcut = if cfg!(target_os = "macos") {
             "⌘O"
@@ -1916,12 +1916,12 @@ impl ShellWindow {
             "Ctrl O"
         };
         let open_label: SharedString = match &self.scanning {
-            Some(scan) => format!("Opening {}", scan.folder_name).into(),
-            None => "Open a folder".into(),
+            Some(scan) => format!("opening {}", scan.folder_name).into(),
+            None => "open a folder".into(),
         };
         let hint: SharedString = match &self.scanning {
             Some(scan) => scan.stage_label.clone().into(),
-            None => "or drop one on this window".into(),
+            None => "or drop one here".into(),
         };
         let open_button = div()
             .id("open-project-folder-btn")
@@ -2498,8 +2498,7 @@ impl ShellWindow {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             let _ = weak_copy.update(cx, |this, cx| {
                                 if let Some(proj) = this.project.as_mut() {
-                                    proj.notice_message =
-                                        Some("Copied plain-English summary".to_string());
+                                    proj.notice_message = Some("copied".to_string());
                                     cx.notify();
                                 }
                             });
@@ -3002,7 +3001,7 @@ impl ShellWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
                     let _ = weak_copy_test.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
-                            proj.changes.copied_notice = Some(format!("Copied: {cmd}"));
+                            proj.changes.copied_notice = Some(format!("copied {cmd}"));
                             cx.notify();
                         }
                     });
@@ -3060,7 +3059,7 @@ impl ShellWindow {
                         let _ = weak_copy.update(cx, |this, cx| {
                             if let Some(proj) = this.project.as_mut() {
                                 proj.changes.copied_notice =
-                                    Some("Copied note for Claude".to_string());
+                                    Some("copied, paste it into Claude Code".to_string());
                                 cx.notify();
                             }
                         });
@@ -3495,7 +3494,7 @@ impl Render for ShellWindow {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::NORMAL)
                                     .text_color(rgb(theme.accent_outgoing))
-                                    .child("Open")
+                                    .child("you're here")
                             })),
                     )
                     .child(
@@ -3554,7 +3553,7 @@ impl Render for ShellWindow {
                                             .text_size(px(14.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme.text_primary))
-                                            .child("Projects"),
+                                            .child("projects"),
                                     )
                                     .child(
                                         div()
@@ -3577,7 +3576,7 @@ impl Render for ShellWindow {
                                                 this.projects_closing = false;
                                                 this.return_to_welcome(cx);
                                             }))
-                                            .child("Welcome"),
+                                            .child("start screen"),
                                     ),
                             )
                             .child(
@@ -3603,7 +3602,7 @@ impl Render for ShellWindow {
                                         this.projects_closing = false;
                                         this.prompt_open_folder(cx);
                                     }))
-                                    .child("Open project folder"),
+                                    .child("open another folder"),
                             )
                             .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                             .with_animation(
@@ -3850,8 +3849,7 @@ fn changes_marks(
 /// Said when a block is pinned. A pin changes what und hands to the
 /// agent; it cannot keep the agent from reading other files, and the
 /// words must not sound as if it could.
-const PIN_NOTICE: &str =
-    "Pinned. und pack lists this first for your agent. It is a hint, not a lock.";
+const PIN_NOTICE: &str = "pinned. your agent sees this file first, but it can still read others";
 
 /// The blocks that show a pin: the block of a pinned file (its folder,
 /// where a block is a folder), and for a pinned folder its own block or
@@ -3992,11 +3990,11 @@ fn stack_element(
     let (mut marks, click_hint) = match &shows {
         StackShows::Map => (
             map_marks(proj, &scene),
-            "Click a block, or use the arrow keys",
+            "click a block or use the arrow keys",
         ),
         StackShows::Story { files, near } => (
             story_marks(proj, files, *near, &scene),
-            "Left and right arrows to step",
+            "left and right arrows go back and forth",
         ),
         StackShows::Quiz(quiz) => (
             quiz_marks(quiz, &proj.index, &scene),
@@ -4004,7 +4002,7 @@ fn stack_element(
             if quiz.answered_id.is_some() || quiz.finished {
                 ""
             } else {
-                "Press A, B, C or D, or click a block"
+                "press A, B, C or D, or click a block"
             },
         ),
         StackShows::Changes => (
@@ -4013,7 +4011,7 @@ fn stack_element(
                 .as_ref()
                 .map(|impact| changes_marks(impact, proj.changes.selected_file.as_deref(), &scene))
                 .unwrap_or_default(),
-            "Click a block to see what changed in it",
+            "click a block to see what changed in it",
         ),
     };
     // What the agent just did comes first: a block has one sign, and
@@ -4062,8 +4060,8 @@ fn stack_element(
     // The user moved the picture away from what the panel talks about:
     // one click brings it back.
     let look_back = stack.left_its_look().then_some(match &shows {
-        StackShows::Quiz(_) => "Back to the question",
-        _ => "Back to this stop",
+        StackShows::Quiz(_) => "back to the question",
+        _ => "back to where you were",
     });
     // A sign of the agent that gets weaker is drawn again and again.
     let sign_fades = agent_did.iter().any(|mark| mark.fading);
@@ -4196,10 +4194,10 @@ fn format_opened_ago(opened_at: u64, now: u64) -> String {
         }
     };
     match ago {
-        0..=59 => "Just now".to_string(),
+        0..=59 => "just now".to_string(),
         60..=3_599 => plural(ago / 60, "minute"),
         3_600..=86_399 => plural(ago / 3_600, "hour"),
-        86_400..=172_799 => "Yesterday".to_string(),
+        86_400..=172_799 => "yesterday".to_string(),
         172_800..=604_799 => format!("{} days ago", ago / 86_400),
         _ => {
             // Days since 1970 to a calendar date (Howard Hinnant's method).
@@ -4212,7 +4210,7 @@ fn format_opened_ago(opened_at: u64, now: u64) -> String {
             let day = doy - (153 * mp + 2) / 5 + 1;
             let month = if mp < 10 { mp + 3 } else { mp - 9 };
             const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
             ];
             format!("{} {day}", MONTHS[(month - 1) as usize])
         }
@@ -4223,14 +4221,14 @@ fn format_scan_progress(progress: ScanProgress) -> (String, f32) {
     match progress {
         ScanProgress::Reading { done, total } => {
             if total == 0 {
-                ("Reading files".to_string(), 0.25)
+                ("reading files".to_string(), 0.25)
             } else {
                 let frac = 0.1 + 0.72 * (done as f32 / total as f32);
-                (format!("Reading {done} of {total} files"), frac)
+                (format!("reading {done} of {total} files"), frac)
             }
         }
-        ScanProgress::Linking => ("Linking files into a map".to_string(), 0.88),
-        ScanProgress::Saving => ("Saving map".to_string(), 0.96),
+        ScanProgress::Linking => ("finding which file uses which".to_string(), 0.88),
+        ScanProgress::Saving => ("saving the map".to_string(), 0.96),
     }
 }
 
@@ -4709,13 +4707,13 @@ mod tests {
     #[test]
     fn says_when_a_project_was_opened_in_plain_words() {
         let now = 1_764_500_000;
-        assert_eq!(format_opened_ago(now - 10, now), "Just now");
+        assert_eq!(format_opened_ago(now - 10, now), "just now");
         assert_eq!(format_opened_ago(now - 60, now), "1 minute ago");
         assert_eq!(format_opened_ago(now - 2 * 3_600, now), "2 hours ago");
-        assert_eq!(format_opened_ago(now - 30 * 3_600, now), "Yesterday");
+        assert_eq!(format_opened_ago(now - 30 * 3_600, now), "yesterday");
         assert_eq!(format_opened_ago(now - 3 * 86_400, now), "3 days ago");
         // 2025-11-21 12:00 UTC
-        assert_eq!(format_opened_ago(1_763_726_400, now), "Nov 21");
+        assert_eq!(format_opened_ago(1_763_726_400, now), "nov 21");
     }
 
     #[test]
@@ -4724,11 +4722,11 @@ mod tests {
             done: 200,
             total: 400,
         });
-        assert_eq!(label, "Reading 200 of 400 files");
+        assert_eq!(label, "reading 200 of 400 files");
         assert!(frac > 0.4 && frac < 0.6);
 
         let (linking, link_frac) = format_scan_progress(ScanProgress::Linking);
-        assert_eq!(linking, "Linking files into a map");
+        assert_eq!(linking, "finding which file uses which");
         assert!(link_frac > frac);
     }
 

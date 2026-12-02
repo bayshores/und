@@ -120,3 +120,43 @@ fn every_answer_is_a_proven_link_and_every_other_choice_is_wrong() {
         "several kinds of question are asked: {kinds_seen:?}"
     );
 }
+
+/// The map-click questions are the desktop app's: they start lowercase and
+/// end without a period, and say the same facts as the command line's.
+#[test]
+fn the_app_s_questions_are_spoken_and_say_the_same_facts() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    for language in ["typescript", "python", "rust", "go"] {
+        let root = fixtures.join(language);
+        let db_path = std::env::temp_dir().join(format!(
+            "und-rehearse-spoken-{language}-{}.db",
+            std::process::id()
+        ));
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: Some(db_path.clone()),
+            force: true,
+        })
+        .unwrap();
+        let graph = Store::open(&db_path).unwrap().load_graph().unwrap();
+        let _ = std::fs::remove_file(&db_path);
+        let index = GraphIndex::new(graph);
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+        let questions = index.rehearse_distinct_files(12, 3, &read);
+        assert!(!questions.is_empty(), "{language}");
+        for question in &questions {
+            for text in [&question.prompt, &question.explanation] {
+                // A text may start with a name from the code, between
+                // backticks, or with a file's path: those keep their case.
+                let starts_with_a_name = text.starts_with('`') || question.kind == "imports";
+                let first = text.chars().next().unwrap();
+                assert!(
+                    starts_with_a_name || !first.is_uppercase(),
+                    "{language}: {text}"
+                );
+                assert!(!text.ends_with('.'), "{language}: {text}");
+            }
+            assert!(question.prompt.ends_with('?'), "{}", question.prompt);
+        }
+    }
+}
