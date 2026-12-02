@@ -14,7 +14,7 @@
     allow(dead_code, reason = "shown by the screens of #204 and #205")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::FontWeight;
 use und_core::explain::{Explained, NoteKind as SaidKind};
@@ -72,12 +72,20 @@ pub struct FeatureWords {
     pub members: Vec<BTreeSet<usize>>,
     /// The same nodes in the agent's order.
     pub order: Vec<Vec<usize>>,
+    /// The map id of each function that stands as a block on the picture,
+    /// by node: the blocks a person can carry to another feature.
+    pub functions: BTreeMap<usize, String>,
 }
 
 impl FeatureWords {
     pub fn of(index: &GraphIndex, scene: &PartsScene, explained: &Explained) -> Self {
         let nodes = index.nodes();
         let blocks: Vec<(BlockRef, usize)> = blocks_of(scene).collect();
+        let functions = blocks
+            .iter()
+            .filter(|(_, node)| nodes[*node].kind == und_core::model::NodeKind::Function)
+            .map(|(_, node)| (*node, nodes[*node].id.clone()))
+            .collect();
         let code_names = blocks
             .iter()
             .filter(|(at, node)| scene.grounds[at.ground].slabs[at.slab].file != *node)
@@ -137,6 +145,7 @@ impl FeatureWords {
             code_names,
             members,
             order,
+            functions,
         }
     }
 
