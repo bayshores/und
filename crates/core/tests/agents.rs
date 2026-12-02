@@ -947,7 +947,11 @@ fn stop_all_ends_every_agent_and_removes_its_task_folder() {
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(output.status.success(), "{said}");
     assert!(said.contains("1 passed"), "{said}");
     fs::remove_dir_all(&work).unwrap();
