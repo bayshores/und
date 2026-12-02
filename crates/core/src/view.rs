@@ -8,7 +8,7 @@
 //! Each view lists the things directly inside one container, plus arrows
 //! that add up all the connections between them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -74,6 +74,12 @@ pub struct GraphIndex {
     group_names: BTreeMap<String, GroupName>,
     /// Folder -> the first paragraph of its README. See `manifest.rs`.
     pub(crate) readmes: BTreeMap<String, String>,
+    /// Data a module or class keeps in memory (`NodeKind::Data`), held
+    /// apart from `nodes`: no view, tour, quiz, summary, layout or export
+    /// shows data yet, so finding it must not change them.
+    data: Vec<Node>,
+    /// The `reads` and `writes` edges from functions to `data`.
+    data_edges: Vec<Edge>,
 }
 
 /// One thing drawn in a view.
@@ -298,12 +304,24 @@ impl LayerListing {
 impl GraphIndex {
     pub fn new(graph: Graph) -> GraphIndex {
         let Graph {
-            mut nodes,
+            nodes,
             edges,
             group_names,
             manifests,
             readmes,
         } = graph;
+        let (data, mut nodes): (Vec<Node>, Vec<Node>) = nodes
+            .into_iter()
+            .partition(|node| node.kind == NodeKind::Data);
+        let data_ids: HashSet<&str> = data.iter().map(|node| node.id.as_str()).collect();
+        let (data_edges, edges): (Vec<Edge>, Vec<Edge>) = edges.into_iter().partition(|edge| {
+            matches!(edge.kind, EdgeKind::Reads | EdgeKind::Writes)
+                || data_ids.contains(edge.dst.as_str())
+        });
+        let data_edges: Vec<Edge> = data_edges
+            .into_iter()
+            .filter(|edge| edge.kind != EdgeKind::Contains)
+            .collect();
         // A README says what its folder is: its first sentence is what the
         // README's box and panel say about it.
         for node in &mut nodes {
@@ -452,7 +470,61 @@ impl GraphIndex {
             listings: Mutex::new(HashMap::new()),
             group_names,
             readmes,
+            data,
+            data_edges,
         }
+    }
+
+    /// Data that modules and classes keep in memory. Not part of
+    /// `nodes()`: no view shows it yet.
+    pub fn data_nodes(&self) -> &[Node] {
+        &self.data
+    }
+
+    /// The `reads` and `writes` edges from functions to `data_nodes()`.
+    pub fn data_edges(&self) -> &[Edge] {
+        &self.data_edges
+    }
+
+    /// `node_detail` for a piece of data: where it is, and which functions
+    /// read or change it.
+    fn data_detail(&self, id: &str) -> Option<NodeDetail> {
+        let node = self.data.iter().find(|node| node.id == id)?;
+        let file = node
+            .path
+            .as_ref()
+            .and_then(|path| self.by_id.get(path).copied());
+        let mut used_by: Vec<Neighbor> = self
+            .data_edges
+            .iter()
+            .filter(|edge| edge.dst == id)
+            .filter_map(|edge| {
+                let &src = self.by_id.get(&edge.src)?;
+                Some(Neighbor {
+                    id: self.nodes[src].id.clone(),
+                    name: self.nodes[src].name.clone(),
+                    kind: self.nodes[src].kind.as_str(),
+                    path: self.nodes[src].path.clone(),
+                    edge_kind: edge.kind.as_str(),
+                    confidence: edge.confidence.as_str(),
+                    line: edge.line,
+                    home_view: self.home_view_of(src),
+                    test: self.is_test(src),
+                })
+            })
+            .collect();
+        used_by.sort_by(|a, b| a.id.cmp(&b.id).then(a.edge_kind.cmp(b.edge_kind)));
+        Some(NodeDetail {
+            node: node.clone(),
+            layer: file
+                .and_then(|file| self.layer_of(file))
+                .map(|l| l.name.clone()),
+            home_view: file.map_or_else(String::new, |file| self.home_view_of(file)),
+            opens: None,
+            test: file.is_some_and(|file| self.is_test(file)),
+            uses: Vec::new(),
+            used_by,
+        })
     }
 
     pub fn nodes(&self) -> &[Node] {
@@ -1869,7 +1941,9 @@ impl GraphIndex {
     }
 
     pub fn node_detail(&self, id: &str) -> Option<NodeDetail> {
-        let &index = self.by_id.get(id)?;
+        let Some(&index) = self.by_id.get(id) else {
+            return self.data_detail(id);
+        };
         let neighbor = |other: usize, edge: &Edge| Neighbor {
             id: self.nodes[other].id.clone(),
             name: self.nodes[other].name.clone(),

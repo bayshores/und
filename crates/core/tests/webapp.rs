@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use und_core::lang::is_test_path;
 use und_core::layout_stack::build_stack;
-use und_core::model::EdgeKind;
+use und_core::model::{EdgeKind, NodeKind};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::voice::Voice;
@@ -281,4 +281,87 @@ fn the_app_s_story_is_worded_as_a_person_would_say_it() {
     assert!(tour.explain.starts_with("A small web app"));
     assert!(tour.explain.contains(". the web app starts in src/main.tsx and the server in backend/app/main.py. when someone uses the web app"));
     assert!(!tour.explain.ends_with('.'));
+}
+
+/// The server keeps its scans in `SCANS`, a dictionary at the top of
+/// `scans.py`. The map knows which functions change it and which only
+/// read it, but no view, tour or count shows it yet.
+#[test]
+fn the_server_s_store_of_scans_is_data_with_its_readers_and_writers() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-webapp-data-{}.db", std::process::id()));
+    let report = scan(&ScanOptions {
+        root,
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let graph = Store::open(&report.db_path).unwrap().load_graph().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    let scans = "backend/app/api/scans.py#SCANS";
+    let data: Vec<&str> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Data)
+        .map(|node| node.id.as_str())
+        .collect();
+    assert_eq!(data, [scans]);
+
+    let mut links: Vec<(&str, &str)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.dst == scans && edge.kind != EdgeKind::Contains)
+        .map(|edge| {
+            let function = edge.src.rsplit('#').next().unwrap();
+            (function, edge.kind.as_str())
+        })
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        [
+            ("create_scan", "reads"),
+            ("create_scan", "writes"),
+            ("get_scan", "reads"),
+            ("list_scans", "reads"),
+            ("upload_video", "writes"),
+        ]
+    );
+
+    let index = GraphIndex::new(graph);
+    assert!(
+        index.nodes().iter().all(|node| node.kind != NodeKind::Data),
+        "the views do not show data yet"
+    );
+    assert!(index
+        .edges()
+        .iter()
+        .all(|edge| !matches!(edge.kind, EdgeKind::Reads | EdgeKind::Writes)));
+    assert_eq!(index.data_nodes().len(), 1);
+    assert_eq!(index.data_edges().len(), 5);
+
+    // `und query about SCANS` reads this.
+    let detail = index.node_detail(scans).unwrap();
+    assert_eq!(detail.node.kind, NodeKind::Data);
+    assert_eq!(
+        detail.node.signature.as_deref(),
+        Some("SCANS: dict[str, bytes] = {}")
+    );
+    assert_eq!(detail.layer.as_deref(), Some("Server"));
+    let used_by: Vec<(&str, &str)> = detail
+        .used_by
+        .iter()
+        .map(|link| (link.name.as_str(), link.edge_kind))
+        .collect();
+    assert_eq!(
+        used_by,
+        [
+            ("create_scan", "reads"),
+            ("create_scan", "writes"),
+            ("get_scan", "reads"),
+            ("list_scans", "reads"),
+            ("upload_video", "writes"),
+        ]
+    );
 }

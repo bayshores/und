@@ -872,3 +872,149 @@ fn a_call_on_a_library_type_is_not_guessed() {
     assert_eq!(to_walk[0].confidence, Confidence::Exact);
     assert_eq!(stats["rust"].refs_unlinked, 0);
 }
+
+#[test]
+fn data_links_follow_scope_imports_and_packages() {
+    let (graph, _) = graph_of(&[
+        (
+            "app/store.py",
+            "SCANS = {}\nclass Cache:\n    items = []\n\ndef add(key, scan):\n    SCANS[key] = scan\n",
+        ),
+        ("app/__init__.py", "from .store import SCANS\n"),
+        (
+            "app/api.py",
+            r#"from app.store import SCANS, Cache
+from app import store
+
+def count():
+    return len(SCANS)
+
+def clear():
+    store.SCANS.clear()
+    Cache.items.append(1)
+"#,
+        ),
+        (
+            "app/views.py",
+            "from app import SCANS\n\ndef show():\n    return SCANS\n",
+        ),
+        (
+            "web/state.ts",
+            "export const queue: string[] = [];\nexport class Registry { static entries = new Map(); }\nexport function makeQueue() {}\n",
+        ),
+        (
+            "web/app.ts",
+            r#"import { queue, Registry } from "./state";
+import * as state from "./state";
+export function add(item: string) {
+  queue.push(item);
+  Registry.entries.set(item, 1);
+}
+export function size() {
+  return state.queue.length;
+}
+"#,
+        ),
+        (
+            "go/store/users.go",
+            "package store\n\nvar Users = map[string]int{}\n",
+        ),
+        (
+            "go/store/add.go",
+            "package store\n\nfunc Add(name string) { Users[name] = 1 }\n",
+        ),
+        (
+            "go/main.go",
+            r#"package main
+
+import "example.com/shop/go/store"
+
+func main() { _ = store.Users["a"] }
+"#,
+        ),
+        (
+            "src/lib.rs",
+            "mod names;\nuse crate::names::RESERVED;\n\npub fn check(word: &str) -> bool { RESERVED.contains(&word) }\n",
+        ),
+        ("src/names.rs", "pub const RESERVED: &[&str] = &[\"self\"];\n"),
+    ]);
+    let link = |src: &str, kind: EdgeKind, dst: &str| edge(&graph, src, kind, dst);
+    let exact = Some(Confidence::Exact);
+    let (reads, writes) = (EdgeKind::Reads, EdgeKind::Writes);
+
+    let data: Vec<&str> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == crate::model::NodeKind::Data)
+        .map(|node| node.id.as_str())
+        .collect();
+    assert_eq!(
+        data,
+        [
+            "app/store.py#SCANS",
+            "app/store.py#Cache.items",
+            "go/store/users.go#Users",
+            "src/names.rs#RESERVED",
+            "web/state.ts#queue",
+            "web/state.ts#Registry.entries",
+        ]
+    );
+    assert!(link(
+        "app/store.py#Cache",
+        EdgeKind::Contains,
+        "app/store.py#Cache.items"
+    )
+    .is_some());
+
+    // Python: the file's own data, an import, a module and a class.
+    assert_eq!(
+        link("app/store.py#add", writes, "app/store.py#SCANS"),
+        exact
+    );
+    assert_eq!(link("app/api.py#count", reads, "app/store.py#SCANS"), exact);
+    assert_eq!(
+        link("app/api.py#clear", writes, "app/store.py#SCANS"),
+        exact
+    );
+    assert_eq!(
+        link("app/api.py#clear", writes, "app/store.py#Cache.items"),
+        exact
+    );
+    // Through the package's `__init__.py`.
+    assert_eq!(
+        link("app/views.py#show", reads, "app/store.py#SCANS"),
+        exact
+    );
+
+    // TypeScript: an import, a class static and a namespace.
+    assert_eq!(link("web/app.ts#add", writes, "web/state.ts#queue"), exact);
+    assert_eq!(
+        link("web/app.ts#add", writes, "web/state.ts#Registry.entries"),
+        exact
+    );
+    assert_eq!(link("web/app.ts#size", reads, "web/state.ts#queue"), exact);
+
+    // Go: another file of the same package, and another package.
+    assert_eq!(
+        link("go/store/add.go#Add", writes, "go/store/users.go#Users"),
+        exact
+    );
+    assert_eq!(
+        link("go/main.go#main", reads, "go/store/users.go#Users"),
+        exact
+    );
+
+    // Rust: a `use` of a constant.
+    assert_eq!(
+        link("src/lib.rs#check", reads, "src/names.rs#RESERVED"),
+        exact
+    );
+
+    // Nothing else reads or writes data, and no call goes to it.
+    let data_edges = graph
+        .edges
+        .iter()
+        .filter(|e| matches!(e.kind, EdgeKind::Reads | EdgeKind::Writes))
+        .count();
+    assert_eq!(data_edges, 11);
+}
