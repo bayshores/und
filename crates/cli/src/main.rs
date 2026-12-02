@@ -13,6 +13,7 @@ use und_core::{scan, ScanOptions, ScanReport};
 
 mod agents_note;
 mod answers;
+mod closed_pipe;
 mod explain;
 mod mcp;
 mod pins;
@@ -167,6 +168,8 @@ enum Command {
         /// With --answer: read the answer from this file.
         #[arg(long, requires = "answer")]
         file: Option<PathBuf>,
+        #[command(flatten)]
+        edits: Box<explain::Edits>,
         /// List the agents und knows, and which are on this computer.
         #[arg(long)]
         agents: bool,
@@ -393,6 +396,10 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    closed_pipe::end_quietly(command)
+}
+
+fn command() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Scan {
@@ -462,6 +469,7 @@ fn main() -> ExitCode {
             feature,
             answer,
             file,
+            edits,
             agents,
             json,
         } => explain::run(explain::Options {
@@ -477,6 +485,7 @@ fn main() -> ExitCode {
             file,
             agents,
             json,
+            edits,
         }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
         Command::Rehearse {

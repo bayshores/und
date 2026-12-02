@@ -879,6 +879,20 @@ impl Store {
         self.mark_changed()
     }
 
+    /// The moves the person made: (function id, key of the feature it was
+    /// moved to), by function id. A move whose function or feature is gone
+    /// is left out, as `features` leaves it out.
+    pub fn function_moves(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT m.function, m.feature FROM function_moves m
+             JOIN nodes n ON n.id = m.function AND n.kind = 'function'
+             JOIN features f ON f.key = m.feature
+             ORDER BY m.function",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// An error unless the agent's answer stored a feature with `key`.
     fn stored_feature(&self, key: &str) -> Result<()> {
         let found: i64 = self.conn.query_row(
