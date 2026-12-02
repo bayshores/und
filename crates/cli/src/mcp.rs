@@ -1154,6 +1154,8 @@ mod tests {
         std::fs::remove_dir_all(&settings).ok();
         let server = server.with_shelf(Shelf::at(&settings));
         std::fs::write(root.join("notes.png"), "a text file, named like an image").unwrap();
+        // Only unix adds a link below.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = vec![
             "notes.png".to_string(),
             "no-such-file.png".to_string(),
