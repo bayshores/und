@@ -1050,6 +1050,27 @@ fn resolve_file_query(index: &GraphIndex, query: &str) -> Option<String> {
         .map(|n| n.id.clone())
 }
 
+/// A saved summary of a recent project, in the app's words. Lists saved
+/// before the app got its own words hold the command line's sentence
+/// ("It holds a web app made with React."). Making that text again would
+/// mean loading each project, so the old sentence is turned into the new
+/// one here. Any other text is returned as it is.
+pub fn summary_in_the_apps_voice(saved: &str) -> String {
+    // The sentence for a project with no code, as `Overview::summary_in`
+    // writes it in `Voice::Written`.
+    const NO_CODE: &str = "It holds no code that und reads, only documents and settings.";
+    if saved == NO_CODE {
+        return "there's no code here that und can read, only documents and settings".to_string();
+    }
+    match saved
+        .strip_prefix("It holds ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    {
+        Some(parts) if !parts.is_empty() => format!("it has {parts}"),
+        _ => saved.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,6 +1110,41 @@ mod tests {
             .collect();
         let graph = build_graph(Path::new("/tmp/sample-und-state"), &files).graph;
         Arc::new(GraphIndex::new(graph))
+    }
+
+    #[test]
+    fn an_old_saved_summary_is_shown_in_the_apps_voice() {
+        assert_eq!(
+            summary_in_the_apps_voice("It holds a web app made with React."),
+            "it has a web app made with React"
+        );
+        assert_eq!(
+            summary_in_the_apps_voice(
+                "It holds a web app made with React, a server made with FastAPI and a library."
+            ),
+            "it has a web app made with React, a server made with FastAPI and a library"
+        );
+        assert_eq!(
+            summary_in_the_apps_voice(
+                "It holds no code that und reads, only documents and settings."
+            ),
+            "there's no code here that und can read, only documents and settings"
+        );
+        // A summary that is in the app's words already, or is some other
+        // text, stays as it is.
+        for text in ["it has a library", "A shop for books.", ""] {
+            assert_eq!(summary_in_the_apps_voice(text), text);
+        }
+    }
+
+    #[test]
+    fn the_old_summary_becomes_the_text_the_app_makes_now() {
+        // The conversion must give what `summary_in(Voice::Spoken)` writes.
+        let index = sample_index();
+        assert_eq!(
+            summary_in_the_apps_voice(&index.overview().summary),
+            index.summary_in(und_core::voice::Voice::Spoken)
+        );
     }
 
     #[test]
