@@ -33,6 +33,8 @@ und-server.workspace = true
 # The explain tools' tests read every table of graph.db to prove they
 # write nothing else. Already built for und-core.
 rusqlite = { version = "0.43", features = ["bundled"] }
+# The screenshot tests make small images. Already built for und-core.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # The Ctrl-C test presses again faster than a `kill` program can start.
 [target.'cfg(unix)'.dev-dependencies]
