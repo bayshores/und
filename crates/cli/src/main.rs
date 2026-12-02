@@ -136,8 +136,12 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Run the agent. Shows the cost and asks first, unless --yes.
-        #[arg(long, conflicts_with_all = ["task", "answer", "agents"])]
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents"])]
         run: bool,
+        /// Ask the agent again only about the features that are out of
+        /// date. Shows the cost and asks first, unless --yes.
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents", "json"])]
+        update: bool,
         /// The agent to run: `claude` (Claude Code) or `codex` (Codex).
         /// Defaults to the first one found on this computer.
         #[arg(long, conflicts_with = "command")]
@@ -149,8 +153,8 @@ enum Command {
         /// standard input and prints its answer.
         #[arg(long)]
         command: Option<String>,
-        /// With --run: do not ask before spending tokens.
-        #[arg(long, requires = "run")]
+        /// With --run or --update: do not ask before spending tokens.
+        #[arg(long, requires = "spend")]
         yes: bool,
         /// Print the task for any AI (the copy-and-paste way): the list of
         /// functions, or with --feature the code of one feature.
@@ -455,6 +459,7 @@ fn main() -> ExitCode {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,
@@ -468,6 +473,7 @@ fn main() -> ExitCode {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,

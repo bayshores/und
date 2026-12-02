@@ -192,6 +192,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
 | `und tour my-project` | Prints the tour |
 | `und explain my-project` | Shows what your coding agent would explain and what that would cost; `--run` lets it explain the project |
+| `und explain my-project --update` | Asks your coding agent again only about the features whose files changed |
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
@@ -279,6 +280,7 @@ The map shows how the files link, but not what the project is for. Your own codi
 ```sh
 und explain my-project            # what is stored, which agent would run, and the cost
 und explain my-project --run      # shows the cost, asks, then runs the agent
+und explain my-project --update   # the same, only for features whose files changed
 und explain my-project --agents   # the agents und found on this computer
 ```
 

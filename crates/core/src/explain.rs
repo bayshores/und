@@ -26,14 +26,16 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod lock;
 mod task;
 mod update;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
-    WAYS_AT_ONCE, WAY_TIMEOUT,
+    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
+    STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
 };
+pub use lock::RunLock;
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
     FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,

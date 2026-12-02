@@ -528,3 +528,140 @@ fn hidden_features_are_named_once_and_not_listed() {
         .collect();
     assert_eq!(flags, [false, true, false]);
 }
+
+/// A fake agent for the update task: it prints `update-<key>.json` for
+/// the feature named in the task, and appends a line to `ran` first.
+fn fake_update_agent(folder: &Path, ran: &Path) -> String {
+    let answers = answers();
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    if cfg!(windows) {
+        let mut script = format!("@echo off\r\necho ran>>\"{}\"\r\n", text(ran));
+        for key in KEYS {
+            let update = text(&answers.join(format!("update-{key}.json")));
+            script.push_str(&format!(
+                "findstr /C:\"key: {key}\" \"%~1\" >nul && (type \"{update}\" & exit /b 0)\r\n"
+            ));
+        }
+        let path = folder.join("update.cmd");
+        fs::write(&path, script).unwrap();
+        format!("\"{}\" {{task_file}}", text(&path))
+    } else {
+        let mut script = format!(
+            "task=$(cat)\necho ran >> '{}'\ncase \"$task\" in\n",
+            text(ran)
+        );
+        for key in KEYS {
+            let update = text(&answers.join(format!("update-{key}.json")));
+            script.push_str(&format!("  *\"key: {key}\"*) cat '{update}' ;;\n"));
+        }
+        script.push_str("esac\n");
+        let path = folder.join("update.sh");
+        fs::write(&path, script).unwrap();
+        format!("sh '{}'", text(&path))
+    }
+}
+
+#[test]
+fn an_update_asks_again_only_about_what_is_out_of_date() {
+    let folder = work_folder("update");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let ran = folder.join("ran.txt");
+    let command = fake_update_agent(&folder, &ran);
+
+    // Nothing explained, then nothing out of date: no agent, no tokens.
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert!(said.starts_with("Nothing is explained yet"), "{said}");
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert_eq!(said, "Nothing is out of date.\n");
+    assert!(!ran.exists());
+
+    // A new function in `src/api.ts`, which every feature points at.
+    let api = project.join("src/api.ts");
+    let code = fs::read_to_string(&api).unwrap();
+    fs::write(
+        &api,
+        format!("{code}\nexport function searchScans(text: string) {{\n  return getJson(`/scans?q=${{text}}`);\n}}\n"),
+    )
+    .unwrap();
+    let said = ok(und(&[path], ""));
+    assert!(
+        said.contains("Run `und explain --update` to ask again only about these."),
+        "{said}"
+    );
+
+    // Answering no runs nothing.
+    let said = ok(und(&[path, "--update", "--command", &command], "n\n"));
+    assert!(
+        said.contains("uploading a video is out of date, because src/api.ts changed."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Updating them takes 3 calls of the agent"),
+        "{said}"
+    );
+    assert!(said.contains("Stopped. Nothing was spent."), "{said}");
+    assert!(!ran.exists());
+
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    for key in KEYS {
+        let line = format!("{}, updated", key.replace('-', " "));
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+    }
+    assert!(said.contains("Updated 3 of 3 features."), "{said}");
+    let value = stored(path);
+    for feature in value["features"].as_array().unwrap() {
+        assert_eq!(feature["out_of_date"], serde_json::json!([]), "{value}");
+    }
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert_eq!(said, "Nothing is out of date.\n");
+}
+
+#[test]
+fn a_feature_whose_code_is_gone_is_removed_without_an_agent() {
+    let folder = work_folder("gone");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    // Every function of "keeping scans on the server" goes away, and the
+    // others are untouched in their code. No agent is found (the agent
+    // folders are empty), and none is needed.
+    let scans = project.join("backend/app/api/scans.py");
+    let code = fs::read_to_string(&scans).unwrap();
+    fs::write(
+        &scans,
+        code.replace("def create_scan", "def new_scan")
+            .replace("def upload_video", "def put_video"),
+    )
+    .unwrap();
+    for file in ["src/api.ts", "src/main.tsx"] {
+        let file = project.join(file);
+        let code = fs::read_to_string(&file).unwrap();
+        fs::write(&file, code.replace("createScan", "makeScan")).unwrap();
+    }
+    // The other features point at the changed files too, and no agent
+    // is found: an error, after the gone one was removed.
+    let said = und(&[path, "--update", "--yes"], "");
+    assert!(!said.status.success());
+    assert!(
+        stdout(&said).starts_with("keeping scans on the server, its code is gone, removed\n"),
+        "{}",
+        stdout(&said)
+    );
+    assert!(
+        stderr(&said).contains("no agent that und knows"),
+        "{}",
+        stderr(&said)
+    );
+    let value = stored(path);
+    assert_eq!(value["features"].as_array().unwrap().len(), 2);
+}

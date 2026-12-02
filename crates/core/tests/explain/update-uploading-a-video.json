@@ -1,0 +1,12 @@
+{
+  "key": "uploading-a-video",
+  "about": "you pick a video, the web app asks the server for a new scan, then sends the video to it",
+  "functions": ["src/main.tsx#start", "src/api.ts#createScan", "src/api.ts#uploadVideo", "src/client.ts#postJson"],
+  "requests": ["POST /scans", "POST /scans/{scan_id}/video"],
+  "way": [
+    { "at": "src/main.tsx#start", "line": 4, "text": "this is where the app starts a new scan" },
+    { "at": "src/api.ts#createScan", "line": 6, "text": "this is where it asks the server for one" },
+    { "at": "src/api.ts#uploadVideo", "line": 13, "text": "this is where the video goes to the server" }
+  ],
+  "notes": []
+}
