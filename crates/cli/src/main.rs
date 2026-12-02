@@ -56,8 +56,8 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
-        /// Delete the map first and make a new one of your own, for a
-        /// project that came with a map someone else made.
+        /// Delete the map that came with the project and make your own.
+        /// Use it when someone else made the map.
         #[arg(long)]
         fresh: bool,
     },

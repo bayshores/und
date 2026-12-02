@@ -284,11 +284,11 @@ pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
             .with_context(|| format!("could not read {}", path.display())),
         Err(ReadFailed::Refused(NotRead::Link)) => Err(LinkedMap.into()),
         Err(ReadFailed::Refused(NotRead::NotPlain)) => Err(anyhow!(
-            "{} is not a plain file, so und does not read it",
+            "{} is not an ordinary file, so und did not read it. delete it and try again",
             path.display()
         )),
         Err(ReadFailed::Refused(NotRead::TooLarge)) => bail!(
-            "{} is larger than und ever writes ({} MiB), so und does not read it",
+            "{} is over {} MiB, far more than und ever writes there, so und did not read it. delete it and try again",
             path.display(),
             READ_LIMIT >> 20
         ),
@@ -427,7 +427,7 @@ pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
 /// person's own to keep it with.
 pub(crate) fn own_map(root: &Path) -> Result<String> {
     if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
-        bail!("this project has no map yet. Run `und scan` first");
+        bail!("this project has no map yet. run `und scan` first");
     }
     map_if_mine(root)?.ok_or_else(|| NotYours.into())
 }

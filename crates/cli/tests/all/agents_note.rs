@@ -105,7 +105,7 @@ fn a_read_only_file_is_refused_and_stays_as_it_is() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        "error: CLAUDE.md is read-only, so und did not change it. Make it writable and run the command again.\n"
+        "error: CLAUDE.md is read-only, so und did not change it. make it writable and run the command again\n"
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "# Rules\n");
 }

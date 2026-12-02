@@ -264,7 +264,7 @@ fn a_named_pipe_in_place_of_the_pins_is_refused_at_once() {
     let read = receiver
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("reading a named pipe must not wait");
-    assert!(read.unwrap_err().contains("is not a plain file"));
+    assert!(read.unwrap_err().contains("is not an ordinary file"));
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn a_file_larger_than_und_writes_is_not_read() {
     fs::write(project.data().join("understood.json"), big).unwrap();
     let refused = Understood::load(&project.root).unwrap_err().to_string();
     assert!(
-        refused.contains("is larger than und ever writes"),
+        refused.contains("far more than und ever writes there"),
         "{refused}"
     );
 }

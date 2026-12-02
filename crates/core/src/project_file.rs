@@ -34,7 +34,7 @@ impl std::fmt::Display for LinkedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} is a link, or not a plain file, so und did not touch it. Replace it with a plain file and run the command again.",
+            "{} is a link, or not an ordinary file, so und did not touch it. replace it with an ordinary file and run the command again",
             self.0
         )
     }
@@ -50,7 +50,7 @@ impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} is larger than {} MB, so und did not read it.",
+            "{} is larger than {} MB, so und did not read it",
             self.0,
             self.1 >> 20
         )
@@ -65,7 +65,7 @@ pub struct NotText(pub String);
 
 impl std::fmt::Display for NotText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is not a text file, so und did not touch it.", self.0)
+        write!(f, "{} is not a text file, so und did not touch it", self.0)
     }
 }
 
@@ -79,7 +79,7 @@ impl std::fmt::Display for ReadOnly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} is read-only, so und did not change it. Make it writable and run the command again.",
+            "{} is read-only, so und did not change it. make it writable and run the command again",
             self.0
         )
     }
@@ -324,7 +324,7 @@ mod tests {
         let error = write(&file, "theirs\n").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "NOTE.md is read-only, so und did not change it. Make it writable and run the command again."
+            "NOTE.md is read-only, so und did not change it. make it writable and run the command again"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no draft");
