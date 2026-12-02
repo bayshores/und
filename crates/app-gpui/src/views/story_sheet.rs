@@ -231,6 +231,8 @@ impl StorySheet {
 
                 let mut row = div()
                     .id(row_id)
+                    // For a test: where this row is drawn.
+                    .debug_selector(|| format!("story-stop-row-{idx}"))
                     .w_full()
                     .rounded(px(9.0))
                     .px(px(10.0))
@@ -289,34 +291,30 @@ impl StorySheet {
                                 })
                                 .child(stop.title.clone()),
                         )
-                        // The stop you are at is told in full. The others
-                        // say in a few words what they are about.
-                        .child(if is_active {
-                            div()
-                                .w_full()
-                                .pb(px(2.0))
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .line_height(px(19.5))
-                                .text_color(rgb(theme.text_secondary))
-                                .child(stop.explanation.clone())
-                        } else {
+                        // Every row says in a few words what its stop is
+                        // about, also the stop you are at. So a row never
+                        // changes its height, and no row moves when you
+                        // go on. The full text of the stop you are at has
+                        // its own place under the list.
+                        .child(
                             div()
                                 .w_full()
                                 .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_muted))
-                                .child(stop.short_subtitle.clone())
-                        }),
+                                .child(stop.short_subtitle.clone()),
+                        ),
                 )
                 .into_any_element()
             })
             .collect();
 
-        // No heading and no box: the panel is the frame.
+        // No heading and no box: the panel is the frame. No width is set
+        // here: the list is stretched to the width of what holds it. With
+        // a width of 100% it came out 48 pixels narrower on every stop but
+        // the first.
         div()
-            .w_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -490,47 +488,47 @@ impl Render for StorySheet {
         let is_step_six = state.current_step + 1 == state.total_steps();
 
         let summary_card = is_step_six.then(|| self.render_step_six_summary(&state, &theme, cx));
-        let chapter_list = (!is_step_six).then(|| self.render_chapter_list(&state, &theme, cx));
+        let chapter_list = self.render_chapter_list(&state, &theme, cx);
         let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
 
+        // The one part of the panel that changes with a step: the full
+        // text of the stop you are at, with what belongs to it. It fades
+        // in where it stands. The list over it stays as it is.
         let step_num = state.step_number();
-        let animated_body = div()
+        let stop_in_full = div()
+            .debug_selector(|| "story-stop-in-full".to_string())
+            .w_full()
+            .pt(px(14.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            // The list tells the stop you are at. Only the last stop has
-            // no list, so it gets its title and text here.
-            .children(is_step_six.then(|| {
+            .gap(px(12.0))
+            .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(19.5))
-                            .line_height(px(24.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme.text_primary))
-                            .child(stop.title),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .line_height(px(19.5))
-                            .text_color(rgb(theme.text_secondary))
-                            .child(stop.explanation),
-                    )
-            }))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(19.5))
+                    .text_color(rgb(theme.text_primary))
+                    .child(stop.explanation),
+            )
             .children(summary_card)
-            .children(chapter_list)
             .children(key_files_section)
             .with_animation(
-                SharedString::from(format!("story-step-body-anim-{step_num}")),
+                SharedString::from(format!("story-stop-in-full-{step_num}")),
                 ease_out_anim(SHEET_TRANSITION_MS),
-                |el, t| el.opacity(0.25 + 0.75 * t).ml(px((1.0 - t) * 10.0)),
+                |el, t| el.opacity(0.25 + 0.75 * t),
             );
+        // As wide as the panel, whatever the text of a stop: without this
+        // the list is only as wide as its longest line, and that changes
+        // with the stop.
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(chapter_list)
+            .child(stop_in_full);
 
         div()
             .id("story-sheet-panel")
@@ -550,7 +548,7 @@ impl Render for StorySheet {
                     .overflow_y_scroll()
                     .pr(px(2.0))
                     .pb(px(4.0))
-                    .child(animated_body),
+                    .child(body),
             )
             .child(self.render_footer(&state, &theme, cx))
     }

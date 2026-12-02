@@ -448,3 +448,68 @@ fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
     });
     assert_eq!(shown.as_deref(), Some("src/format.ts"));
 }
+
+#[gpui::test]
+fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("story-rows");
+    // With "Motion: Less" the panel is in its place at once. Without it
+    // the panel slides in when the tab changes, and a measurement taken
+    // during that slide says nothing about the steps.
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-2");
+    std::thread::sleep(Duration::from_millis(20));
+    step(cx);
+    step(cx);
+    const ROWS: [&str; 6] = [
+        "story-stop-row-0",
+        "story-stop-row-1",
+        "story-stop-row-2",
+        "story-stop-row-3",
+        "story-stop-row-4",
+        "story-stop-row-5",
+    ];
+    let drawn = |cx: &mut VisualTestContext| {
+        let rows: Vec<_> = ROWS
+            .iter()
+            .map(|row| {
+                cx.debug_bounds(row)
+                    .unwrap_or_else(|| panic!("{row} is not drawn"))
+            })
+            .collect();
+        let in_full = cx
+            .debug_bounds("story-stop-in-full")
+            .expect("the full text of the stop is drawn");
+        (rows, in_full)
+    };
+
+    let (rows_at_first, in_full_at_first) = drawn(cx);
+    // The rows stand under each other, and the full text under the last.
+    for pair in rows_at_first.windows(2) {
+        assert!(pair[1].origin.y >= pair[0].origin.y + pair[0].size.height);
+    }
+    let last = rows_at_first[5];
+    assert!(in_full_at_first.origin.y >= last.origin.y + last.size.height);
+
+    let steps = window.read_with(cx, |window, cx| {
+        window.story_state.as_ref().unwrap().read(cx).total_steps()
+    });
+    assert_eq!(steps, ROWS.len());
+    for at in 2..=steps {
+        cx.simulate_keystrokes("right");
+        std::thread::sleep(Duration::from_millis(20));
+        step(cx);
+        step(cx);
+        let (rows, in_full) = drawn(cx);
+        assert_eq!(
+            rows, rows_at_first,
+            "a row moved or changed its size at step {at}"
+        );
+        assert_eq!(
+            in_full.origin, in_full_at_first.origin,
+            "the full text moved at step {at}"
+        );
+    }
+}
