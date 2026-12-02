@@ -216,7 +216,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     assert!(
         notice
             .as_deref()
-            .is_some_and(|notice| notice.starts_with(&format!("Opened {second}:1"))),
+            .is_some_and(|notice| notice.starts_with(&format!("opened {second}:1"))),
         "{notice:?}"
     );
 

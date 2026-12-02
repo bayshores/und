@@ -486,7 +486,7 @@ pub fn open_in_editor(
     Command::new(&cmd.program)
         .args(&cmd.args)
         .spawn()
-        .with_context(|| format!("could not launch {} ({})", cmd.editor_label, cmd.program))?;
+        .with_context(|| format!("couldn't start {} ({})", cmd.editor_label, cmd.program))?;
     Ok(cmd)
 }
 
@@ -496,7 +496,7 @@ fn os_default_open_command(path: &str) -> EditorCommand {
         EditorCommand {
             program: "open".to_string(),
             args: vec![path.to_string()],
-            editor_label: "System Default",
+            editor_label: "your default app",
         }
     }
     #[cfg(target_os = "windows")]
@@ -509,7 +509,7 @@ fn os_default_open_command(path: &str) -> EditorCommand {
                 String::new(),
                 path.to_string(),
             ],
-            editor_label: "System Default",
+            editor_label: "your default app",
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -517,7 +517,7 @@ fn os_default_open_command(path: &str) -> EditorCommand {
         EditorCommand {
             program: "xdg-open".to_string(),
             args: vec![path.to_string()],
-            editor_label: "System Default",
+            editor_label: "your default app",
         }
     }
 }
@@ -687,7 +687,7 @@ mod tests {
 
         let none = DetectedEditors::default();
         let cmd = build_editor_command(file, Some(7), EditorPreference::Auto, &none);
-        assert_eq!(cmd.editor_label, "System Default");
+        assert_eq!(cmd.editor_label, "your default app");
     }
 
     #[test]
@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(code.args, vec!["--goto", "/tmp/project/ui/App.tsx"]);
 
         let system = build_editor_command(file, Some(5), EditorPreference::SystemDefault, &all);
-        assert_eq!(system.editor_label, "System Default");
+        assert_eq!(system.editor_label, "your default app");
     }
 
     #[test]

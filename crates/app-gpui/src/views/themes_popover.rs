@@ -57,7 +57,7 @@ impl ThemesPopover {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose a Ghostty, Zed JSON, or iTerm theme file".into()),
+            prompt: Some("choose a Ghostty, Zed or iTerm theme file".into()),
         });
 
         cx.spawn(async move |this, cx| {
@@ -75,12 +75,12 @@ impl ThemesPopover {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.import_theme(theme);
                         });
-                        view.status_message = Some((false, format!("Applied {imported_name}")));
+                        view.status_message = Some((false, format!("now using {imported_name}")));
                         cx.refresh_windows();
                     }
                     Err(err) => {
                         view.status_message =
-                            Some((true, format!("Could not import theme: {err}")));
+                            Some((true, format!("couldn't import this theme. {err}")));
                     }
                 }
                 cx.notify();
@@ -243,9 +243,9 @@ impl ThemesPopover {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let choices: [(&'static str, Option<ThemeMode>); 3] = [
-            ("Light", Some(ThemeMode::Light)),
-            ("Dark", Some(ThemeMode::Dark)),
-            ("System", None),
+            ("light", Some(ThemeMode::Light)),
+            ("dark", Some(ThemeMode::Dark)),
+            ("system", None),
         ];
         let buttons = choices.into_iter().map(|(label, mode)| {
             let selected = match mode {
@@ -305,7 +305,7 @@ impl ThemesPopover {
     fn render_motion_switch(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let by_system = crate::platform::system_reduce_motion();
         let less = by_system || cx.global::<ThemeStore>().settings.less_motion;
-        let buttons = [("Full", false), ("Less", true)]
+        let buttons = [("full", false), ("less", true)]
             .into_iter()
             .map(|(label, wants_less)| {
                 let selected = less == wants_less;
@@ -353,9 +353,9 @@ impl ThemesPopover {
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .child(if by_system {
-                        "Motion (your computer asks for less)"
+                        "motion, your computer asks for less"
                     } else {
-                        "Motion"
+                        "motion"
                     }),
             )
             .child(
@@ -423,7 +423,7 @@ impl ThemesPopover {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
                     .group_hover("import-tile", |s| s.text_color(rgb(theme.text_primary)))
-                    .child("Import a theme"),
+                    .child("import a theme"),
             )
             .into_any_element()
     }
@@ -548,7 +548,7 @@ impl Render for ThemesPopover {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(theme.text_primary))
-                            .child("Themes"),
+                            .child("themes"),
                     )
                     .child(self.render_mode_switch(&theme, follows_system, cx)),
             )
@@ -590,7 +590,7 @@ impl Render for ThemesPopover {
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(13.0))
                             .text_color(rgb(theme.text_secondary))
-                            .child("Open code in"),
+                            .child("open code in"),
                     )
                     .child(
                         div()

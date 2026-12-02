@@ -12,7 +12,10 @@ use gpui::{
     div, px, rgb, rgba, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use und_core::impact::{AffectedFile, ChangeStatus, ChangedFile, Impact};
+use und_core::impact::{
+    AffectedFile, ChangeStatus, ChangedFile, Impact, COMMIT_EXAMPLES, GIT_DID_NOT_RUN,
+    NOT_A_COMMIT_NAME, NOT_A_GIT_PROJECT, NO_COMMITS_YET, NO_COMMIT_CALLED,
+};
 use und_core::lang::is_test_path;
 use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
@@ -40,10 +43,12 @@ pub fn classify_changes_state(state: &ChangesStateSlot) -> ChangesViewKind {
     }
     if let Some(ref err) = state.error {
         let lower = err.to_ascii_lowercase();
-        if lower.contains("not a git project") || lower.contains("not a git repository") {
+        // Core builds these messages from the same words, so the two
+        // cannot drift apart. "not a git repository" is git's own words.
+        if lower.contains(NOT_A_GIT_PROJECT) || lower.contains("not a git repository") {
             return ChangesViewKind::NotGitRepo;
         }
-        if lower.contains("no commits yet") {
+        if lower.contains(NO_COMMITS_YET) {
             return ChangesViewKind::NoCommitsYet;
         }
         return ChangesViewKind::Error;
@@ -53,6 +58,36 @@ pub fn classify_changes_state(state: &ChangesStateSlot) -> ChangesViewKind {
         Some(_) => ChangesViewKind::EmptyCleanTree,
         None => ChangesViewKind::Loading,
     }
+}
+
+/// Core's message for a git error, in the app's voice. The command line
+/// prints core's words as they are; the app rewords the ones it knows.
+/// Git's own messages stay as git wrote them.
+pub fn spoken_git_error(error: &str) -> String {
+    if let Some(rest) = error.strip_prefix(GIT_DID_NOT_RUN) {
+        return format!(
+            "couldn't run Git{}",
+            rest.replace(". Is git installed?", ". is Git installed?")
+        );
+    }
+    let Some(head) = error.strip_suffix(COMMIT_EXAMPLES) else {
+        return error.to_string();
+    };
+    let head = head.trim_end().trim_end_matches('.');
+    let try_these = "try HEAD, HEAD~1, main or a1b2c3d";
+    if let Some(name) = head.strip_prefix(NO_COMMIT_CALLED) {
+        return format!(
+            "Git has no commit called {}. {try_these}",
+            name.trim().trim_matches('`')
+        );
+    }
+    if let Some(name) = head.strip_suffix(NOT_A_COMMIT_NAME) {
+        return format!(
+            "{} isn't a commit name. {try_these}",
+            name.trim().trim_matches('`')
+        );
+    }
+    error.to_string()
 }
 
 pub type ChangesUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -74,7 +109,7 @@ pub struct ChangesCanvasProps<'a> {
     pub index: &'a GraphIndex,
     pub state: &'a ChangesStateSlot,
     /// The files that were saved a moment ago. The list names them
-    /// first, under "Being edited now".
+    /// first, under "someone is changing this now".
     pub editing: &'a [String],
     pub theme: &'a ThemeTokens,
 }
@@ -87,39 +122,40 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
 
     match kind {
         ChangesViewKind::Loading => render_status_card(
-            "Looking for changes",
-            "Reading modified files and matching them against your code map.",
+            "looking for changes",
+            "reading the files you changed and finding them on the map",
             theme,
             None,
             None,
         ),
         ChangesViewKind::NotGitRepo => render_status_card(
-            "Not a Git project",
-            "This folder does not keep a history with Git yet. Run git init and make a first commit to see your changes here. A commit is a saved version of your project.",
+            "this folder doesn't use Git",
+            "run git init and make a first commit, then your changes show up here. a commit is a saved version of your project",
             theme,
-            Some(("Return to Map", actions.on_return_to_map)),
+            Some(("back to the map", actions.on_return_to_map)),
             None,
         ),
         ChangesViewKind::NoCommitsYet => render_status_card(
-            "No Git commits yet",
-            "Make a first commit in this folder so und has something to compare your edits with. A commit is a saved version of your project.",
+            "there are no commits yet",
+            "make a first commit so und has something to compare your edits with. a commit is a saved version of your project",
             theme,
-            Some(("Return to Map", actions.on_return_to_map)),
-            Some(("Refresh", actions.on_refresh)),
+            Some(("back to the map", actions.on_return_to_map)),
+            Some(("refresh", actions.on_refresh)),
         ),
         ChangesViewKind::Error => render_status_card(
-            "Could not compare changes",
-            props
+            "couldn't compare the changes",
+            &props
                 .state
                 .error
                 .as_deref()
-                .unwrap_or("Git could not read the changes for this comparison."),
+                .map(spoken_git_error)
+                .unwrap_or_else(|| "Git couldn't read the changes".to_string()),
             theme,
-            Some(("Compare with the last commit", {
+            Some(("compare with the last commit", {
                 let cb = Rc::clone(&actions.on_select_commit);
                 Rc::new(move |w, cx| cb("HEAD".to_string(), w, cx))
             })),
-            Some(("Return to Map", actions.on_return_to_map)),
+            Some(("back to the map", actions.on_return_to_map)),
         ),
         ChangesViewKind::EmptyCleanTree => {
             let can_compare_prev = props
@@ -130,19 +166,19 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             let secondary = if can_compare_prev && props.state.since == "HEAD" {
                 let cb = Rc::clone(&actions.on_select_commit);
                 Some((
-                    "Compare with previous commit",
+                    "compare with the commit before",
                     Rc::new(move |w: &mut Window, cx: &mut gpui::App| {
                         cb("HEAD~1".to_string(), w, cx);
                     }) as ChangesUnitAction,
                 ))
             } else {
-                Some(("Return to Map", actions.on_return_to_map))
+                Some(("back to the map", actions.on_return_to_map))
             };
             render_status_card(
-                "No changes yet",
-                "Edit any file, and this list shows what changed and what else relies on it.",
+                "nothing changed since your last commit",
+                "change any file and you'll see it here, with the files that use it",
                 theme,
-                Some(("Refresh", actions.on_refresh)),
+                Some(("refresh", actions.on_refresh)),
                 secondary,
             )
         }
@@ -189,16 +225,16 @@ fn render_changes_list(
                 .child(comparison_title(&impact.since)),
         )
         .child(
-            quiet_pill("changes-commit-picker-btn", "Change commit", theme)
+            quiet_pill("changes-commit-picker-btn", "pick a commit", theme)
                 .on_click(move |_: &ClickEvent, window, cx| on_toggle_picker(window, cx)),
         )
         .child(
             quiet_pill(
                 "changes-refresh-btn",
                 if state.loading {
-                    "Refreshing..."
+                    "looking again"
                 } else {
-                    "Refresh"
+                    "refresh"
                 },
                 theme,
             )
@@ -220,9 +256,9 @@ fn render_changes_list(
     // goes to "Edited" or "New". No file is in the list twice.
     let kinds = [
         (None, EDITED_NOW),
-        (Some(ChangeKind::Edited), "Edited"),
-        (Some(ChangeKind::New), "New"),
-        (Some(ChangeKind::Deleted), "Deleted"),
+        (Some(ChangeKind::Edited), "changed"),
+        (Some(ChangeKind::New), "new"),
+        (Some(ChangeKind::Deleted), "deleted"),
     ];
     for (kind, name) in kinds {
         let rows: Vec<AnyElement> = impact
@@ -269,7 +305,7 @@ fn render_changes_list(
         .collect();
     if !affected.is_empty() {
         sections.push(list_section(
-            "Might be affected",
+            "might be affected",
             SectionSign::Ring,
             affected,
             theme,
@@ -290,7 +326,7 @@ fn render_changes_list(
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.5))
                         .text_color(rgb(theme.text_muted))
-                        .child("Copy command"),
+                        .child("copy command"),
                 )
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_copy(command.clone(), window, cx);
@@ -300,7 +336,7 @@ fn render_changes_list(
         .collect();
     if !tests.is_empty() {
         sections.push(list_section(
-            "Tests to run",
+            "tests to run",
             SectionSign::Ring,
             tests,
             theme,
@@ -372,9 +408,9 @@ impl ChangeKind {
 /// Stack; without one the heading gets the ring of "might be affected".
 /// The name of the first section: the words the block of such a file
 /// has on the Stack.
-pub const EDITED_NOW: &str = "Being edited now";
+pub const EDITED_NOW: &str = "someone is changing this now";
 
-/// The section a changed file is listed in: `None` for "Being edited
+/// The section a changed file is listed in: `None` for "someone is changing
 /// now", else its kind. A deleted file is not being edited.
 fn section_of(path: &str, status: ChangeStatus, editing: &[String]) -> Option<ChangeKind> {
     let kind = ChangeKind::of(status);
@@ -709,8 +745,8 @@ fn render_status_card(
 pub fn load_recent_commits(root: &Path) -> Vec<GitCommitOption> {
     let mut options = vec![GitCommitOption {
         rev: "HEAD".to_string(),
-        label: "Working tree".to_string(),
-        subject: "Edits since the last commit".to_string(),
+        label: "right now".to_string(),
+        subject: "your edits since the last commit".to_string(),
     }];
 
     let output = Command::new("git")
@@ -742,7 +778,7 @@ pub fn load_recent_commits(root: &Path) -> Vec<GitCommitOption> {
     if log_lines.len() >= 2 {
         options.push(GitCommitOption {
             rev: "HEAD~1".to_string(),
-            label: "Previous commit".to_string(),
+            label: "the commit before".to_string(),
             subject: log_lines[1].1.to_string(),
         });
     }
@@ -805,17 +841,17 @@ pub fn suggested_test_command(test_path: &str) -> String {
         let dir = test_path.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
         return format!("go test ./{dir}/...");
     }
-    format!("Run test file {test_path}")
+    format!("run the test file {test_path}")
 }
 
 /// Formats the comparison header title for a Git ref.
 pub fn comparison_title(since: &str) -> String {
     if since == "HEAD" {
-        "Since last commit".to_string()
+        "since your last commit".to_string()
     } else if since == "HEAD~1" {
-        "Since previous commit".to_string()
+        "since the commit before that".to_string()
     } else {
-        "Since commit".to_string()
+        "since that commit".to_string()
     }
 }
 
@@ -846,7 +882,7 @@ mod tests {
     #[test]
     fn a_file_saved_a_moment_ago_is_listed_first_and_only_once() {
         let editing = ["src/a.ts".to_string(), "src/gone.ts".to_string()];
-        // `None` is the section "Being edited now".
+        // `None` is the section "someone is changing this now".
         assert_eq!(
             section_of("src/a.ts", ChangeStatus::Modified, &editing),
             None
@@ -883,6 +919,57 @@ mod tests {
         assert_eq!(path_line(".gitignore", ".gitignore"), None);
     }
     use und_core::impact::Symbol;
+
+    /// Core writes the git errors, and the app rewords them. This fails if
+    /// core's words change so that the app no longer finds them.
+    #[test]
+    fn rewords_the_git_errors_core_writes() {
+        use std::process::Command;
+        let base = std::env::temp_dir().join(format!("und-app-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .arg("-C")
+                .arg(&base)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git is needed for this test");
+            assert!(done.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        let error = |since: &str| {
+            und_core::impact::changes_since(&base, since)
+                .unwrap_err()
+                .to_string()
+        };
+        let none_yet = error("HEAD");
+        std::fs::write(base.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        let as_option = error("--all");
+        let unknown = error("nope");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut slot = ChangesStateSlot::default();
+        slot.apply_error(none_yet);
+        assert_eq!(classify_changes_state(&slot), ChangesViewKind::NoCommitsYet);
+        assert_eq!(
+            spoken_git_error(&as_option),
+            "--all isn't a commit name. try HEAD, HEAD~1, main or a1b2c3d"
+        );
+        assert_eq!(
+            spoken_git_error(&unknown),
+            "Git has no commit called nope. try HEAD, HEAD~1, main or a1b2c3d"
+        );
+        assert_eq!(
+            spoken_git_error("could not run git (not found). Is git installed?"),
+            "couldn't run Git (not found). is Git installed?"
+        );
+        assert_eq!(spoken_git_error("fatal: bad object"), "fatal: bad object");
+    }
 
     #[test]
     fn classifies_loading_empty_non_git_and_populated_states() {

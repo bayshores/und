@@ -94,12 +94,12 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
             .collect();
         let body = if linked_callers.len() == 1 {
             format!(
-                "Paste the note below into Claude Code so it checks {} against this edit before you commit.",
+                "paste this note into Claude Code so it checks {} against your edit",
                 caller_names[0]
             )
         } else {
             format!(
-                "Paste the note below into Claude Code so it checks {} and the other files that use this one and were not edited, before you commit.",
+                "paste this note into Claude Code so it checks {} and the other files that use this one",
                 caller_names.join(", ")
             )
         };
@@ -120,7 +120,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.text_primary))
-                    .child("Recommended before committing"),
+                    .child("before you commit"),
             )
             .child(
                 div()
@@ -170,7 +170,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .text_color(rgb(theme.text_muted))
                         .hover(|s| s.text_color(rgb(theme.text_primary)))
                         .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
-                        .child("All changes")
+                        .child("all changes")
                 })
                 // 1. Header with icon, role, path, and +N -M counts
                 .child(
@@ -269,7 +269,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(theme.text_primary))
-                                        .child("What changed in code"),
+                                        .child("what changed in the code"),
                                 )
                                 .child(
                                     div()
@@ -305,20 +305,25 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                 .child(
                     actions_row()
                         .child(
-                            main_pill("diff-copy-claude-note-btn", "Copy note for Claude", theme)
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    on_copy(claude_note.clone(), window, cx);
-                                }),
-                        )
-                        .child(
-                            quiet_pill("diff-show-on-map-btn", "Show on Map", theme).on_click(
+                            main_pill(
+                                "diff-copy-claude-note-btn",
+                                "copy a note for Claude Code",
+                                theme,
+                            )
+                            .on_click(
                                 move |_: &ClickEvent, window, cx| {
-                                    on_map(map_path.clone(), window, cx);
+                                    on_copy(claude_note.clone(), window, cx);
                                 },
                             ),
                         )
                         .child(
-                            quiet_pill("diff-open-in-editor-btn", "Open in editor", theme)
+                            quiet_pill("diff-show-on-map-btn", "show it on the map", theme)
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    on_map(map_path.clone(), window, cx);
+                                }),
+                        )
+                        .child(
+                            quiet_pill("diff-open-in-editor-btn", "open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_open(editor_path.clone(), first_line, window, cx);
                                 }),
@@ -361,7 +366,7 @@ fn render_diff_hunks_block(
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .text_color(rgb(theme.text_muted))
-            .child("No changed lines to show for this file.")
+            .child("no changed lines to show here")
             .into_any_element();
     }
 
@@ -383,7 +388,7 @@ fn render_diff_hunks_block(
                     .text_size(px(10.5))
                     .text_color(rgb(theme.text_muted))
                     .truncate()
-                    .child(format!("Line {}: {}", hunk.new_start, hunk.header))
+                    .child(format!("line {}, {}", hunk.new_start, hunk.header))
                     .into_any_element(),
             );
         }
@@ -523,7 +528,7 @@ fn render_diff_hunks_block(
                 .text_size(px(11.5))
                 .text_color(rgb(theme.text_muted))
                 .child(format!(
-                    "{} more changed lines. Open the file in your editor to see them.",
+                    "{} more lines changed, open the file to see them",
                     total_lines - MAX_VISIBLE_LINES
                 ))
                 .into_any_element(),
@@ -550,15 +555,15 @@ pub fn build_diff_summary_copy(
     linked_callers: &[&AffectedFile],
 ) -> String {
     let base = match file.status {
-        ChangeStatus::Added => format!("Added {} new lines in this file.", file.added_lines),
+        ChangeStatus::Added => format!("this is a new file with {} lines", file.added_lines),
         ChangeStatus::Deleted => {
-            format!("Removed this file ({} lines deleted).", file.deleted_lines)
+            format!("this file was deleted, it had {} lines", file.deleted_lines)
         }
-        ChangeStatus::Renamed => "Renamed or moved this file in the project.".to_string(),
+        ChangeStatus::Renamed => "this file was renamed or moved".to_string(),
         ChangeStatus::Modified => {
             if file.symbols.is_empty() {
                 format!(
-                    "Edited {} added and {} removed lines in this file.",
+                    "{} lines added and {} removed",
                     file.added_lines, file.deleted_lines
                 )
             } else {
@@ -568,20 +573,20 @@ pub fn build_diff_summary_copy(
                     .take(3)
                     .map(|s| s.name.as_str())
                     .collect();
-                format!("Changed {}.", names.join(", "))
+                format!("{} changed", names.join(", "))
             }
         }
     };
 
     if linked_callers.is_empty() {
-        format!("{base} No untouched files in the map rely on these changes.")
+        format!("{base}. no other file uses this code")
     } else if linked_callers.len() == 1 {
         let caller = file_role_label(index, &linked_callers[0].path);
-        format!("{base} {caller} still relies on this file and was not edited.")
+        format!("{base}. {caller} uses this file and wasn't changed")
     } else {
         let first = file_role_label(index, &linked_callers[0].path);
         format!(
-            "{base} {first} and {} other untouched files rely on this code.",
+            "{base}. {first} and {} other files use this code and weren't changed",
             linked_callers.len() - 1
         )
     }
@@ -590,18 +595,18 @@ pub fn build_diff_summary_copy(
 /// Formats the header line range label (`Lines 41 to 47` or `3 sections`).
 pub fn format_hunk_range_label(hunks: &[DiffHunk]) -> String {
     match hunks {
-        [] => "No hunks".to_string(),
+        [] => "no changes".to_string(),
         [only] => {
             let start = only.new_start.max(1);
             let span = only.new_count.max(only.old_count).max(1);
             let end = start + span - 1;
             if start == end {
-                format!("Line {start}")
+                format!("line {start}")
             } else {
-                format!("Lines {start} to {end}")
+                format!("lines {start} to {end}")
             }
         }
-        many => format!("{} sections", many.len()),
+        many => format!("{} places", many.len()),
     }
 }
 
@@ -651,9 +656,9 @@ fn diff_line_gloss(line: &DiffLine, gloss_map: &BTreeMap<u32, String>) -> Option
             }
             let trimmed = line.text.trim();
             if trimmed.starts_with("import ") || trimmed.starts_with("use ") {
-                Some(("adds link".to_string(), false))
+                Some(("loads a new file".to_string(), false))
             } else if trimmed.starts_with("return ") {
-                Some(("new return".to_string(), false))
+                Some(("returns something new".to_string(), false))
             } else if trimmed.starts_with("pub fn ")
                 || trimmed.starts_with("fn ")
                 || trimmed.starts_with("export function ")
@@ -667,9 +672,9 @@ fn diff_line_gloss(line: &DiffLine, gloss_map: &BTreeMap<u32, String>) -> Option
         DiffLineKind::Deleted => {
             let trimmed = line.text.trim();
             if trimmed.starts_with("return ") {
-                Some(("old return".to_string(), true))
+                Some(("return removed".to_string(), true))
             } else if trimmed.starts_with("import ") || trimmed.starts_with("use ") {
-                Some(("removed link".to_string(), true))
+                Some(("stops loading a file".to_string(), true))
             } else {
                 None
             }
@@ -710,9 +715,9 @@ mod tests {
                 },
             ],
         }];
-        assert_eq!(format_hunk_range_label(&single), "Lines 41 to 47");
+        assert_eq!(format_hunk_range_label(&single), "lines 41 to 47");
         assert_eq!(first_changed_line(&single), 43);
-        assert_eq!(format_hunk_range_label(&[]), "No hunks");
+        assert_eq!(format_hunk_range_label(&[]), "no changes");
         assert_eq!(first_changed_line(&[]), 1);
     }
 }

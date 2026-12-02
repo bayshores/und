@@ -29,7 +29,7 @@ pub struct OutlineOffer {
     pub changed_files: usize,
     /// How many questions the catch-up ends with.
     pub questions: usize,
-    /// The person said "Not now": the offer is one row that opens it.
+    /// The person said "not now": the offer is one row that opens it.
     pub put_off: bool,
     pub on_start: OutlineUnitAction,
     pub on_put_off: OutlineUnitAction,
@@ -198,7 +198,7 @@ pub fn render_outline_sheet(
                             .text_size(px(11.5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_secondary))
-                            .child("Start here")
+                            .child("start here")
                     }))
                     .children(
                         known
@@ -314,7 +314,7 @@ pub fn render_outline_sheet(
                     .text_size(px(12.0))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
-                    .child("What the agent did last"),
+                    .child("what the agent just did"),
             )
             .children(agent_rows)
     });
@@ -330,11 +330,11 @@ pub fn render_outline_sheet(
         } = offer;
         let mut words = changed_files_text(changed_files);
         if !put_off {
-            words.push_str(" See what it did in about a minute");
+            words.push_str(". see what it did in about a minute");
             words.push_str(&match questions {
-                0 => ".".to_string(),
-                1 => ", then answer 1 question about it.".to_string(),
-                count => format!(", then answer {count} questions about it."),
+                0 => String::new(),
+                1 => ", then answer 1 question".to_string(),
+                count => format!(", then answer {count} questions"),
             });
         }
         let what = div()
@@ -359,7 +359,7 @@ pub fn render_outline_sheet(
                 .gap(px(12.0))
                 .child(what)
                 .child(
-                    quiet_pill("catch-up-open-btn", "Catch up", theme)
+                    quiet_pill("catch-up-open-btn", "catch me up", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
                 );
         }
@@ -381,11 +381,11 @@ pub fn render_outline_sheet(
                 actions_row()
                     .pt(px(6.0))
                     .child(
-                        main_pill("catch-up-start-btn", "Catch up", theme)
+                        main_pill("catch-up-start-btn", "catch me up", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
                     )
                     .child(
-                        quiet_pill("catch-up-not-now-btn", "Not now", theme)
+                        quiet_pill("catch-up-not-now-btn", "not now", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_put_off(window, cx)),
                     ),
             )
@@ -429,9 +429,9 @@ pub fn render_outline_sheet(
                                 .text_color(rgb(theme.text_muted))
                                 // What the keys do here, said where they work.
                                 .child(if cursor.is_some() {
-                                    "Arrows move, Enter opens, Esc leaves"
+                                    "arrows move, Enter opens, Esc leaves"
                                 } else {
-                                    "Press O to use the arrow keys here"
+                                    "press O to use the arrow keys here"
                                 }),
                         ),
                 )

@@ -12,8 +12,7 @@ use crate::theme::{ThemeId, ThemeMode, ThemeTokens};
 
 /// Imports a Ghostty, Zed JSON, or iTerm2 `.itermcolors` file from disk.
 pub fn import_theme_file(path: &Path) -> Result<ThemeTokens> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("couldn't read {}", path.display()))?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -35,7 +34,8 @@ pub fn import_theme_bytes(
     match extension {
         Some("itermcolors" | "plist" | "xml") => parse_itermcolors(fallback_name, bytes),
         Some("json") => {
-            let text = std::str::from_utf8(bytes).context("Zed theme file must be UTF-8")?;
+            let text =
+                std::str::from_utf8(bytes).context("this Zed theme isn't a UTF-8 text file")?;
             parse_zed_json(fallback_name, text)
         }
         _ => {
@@ -47,10 +47,12 @@ pub fn import_theme_bytes(
             if trimmed.starts_with(b"<?xml") || trimmed.starts_with(b"<plist") {
                 parse_itermcolors(fallback_name, bytes)
             } else if trimmed.starts_with(b"{") {
-                let text = std::str::from_utf8(bytes).context("theme file must be UTF-8")?;
+                let text =
+                    std::str::from_utf8(bytes).context("this theme isn't a UTF-8 text file")?;
                 parse_zed_json(fallback_name, text)
             } else {
-                let text = std::str::from_utf8(bytes).context("Ghostty theme must be UTF-8")?;
+                let text = std::str::from_utf8(bytes)
+                    .context("this Ghostty theme isn't a UTF-8 text file")?;
                 parse_ghostty(fallback_name, text)
             }
         }
@@ -93,7 +95,7 @@ pub fn parse_ghostty(name: &str, content: &str) -> Result<ThemeTokens> {
         }
     }
 
-    let bg = bg.ok_or_else(|| anyhow!("Ghostty theme is missing a `background` color"))?;
+    let bg = bg.ok_or_else(|| anyhow!("this Ghostty theme has no background color"))?;
     let fg = fg.unwrap_or_else(|| default_fg_for_bg(bg));
     let raw = RawPalette {
         name: clean_theme_name(name),
@@ -113,12 +115,12 @@ pub fn parse_ghostty(name: &str, content: &str) -> Result<ThemeTokens> {
 
 /// Parses a Zed JSON theme family (`themes[0].style`).
 pub fn parse_zed_json(fallback_name: &str, content: &str) -> Result<ThemeTokens> {
-    let root: Value = serde_json::from_str(content).context("invalid Zed theme JSON")?;
+    let root: Value = serde_json::from_str(content).context("this Zed theme isn't valid JSON")?;
     let theme_obj = root
         .get("themes")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
-        .ok_or_else(|| anyhow!("Zed theme JSON must contain a non-empty `themes` array"))?;
+        .ok_or_else(|| anyhow!("this Zed theme file has no themes in it"))?;
 
     let name = theme_obj
         .get("name")
@@ -128,7 +130,7 @@ pub fn parse_zed_json(fallback_name: &str, content: &str) -> Result<ThemeTokens>
     let style = theme_obj
         .get("style")
         .and_then(Value::as_object)
-        .ok_or_else(|| anyhow!("Zed theme entry is missing `style`"))?;
+        .ok_or_else(|| anyhow!("this Zed theme has no style"))?;
 
     let get_color = |key: &str| -> Option<u32> {
         style
@@ -140,7 +142,7 @@ pub fn parse_zed_json(fallback_name: &str, content: &str) -> Result<ThemeTokens>
     let bg = get_color("background")
         .or_else(|| get_color("editor.background"))
         .or_else(|| get_color("surface.background"))
-        .ok_or_else(|| anyhow!("Zed theme style is missing `background`"))?;
+        .ok_or_else(|| anyhow!("this Zed theme has no background color"))?;
     let fg = get_color("text").unwrap_or_else(|| default_fg_for_bg(bg));
     let surface =
         get_color("surface.background").or_else(|| get_color("elevated_surface.background"));
@@ -188,7 +190,7 @@ pub fn parse_zed_json(fallback_name: &str, content: &str) -> Result<ThemeTokens>
 /// Parses an iTerm2 `.itermcolors` XML property list via `plist::from_bytes`.
 pub fn parse_itermcolors(name: &str, bytes: &[u8]) -> Result<ThemeTokens> {
     let dict: HashMap<String, plist::Value> =
-        plist::from_bytes(bytes).context("invalid iTerm2 .itermcolors XML plist")?;
+        plist::from_bytes(bytes).context("this isn't a valid iTerm theme file")?;
 
     let read_color = |key: &str| -> Option<u32> {
         let entry = dict.get(key)?.as_dictionary()?;
@@ -199,7 +201,7 @@ pub fn parse_itermcolors(name: &str, bytes: &[u8]) -> Result<ThemeTokens> {
     };
 
     let Some(bg) = read_color("Background Color") else {
-        bail!("iTerm2 theme is missing `Background Color`");
+        bail!("this iTerm theme has no background color");
     };
     let fg = read_color("Foreground Color").unwrap_or_else(|| default_fg_for_bg(bg));
     let selection_bg = read_color("Selection Color");

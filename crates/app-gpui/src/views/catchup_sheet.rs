@@ -45,13 +45,13 @@ pub struct CatchUpSheetProps<'a> {
 }
 
 /// The title of the catch-up, on its offer and on its panel.
-pub const CATCH_UP_TITLE: &str = "While you were away";
+pub const CATCH_UP_TITLE: &str = "while you were away";
 
 /// "The agent changed 3 files."
 pub fn changed_files_text(files: usize) -> String {
     match files {
-        1 => "The agent changed 1 file.".to_string(),
-        count => format!("The agent changed {count} files."),
+        1 => "the agent changed 1 file".to_string(),
+        count => format!("the agent changed {count} files"),
     }
 }
 
@@ -90,9 +90,9 @@ fn line_with_names(text: &str, theme: &ThemeTokens) -> StyledText {
 /// "Stop 2 of 4", "Question 1 of 3"
 fn place_text(run: &CatchUpRun) -> String {
     match run.page() {
-        Page::Stop(number, _) => format!("Stop {} of {}", number + 1, run.tour.stops.len()),
+        Page::Stop(number, _) => format!("{} of {} changes", number + 1, run.tour.stops.len()),
         Page::Question(number) => {
-            format!("Question {} of {}", number + 1, run.tour.questions.len())
+            format!("{} of {} questions", number + 1, run.tour.questions.len())
         }
         Page::End => String::new(),
     }
@@ -143,14 +143,14 @@ pub fn render_catch_up_sheet(
         Page::Stop(number, stop) => {
             let last = number + 1 == run.tour.stops.len();
             let next_label = match (last, run.tour.questions.is_empty()) {
-                (false, _) => "Next stop",
-                (true, false) => "To the questions",
-                (true, true) => "Finish",
+                (false, _) => "next",
+                (true, false) => "on to the questions",
+                (true, true) => "done",
             };
             let back = if number == 0 {
-                idle_pill("catch-up-back-btn", "Back", theme)
+                idle_pill("catch-up-back-btn", "back", theme)
             } else {
-                quiet_pill("catch-up-back-btn", "Back", theme)
+                quiet_pill("catch-up-back-btn", "back", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
             };
             let body = div()
@@ -179,7 +179,7 @@ pub fn render_catch_up_sheet(
                 actions_row()
                     .child(next(next_label))
                     .child(back)
-                    .child(leave("Leave", false)),
+                    .child(leave("leave", false)),
             )
         }
         Page::Question(number) => {
@@ -215,9 +215,9 @@ pub fn render_catch_up_sheet(
                     // What the answer did to the map, said where it happened.
                     .child(small_line(
                         if right {
-                            format!("{about} now has the mark \"{}\".", Knows::Now.words())
+                            format!("the map now shows you know {about}")
                         } else {
-                            format!("{about} gets no mark from this answer.")
+                            format!("{about} stays as it was")
                         },
                         theme,
                     ))
@@ -240,14 +240,14 @@ pub fn render_catch_up_sheet(
                 .into_any_element();
             let footer = if answered {
                 let last = number + 1 == run.tour.questions.len();
-                actions_row().child(next(if last { "Finish" } else { "Next question" }))
+                actions_row().child(next(if last { "done" } else { "next question" }))
             } else {
                 actions_row()
                     .child(
-                        quiet_pill("catch-up-skip-btn", "Skip", theme)
+                        quiet_pill("catch-up-skip-btn", "skip", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
                     )
-                    .child(leave("Leave", false))
+                    .child(leave("leave", false))
             };
             (body, footer)
         }
@@ -302,26 +302,26 @@ pub fn render_catch_up_sheet(
                         .text_size(px(18.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("You are caught up."),
+                        .child("you're all caught up"),
                 )
                 .child(small_line(
-                    "A mark stays on a file until the file changes. Then it says so.",
+                    "the map remembers what you know until a file changes",
                     theme,
                 ))
                 .child(div().flex().flex_col().children(rows))
                 .children((more > 0).then(|| {
                     small_line(
                         match more {
-                            1 => "1 more file changed. The Changes tab lists every one.".into(),
+                            1 => "1 more file changed, the changes tab has it".into(),
                             count => format!(
-                                "{count} more files changed. The Changes tab lists every one."
+                                "{count} more files changed, the changes tab has all of them"
                             ),
                         },
                         theme,
                     )
                 }))
                 .into_any_element();
-            (body, actions_row().child(leave("Back to the map", true)))
+            (body, actions_row().child(leave("back to the map", true)))
         }
     };
 
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn the_offer_counts_the_files_in_plain_words() {
-        assert_eq!(changed_files_text(1), "The agent changed 1 file.");
-        assert_eq!(changed_files_text(4), "The agent changed 4 files.");
+        assert_eq!(changed_files_text(1), "the agent changed 1 file");
+        assert_eq!(changed_files_text(4), "the agent changed 4 files");
     }
 }

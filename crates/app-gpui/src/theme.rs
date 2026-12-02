@@ -71,11 +71,11 @@ impl EditorPreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
+            Self::Auto => "any",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
             Self::VsCode => "VS Code",
-            Self::SystemDefault => "System",
+            Self::SystemDefault => "default app",
         }
     }
 }
