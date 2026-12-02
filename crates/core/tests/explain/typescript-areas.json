@@ -1,0 +1,51 @@
+{
+  "summary": "a small program that makes a **circle**, works out its area and keeps it in a list",
+  "features": [
+    {
+      "name": "printing a circle",
+      "about": "the program adds up a total, makes a circle that big and prints what the circle says about itself",
+      "functions": [
+        "src/app.ts#main",
+        "src/lib/math.ts#add",
+        "src/lib/shapes.ts#Circle.constructor",
+        "src/lib/shapes.ts#Circle.show",
+        "src/lib/shapes.ts#Shape.describe",
+        "src/lib/shapes.ts#Circle.area",
+        "src/lib/shapes.ts#Square"
+      ]
+    },
+    {
+      "name": "keeping shapes in a list",
+      "about": "the store keeps every shape it is given and reports on the newest one",
+      "functions": [
+        "src/app.ts#main",
+        "src/store.ts#Store",
+        "src/store.ts#Store.keep",
+        "src/store.ts#Store.report"
+      ]
+    },
+    {
+      "name": "working out an area",
+      "about": "every shape knows its area, and a circle works out its own",
+      "functions": [
+        "src/lib/shapes.ts#Shape",
+        "src/lib/shapes.ts#Shape.area",
+        "src/lib/shapes.ts#Circle",
+        "src/lib/shapes.ts#Circle.area"
+      ]
+    }
+  ],
+  "recipe": {
+    "arrangement": "strips",
+    "order": [
+      "printing-a-circle",
+      "keeping-shapes-in-a-list",
+      "working-out-an-area"
+    ],
+    "lead": "printing-a-circle",
+    "home": {
+      "src/app.ts#main": "printing-a-circle",
+      "src/lib/shapes.ts#Circle.area": "printing-a-circle"
+    }
+  }
+}

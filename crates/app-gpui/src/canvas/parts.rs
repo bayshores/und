@@ -76,9 +76,16 @@ impl FeaturePicture {
         let depth = |feature: &und_core::explain::Feature| {
             crate::canvas::parts_features::name_depth(feature, &measure)
         };
+        // A project with no server, or one the exact picture does not fit,
+        // gets one area per feature instead of strips and bridges.
         let scene =
             und_core::layout_features::build_feature_strips(index, requests, explained, &depth)
-                .ok()?;
+                .unwrap_or_else(|_| {
+                    und_core::layout_features::build_feature_areas(index, explained, &depth)
+                });
+        if scene.grounds.is_empty() {
+            return None;
+        }
         Some(Self {
             words: PartsWords::of(index, &scene, project),
             said: FeatureWords::of(index, &scene, explained),
@@ -154,6 +161,36 @@ impl PartsPicture {
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
         }
         Some(picture)
+    }
+
+    /// The picture of a scanned project that the exact picture does not
+    /// fit (one with no server), when an agent explained it: the picture
+    /// by feature, laid out as areas, and nothing to show in its place.
+    /// `None` when no features are stored. Only the tests and the check
+    /// pictures open such a project for now; way 1 opens it with #205.
+    #[cfg(test)]
+    pub fn by_feature_from_store(
+        index: &GraphIndex,
+        store: &Store,
+        project: &str,
+        root: &Path,
+    ) -> Option<Self> {
+        let requests = requests_in_store(index, store).ok()?;
+        let explained = store.explained().ok()??;
+        let features = FeaturePicture::of(index, &requests, &explained, project, Some(root))?;
+        Some(Self {
+            scene: features.scene.clone(),
+            words: features.words.clone(),
+            ways: Vec::new(),
+            requests,
+            features: Some(features),
+        })
+    }
+
+    /// True when the picture has an exact picture to show in place of the
+    /// picture by feature.
+    pub fn has_exact(&self) -> bool {
+        !crate::canvas::parts_features::areas_only(&self.scene)
     }
 
     /// The way `at` points to.
@@ -675,6 +712,13 @@ impl PartsState {
         let Some(by_feature) = self.by_feature else {
             return false;
         };
+        if !self
+            .picture
+            .as_ref()
+            .is_some_and(|(_, picture)| picture.has_exact())
+        {
+            return false;
+        }
         self.follow = None;
         self.selected = None;
         self.pointed = None;
@@ -727,7 +771,13 @@ impl PartsState {
         match self.by_feature {
             Some(true) if self.follow.is_none() && self.found.is_none() => Some(match key {
                 "enter" => FeatureKey::Press(ActionKey::Walk),
-                "e" => FeatureKey::Press(ActionKey::Exact),
+                "e" if self
+                    .picture
+                    .as_ref()
+                    .is_some_and(|(_, picture)| picture.has_exact()) =>
+                {
+                    FeatureKey::Press(ActionKey::Exact)
+                }
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
                     let number = key.parse::<usize>().unwrap_or(1);
                     match self.features().and_then(|f| f.feature_at(number)) {
@@ -1406,6 +1456,95 @@ pub(crate) mod sample {
         }
     }
 
+    /// The names of the eight features of `areas("eight")`.
+    pub const EIGHT: [&str; 8] = [
+        "reading the settings",
+        "checking the input",
+        "drawing the chart",
+        "saving a report",
+        "sending an email",
+        "keeping a log",
+        "counting the visits",
+        "cleaning up old files",
+    ];
+
+    /// A project with no server, scanned in a folder of its own, with a
+    /// canned answer stored and the way through its lead feature:
+    /// `fixtures/typescript` or `fixtures/rust` with the answers in
+    /// `crates/core/tests/explain/`, or `"eight"`, a program of eight
+    /// files with one feature each (the first with ten functions, so two
+    /// are counted, not shown).
+    pub fn areas(name: &str) -> (PathBuf, PartsPicture) {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let answers = repository.join("crates/core/tests/explain");
+        let root =
+            std::env::temp_dir().join(format!("und-areas-{name}-{}-{number}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (answer, way) = if name == "eight" {
+            let mut features = Vec::new();
+            for (file, feature) in EIGHT.iter().enumerate() {
+                let count = match file {
+                    0 => 10,
+                    _ => 1 + file % 4,
+                };
+                let mut code = String::new();
+                let mut ids = Vec::new();
+                for function in 0..count {
+                    let called = if function + 1 < count {
+                        format!("  step{file}_{}();\n", function + 1)
+                    } else {
+                        String::new()
+                    };
+                    code.push_str(&format!(
+                        "export function step{file}_{function}(): void {{\n{called}}}\n\n"
+                    ));
+                    ids.push(format!("\"src/part{file}.ts#step{file}_{function}\""));
+                }
+                let path = root.join(format!("src/part{file}.ts"));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, code).unwrap();
+                features.push(format!(
+                    "{{ \"name\": \"{feature}\", \"about\": \"the program is {feature}\", \"functions\": [{}] }}",
+                    ids.join(", ")
+                ));
+            }
+            let answer = format!(
+                "{{ \"summary\": \"tidy is a small program that does eight jobs\", \"features\": [{}] }}",
+                features.join(", ")
+            );
+            (answer, None)
+        } else {
+            copy_folder(&repository.join("fixtures").join(name), &root);
+            let read = |file: String| std::fs::read_to_string(answers.join(file)).unwrap();
+            (
+                read(format!("{name}-areas.json")),
+                Some(read(format!("{name}-way.json"))),
+            )
+        };
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the project scans");
+        let mut store = Store::open(&report.db_path).unwrap();
+        let stored = und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+            .expect("the answer is stored");
+        if let Some(way) = way {
+            und_core::explain::apply_way(&mut store, &stored.stored[0], &way)
+                .expect("the way is stored");
+        }
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let project = if name == "eight" { "tidy" } else { name };
+        let picture = PartsPicture::by_feature_from_store(&index, &store, project, &root)
+            .expect("the features are stored");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+        (root, picture)
+    }
+
     /// `fixtures/webapp` in a folder of its own, scanned, with the canned
     /// features of `good.json` and the way of "uploading a video" stored;
     /// `change` may then change its files before it is scanned again.
@@ -2020,14 +2159,186 @@ mod feature_screens {
     }
 
     #[test]
+    fn a_project_without_a_server_shows_its_areas_and_walks_with_call_lines() {
+        for name in ["typescript", "rust", "eight"] {
+            let (root, picture) = areas(name);
+            let features = picture.features.as_ref().expect("features");
+            assert!(!picture.has_exact(), "{name}");
+            let mut state = PartsState::new();
+            state.open(root, Some(picture.clone()));
+            assert!(state.show_by_feature());
+            // Board B3: an area per feature with its name, every block
+            // named, the agent's sentence and its mark; no bridge, no part
+            // name, no key for an exact picture there is not.
+            let b3 = frame(&state, picture);
+            let scene = &features.scene;
+            assert!(
+                scene.bridges.is_empty() && !scene.grounds.is_empty(),
+                "{name}"
+            );
+            let areas = scene.grounds.len();
+            let feature_names = b3
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Text {
+                            what: Thing::FeatureName(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(feature_names, areas, "{name}");
+            let blocks: usize = scene
+                .grounds
+                .iter()
+                .flat_map(|ground| &ground.slabs)
+                .map(|slab| slab.blocks.len())
+                .sum();
+            let names = b3
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Text {
+                            what: Thing::BlockName(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(names, blocks, "{name}");
+            assert_eq!(
+                texts(&b3.ops, |what| what == Thing::Mark),
+                "Claude Code wrote this"
+            );
+            assert!(!texts(&b3.ops, |what| what == Thing::TopLine).is_empty());
+            for op in &b3.ops {
+                assert!(
+                    !matches!(
+                        op.what(),
+                        Thing::Bridge(_) | Thing::Tag(_) | Thing::GroundName(_) | Thing::Call(_)
+                    ),
+                    "{name}: {:?}",
+                    op.what()
+                );
+            }
+            let keys = texts(&b3.ops, |what| matches!(what, Thing::KeyWords(_)));
+            assert!(!keys.contains("exact"), "{name}: {keys}");
+            assert_eq!(state.feature_key("e"), Some(FeatureKey::Nothing), "{name}");
+            assert!(!state.switch_exact(), "{name}");
+            // The agent's warning is in its red.
+            let colors = PartsColors::of(&ThemeTokens::static_noir());
+            if name != "eight" {
+                let warned = b3.ops.iter().any(|op| {
+                    matches!(op, DrawOp::Text { color, what: Thing::Note(crate::canvas::parts_frame::NoteKind::Said(_)), mono: false, .. }
+                        if gpui::Hsla { a: 1.0, ..*color } == colors.claim)
+                });
+                assert!(warned, "{name}: the warning in red");
+            }
+
+            // Board B4: Enter walks the lead feature. The call from each
+            // stop to the next draws on the ground as the reader comes to
+            // it; none before.
+            if !run(&mut state, "enter") {
+                assert_eq!(name, "eight", "only the program of eight has no way");
+                continue;
+            }
+            let way = state.way().expect("a way").clone();
+            let calls_on = |frame: &Frame| -> std::collections::BTreeSet<usize> {
+                frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op.what() {
+                        Thing::Call(n) => Some(n),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let mut drawn_any = false;
+            for stop in 0..way.stops.len() {
+                if stop > 0 {
+                    assert!(state.step(1));
+                }
+                let frame = frame(&state, picture);
+                let expected: std::collections::BTreeSet<usize> = (1..=stop)
+                    .filter(|&n| match (way.stops[n - 1].on, way.stops[n].on) {
+                        (StopOn::Block(a), StopOn::Block(b)) => a.ground == b.ground && a != b,
+                        _ => false,
+                    })
+                    .collect();
+                assert_eq!(calls_on(&frame), expected, "{name}, stop {stop}");
+                drawn_any |= !expected.is_empty();
+                // The reading panel speaks the stop's sentence.
+                let mode = state.mode_now();
+                let following = mode.with(picture, 1000.0, true).following.unwrap();
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (420.0, 838.0),
+                        reduce_motion: true,
+                    },
+                    &FontMeasure::new(&fonts_folder()),
+                );
+                let said = way.stops[stop].said.clone().unwrap_or_default();
+                let sentence = texts(&panel, |what| what == Thing::PanelSentence);
+                assert!(!said.is_empty(), "{name}, stop {stop}");
+                // The words are laid out piece by piece: compare the letters.
+                let letters = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(letters(&sentence), letters(&said), "{name}, stop {stop}");
+                assert_eq!(
+                    texts(&panel, |what| what == Thing::Mark),
+                    "Claude Code wrote this"
+                );
+            }
+            assert!(drawn_any, "{name}: some calls are drawn");
+            // Esc: the picture by feature again, with no call lines.
+            assert!(state.leave(false));
+            assert!(calls_on(&frame(&state, picture)).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
     fn every_block_name_fits_its_roof_at_any_window_size() {
-        let (_, picture) = picture();
+        for (name, (root, picture)) in pictures() {
+            names_fit_on(name, root, picture);
+        }
+    }
+
+    /// The webapp, and the three projects with no server.
+    fn pictures() -> Vec<(&'static str, &'static (PathBuf, PartsPicture))> {
+        vec![
+            ("webapp", picture()),
+            ("typescript", areas("typescript")),
+            ("rust", areas("rust")),
+            ("eight", areas("eight")),
+        ]
+    }
+
+    fn areas(name: &str) -> &'static (PathBuf, PartsPicture) {
+        static PICTURES: std::sync::OnceLock<Vec<(String, (PathBuf, PartsPicture))>> =
+            std::sync::OnceLock::new();
+        let all = PICTURES.get_or_init(|| {
+            ["typescript", "rust", "eight"]
+                .into_iter()
+                .map(|name| (name.to_string(), sample::areas(name)))
+                .collect()
+        });
+        &all.iter().find(|(n, _)| n == name).expect("a sample").1
+    }
+
+    fn names_fit_on(name: &str, root: &Path, picture: &PartsPicture) {
         let measure = FontMeasure::new(&fonts_folder());
         let colors = PartsColors::of(&ThemeTokens::static_noir());
         for window in [1100.0_f32, 1424.0, 1920.0] {
             for walking in [false, true] {
                 for turn in [0.0_f32, 90.0, 180.0, 270.0] {
-                    let mut state = state();
+                    let mut state = PartsState::new();
+                    state.open(root, Some(picture.clone()));
                     state.show_by_feature();
                     if walking {
                         assert!(run(&mut state, "enter"));
@@ -2066,8 +2377,9 @@ mod feature_screens {
                             },
                             &measure,
                         );
-                        let label =
-                            format!("{window} px, walking {walking}, turned {turn}, step {step}");
+                        let label = format!(
+                            "{name}, {window} px, walking {walking}, turned {turn}, step {step}"
+                        );
                         assert_names_fit(&frame, scene, &measure, &label);
                         // No feature's name is cut by the window's edge.
                         for op in &frame.ops {

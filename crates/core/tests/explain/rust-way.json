@@ -1,0 +1,16 @@
+{
+  "key": "opening-and-saving-a-store",
+  "way": [
+    {"at": "src/lib.rs#run", "line": 9, "text": "this is where the library starts. it opens a store at the path x"},
+    {"at": "src/store.rs#Store.open", "line": 11, "text": "open makes an empty store with one new item in it"},
+    {"at": "src/model.rs#Item.new", "line": 14, "text": "new makes that item, which holds nothing yet"},
+    {"at": "src/store.rs#Store.save", "line": 15, "text": "save first asks the store to flush what it holds"},
+    {"at": "src/store.rs#Store.flush", "line": 21, "text": "flush counts the items in the store"},
+    {"at": "src/util.rs#helper", "line": 1, "text": "then save calls helper, which does nothing yet"},
+    {"at": "src/store.rs#Store.load", "line": 5, "text": "load reads the store back from its file"}
+  ],
+  "notes": [
+    {"at": "src/store.rs#Store.flush", "line": 21, "kind": "warning",
+     "text": "flush counts the items but writes nothing, so saving keeps nothing"}
+  ]
+}
