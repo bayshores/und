@@ -505,7 +505,7 @@ impl ShellWindow {
                     _ => cx.notify(),
                 }
             }
-            ActionKey::Main => {
+            ActionKey::Main | ActionKey::FollowCommand => {
                 let first = self
                     .parts
                     .picture(&root)

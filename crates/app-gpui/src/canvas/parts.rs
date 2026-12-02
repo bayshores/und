@@ -334,6 +334,7 @@ impl ModeNow {
                     let old = old.features.as_ref()?;
                     Some((&old.scene, &old.said.explained, *share))
                 }),
+            commands: None,
         }
     }
 

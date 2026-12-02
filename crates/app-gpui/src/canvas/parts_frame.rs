@@ -31,6 +31,7 @@ use crate::canvas::draw::key::{
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
@@ -159,6 +160,9 @@ pub enum Thing {
     Caret,
     /// The sentence of a refused feature name.
     Refused,
+    /// The white sign of a command-line tool's command, by slab of the
+    /// tool's ground.
+    Sign(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -249,6 +253,8 @@ pub enum ActionKey {
     Hide,
     /// Next to a typed name, Enter: keeps it.
     KeepName,
+    /// On a command-line tool's picture, Enter: follows one command.
+    FollowCommand,
 }
 
 impl ActionKey {
@@ -262,7 +268,8 @@ impl ActionKey {
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::WalkThis
-            | ActionKey::KeepName => "Enter",
+            | ActionKey::KeepName
+            | ActionKey::FollowCommand => "Enter",
             ActionKey::Rename => "R",
             ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
@@ -301,6 +308,7 @@ impl ActionKey {
             ActionKey::Rename => "rename it",
             ActionKey::Hide => "hide it",
             ActionKey::KeepName => "keep this name",
+            ActionKey::FollowCommand => "follow one command",
         }
     }
 
@@ -319,6 +327,7 @@ impl ActionKey {
                 | ActionKey::Walk
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
+                | ActionKey::FollowCommand
         )
     }
 }
@@ -1088,6 +1097,9 @@ pub struct PartsMode<'a> {
     /// After a feature was hidden: the picture before, and how far the
     /// other features have come from their old places (0 to 1).
     pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,
+    /// The picture of a command-line tool, with its words
+    /// (`parts_commands`).
+    pub commands: Option<&'a CommandWords>,
 }
 
 /// The selected feature as the frame draws it.
@@ -1155,7 +1167,7 @@ impl Piece {
         self
     }
 
-    fn naming(mut self, names: Names) -> Self {
+    pub(crate) fn naming(mut self, names: Names) -> Self {
         self.names = Some(names);
         self
     }
@@ -2975,6 +2987,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let explained = mode
         .explained
         .filter(|_| (following.is_none() || walking) && found.is_none() && !bare);
+    let commands = mode
+        .commands
+        .filter(|_| following.is_none() && found.is_none() && !bare);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -2982,6 +2997,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         _ if bare => Vec::new(),
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
+        }
+        None if commands.is_some() => {
+            crate::canvas::parts_commands::top_line_pieces(&words.project, colors, LINE_SIZE)
         }
         None if found.is_some() => {
             crate::canvas::parts_found::top_line_pieces(found.unwrap(), colors, LINE_SIZE)
@@ -3033,6 +3051,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             keys.extend([ActionKey::Back, ActionKey::GotIt]);
         }
+        (None, _) if commands.is_some() => keys.push(ActionKey::FollowCommand),
         (None, _) if explained.is_some_and(|ex| ex.out_of_date().is_some()) => {
             keys.extend([ActionKey::Update, ActionKey::Later]);
         }
@@ -3062,7 +3081,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if mode.exact_back && following.is_none() && found.is_none() && explained.is_none() {
         keys.push(ActionKey::ByFeature);
     }
-    if following.is_none() && found.is_none() && explained.is_none() {
+    if following.is_none() && found.is_none() && explained.is_none() && commands.is_none() {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
     if bare {
@@ -3094,7 +3113,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     };
 
     // A headline of two lines and the mark push the picture down.
-    let picture_top = explained.map(|_| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
+    let picture_top = (explained.is_some() || commands.is_some())
+        .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
     let view = FrameView::framed(
         scene,
         camera,
@@ -3280,6 +3300,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 kinds
             }
+            // The notes of a command-line tool come with #278's next step.
+            (None, None) if commands.is_some() => Vec::new(),
             (None, None) => NoteKind::ALL.to_vec(),
         };
         let on_block = |at: BlockRef| note_dot(view, &scene.block(at).area);
@@ -3773,7 +3795,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let (k, middle) = match name_fit(&roof, width) {
                     Some(fit) => fit,
                     None if walking => continue,
-                    None if pointed_here || on_way || by_feature => {
+                    None if pointed_here || on_way || by_feature || commands.is_some() => {
                         (MIN_NAME_SHRINK, roof_middle(&roof))
                     }
                     None => continue,
@@ -3972,10 +3994,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // The white sign of each command.
+    if let Some(said) = commands {
+        crate::canvas::parts_commands::sign_ops(&mut ops, scene, &view, said, measure, colors);
+    }
+
     // A tag on each bridge: its method and path, where it covers no
     // block's name, as near as it can to the gap between the grounds.
     let tag_at = tag_shares_at_rest(scene, &view, words, measure);
-    for (b, bridge) in scene.bridges.iter().enumerate() {
+    // A command-line tool's bridges carry no tag: the signs name them.
+    let tagged = if commands.is_some() {
+        0
+    } else {
+        scene.bridges.len()
+    };
+    for (b, bridge) in scene.bridges.iter().enumerate().take(tagged) {
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
             1.0
@@ -5501,6 +5534,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                commands: None,
             },
         };
         build_frame(&input, &CharMeasure)

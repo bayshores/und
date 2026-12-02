@@ -9,10 +9,17 @@
 //! library's at the smaller `z` (near right), and the bridges run along
 //! `z` between them.
 //!
-//! The commands stand side by side along `x`, the commands that lead to
-//! one library file next to each other, so that the file's block lies
-//! right across from them and no two bridges cross. Each command's block
-//! stands on its own slab, which is not drawn (as on a feature ground).
+//! The commands stand in two rows on the tool's ground. Along `x` they
+//! come one after the other, half a step apart, by turns in the front row
+//! (near the library) and the back row; so each back block stands across
+//! from a gap of the front row, and its bridge runs through that gap. The commands that lead to one library file come
+//! one after the other, so that the file's block lies right across from
+//! all of their bridges, each bridge lands on its own place on it, and no
+//! two bridges cross. Between two files the commands are a whole step
+//! apart (one slot stays empty), to make room for the gap between the
+//! files' blocks. Each
+//! command's block stands on its own slab, which is not drawn (as on a
+//! feature ground).
 //!
 //! This file places the boxes. It draws nothing.
 
@@ -20,9 +27,9 @@ use std::collections::BTreeMap;
 
 use crate::commands::{Command, Commands};
 use crate::layout_parts::{
-    lines_of, BlockRole, BlockSize, Box3, DoesNotFit, GroundSide, NoFitReason, PartsBlock,
-    PartsBridge, PartsGround, PartsScene, PartsSlab, SlabRef, BLOCK_DEPTH, BLOCK_WIDTH,
-    BRIDGE_HEIGHT, BRIDGE_WIDTH, GROUND_MARGIN, SLAB_HEIGHT,
+    lines_of, BlockRef, BlockRole, BlockSize, Box3, DoesNotFit, GroundSide, NoFitReason,
+    PartsBlock, PartsBridge, PartsGround, PartsScene, PartsSlab, SlabRef, BLOCK_DEPTH, BLOCK_WIDTH,
+    BRIDGE_HEIGHT, BRIDGE_WIDTH, GROUND_MARGIN, GROUND_THICKNESS, SLAB_HEIGHT,
 };
 use crate::view::GraphIndex;
 
@@ -35,15 +42,21 @@ pub const LEAST_COMMANDS: usize = 2;
 /// Between two command blocks side by side, and between two library
 /// blocks.
 pub const COMMAND_GAP: f32 = 18.0;
+/// Between the two rows of command blocks.
+pub const ROW_GAP: f32 = 30.0;
 /// The gap between the two grounds, which the bridges cross.
 pub const COMMAND_BRIDGE_GAP: f32 = 120.0;
 /// How far along `z` a library file's block reaches.
 pub const LIBRARY_DEPTH: f32 = 56.0;
+/// One step along `x`: a block and a gap. Two commands one after the
+/// other stand half a step apart, in the two rows.
+pub const STEP: f32 = BLOCK_WIDTH + COMMAND_GAP;
 
 /// Lays out the commands of a command-line tool (`find_commands` with the
 /// same index). The same input gives the same scene every time.
 ///
-/// The tool's ground comes first, then the library's. A command whose
+/// The tool's ground comes first, then the library's. Slab `k` of the
+/// tool's ground is command `drawn_commands(commands)[k]`. A command whose
 /// code leads to no library file has a block and no bridge. A library
 /// function that many commands reach (`Commands::shared`) has the block
 /// of its file in the picture even when no command leads there first.
@@ -57,15 +70,32 @@ pub fn build_commands_scene(
             message: "The scan found fewer than two commands in this project.".to_string(),
         });
     }
-    let drawn = command_order(commands);
+    let drawn = drawn_commands(commands);
     let left_out = commands.commands.len() - drawn.len();
     let tool_part = commands.commands[drawn[0]].handler.part;
+    let file_of = |k: usize| commands.commands[drawn[k]].first_library_file;
 
-    // The library files, in the order of their first command along `x`;
-    // the shared function's file last when no command leads to it first.
+    // Along `x`: the commands stand in slots half a step apart, slot `j`
+    // in the front row when `j` is even, else in the back row. Where the
+    // library file changes, one slot stays empty, for the gap between the
+    // files' blocks.
+    let mut slots: Vec<usize> = Vec::with_capacity(drawn.len());
+    for k in 0..drawn.len() {
+        let slot = match k {
+            0 => 0,
+            _ if file_of(k) == file_of(k - 1) => slots[k - 1] + 1,
+            _ => slots[k - 1] + 2,
+        };
+        slots.push(slot);
+    }
+    let xs: Vec<f32> = slots.iter().map(|&j| j as f32 * STEP / 2.0).collect();
+    let lane_x = |k: usize| xs[k] + (BLOCK_WIDTH - BRIDGE_WIDTH) / 2.0;
+
+    // The library files, in the order of their commands along `x`; the
+    // shared function's file last when no command leads to it.
     let mut files: Vec<usize> = Vec::new();
-    for &number in &drawn {
-        if let Some(file) = commands.commands[number].first_library_file {
+    for k in 0..drawn.len() {
+        if let Some(file) = file_of(k) {
             if !files.contains(&file) {
                 files.push(file);
             }
@@ -75,48 +105,24 @@ pub fn build_commands_scene(
         .shared
         .as_ref()
         .and_then(|shared| index.file_of(shared.function));
-    if let Some(file) = shared_file {
-        if !files.contains(&file) {
-            files.push(file);
-        }
-    }
+    let mut right = xs[drawn.len() - 1] + BLOCK_WIDTH;
     let library_part = files
         .first()
+        .or(shared_file.as_ref())
         .and_then(|&file| index.part_number_of(file))
         .unwrap_or(tool_part);
 
-    // Along `x`: command `k` at `k * STEP`.
-    const STEP: f32 = BLOCK_WIDTH + COMMAND_GAP;
-    let command_x = |k: usize| k as f32 * STEP;
-    let lane_x = |k: usize| command_x(k) + (BLOCK_WIDTH - BRIDGE_WIDTH) / 2.0;
-
     // The library's ground, near the camera: one row of file blocks, each
-    // as wide as the commands that lead to it.
+    // reaching across the bridges of its commands.
     let library_depth = LIBRARY_DEPTH + 2.0 * GROUND_MARGIN;
-    let block_z = GROUND_MARGIN;
-    let mut next_x = command_x(drawn.len());
-    let mut library_slabs = Vec::with_capacity(files.len());
-    for &file in &files {
-        let leading: Vec<usize> = (0..drawn.len())
-            .filter(|&k| commands.commands[drawn[k]].first_library_file == Some(file))
-            .collect();
-        let (x, width) = match (leading.first(), leading.last()) {
-            (Some(&first), Some(&last)) => {
-                (command_x(first), command_x(last) + BLOCK_WIDTH - command_x(first))
-            }
-            // Only the shared function's file: after the others.
-            _ => {
-                let x = next_x;
-                next_x += STEP;
-                (x, BLOCK_WIDTH)
-            }
-        };
+    let mut library_slabs = Vec::with_capacity(files.len() + 1);
+    let mut library_block = |file: usize, x: f32, width: f32, requests: usize| {
         let lines = lines_of(index, file);
         let size = BlockSize::of_lines(lines);
         let area = Box3 {
             x,
             y: 0.0,
-            z: block_z,
+            z: GROUND_MARGIN,
             width,
             height: size.height(),
             depth: LIBRARY_DEPTH,
@@ -130,18 +136,41 @@ pub fn build_commands_scene(
                 lines,
                 size,
                 starts: false,
-                requests: leading.len(),
+                requests,
                 marks: Vec::new(),
                 area,
             }],
             left_out_functions: 0,
             drawn: false,
-            area: Box3 { height: 0.0, ..area },
+            area: Box3 {
+                height: 0.0,
+                ..area
+            },
         });
+    };
+    for &file in &files {
+        let leading: Vec<usize> = (0..drawn.len())
+            .filter(|&k| file_of(k) == Some(file))
+            .collect();
+        let (first, last) = (leading[0], leading[leading.len() - 1]);
+        library_block(
+            file,
+            xs[first],
+            xs[last] + BLOCK_WIDTH - xs[first],
+            leading.len(),
+        );
+    }
+    if let Some(file) = shared_file.filter(|file| !files.contains(file)) {
+        let x = right + COMMAND_GAP;
+        library_block(file, x, BLOCK_WIDTH, 0);
+        files.push(file);
+        right = x + BLOCK_WIDTH;
     }
 
-    // The tool's ground, across the gap: one block per command.
+    // The tool's ground, across the gap: one block per command, by turns
+    // in the front row and the back row.
     let near = library_depth + COMMAND_BRIDGE_GAP;
+    let row_z = |k: usize| near + GROUND_MARGIN + (slots[k] % 2) as f32 * (BLOCK_DEPTH + ROW_GAP);
     let mut tool_slabs = Vec::with_capacity(drawn.len());
     for (k, &number) in drawn.iter().enumerate() {
         let command = &commands.commands[number];
@@ -149,16 +178,16 @@ pub fn build_commands_scene(
         let lines = lines_of(index, node);
         let size = BlockSize::of_lines(lines);
         let area = Box3 {
-            x: command_x(k),
+            x: xs[k],
             y: 0.0,
-            z: near + GROUND_MARGIN,
+            z: row_z(k),
             width: BLOCK_WIDTH,
             height: size.height(),
             depth: BLOCK_DEPTH,
         };
         tool_slabs.push(PartsSlab {
             file: command.handler.file,
-            row: 0,
+            row: slots[k] % 2,
             blocks: vec![PartsBlock {
                 node,
                 role: BlockRole::Sends,
@@ -171,11 +200,15 @@ pub fn build_commands_scene(
             }],
             left_out_functions: 0,
             drawn: false,
-            area: Box3 { height: 0.0, ..area },
+            area: Box3 {
+                height: 0.0,
+                ..area
+            },
         });
     }
 
-    let right = command_x(drawn.len()).max(next_x) - COMMAND_GAP;
+    let rows = drawn.len().min(2) as f32;
+    let tool_depth = rows * BLOCK_DEPTH + (rows - 1.0) * ROW_GAP + 2.0 * GROUND_MARGIN;
     let ground = |part: usize, side, slabs, z: f32, depth: f32, left_out| PartsGround {
         part,
         kind: index.parts()[part].kind,
@@ -187,14 +220,13 @@ pub fn build_commands_scene(
         feature: None,
         area: Box3 {
             x: -GROUND_MARGIN,
-            y: -crate::layout_parts::GROUND_THICKNESS,
+            y: -GROUND_THICKNESS,
             z,
             width: right + 2.0 * GROUND_MARGIN,
-            height: crate::layout_parts::GROUND_THICKNESS,
+            height: GROUND_THICKNESS,
             depth,
         },
     };
-    let tool_depth = BLOCK_DEPTH + 2.0 * GROUND_MARGIN;
     let grounds = vec![
         ground(
             tool_part,
@@ -215,10 +247,10 @@ pub fn build_commands_scene(
     ];
 
     // One bridge per command that leads to a library file, from the file's
-    // block to the command's block.
+    // block to the command's block, in the command's own lane.
     let mut bridges = Vec::new();
-    for (k, &number) in drawn.iter().enumerate() {
-        let command = &commands.commands[number];
+    for k in 0..drawn.len() {
+        let command = &commands.commands[drawn[k]];
         let Some(file) = command.first_library_file else {
             continue;
         };
@@ -226,7 +258,7 @@ pub fn build_commands_scene(
             .iter()
             .position(|&f| f == file)
             .expect("each first library file has a block");
-        bridges.push(bridge(command, k, slab, lane_x(k), near));
+        bridges.push(bridge(command, k, slab, lane_x(k), row_z(k)));
     }
 
     let mut scene = PartsScene {
@@ -241,11 +273,11 @@ pub fn build_commands_scene(
 }
 
 /// The commands drawn, by their place in `commands.commands`, in their
-/// order along `x`: the commands that lead to one library file together,
-/// those files in the order of their first command by name, and the
-/// commands that lead to no library file last. At most `MAX_COMMANDS`,
-/// the first ones by name.
-fn command_order(commands: &Commands) -> Vec<usize> {
+/// order along `x` (slab `k` of the tool's ground is the `k`th): the
+/// commands that lead to one library file together, those files in the
+/// order of their first command by name, and the commands that lead to no
+/// library file last. At most `MAX_COMMANDS`, the first ones by name.
+pub fn drawn_commands(commands: &Commands) -> Vec<usize> {
     let kept: Vec<usize> = (0..commands.commands.len().min(MAX_COMMANDS)).collect();
     let mut first_of_file: BTreeMap<usize, usize> = BTreeMap::new();
     for &number in &kept {
@@ -265,8 +297,8 @@ fn command_order(commands: &Commands) -> Vec<usize> {
 
 /// The bridge of `command`, the `k`th along `x`, to the block of library
 /// slab `slab`, in the lane at `x`. It runs from the library block's far
-/// face to the command block's near face.
-fn bridge(command: &Command, k: usize, slab: usize, x: f32, near: f32) -> PartsBridge {
+/// face to the command block's near face at `block_z`.
+fn bridge(command: &Command, k: usize, slab: usize, x: f32, block_z: f32) -> PartsBridge {
     let start_z = GROUND_MARGIN + LIBRARY_DEPTH;
     let to = command
         .chain
@@ -279,12 +311,12 @@ fn bridge(command: &Command, k: usize, slab: usize, x: f32, near: f32) -> PartsB
         from: command.handler.clone(),
         to,
         from_slab: SlabRef { ground: 0, slab: k },
-        from_block: Some(crate::layout_parts::BlockRef {
+        from_block: Some(BlockRef {
             ground: 0,
             slab: k,
             block: 0,
         }),
-        to_block: crate::layout_parts::BlockRef {
+        to_block: BlockRef {
             ground: 1,
             slab,
             block: 0,
@@ -295,7 +327,7 @@ fn bridge(command: &Command, k: usize, slab: usize, x: f32, near: f32) -> PartsB
             z: start_z,
             width: BRIDGE_WIDTH,
             height: BRIDGE_HEIGHT,
-            depth: near + GROUND_MARGIN - start_z,
+            depth: block_z - start_z,
         },
     }
 }
@@ -308,7 +340,7 @@ mod tests {
     use crate::commands::find_commands;
     use crate::commands::tests::{commands_of, tool};
     use crate::layout_parts::tests::{assert_no_box_overlaps, assert_paints_back_to_front};
-    use crate::layout_parts::{BlockRef, PartsItem};
+    use crate::layout_parts::PartsItem;
     use crate::layout_stack::StackProjection;
     use crate::store::Store;
     use crate::{scan, ScanOptions};
@@ -361,6 +393,14 @@ mod tests {
         ]
     }
 
+    fn slab_number(ground: &PartsGround, slab: &PartsSlab) -> usize {
+        ground
+            .slabs
+            .iter()
+            .position(|other| std::ptr::eq(other, slab))
+            .unwrap()
+    }
+
     /// Everything the picture promises.
     fn assert_tidy(index: &GraphIndex, commands: &Commands, scene: &PartsScene, label: &str) {
         assert_no_box_overlaps(scene);
@@ -390,14 +430,38 @@ mod tests {
                 );
             }
         }
-        // The command blocks stand in one line along `x`, with equal gaps.
+        // The command blocks stand in slots half a step apart along `x`, by
+        // turns in the front row and the back row; one slot stays empty
+        // where the library file changes.
         let blocks: Vec<Box3> = tool.slabs.iter().map(|s| s.blocks[0].area).collect();
-        for pair in blocks.windows(2) {
+        let files: Vec<Option<usize>> = tool
+            .slabs
+            .iter()
+            .map(|slab| {
+                scene
+                    .bridges
+                    .iter()
+                    .find(|b| b.from_slab.slab == slab_number(tool, slab))
+                    .map(|b| {
+                        scene
+                            .slab(SlabRef {
+                                ground: 1,
+                                slab: b.to_block.slab,
+                            })
+                            .file
+                    })
+            })
+            .collect();
+        let front = blocks[0].z;
+        for k in 1..blocks.len() {
+            let slots = if files[k] == files[k - 1] { 1.0 } else { 2.0 };
             assert!(
-                (pair[1].x - pair[0].x - (BLOCK_WIDTH + COMMAND_GAP)).abs() < 0.01
-                    && pair[1].z == pair[0].z,
+                (blocks[k].x - blocks[k - 1].x - slots * STEP / 2.0).abs() < 0.01,
                 "{label}"
             );
+            let slot = (blocks[k].x - blocks[0].x) / (STEP / 2.0);
+            let back = slot.round() as usize % 2 == 1;
+            assert_eq!(blocks[k].z > front, back, "{label}");
         }
         // One bridge per command that leads to a library file, straight
         // across from its block to that file's block, which lies across
@@ -412,7 +476,10 @@ mod tests {
             let from = scene.block(bridge.from_block.unwrap()).area;
             let to = scene.block(bridge.to_block).area;
             let b = bridge.area;
-            assert!(b.x >= from.x && b.x + b.width <= from.x + from.width, "{label}");
+            assert!(
+                b.x >= from.x && b.x + b.width <= from.x + from.width,
+                "{label}"
+            );
             assert!(b.x >= to.x && b.x + b.width <= to.x + to.width, "{label}");
             assert!((b.z - (to.z + to.depth)).abs() < 0.01, "{label}");
             assert!((b.z + b.depth - from.z).abs() < 0.01, "{label}");
@@ -422,11 +489,14 @@ mod tests {
                 .find(|c| c.name == bridge.path)
                 .unwrap();
             assert_eq!(
-                Some(scene.slab(SlabRef {
-                    ground: 1,
-                    slab: bridge.to_block.slab
-                })
-                .file),
+                Some(
+                    scene
+                        .slab(SlabRef {
+                            ground: 1,
+                            slab: bridge.to_block.slab
+                        })
+                        .file
+                ),
                 command.first_library_file,
                 "{label}: {}",
                 command.name
@@ -435,9 +505,17 @@ mod tests {
         // The shared function's file has its block.
         if let Some(shared) = &commands.shared {
             let file = index.file_of(shared.function).unwrap();
-            assert!(library.slabs.iter().any(|slab| slab.file == file), "{label}");
+            assert!(
+                library.slabs.iter().any(|slab| slab.file == file),
+                "{label}"
+            );
         }
-        for (turn, tilt) in [(45.0, 35.264), (35.0, 35.264), (55.0, 35.264), (-30.0, 27.0)] {
+        for (turn, tilt) in [
+            (45.0, 35.264),
+            (35.0, 35.264),
+            (55.0, 35.264),
+            (-30.0, 27.0),
+        ] {
             let projection = StackProjection::new(turn, tilt);
             assert_paints_back_to_front(scene, &projection, &format!("{label}, turn {turn}"));
         }
@@ -492,7 +570,8 @@ mod tests {
 
     #[test]
     fn one_command_is_not_a_tool() {
-        let (index, mut commands) = commands_of(&tool(&[("scan", "scan", true), ("pack", "pack", true)]));
+        let (index, mut commands) =
+            commands_of(&tool(&[("scan", "scan", true), ("pack", "pack", true)]));
         commands.commands.truncate(1);
         let no = build_commands_scene(&index, &commands).unwrap_err();
         assert_eq!(no.reason, NoFitReason::NoCommands);
