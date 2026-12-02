@@ -222,7 +222,7 @@ pub fn feature_name_ops(
     boxes
 }
 
-/// On islands and the roof, a feature's name is never smaller than
+/// On islands, a feature's name is never smaller than
 /// `LEAST_NAME_SIZE`: a name that grows keeps its top left corner, at the
 /// far edge.
 fn at_least_least_size(
@@ -253,23 +253,11 @@ fn at_least_least_size(
     }
 }
 
-/// The ground of the building's top floor, whose roof is open.
-fn top_floor(scene: &PartsScene) -> Option<usize> {
-    scene
-        .grounds
-        .iter()
-        .enumerate()
-        .filter(|(_, ground)| ground.feature.is_some())
-        .max_by(|(_, a), (_, b)| a.area.y.total_cmp(&b.area.y))
-        .map(|(g, _)| g)
-}
-
 /// Most a floor's name grows to, in pixels.
 const MOST_NAME_SIZE: f32 = 26.0;
 
-/// Each floor's name in white bold, all of one size: the top floor's in
-/// the middle of its roof, which is open; the others beside the building,
-/// at the left, in one column, their right ends one gap left of the
+/// Each floor's name beside the building, at the left, in white bold, all
+/// of one size: in one column, their right ends one gap left of the
 /// building, each in the middle of its floor's height. The size grows
 /// and shrinks with the picture, as the names on strips do, but never past
 /// the height of the lowest floor on the screen or `MOST_NAME_SIZE`, nor
@@ -284,7 +272,6 @@ fn floor_name_ops(
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, Bounds<f32>)> {
     const LINE: f32 = 1.3;
-    let top = top_floor(scene);
     // The left edge of the building and its windows, on the screen.
     let left = scene
         .items()
@@ -336,14 +323,7 @@ fn floor_name_ops(
         }
         let name = feature.name.to_lowercase();
         let width = measure.width(&name, size, FontWeight::BOLD, false);
-        let at = if Some(g) == top {
-            // The middle of the roof.
-            let a = scene.grounds[g].area;
-            let roof = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
-            point(roof.x - width / 2.0, roof.y - size * LINE / 2.0)
-        } else {
-            point(right - width, (low.y + high.y) / 2.0 - size * LINE / 2.0)
-        };
+        let at = point(right - width, (low.y + high.y) / 2.0 - size * LINE / 2.0);
         boxes.push((
             g,
             Bounds {
@@ -817,6 +797,8 @@ mod tests {
                 Project::Typescript,
                 Project::Many(1),
                 Project::Many(3),
+                Project::Many(5),
+                Project::Many(7),
                 Project::Many(8),
             ]
             .into_iter()
@@ -1010,6 +992,40 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_covers_no_name_on_any_look() {
+        for look in ["strips", "islands"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    let names: Vec<(String, Bounds<f32>)> = text_boxes(&frame)
+                        .into_iter()
+                        .filter(|(_, what, _)| {
+                            matches!(what, Thing::BlockName(_) | Thing::FeatureName(_))
+                        })
+                        .map(|(text, _, b)| (text, b))
+                        .collect();
+                    for op in &frame.ops {
+                        if let DrawOp::Rect {
+                            bounds,
+                            what: Thing::Tag(_),
+                            ..
+                        } = op
+                        {
+                            for (name, b) in &names {
+                                assert!(
+                                    !meet(bounds, b),
+                                    "{project:?} in {look} at {}: a tag covers {name:?}",
+                                    size.0
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn feature_names_and_window_names_are_at_least_16_px_at_1424() {
         for look in ["islands", "building"] {
             for (project, picture) in all(look) {
@@ -1058,47 +1074,19 @@ mod tests {
     }
 
     #[test]
-    fn floor_names_stand_in_one_column_beside_the_building_and_the_top_one_on_its_roof() {
+    fn floor_names_stand_in_one_column_beside_the_building() {
         for (project, picture) in all("building") {
             for size in SIZES {
                 let frame = shown(picture, size);
-                let top = top_floor(&picture.features.scene);
                 let names: Vec<Bounds<f32>> = text_boxes(&frame)
                     .into_iter()
-                    .filter(|(_, what, _)| matches!(what, Thing::FeatureName(g) if Some(*g) != top))
+                    .filter(|(_, what, _)| matches!(what, Thing::FeatureName(_)))
                     .map(|(_, _, b)| b)
                     .collect();
-                // The top floor's name lies on its roof.
-                let g = top.expect("a top floor");
-                let roof = picture.features.scene.grounds[g].area;
-                let view = frame.view.expect("a view");
-                let corners: Vec<Pt> = roof
-                    .corners()
-                    .into_iter()
-                    .filter(|&(_, y, _)| y > roof.y)
-                    .map(|(x, y, z)| view.at(x, y, z))
-                    .collect();
-                let (lx, hx) = (
-                    corners.iter().map(|p| p.x).fold(f32::MAX, f32::min),
-                    corners.iter().map(|p| p.x).fold(f32::MIN, f32::max),
-                );
-                let (ly, hy) = (
-                    corners.iter().map(|p| p.y).fold(f32::MAX, f32::min),
-                    corners.iter().map(|p| p.y).fold(f32::MIN, f32::max),
-                );
-                let on_roof = text_boxes(&frame)
-                    .into_iter()
-                    .find(|(_, what, _)| *what == Thing::FeatureName(g))
-                    .expect("the top floor is named")
-                    .2;
-                let middle = point(
-                    on_roof.origin.x + on_roof.size.width / 2.0,
-                    on_roof.origin.y + on_roof.size.height / 2.0,
-                );
-                assert!(
-                    middle.x > lx && middle.x < hx && middle.y > ly && middle.y < hy,
-                    "{project:?} at {}: the top name is on the roof",
-                    size.0
+                assert_eq!(
+                    names.len(),
+                    picture.features.scene.grounds.len(),
+                    "{project:?}: every floor is named beside the building"
                 );
                 let Some(first) = names.first() else {
                     continue;
@@ -1191,10 +1179,12 @@ mod tests {
                         "{project:?} at {}: a name lies on its window",
                         size.0
                     );
-                    for (other, face) in &faces {
+                    for (other, _) in &faces {
                         if other != at {
+                            let a = scene.block(*other).area;
+                            let outline = name_face(&view, &a, a.y + a.height).unwrap();
                             assert!(
-                                !meet(name, face),
+                                !crate::canvas::parts_frame::rect_meets_outline(name, &outline),
                                 "{project:?} at {}: {:?} lies over another window",
                                 size.0,
                                 picture.features.words.blocks[at.ground][at.slab][at.block]

@@ -2161,6 +2161,27 @@ fn tag_shares_at_rest(
 ) -> Vec<(f32, Pt, Bounds<f32>)> {
     let mut names = rest_block_names(scene, view, words, measure);
     names.extend_from_slice(avoid);
+    let block_hulls: Vec<Vec<Pt>> =
+        if features::by_feature(scene) && !looks::shows_part_names(scene) {
+            scene
+                .grounds
+                .iter()
+                .flat_map(|ground| &ground.slabs)
+                .flat_map(|slab| &slab.blocks)
+                .map(|block| {
+                    hull_of(
+                        block
+                            .area
+                            .corners()
+                            .into_iter()
+                            .map(|(x, y, z)| view.at(x, y, z))
+                            .collect(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     // Nor where a numbered flag stands, when a block is a stop.
     for ground in &scene.grounds {
         for slab in &ground.slabs {
@@ -2221,10 +2242,25 @@ fn tag_shares_at_rest(
                 })
                 .sum()
         };
+        // On islands a tag also keeps off the blocks, where it can.
+        let off_blocks = |mine: &Bounds<f32>| {
+            !block_hulls
+                .iter()
+                .any(|hull| rect_meets_outline(mine, hull))
+        };
         let (share, dy) = tries
             .iter()
             .copied()
-            .find(|&(share, dy)| free(&bounds_at(share, dy)))
+            .find(|&(share, dy)| {
+                let mine = bounds_at(share, dy);
+                free(&mine) && off_blocks(&mine)
+            })
+            .or_else(|| {
+                tries
+                    .iter()
+                    .copied()
+                    .find(|&(share, dy)| free(&bounds_at(share, dy)))
+            })
             .unwrap_or_else(|| {
                 tries
                     .iter()
@@ -2987,6 +3023,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     origin: point(at.x - along, at.y - clear),
                     size: size(width + 2.0 * along, 26.0 + 2.0 * clear),
                 });
+            }
+        }
+        // Nor near the names beside the building, for the same reason.
+        if let Some(said) = explained.and_then(|ex| ex.words) {
+            if looks::is_building(scene) {
+                let mut probe = Vec::new();
+                for (_, area) in
+                    looks::feature_name_ops(&mut probe, scene, view, said, colors, measure, |_| 1.0)
+                {
+                    taken.push(Bounds {
+                        origin: point(area.origin.x - clear, area.origin.y - clear),
+                        size: size(
+                            area.size.width + 2.0 * clear,
+                            area.size.height + 2.0 * clear,
+                        ),
+                    });
+                }
             }
         }
         // Over the found places the top line has a second line; the notes

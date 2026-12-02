@@ -35,9 +35,19 @@ use crate::layout_parts::{
 use crate::parts::PartKind;
 use crate::view::GraphIndex;
 
-/// How tall one floor is: room for a window and a little wall above and
-/// below it.
+/// How tall a floor with one row of windows is: room for a window and a
+/// little wall above and below it.
 pub const FLOOR_HEIGHT: f32 = WINDOW_HEIGHT + 2.0 * WINDOW_SILL;
+/// The most rows of windows a floor holds.
+pub const MAX_WINDOW_ROWS: usize = 3;
+/// Between two rows of windows on one face.
+const ROW_GAP: f32 = 18.0;
+
+/// How tall a floor with `rows` rows of windows is.
+pub fn floor_height(rows: usize) -> f32 {
+    let rows = rows.max(1) as f32;
+    rows * WINDOW_HEIGHT + (rows - 1.0) * ROW_GAP + 2.0 * WINDOW_SILL
+}
 /// How tall a window is: the height of a short block, so a name written
 /// on the window has the room it has on a block.
 pub const WINDOW_HEIGHT: f32 = 26.0;
@@ -170,22 +180,23 @@ fn ledge(floor: &Floor) -> f32 {
     GROUND_MARGIN + floor.name_depth
 }
 
-/// The sizes of a staircase whose right faces hold at most `columns`
-/// windows: the width of every floor, and the place along `z` and the
-/// depth of each, bottom floor first.
+/// The sizes of a staircase whose faces hold `rows` rows of windows, its
+/// right faces at most `columns` windows a row: the width of every floor,
+/// and the place along `z` and the depth of each, bottom floor first.
 struct Stairs {
     columns: usize,
+    rows: usize,
     width: f32,
     /// `(z, depth)` of each floor; all end at the same back edge.
     floors: Vec<(f32, f32)>,
 }
 
 impl Stairs {
-    fn of(floors: &[Floor], columns: usize) -> Stairs {
-        let on_right = |floor: &Floor| floor.windows.len().min(columns);
+    fn of(floors: &[Floor], columns: usize, rows: usize) -> Stairs {
+        let on_right = |floor: &Floor| floor.windows.len().min(columns * rows);
         let width = floors
             .iter()
-            .map(|floor| face_length(on_right(floor)))
+            .map(|floor| face_length(on_right(floor).min(columns)))
             .fold(face_length(1), f32::max);
         let mut fronts = Vec::with_capacity(floors.len());
         let mut z = 0.0;
@@ -200,23 +211,27 @@ impl Stairs {
             fronts[top] + (2.0 * GROUND_MARGIN + floor.name_depth).max(face_length(1))
         });
         for (k, floor) in floors.iter().enumerate() {
-            back = back.max(fronts[k] + face_length(floor.windows.len() - on_right(floor)));
+            let left = floor.windows.len() - on_right(floor);
+            back = back.max(fronts[k] + face_length(left.div_ceil(rows)));
         }
         Stairs {
             columns,
+            rows,
             width,
             floors: fronts.iter().map(|&z| (z, back - z)).collect(),
         }
     }
 
-    /// The smallest share of the two front faces of a floor that its
-    /// windows cover.
+    /// The smallest share of the rows of the two front faces of a floor
+    /// that its windows cover.
     fn covered(&self, floors: &[Floor]) -> f32 {
+        // (Of each row's length.)
         floors
             .iter()
             .zip(&self.floors)
             .map(|(floor, &(_, depth))| {
-                floor.windows.len() as f32 * WINDOW_LENGTH / (self.width + depth)
+                floor.windows.len() as f32 * WINDOW_LENGTH
+                    / ((self.width + depth) * self.rows as f32)
             })
             .fold(1.0, f32::min)
     }
@@ -232,16 +247,32 @@ impl Stairs {
 /// windows rather than standing empty.
 fn place_floors(floors: &[Floor]) -> PartsScene {
     let count = floors.len();
-    let stairs = (1..=MAX_BLOCKS_PER_STRIP)
-        .map(|columns| Stairs::of(floors, columns))
-        .reduce(|best, next| {
-            if next.covered(floors) >= best.covered(floors) - 1e-4 {
-                next
-            } else {
-                best
-            }
-        })
-        .expect("at least one choice");
+    let best_for = |rows: usize| {
+        (1..=MAX_BLOCKS_PER_STRIP)
+            .map(|columns| Stairs::of(floors, columns, rows))
+            .reduce(|best, next| {
+                if next.covered(floors) >= best.covered(floors) - 1e-4 {
+                    next
+                } else {
+                    best
+                }
+            })
+            .expect("at least one choice")
+    };
+    // As few rows as make the building about as tall as its footprint is
+    // long; else the most.
+    let tall = |stairs: &Stairs| {
+        let long = stairs
+            .width
+            .max(stairs.floors.first().map_or(0.0, |&(_, depth)| depth));
+        count as f32 * floor_height(stairs.rows) / long.max(1.0)
+    };
+    let stairs = (1..=MAX_WINDOW_ROWS)
+        .map(best_for)
+        .find(|stairs| tall(stairs) >= 1.0 - 1e-4)
+        .unwrap_or_else(|| best_for(MAX_WINDOW_ROWS));
+    let rows = stairs.rows;
+    let height = floor_height(rows);
 
     let mut scene = PartsScene {
         grounds: Vec::with_capacity(count),
@@ -253,20 +284,26 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
     for (k, floor) in floors.iter().enumerate() {
         let (z, depth) = stairs.floors[k];
         let width = stairs.width;
-        let base = k as f32 * FLOOR_HEIGHT;
-        let right = floor.windows.len().min(stairs.columns);
+        let base = k as f32 * height;
+        let right = floor.windows.len().min(stairs.columns * rows);
         let left = floor.windows.len() - right;
-        let window_y = base + WINDOW_SILL;
+        // The rows from the top, so the windows read like lines of text.
+        let window_y = |row: usize| {
+            base + height - WINDOW_SILL - (row + 1) as f32 * WINDOW_HEIGHT - row as f32 * ROW_GAP
+        };
+        let left_columns = left.div_ceil(rows).max(1);
         let mut slabs = Vec::with_capacity(floor.windows.len());
         for (number, (file, side, block)) in floor.windows.iter().enumerate() {
             let area = if number < left {
                 // The left face, from its far end toward the corner, with
                 // equal gaps.
-                let gap = (depth - left as f32 * WINDOW_LENGTH) / (left as f32 + 1.0);
-                let step = number as f32 + 1.0;
+                let columns = left_columns as f32;
+                let gap = (depth - columns * WINDOW_LENGTH) / (columns + 1.0);
+                let (row, column) = (number / left_columns, number % left_columns);
+                let step = column as f32 + 1.0;
                 Box3 {
                     x: -WINDOW_DEPTH,
-                    y: window_y,
+                    y: window_y(row),
                     z: z + depth - step * (gap + WINDOW_LENGTH),
                     width: WINDOW_DEPTH,
                     height: WINDOW_HEIGHT,
@@ -275,10 +312,11 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
             } else {
                 // The right face, from the corner on, in the columns that
                 // every floor shares.
-                let at = (number - left) as f32;
+                let at = number - left;
+                let (row, column) = (at / stairs.columns, at % stairs.columns);
                 Box3 {
-                    x: WINDOW_GAP + at * (WINDOW_LENGTH + WINDOW_GAP),
-                    y: window_y,
+                    x: WINDOW_GAP + column as f32 * (WINDOW_LENGTH + WINDOW_GAP),
+                    y: window_y(row),
                     z: z - WINDOW_DEPTH,
                     width: WINDOW_LENGTH,
                     height: WINDOW_HEIGHT,
@@ -314,7 +352,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
                 y: base,
                 z,
                 width,
-                height: FLOOR_HEIGHT,
+                height,
                 depth,
             },
         });
@@ -513,12 +551,17 @@ mod tests {
         for (k, ground) in scene.grounds.iter().enumerate() {
             let a = ground.area;
             assert!(ground.feature.is_some(), "{label}");
+            let floor = scene.grounds[0].area.height;
+            assert!(
+                (1..=MAX_WINDOW_ROWS).any(|rows| floor == floor_height(rows)),
+                "{label}"
+            );
             assert_eq!(
                 a.y,
-                k as f32 * FLOOR_HEIGHT,
+                k as f32 * floor,
                 "{label}: floor {k} stands on the one below"
             );
-            assert_eq!(a.height, FLOOR_HEIGHT);
+            assert_eq!(a.height, floor);
             if k > 0 {
                 // As wide as the floor below, flush with it at the left and
                 // at the back, set back in front by at least the margin.
@@ -762,6 +805,26 @@ mod tests {
             cases.push((format!("{count} features"), index, e));
         }
         cases
+    }
+
+    #[test]
+    fn few_floors_take_more_rows_so_the_building_is_about_as_tall_as_long() {
+        for (label, index, explained) in samples("building-tall") {
+            let scene = build_feature_building(&index, &explained, &beside).unwrap();
+            let a = scene.grounds[0].area;
+            let rows = (1..=MAX_WINDOW_ROWS)
+                .find(|&rows| a.height == floor_height(rows))
+                .expect("a floor of whole rows");
+            let tall = scene.grounds.len() as f32 * a.height;
+            let long = a.width.max(a.depth);
+            assert!(
+                tall >= long - 1e-3 || rows == MAX_WINDOW_ROWS,
+                "{label}: {tall} tall, {long} long"
+            );
+            if scene.grounds.len() >= 8 {
+                assert_eq!(rows, 1, "{label}: eight floors keep one row");
+            }
+        }
     }
 
     #[test]
