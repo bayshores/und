@@ -509,6 +509,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                held_fit: None,
                 commands: None,
             },
         };
@@ -1128,6 +1129,9 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1296,6 +1300,9 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1523,6 +1530,9 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
