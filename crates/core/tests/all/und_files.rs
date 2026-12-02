@@ -10,7 +10,7 @@ use und_core::catchup::Understood;
 use und_core::pins::Pins;
 use und_core::store::Store;
 use und_core::trail::{NewEvent, Trail, TrailKind};
-use und_core::trust::{LinkedMap, NotYours};
+use und_core::trust::NotYours;
 
 /// A project folder with one source file, and a folder outside of it.
 struct Project {
@@ -84,10 +84,6 @@ impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.work);
     }
-}
-
-fn is_linked(error: anyhow::Error) -> bool {
-    error.downcast_ref::<LinkedMap>().is_some()
 }
 
 #[test]
@@ -181,6 +177,10 @@ fn files_that_came_without_a_map_are_not_mixed_into_the_new_one() {
 #[test]
 fn links_in_the_und_folder_are_never_followed() {
     use std::os::unix::fs::symlink;
+
+    use und_core::trust::LinkedMap;
+
+    let is_linked = |error: anyhow::Error| error.downcast_ref::<LinkedMap>().is_some();
 
     let project = Project::new("links");
     project.map();
