@@ -32,6 +32,7 @@ pub mod impact;
 pub mod lang;
 pub mod layout;
 pub mod layout_building;
+pub mod layout_commands;
 pub mod layout_features;
 pub mod layout_islands;
 pub mod layout_parts;
