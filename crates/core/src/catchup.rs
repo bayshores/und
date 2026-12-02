@@ -12,6 +12,11 @@
 //! since you understood it". There are no points and no record of past
 //! answers: the marks only say what is true now.
 //!
+//! The same file keeps what the person explained in their own words, for
+//! each feature, with the hashes of its functions then (`lights` works
+//! out from them what is lit). An older und that reads the file ignores
+//! those fields.
+//!
 //! Everything is kept in `.und/understood.json` inside the project. It
 //! never leaves the computer, and git ignores the `.und` folder. It names
 //! the map it was written for, and is used only next to that map, when
@@ -23,6 +28,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::explain::strip_controls;
 use crate::impact::{ChangeStatus, ChangedFile};
 use crate::lang::is_test_path;
 use crate::model::NodeKind;
@@ -55,10 +61,82 @@ pub struct Understood {
     /// hash the file had then.
     #[serde(default)]
     pub known: BTreeMap<String, String>,
+    /// For each feature key the person explained in their own words: what
+    /// they said, when, and what each of its functions looked like then
+    /// (`lights` works out what is lit from it). Only in files written by
+    /// an und that has lights; an older und ignores the field when it
+    /// reads the file, and a file without it reads as no explanations.
+    ///
+    /// The sentence is the person's own data. It is kept here only, and
+    /// goes into no task for an agent and into no pack.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub explanations: BTreeMap<String, Explanation>,
     /// The id of the map it was written for, only in the file: `save`
     /// writes it and `load` takes it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     map: Option<String>,
+}
+
+/// The fewest words a person's explanation of a feature has.
+pub const FEWEST_WORDS: usize = 4;
+/// The most characters it has. It is a sentence to say out loud.
+pub const MOST_CHARS: usize = 400;
+
+/// What the person said about one feature, in their own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Explanation {
+    /// The sentence, cleaned of control signs, with one space between
+    /// words. Nobody checks what it says.
+    pub sentence: String,
+    /// When it was said, in milliseconds since 1970.
+    pub at_ms: i64,
+    /// For each function of the feature that had a hash of its own lines
+    /// then: its id and the hash. A function that had none is not here,
+    /// so it never counts as changed.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, String>,
+}
+
+/// Why a sentence was not kept. The words are for the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadSentence {
+    /// It has this many words, and `FEWEST_WORDS` are needed.
+    TooFewWords(usize),
+    /// It is longer than `MOST_CHARS` characters.
+    TooLong,
+}
+
+impl std::fmt::Display for BadSentence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BadSentence::TooFewWords(0) => {
+                write!(f, "say at least {FEWEST_WORDS} words about what it does")
+            }
+            BadSentence::TooFewWords(1) => write!(
+                f,
+                "that is only 1 word, say at least {FEWEST_WORDS} about what it does"
+            ),
+            BadSentence::TooFewWords(words) => write!(
+                f,
+                "that is only {words} words, say at least {FEWEST_WORDS} about what it does"
+            ),
+            BadSentence::TooLong => write!(
+                f,
+                "that is longer than {MOST_CHARS} characters, say it a bit shorter"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BadSentence {}
+
+/// `raw` as it is kept and shown: without control signs, with one space
+/// between words, and nothing else changed.
+pub fn clean_sentence(raw: &str) -> String {
+    strip_controls(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What a mark on a file says.
@@ -141,6 +219,57 @@ impl Understood {
             .keys()
             .filter_map(|path| Some((path.clone(), self.mark(path, hashes)?)))
             .collect()
+    }
+
+    /// The person explained the feature `key` in `sentence`, at the time
+    /// the clock says now. `hashes` are the hashes of its functions now
+    /// (`lights::hashes_of`).
+    pub fn explain(
+        &mut self,
+        key: &str,
+        sentence: &str,
+        hashes: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+            });
+        self.explain_at(key, sentence, hashes, now)
+    }
+
+    /// `explain` for the time `at_ms`. Refuses a sentence of fewer than
+    /// `FEWEST_WORDS` words, or one longer than `MOST_CHARS` characters
+    /// (`BadSentence`), and then changes nothing. An earlier explanation of
+    /// the feature is replaced.
+    pub fn explain_at(
+        &mut self,
+        key: &str,
+        sentence: &str,
+        hashes: BTreeMap<String, String>,
+        at_ms: i64,
+    ) -> Result<()> {
+        let sentence = clean_sentence(sentence);
+        // A word has a letter or a number in it: signs alone are not words.
+        let words = sentence
+            .split(' ')
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count();
+        if words < FEWEST_WORDS {
+            return Err(BadSentence::TooFewWords(words).into());
+        }
+        if sentence.chars().count() > MOST_CHARS {
+            return Err(BadSentence::TooLong.into());
+        }
+        self.explanations.insert(
+            key.to_string(),
+            Explanation {
+                sentence,
+                at_ms,
+                hashes,
+            },
+        );
+        Ok(())
     }
 
     /// The person finished a catch-up that covered the trail up to
