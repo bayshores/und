@@ -15,8 +15,8 @@ use und_core::agents::{self, Found};
 
 use super::*;
 use crate::canvas::agent_pick::{
-    build_agent_pick, short_version, AgentHit, AgentInput, AgentKey, AgentRow, Current, Listed,
-    TypedLine, MOST_AGENTS, REFUSED_RELATIVE,
+    build_agent_pick, short_version, AgentHit, AgentInput, AgentKey, AgentRow, Cost, Current,
+    Listed, Project, TypedLine, MOST_AGENTS, REFUSED_RELATIVE,
 };
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::PartsColors;
@@ -112,6 +112,9 @@ pub(in crate::views) struct AgentScreen {
     press: Option<(AgentKey, Instant)>,
     pub(in crate::views) line: Option<OpenLine>,
     pub(in crate::views) memo: Rc<RefCell<AgentMemo>>,
+    /// What explaining the open project costs with no agent's own tokens,
+    /// and how many calls it makes: worked out off the main thread.
+    pub(in crate::views) cost: Option<(usize, usize)>,
 }
 
 impl AgentScreen {
@@ -121,6 +124,7 @@ impl AgentScreen {
             press: None,
             line: None,
             memo: Rc::new(RefCell::new(AgentMemo::default())),
+            cost: None,
         }
     }
 
@@ -142,7 +146,37 @@ impl ShellWindow {
         self.themes_open = false;
         self.themes_closing = false;
         self.agent_screen = Some(AgentScreen::new());
+        self.work_out_cost(cx);
         cx.notify();
+    }
+
+    /// What explaining the open project costs, off the main thread, from
+    /// the tasks und would write. Nothing with no open project.
+    fn work_out_cost(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let root = proj.root.clone();
+        let index = Arc::clone(&proj.index);
+        let working = cx.background_executor().spawn(async move {
+            let store =
+                und_core::store::Store::open(&und_core::store::Store::default_path(&root)).ok()?;
+            let estimate = und_core::explain::estimate(&index, &store, &root, 0).ok()?;
+            Some((
+                estimate.task_a + estimate.tasks_b + estimate.answers,
+                estimate.calls,
+            ))
+        });
+        cx.spawn(async move |this, cx| {
+            let cost = working.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(screen) = this.agent_screen.as_mut() {
+                    screen.cost = cost;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The screen, while it shows.
@@ -178,18 +212,37 @@ impl ShellWindow {
                     .map(|agent| AgentRow {
                         name: agent.agent.name.to_string(),
                         version: agent.version.as_deref().and_then(short_version),
+                        overhead: agent.agent.overhead_tokens,
                     })
                     .collect(),
             ),
         };
         let current = current_of(&settings.agent, found.as_deref(), &settings);
         let command = match &settings.agent {
-            AgentChoice::Command(words) => Some(command_line(words)),
+            AgentChoice::Command(words) => Some((
+                command_line(words),
+                words
+                    .first()
+                    .map(|program| program_name(program))
+                    .unwrap_or_default(),
+            )),
             _ => None,
         };
+        // The open project's picture and what explaining it costs.
+        let project = self.project.as_ref();
+        let picture = project.and_then(|proj| self.parts.picture(&proj.root));
+        let project_name = project.map(|proj| {
+            proj.root.file_name().map_or_else(
+                || proj.root.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        });
+        let cost = self.agent_screen.as_ref().and_then(|screen| screen.cost);
+        let mode = theme.mode;
         let spend = settings.spend;
-        // The caret blinks while the line is open; the keys arrive at first.
-        if !reduce_motion && (line.is_some() || t < 3.0 || press.is_some()) {
+        // The keys arrive at first, the caret blinks while the line is
+        // open, and the light travels along the bridges.
+        if !reduce_motion {
             let handle = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = handle.update(cx, |_, cx| cx.notify());
@@ -205,7 +258,21 @@ impl ShellWindow {
                 let input = AgentInput {
                     listed: &listed,
                     current,
-                    command: command.as_deref(),
+                    command: command
+                        .as_ref()
+                        .map(|(line, program)| (line.as_str(), program.as_str())),
+                    project: picture.as_deref().map(|picture| Project {
+                        scene: &picture.scene,
+                        words: &picture.words,
+                    }),
+                    cost: cost
+                        .zip(project_name.as_deref())
+                        .map(|((tokens, calls), project)| Cost {
+                            project,
+                            tokens,
+                            calls,
+                        }),
+                    mode,
                     spend,
                     line: line.as_ref().map(|(text, refused, since)| TypedLine {
                         text,
@@ -410,6 +477,15 @@ impl ShellWindow {
         cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Command(words)));
         cx.notify();
     }
+}
+
+/// The file name of a program: `/opt/tools/my-agent` is `my-agent`.
+fn program_name(program: &str) -> String {
+    program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_string()
 }
 
 /// What is lit for the choice `agent` among the agents `found`.

@@ -322,7 +322,7 @@ pub fn minutes_for(stops: usize) -> u32 {
 /// A dim picture: every box in one dark tone with the cool tint of the
 /// grounds (`tint`), a little lighter for what stands higher, so the
 /// shapes still read (board C1).
-fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
+pub(crate) fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
     let l = match mode {
         ThemeMode::Dark => 0.05 + color.l * 0.28,
         ThemeMode::Light => 0.75 + color.l * 0.2,
@@ -336,7 +336,7 @@ fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
 }
 
 /// Moves a command by `by`.
-fn moved(op: DrawOp, by: Pt) -> DrawOp {
+pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
     let at = |p: Pt| point(p.x + by.x, p.y + by.y);
     match op {
         DrawOp::Polygon {
