@@ -1,0 +1,1573 @@
+//! The three looks of the picture by feature (board B5): strips, islands
+//! and the building. The recipe's `arrangement` chooses one
+//! (`feature_scene`); `und_core` places the boxes of each, and the frame
+//! (`parts_frame.rs`) draws them all like any picture of grounds, slabs,
+//! blocks and bridges. What differs between the looks is here:
+//!
+//! - On islands and on the building, web app and server code stand on one
+//!   ground, so a block takes its color from its slab's side, and the
+//!   parts are not named below the grounds.
+//! - On the building a function is a window: a thin box standing out of a
+//!   floor's front face. Its name is written on that face, and a warning
+//!   points at it there.
+//! - The building's floors are named beside it, at the left, one name per
+//!   floor in one column, as the Stack names its floors.
+//! - Under the mark line, one plain sentence says what the picture leaves
+//!   out, when it leaves anything out.
+//!
+//! Like `parts_frame.rs`, everything here is worked out without a window.
+
+use gpui::{point, Bounds, FontWeight};
+use und_core::explain::{Arrangement, Explained, Feature};
+use und_core::layout_building::{build_feature_building, WINDOW_DEPTH};
+use und_core::layout_features::{build_feature_areas, build_feature_strips};
+use und_core::layout_islands::build_feature_islands;
+use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene};
+use und_core::requests::Requests;
+use und_core::view::GraphIndex;
+
+use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_features::{self as features, FeatureWords, SaidWarning, NAME_SIZE};
+use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
+
+/// The picture by feature of `explained`, in the look its recipe says:
+/// strips (areas for a project with no server), islands or the building.
+/// A look that does not fit the project, or gives an empty picture, falls
+/// back to strips. Returns the look it is drawn in. `name_depth` gives each feature's name its room on
+/// strips and islands; the building names its floors beside it, so it
+/// needs none.
+pub fn feature_scene(
+    index: &GraphIndex,
+    requests: &Requests,
+    explained: &Explained,
+    name_depth: &dyn Fn(&Feature) -> f32,
+) -> (Arrangement, PartsScene) {
+    let look = explained.recipe.arrangement;
+    let built = match look {
+        Arrangement::Strips => None,
+        Arrangement::Islands => build_feature_islands(index, requests, explained, name_depth).ok(),
+        Arrangement::Building => build_feature_building(index, explained, &|_| 0.0).ok(),
+    };
+    pick(look, built, || {
+        build_feature_strips(index, requests, explained, name_depth)
+            .unwrap_or_else(|_| build_feature_areas(index, explained, name_depth))
+    })
+}
+
+/// `built` in `look`, or `strips` when it did not fit (`None`) or came
+/// out empty.
+fn pick(
+    look: Arrangement,
+    built: Option<PartsScene>,
+    strips: impl FnOnce() -> PartsScene,
+) -> (Arrangement, PartsScene) {
+    match built.filter(|scene| !scene.grounds.is_empty()) {
+        Some(scene) => (look, scene),
+        None => (Arrangement::Strips, strips()),
+    }
+}
+
+/// `true` for a picture by feature laid out as a building: its functions
+/// are windows.
+pub fn is_building(scene: &PartsScene) -> bool {
+    scene.grounds.iter().any(|ground| {
+        ground.feature.is_some()
+            && ground
+                .slabs
+                .iter()
+                .flat_map(|slab| &slab.blocks)
+                .any(|block| is_window(&block.area))
+    })
+}
+
+/// `true` for a window of the building: a box no deeper than a window
+/// along `x` or `z`.
+pub fn is_window(area: &Box3) -> bool {
+    area.width <= WINDOW_DEPTH + 1e-3 || area.depth <= WINDOW_DEPTH + 1e-3
+}
+
+/// `false` where the parts are not named below the grounds: on a picture
+/// by feature whose grounds hold both parts (islands, the building) or
+/// stand for no part (areas). Strips keep the names of their two parts.
+pub fn shows_part_names(scene: &PartsScene) -> bool {
+    !features::by_feature(scene)
+        || scene
+            .grounds
+            .iter()
+            .any(|ground| ground.side == GroundSide::Answers)
+}
+
+/// The side whose color a block takes: its slab's.
+pub fn block_side(scene: &PartsScene, at: BlockRef) -> GroundSide {
+    scene.grounds[at.ground].slabs[at.slab].side
+}
+
+/// `true` when `E` shows the exact picture: a picture by feature with an
+/// exact picture behind it. Strips and islands show it by their bridges;
+/// a building has none, so `can_follow` (the exact picture has a request
+/// to follow) tells.
+pub fn shows_exact_key(scene: &PartsScene, can_follow: bool) -> bool {
+    !features::areas_only(scene) || (is_building(scene) && can_follow)
+}
+
+/// The four corners of the face a window shows (the one away from its
+/// floor), on the screen; `None` when the camera does not see that face.
+fn window_face(view: &FrameView, a: &Box3) -> Option<[Pt; 4]> {
+    let (y0, y1) = (a.y, a.y + a.height);
+    if a.width <= WINDOW_DEPTH + 1e-3 {
+        // On the floor's face at the smallest `x`.
+        view.projection.sees_low_x().then(|| {
+            [
+                view.at(a.x, y1, a.z),
+                view.at(a.x, y1, a.z + a.depth),
+                view.at(a.x, y0, a.z + a.depth),
+                view.at(a.x, y0, a.z),
+            ]
+        })
+    } else {
+        // On the floor's face at the smallest `z`.
+        view.projection.sees_low_z().then(|| {
+            [
+                view.at(a.x, y1, a.z),
+                view.at(a.x + a.width, y1, a.z),
+                view.at(a.x + a.width, y0, a.z),
+                view.at(a.x, y0, a.z),
+            ]
+        })
+    }
+}
+
+/// Where a block's name is written: on its roof (`top` is the roof's
+/// height), or for a window on the face it shows. `None` for a window
+/// whose face the camera does not see.
+pub fn name_face(view: &FrameView, a: &Box3, top: f32) -> Option<[Pt; 4]> {
+    if is_window(a) {
+        return window_face(view, a);
+    }
+    Some([
+        view.at(a.x, top, a.z),
+        view.at(a.x + a.width, top, a.z),
+        view.at(a.x + a.width, top, a.z + a.depth),
+        view.at(a.x, top, a.z + a.depth),
+    ])
+}
+
+/// Where the line of a warning's note starts: on a strip or an island the
+/// free end of its stub, on the building the window's face, near its
+/// left end, clear of its name in the middle.
+pub fn warning_dot(scene: &PartsScene, view: &FrameView, warning: &SaidWarning) -> Pt {
+    let a = scene.block(warning.block).area;
+    match is_window(&a).then(|| window_face(view, &a)).flatten() {
+        Some(face) => {
+            // The two ends of the face: corners 0 and 3, and 1 and 2.
+            let ends = [
+                point((face[0].x + face[3].x) / 2.0, (face[0].y + face[3].y) / 2.0),
+                point((face[1].x + face[2].x) / 2.0, (face[1].y + face[2].y) / 2.0),
+            ];
+            let (near, far) = if ends[0].x <= ends[1].x {
+                (ends[0], ends[1])
+            } else {
+                (ends[1], ends[0])
+            };
+            point(
+                near.x + (far.x - near.x) * 0.1,
+                near.y + (far.y - near.y) * 0.1,
+            )
+        }
+        None => features::stub_dot(scene, view, warning),
+    }
+}
+
+/// The stub of a warning, on a strip or an island. A window has none: the
+/// note's line ends on its face.
+pub fn stub_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    warning: &SaidWarning,
+    colors: &PartsColors,
+) {
+    if !is_window(&scene.block(warning.block).area) {
+        features::stub_ops(ops, scene, view, warning, 0, colors);
+    }
+}
+
+/// Between a floor's name and the building, in pixels.
+const NAME_GAP: f32 = 24.0;
+/// The smallest size of a feature's name beside a floor or on an island,
+/// in pixels.
+const LEAST_NAME_SIZE: f32 = 16.0;
+
+/// The features' names: lying on their strips or islands at the far end
+/// (`parts_features::feature_name_ops`), or beside the building, one per
+/// floor. Returns where each name is, by ground, for the clicks that
+/// walk a feature.
+pub fn feature_name_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &FeatureWords,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+    alpha: impl Fn(usize) -> f32,
+) -> Vec<(usize, Bounds<f32>)> {
+    if is_building(scene) {
+        return floor_name_ops(ops, scene, view, words, colors, measure, alpha);
+    }
+    let from = ops.len();
+    let mut boxes = features::feature_name_ops(ops, scene, view, words, colors, measure, alpha);
+    if !shows_part_names(scene) {
+        at_least_least_size(&mut ops[from..], &mut boxes, measure);
+    }
+    boxes
+}
+
+/// On islands, a feature's name is never smaller than
+/// `LEAST_NAME_SIZE`: a name that grows keeps its top left corner, at the
+/// far edge.
+fn at_least_least_size(
+    ops: &mut [DrawOp],
+    boxes: &mut [(usize, Bounds<f32>)],
+    measure: &dyn Measure,
+) {
+    for op in ops {
+        if let DrawOp::Text {
+            text,
+            size,
+            line_height,
+            what: Thing::FeatureName(g),
+            ..
+        } = op
+        {
+            if *size < LEAST_NAME_SIZE {
+                *line_height *= LEAST_NAME_SIZE / *size;
+                *size = LEAST_NAME_SIZE;
+                if let Some((_, area)) = boxes.iter_mut().find(|(n, _)| n == g) {
+                    area.size = gpui::size(
+                        measure.width(text, *size, FontWeight::BOLD, false),
+                        *line_height,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Most a floor's name grows to, in pixels.
+const MOST_NAME_SIZE: f32 = 26.0;
+
+/// Each floor's name beside the building, at the left, in white bold, all
+/// of one size: in one column, their right ends one gap left of the
+/// building, each in the middle of its floor's height. The size grows
+/// and shrinks with the picture, as the names on strips do, but never past
+/// the height of the lowest floor on the screen or `MOST_NAME_SIZE`, nor
+/// below `LEAST_NAME_SIZE`.
+fn floor_name_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &FeatureWords,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+    alpha: impl Fn(usize) -> f32,
+) -> Vec<(usize, Bounds<f32>)> {
+    const LINE: f32 = 1.3;
+    // The left edge of the building and its windows, on the screen.
+    let left = scene
+        .items()
+        .into_iter()
+        .flat_map(|item| scene.area(item).corners())
+        .map(|(x, y, z)| view.at(x, y, z).x)
+        .fold(f32::MAX, f32::min);
+    let right = left - NAME_GAP;
+    // Each floor's height on the screen, at its leftmost corner.
+    let floors: Vec<(usize, &Feature, Pt, Pt)> = scene
+        .grounds
+        .iter()
+        .enumerate()
+        .filter_map(|(g, ground)| {
+            let feature = words.explained.features.get(ground.feature?)?;
+            let a = ground.area;
+            let (x, z) = [
+                (a.x, a.z),
+                (a.x + a.width, a.z),
+                (a.x + a.width, a.z + a.depth),
+                (a.x, a.z + a.depth),
+            ]
+            .into_iter()
+            .min_by(|p, q| {
+                view.at(p.0, a.y, p.1)
+                    .x
+                    .total_cmp(&view.at(q.0, a.y, q.1).x)
+            })?;
+            Some((
+                g,
+                feature,
+                view.at(x, a.y, z),
+                view.at(x, a.y + a.height, z),
+            ))
+        })
+        .collect();
+    let lowest = floors
+        .iter()
+        .map(|(_, _, low, high)| (low.y - high.y).abs())
+        .fold(f32::MAX, f32::min);
+    let size = (NAME_SIZE * view.scale)
+        .min(lowest / LINE)
+        .clamp(LEAST_NAME_SIZE, MOST_NAME_SIZE);
+    let mut boxes = Vec::new();
+    for (g, feature, low, high) in floors {
+        let opacity = alpha(g);
+        if opacity <= 0.0 {
+            continue;
+        }
+        let name = feature.name.to_lowercase();
+        let width = measure.width(&name, size, FontWeight::BOLD, false);
+        let at = point(right - width, (low.y + high.y) / 2.0 - size * LINE / 2.0);
+        boxes.push((
+            g,
+            Bounds {
+                origin: at,
+                size: gpui::size(width, size * LINE),
+            },
+        ));
+        ops.push(DrawOp::Text {
+            text: name,
+            at,
+            size,
+            line_height: size * LINE,
+            color: colors.text.opacity(opacity),
+            weight: FontWeight::BOLD,
+            mono: false,
+            halo: None,
+            what: Thing::FeatureName(g),
+        });
+    }
+    boxes
+}
+
+/// `view`, made smaller and moved right where the building's floor
+/// names would reach out of `across` (the left and right ends of the room
+/// on the screen), so the names and the building fit in it side by side,
+/// in its middle. Any other picture keeps `view`.
+pub fn room_for_floor_names(
+    mut view: FrameView,
+    scene: &PartsScene,
+    words: &FeatureWords,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+    across: (f32, f32),
+) -> FrameView {
+    if !is_building(scene) {
+        return view;
+    }
+    // The names keep a least size, so the room they need shrinks less
+    // than the building: a few rounds find the scale.
+    for _ in 0..6 {
+        let mut probe = Vec::new();
+        let names = feature_name_ops(&mut probe, scene, &view, words, colors, measure, |_| 1.0);
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        let (mut up, mut down) = (f32::MAX, f32::MIN);
+        for (_, area) in &names {
+            low = low.min(area.origin.x);
+            high = high.max(area.origin.x + area.size.width);
+        }
+        for item in scene.items() {
+            for (x, y, z) in scene.area(item).corners() {
+                let at = view.at(x, y, z);
+                low = low.min(at.x);
+                high = high.max(at.x);
+                up = up.min(at.y);
+                down = down.max(at.y);
+            }
+        }
+        let room = across.1 - across.0;
+        let k = (room / (high - low).max(1.0)).min(1.0);
+        if k > 0.999 && low >= across.0 - 0.5 {
+            // It fits: in the middle of the room.
+            view.left += (across.0 + across.1) / 2.0 - (low + high) / 2.0;
+            break;
+        }
+        // Smaller about the building's middle, then into the middle.
+        let middle = ((low + high) / 2.0, (up + down) / 2.0);
+        view.left = middle.0 - (middle.0 - view.left) * k;
+        view.top = middle.1 - (middle.1 - view.top) * k;
+        view.scale *= k;
+        view.left += (across.0 + across.1) / 2.0 - middle.0;
+    }
+    view
+}
+
+/// How long a change of look takes, in seconds: the new look builds
+/// (its grounds settle and its blocks rise) while the old one fades in
+/// the first `LOOK_FADE` of it. The words around the picture, which the
+/// new look says again word by word, stay all that time, until the new
+/// ones are all there.
+pub const LOOK_CHANGE: f32 = 3.0;
+const LOOK_FADE: f32 = 0.6;
+
+/// The old look's frame, `since` seconds into a change of look: its
+/// boxes and their words fade out; the words around the picture (the top
+/// line, the mark and the keys), which the new look says again, stay
+/// until the new ones have come.
+pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
+    let k = 1.0 - crate::anim::ease_out_cubic((since / LOOK_FADE).clamp(0.0, 1.0));
+    old.into_iter()
+        .filter_map(|op| {
+            let stays = matches!(
+                op,
+                DrawOp::Key { .. }
+                    | DrawOp::Text {
+                        what: Thing::TopLine | Thing::Mark | Thing::LeftOut | Thing::KeyWords(_),
+                        ..
+                    }
+            );
+            if stays {
+                return (since < LOOK_CHANGE).then_some(op);
+            }
+            if k <= 0.0 {
+                return None;
+            }
+            Some(match op {
+                DrawOp::Polygon {
+                    points,
+                    fill,
+                    edge,
+                    what,
+                } => DrawOp::Polygon {
+                    points,
+                    fill: fill.opacity(k),
+                    edge: edge.map(|e| e.opacity(k)),
+                    what,
+                },
+                DrawOp::Line {
+                    from,
+                    to,
+                    width,
+                    color,
+                    what,
+                } => DrawOp::Line {
+                    from,
+                    to,
+                    width,
+                    color: color.opacity(k),
+                    what,
+                },
+                DrawOp::Ring {
+                    points,
+                    width,
+                    color,
+                    what,
+                } => DrawOp::Ring {
+                    points,
+                    width,
+                    color: color.opacity(k),
+                    what,
+                },
+                DrawOp::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    color,
+                    what,
+                } => DrawOp::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    color: color.opacity(k),
+                    what,
+                },
+                DrawOp::Rect {
+                    bounds,
+                    radius,
+                    fill,
+                    border,
+                    what,
+                } => DrawOp::Rect {
+                    bounds,
+                    radius,
+                    fill: fill.opacity(k),
+                    border: border.map(|b| b.opacity(k)),
+                    what,
+                },
+                DrawOp::Text {
+                    text,
+                    at,
+                    size,
+                    line_height,
+                    color,
+                    weight,
+                    mono,
+                    halo,
+                    what,
+                } => DrawOp::Text {
+                    text,
+                    at,
+                    size,
+                    line_height,
+                    color: color.opacity(k),
+                    weight,
+                    mono,
+                    halo: halo.map(|h| h.opacity(k)),
+                    what,
+                },
+                key @ DrawOp::Key { .. } => key,
+            })
+        })
+        .collect()
+}
+
+/// What the picture leaves out, as one plain sentence: "2 more features
+/// and 3 requests are not drawn". `None` when it leaves nothing out.
+pub fn left_out_pieces(scene: &PartsScene, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
+    let functions: usize = scene
+        .grounds
+        .iter()
+        .filter(|ground| ground.feature.is_some())
+        .map(|ground| {
+            ground.left_out_functions
+                + ground
+                    .slabs
+                    .iter()
+                    .map(|slab| slab.left_out_functions)
+                    .sum::<usize>()
+        })
+        .sum();
+    let counted = |count: usize, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(one.to_string()),
+        n => Some(format!("{n} {more}")),
+    };
+    let parts: Vec<String> = [
+        counted(scene.left_out_features, "1 more feature", "more features"),
+        counted(scene.left_out_bridges, "1 request", "requests"),
+        counted(functions, "1 function", "functions"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let one = parts.len() == 1
+        && [scene.left_out_features, scene.left_out_bridges, functions].contains(&1);
+    let list = match parts.as_slice() {
+        [] => return None,
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let verb = if one { "is" } else { "are" };
+    Some(vec![Piece::plain(
+        &format!("{list} {verb} not drawn"),
+        colors.text,
+        size,
+    )])
+}
+
+/// Projects in each look, for the tests and the check pictures.
+#[cfg(test)]
+pub(crate) mod sample {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use und_core::explain::{apply_features, Arrangement, Note, NoteKind};
+    use und_core::requests::requests_in_store;
+    use und_core::store::Store;
+    use und_core::view::GraphIndex;
+    use und_core::{scan, ScanOptions};
+
+    use crate::canvas::parts::{FeaturePicture, PartsPicture};
+
+    /// A project of the tests.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Project {
+        /// `fixtures/webapp` with `good.json`; the agent also warns about
+        /// `listScans`.
+        Webapp,
+        /// `fixtures/typescript`, a project with no server.
+        Typescript,
+        /// A web app with a server and this many features, one file each.
+        Many(usize),
+    }
+
+    impl Project {
+        pub fn name(self) -> String {
+            match self {
+                Project::Webapp => "webapp".to_string(),
+                Project::Typescript => "typescript".to_string(),
+                Project::Many(count) => count.to_string(),
+            }
+        }
+    }
+
+    /// A project in a look: its picture by feature, and whether its exact
+    /// picture has a request to follow.
+    pub struct InLook {
+        pub features: FeaturePicture,
+        pub can_follow: bool,
+        /// The whole picture, as the app opens it, when the project has
+        /// an exact picture.
+        pub whole: Option<PartsPicture>,
+    }
+
+    fn repository() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn copy_folder(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Writes `project` into `root` and gives the agent's answer for it,
+    /// with the recipe's arrangement `look`.
+    fn write(project: Project, root: &Path, look: &str) -> String {
+        let answers = repository().join("crates/core/tests/explain");
+        let with_look = |answer: String| {
+            let mut value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .entry("recipe")
+                .or_insert_with(|| serde_json::json!({}))["arrangement"] = look.into();
+            value.to_string()
+        };
+        match project {
+            Project::Webapp => {
+                copy_folder(&repository().join("fixtures/webapp"), root);
+                with_look(fs::read_to_string(answers.join("good.json")).unwrap())
+            }
+            Project::Typescript => {
+                copy_folder(&repository().join("fixtures/typescript"), root);
+                with_look(fs::read_to_string(answers.join("typescript-areas.json")).unwrap())
+            }
+            Project::Many(count) => {
+                let put = |path: &str, text: &str| {
+                    let file = root.join(path);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, text).unwrap();
+                };
+                put(
+                    "web/package.json",
+                    "{ \"name\": \"web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+                );
+                put(
+                    "server/pyproject.toml",
+                    "[project]\nname = \"server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+                );
+                let mut server = String::from("from fastapi import FastAPI\n\napp = FastAPI()\n\n");
+                let mut features = Vec::new();
+                for file in 0..count {
+                    let mut web = String::new();
+                    for function in 0..2 {
+                        web.push_str(&format!(
+                            "export async function f{file}_{function}() {{\n  await fetch('/r{file}/{function}');\n}}\n"
+                        ));
+                        server.push_str(&format!(
+                            "@app.get(\"/r{file}/{function}\")\ndef h{file}_{function}():\n    pass\n\n"
+                        ));
+                    }
+                    put(&format!("web/src/f{file:02}.ts"), &web);
+                    features.push(format!(
+                        "{{ \"name\": \"doing thing {file}\", \"about\": \"thing {file}\", \"functions\": [\"web/src/f{file:02}.ts#f{file}_0\", \"web/src/f{file:02}.ts#f{file}_1\", \"server/app.py#h{file}_0\"], \"requests\": [\"GET /r{file}/0\", \"GET /r{file}/1\"] }}"
+                    ));
+                }
+                put("server/app.py", &server);
+                with_look(format!(
+                    "{{ \"summary\": \"web keeps {count} things\", \"features\": [{}] }}",
+                    features.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// `project` scanned in a folder of its own, with its answer stored
+    /// in the look `look` ("strips", "islands", "building", or a word
+    /// und does not know).
+    pub fn in_look(project: Project, look: &str) -> InLook {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "und-looks-{}-{look}-{}-{number}",
+            project.name(),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let answer = write(project, &root, look);
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the project scans");
+        let mut store = Store::open(&report.db_path).unwrap();
+        apply_features(&mut store, &answer, "Claude Code").expect("the answer is stored");
+        let mut explained = store.explained().unwrap().expect("features are stored");
+        if project == Project::Webapp {
+            let past = explained
+                .features
+                .iter_mut()
+                .find(|feature| feature.key == "looking-at-past-scans")
+                .expect("the feature of past scans");
+            past.body.notes.push(Note {
+                at: "src/api.ts#listScans".to_string(),
+                line: 21,
+                kind: NoteKind::Warning,
+                text: "older scans never show, listScans asks for ten at most".to_string(),
+            });
+        }
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let requests = requests_in_store(&index, &store).unwrap();
+        drop(store);
+        let project_name = match project {
+            Project::Webapp => "scan-videos",
+            Project::Typescript => "typescript",
+            Project::Many(_) => "web",
+        };
+        let exact = PartsPicture::of(&index, &requests, project_name, Some(&root));
+        let features = FeaturePicture::of(&index, &requests, &explained, project_name, Some(&root))
+            .expect("a picture by feature");
+        let _ = fs::remove_dir_all(&root);
+        let wanted = serde_json::from_value(look.into()).unwrap_or_default();
+        assert!(
+            features.look == wanted || wanted == Arrangement::Strips,
+            "{project:?} in {look} came out as {:?}",
+            features.look
+        );
+        InLook {
+            can_follow: exact
+                .as_ref()
+                .is_some_and(|exact| exact.first_way().is_some()),
+            whole: exact.map(|mut whole| {
+                whole.features = Some(features.clone());
+                whole
+            }),
+            features,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, Hsla};
+    use und_core::explain::Arrangement;
+    use und_core::layout_parts::{BlockRef, GroundSide, PartsScene};
+
+    use super::sample::{in_look, InLook, Project};
+    use super::*;
+    use crate::canvas::parts_features::{ExplainedMode, Progress};
+    use crate::canvas::parts_frame::{
+        build_frame, Frame, FrameInput, NoteKind, PartsMode, FIRST_CAMERA,
+    };
+    use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+    use crate::theme::ThemeTokens;
+
+    /// The three window sizes the picture is checked at.
+    const SIZES: [(f32, f32); 3] = [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)];
+
+    fn measure() -> &'static FontMeasure {
+        static MEASURE: std::sync::OnceLock<FontMeasure> = std::sync::OnceLock::new();
+        MEASURE.get_or_init(|| FontMeasure::new(&fonts_folder()))
+    }
+
+    fn colors() -> PartsColors {
+        PartsColors::of(&ThemeTokens::static_noir())
+    }
+
+    /// The projects of the checks in one look.
+    type Pictures = &'static [(Project, InLook)];
+
+    /// Every project of the checks in `look`, made once.
+    fn all(look: &'static str) -> Pictures {
+        static PICTURES: std::sync::OnceLock<std::sync::Mutex<Vec<(&'static str, Pictures)>>> =
+            std::sync::OnceLock::new();
+        let lock = PICTURES.get_or_init(Default::default);
+        let mut made = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pictures)) = made.iter().find(|(name, _)| *name == look) {
+            return pictures;
+        }
+        let pictures: Pictures = Vec::leak(
+            [
+                Project::Webapp,
+                Project::Typescript,
+                Project::Many(1),
+                Project::Many(3),
+                Project::Many(5),
+                Project::Many(7),
+                Project::Many(8),
+            ]
+            .into_iter()
+            .map(|project| (project, in_look(project, look)))
+            .collect(),
+        );
+        made.push((look, pictures));
+        pictures
+    }
+
+    fn picture(project: Project, look: &'static str) -> &'static InLook {
+        &all(look)
+            .iter()
+            .find(|(p, _)| *p == project)
+            .expect("a project")
+            .1
+    }
+
+    fn frame_at(
+        picture: &InLook,
+        progress: Progress,
+        size: (f32, f32),
+        t: f32,
+        reduce_motion: bool,
+    ) -> Frame {
+        let colors = colors();
+        let features = &picture.features;
+        build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.can_follow,
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            measure(),
+        )
+    }
+
+    fn shown(picture: &InLook, size: (f32, f32)) -> Frame {
+        frame_at(picture, Progress::Shown, size, 30.0, true)
+    }
+
+    /// Each text's words and the box of its letters on the screen.
+    fn text_boxes(frame: &Frame) -> Vec<(String, Thing, Bounds<f32>)> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    at,
+                    size,
+                    line_height,
+                    weight,
+                    mono,
+                    what,
+                    ..
+                } if !text.trim().is_empty() => {
+                    let width = measure().width(text, *size, *weight, *mono);
+                    // The letters, without the room of the line.
+                    let top = at.y + (line_height - size) / 2.0;
+                    Some((
+                        text.clone(),
+                        *what,
+                        Bounds {
+                            origin: point(at.x, top),
+                            size: gpui::size(width, *size),
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn meet(a: &Bounds<f32>, b: &Bounds<f32>) -> bool {
+        a.origin.x < b.origin.x + b.size.width - 0.5
+            && b.origin.x < a.origin.x + a.size.width - 0.5
+            && a.origin.y < b.origin.y + b.size.height - 0.5
+            && b.origin.y < a.origin.y + a.size.height - 0.5
+    }
+
+    fn texts(frame: &Frame, what: impl Fn(Thing) -> bool) -> Vec<String> {
+        text_boxes(frame)
+            .into_iter()
+            .filter(|(_, w, _)| what(*w))
+            .map(|(text, _, _)| text)
+            .collect()
+    }
+
+    /// The words of `what`, as one sentence.
+    fn sentence(frame: &Frame, what: Thing) -> String {
+        texts(frame, |w| w == what).join(" ")
+    }
+
+    #[test]
+    fn the_recipe_chooses_the_look() {
+        for look in ["strips", "islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let wanted: Arrangement = serde_json::from_value(look.into()).unwrap();
+            assert_eq!(picture.features.look, wanted, "{look}");
+            assert_eq!(
+                is_building(&picture.features.scene),
+                wanted == Arrangement::Building,
+                "{look}"
+            );
+        }
+        // Strips are those of `parts_features`, as before.
+        let strips = &picture(Project::Webapp, "strips").features.scene;
+        let before = crate::canvas::parts_features::sample::webapp(
+            "looks",
+            true,
+            &crate::canvas::parts_features::WideMeasure,
+        );
+        assert_eq!(strips.grounds.len(), before.scene.grounds.len());
+    }
+
+    #[test]
+    fn a_look_und_does_not_know_is_drawn_as_strips() {
+        let unknown = in_look(Project::Webapp, "towers");
+        let strips = picture(Project::Webapp, "strips");
+        assert_eq!(unknown.features.look, Arrangement::Strips);
+        assert_eq!(unknown.features.scene, strips.features.scene);
+    }
+
+    #[test]
+    fn a_look_that_does_not_fit_falls_back_to_strips() {
+        let strips = picture(Project::Many(3), "strips").features.scene.clone();
+        let fits = picture(Project::Many(3), "islands").features.scene.clone();
+        let mut empty = fits.clone();
+        empty.grounds.clear();
+        // `build_feature_islands` answered `DoesNotFit`.
+        let (look, scene) = pick(Arrangement::Islands, None, || strips.clone());
+        assert_eq!((look, scene), (Arrangement::Strips, strips.clone()));
+        let (look, _) = pick(Arrangement::Building, Some(empty), || strips.clone());
+        assert_eq!(look, Arrangement::Strips, "an empty picture");
+        let (look, scene) = pick(Arrangement::Islands, Some(fits.clone()), || strips.clone());
+        assert_eq!((look, scene), (Arrangement::Islands, fits));
+    }
+
+    #[test]
+    fn both_looks_fit_the_window_with_no_text_over_text() {
+        for look in ["islands", "building"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    let boxes = text_boxes(&frame);
+                    let at = format!("{project:?} in {look} at {}", size.0);
+                    for (text, _, b) in &boxes {
+                        assert!(
+                            b.origin.x >= 0.0
+                                && b.origin.y >= 0.0
+                                && b.origin.x + b.size.width <= size.0
+                                && b.origin.y + b.size.height <= size.1,
+                            "{at}: {text:?} at {b:?} is outside the window"
+                        );
+                    }
+                    for (i, (one, _, a)) in boxes.iter().enumerate() {
+                        for (other, _, b) in &boxes[i + 1..] {
+                            assert!(!meet(a, b), "{at}: {one:?} lies over {other:?}");
+                        }
+                    }
+                    for op in &frame.ops {
+                        if let DrawOp::Polygon { points, what, .. } = op {
+                            for p in points {
+                                assert!(
+                                    p.x >= 0.0 && p.y >= 0.0 && p.x <= size.0 && p.y <= size.1,
+                                    "{at}: {what:?} reaches out of the window"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_covers_no_name_on_any_look() {
+        for look in ["strips", "islands"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    let names: Vec<(String, Bounds<f32>)> = text_boxes(&frame)
+                        .into_iter()
+                        .filter(|(_, what, _)| {
+                            matches!(what, Thing::BlockName(_) | Thing::FeatureName(_))
+                        })
+                        .map(|(text, _, b)| (text, b))
+                        .collect();
+                    for op in &frame.ops {
+                        if let DrawOp::Rect {
+                            bounds,
+                            what: Thing::Tag(_),
+                            ..
+                        } = op
+                        {
+                            for (name, b) in &names {
+                                assert!(
+                                    !meet(bounds, b),
+                                    "{project:?} in {look} at {}: a tag covers {name:?}",
+                                    size.0
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feature_names_and_window_names_are_at_least_16_px_at_1424() {
+        for look in ["islands", "building"] {
+            for (project, picture) in all(look) {
+                let frame = shown(picture, (1424.0, 838.0));
+                for op in &frame.ops {
+                    if let DrawOp::Text {
+                        text, size, what, ..
+                    } = op
+                    {
+                        if matches!(what, Thing::FeatureName(_) | Thing::LeftOut) {
+                            assert!(
+                                *size >= 16.0 - 1e-3,
+                                "{project:?} in {look}: {text:?} is {size} px"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_feature_is_named_once_and_the_parts_not_at_all() {
+        for look in ["islands", "building"] {
+            for (project, picture) in all(look) {
+                let frame = shown(picture, (1424.0, 838.0));
+                let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
+                let features = &picture.features;
+                let mut wanted: Vec<String> = features
+                    .scene
+                    .grounds
+                    .iter()
+                    .filter_map(|ground| ground.feature)
+                    .map(|f| features.said.explained.features[f].name.to_lowercase())
+                    .collect();
+                let mut names_sorted = names.clone();
+                names_sorted.sort();
+                wanted.sort();
+                assert_eq!(names_sorted, wanted, "{project:?} in {look}");
+                assert!(
+                    texts(&frame, |what| matches!(what, Thing::GroundName(_))).is_empty(),
+                    "{project:?} in {look}: web app and server stand on one ground"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn floor_names_stand_in_one_column_beside_the_building() {
+        for (project, picture) in all("building") {
+            for size in SIZES {
+                let frame = shown(picture, size);
+                let names: Vec<Bounds<f32>> = text_boxes(&frame)
+                    .into_iter()
+                    .filter(|(_, what, _)| matches!(what, Thing::FeatureName(_)))
+                    .map(|(_, _, b)| b)
+                    .collect();
+                assert_eq!(
+                    names.len(),
+                    picture.features.scene.grounds.len(),
+                    "{project:?}: every floor is named beside the building"
+                );
+                let Some(first) = names.first() else {
+                    continue;
+                };
+                let right = first.origin.x + first.size.width;
+                for name in &names {
+                    assert!(
+                        (name.origin.x + name.size.width - right).abs() < 0.5,
+                        "{project:?} at {}: the names share their right edge",
+                        size.0
+                    );
+                }
+                // Left of every box of the building.
+                let left = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Polygon { points, .. } => {
+                            points.iter().map(|p| p.x).reduce(f32::min)
+                        }
+                        _ => None,
+                    })
+                    .fold(f32::MAX, f32::min);
+                assert!(right <= left, "{project:?} at {}", size.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_has_its_name_on_it_and_over_no_other_window() {
+        for (project, picture) in all("building") {
+            let scene = &picture.features.scene;
+            for size in SIZES {
+                let frame = shown(picture, size);
+                let view = frame.view.expect("a view");
+                // Each window's face on the screen, as a box.
+                let faces: Vec<(BlockRef, Bounds<f32>)> = scene
+                    .grounds
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(g, ground)| {
+                        ground.slabs.iter().enumerate().flat_map(move |(s, slab)| {
+                            (0..slab.blocks.len()).map(move |b| BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: b,
+                            })
+                        })
+                    })
+                    .filter_map(|at| {
+                        let a = scene.block(at).area;
+                        let face = name_face(&view, &a, a.y + a.height)?;
+                        let (lx, hx) = (
+                            face.iter().map(|p| p.x).fold(f32::MAX, f32::min),
+                            face.iter().map(|p| p.x).fold(f32::MIN, f32::max),
+                        );
+                        let (ly, hy) = (
+                            face.iter().map(|p| p.y).fold(f32::MAX, f32::min),
+                            face.iter().map(|p| p.y).fold(f32::MIN, f32::max),
+                        );
+                        Some((
+                            at,
+                            Bounds {
+                                origin: point(lx, ly),
+                                size: gpui::size(hx - lx, hy - ly),
+                            },
+                        ))
+                    })
+                    .collect();
+                let names: Vec<(BlockRef, Bounds<f32>)> = text_boxes(&frame)
+                    .into_iter()
+                    .filter_map(|(_, what, b)| match what {
+                        Thing::BlockName(at) => Some((at, b)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    names.len(),
+                    faces.len(),
+                    "{project:?}: every window is named"
+                );
+                for (at, name) in &names {
+                    let middle = point(
+                        name.origin.x + name.size.width / 2.0,
+                        name.origin.y + name.size.height / 2.0,
+                    );
+                    let own = faces.iter().find(|(f, _)| f == at).unwrap().1;
+                    assert!(
+                        own.contains(&middle),
+                        "{project:?} at {}: a name lies on its window",
+                        size.0
+                    );
+                    for (other, _) in &faces {
+                        if other != at {
+                            let a = scene.block(*other).area;
+                            let outline = name_face(&view, &a, a.y + a.height).unwrap();
+                            assert!(
+                                !crate::canvas::parts_frame::rect_meets_outline(name, &outline),
+                                "{project:?} at {}: {:?} lies over another window",
+                                size.0,
+                                picture.features.words.blocks[at.ground][at.slab][at.block]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn server_code_takes_the_server_color_on_one_ground() {
+        let colors = colors();
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let scene = &picture.features.scene;
+            assert!(scene.grounds.iter().all(|g| g.side == GroundSide::Sends));
+            let frame = shown(picture, (1424.0, 838.0));
+            let mut sides = [0, 0];
+            for op in &frame.ops {
+                if let DrawOp::Polygon {
+                    fill,
+                    what: Thing::Block(at),
+                    ..
+                } = op
+                {
+                    let faces = match block_side(scene, *at) {
+                        GroundSide::Sends => {
+                            sides[0] += 1;
+                            colors.sends
+                        }
+                        GroundSide::Answers => {
+                            sides[1] += 1;
+                            colors.answers
+                        }
+                    };
+                    let near = |c: Hsla| (c.h - fill.h).abs() + (c.l - fill.l).abs() < 1e-3;
+                    assert!(
+                        near(faces.top) || near(faces.left) || near(faces.right),
+                        "{look}: a block in its part's color"
+                    );
+                }
+            }
+            assert!(sides[0] > 0 && sides[1] > 0, "{look}: {sides:?}");
+        }
+    }
+
+    #[test]
+    fn the_mark_and_the_warning_show_on_both_looks() {
+        let colors = colors();
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let frame = shown(picture, (1424.0, 838.0));
+            assert_eq!(
+                sentence(&frame, Thing::Mark),
+                "Claude Code wrote this",
+                "{look}"
+            );
+            let said: Vec<Hsla> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        color,
+                        what: Thing::Note(NoteKind::Said(_)),
+                        ..
+                    } => Some(*color),
+                    _ => None,
+                })
+                .collect();
+            assert!(!said.is_empty(), "{look}: the warning is drawn");
+            assert!(
+                said.contains(&colors.claim),
+                "{look}: the warning is in the claim red"
+            );
+            // The note's line ends on the block it is about.
+            let warning = picture.features.said.warnings.first().expect("a warning");
+            let a = picture.features.scene.block(warning.block).area;
+            let view = frame.view.expect("a view");
+            let dot = warning_dot(&picture.features.scene, &view, warning);
+            if look == "building" {
+                let face = name_face(&view, &a, a.y + a.height).unwrap();
+                let xs = face.iter().map(|p| p.x);
+                let (lx, hx) = (
+                    xs.clone().fold(f32::MAX, f32::min),
+                    xs.fold(f32::MIN, f32::max),
+                );
+                assert!(dot.x > lx && dot.x < hx, "{look}: on the window");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_left_out_is_said_in_one_sentence() {
+        let colors = colors();
+        let mut scene = picture(Project::Many(3), "islands").features.scene.clone();
+        let said_of = |scene: &PartsScene| {
+            left_out_pieces(scene, &colors, 16.0).map(|pieces| {
+                pieces
+                    .iter()
+                    .map(|piece| format!("{piece:?}"))
+                    .collect::<String>()
+            })
+        };
+        let base = said_of(&scene);
+        scene.left_out_bridges = 3;
+        let said = said_of(&scene).unwrap();
+        assert!(
+            said.contains("3 requests are not drawn"),
+            "{said} after {base:?}"
+        );
+        scene.left_out_bridges = 1;
+        scene.left_out_features = 0;
+        for ground in &mut scene.grounds {
+            ground.left_out_functions = 0;
+            for slab in &mut ground.slabs {
+                slab.left_out_functions = 0;
+            }
+        }
+        assert!(said_of(&scene)
+            .unwrap()
+            .contains("\"1 request is not drawn\""));
+        scene.left_out_features = 2;
+        assert!(said_of(&scene)
+            .unwrap()
+            .contains("\"2 more features and 1 request are not drawn\""));
+        // Drawn under the mark, inside the window, on no other words.
+        let mut picture = in_look(Project::Many(3), "building");
+        picture.features.scene.left_out_bridges = 3;
+        let frame = shown(&picture, (1100.0, 720.0));
+        assert_eq!(sentence(&frame, Thing::LeftOut), "3 requests are not drawn");
+    }
+
+    #[test]
+    fn the_run_dims_and_lights_both_looks() {
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let scene = &picture.features.scene;
+            let lightness = |frame: &Frame, g: usize| {
+                frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Polygon {
+                            fill,
+                            what: Thing::Block(at),
+                            ..
+                        } if at.ground == g => Some(fill.l),
+                        _ => None,
+                    })
+                    .fold(0.0_f32, f32::max)
+            };
+            let size = (1424.0, 838.0);
+            let shown = shown(picture, size);
+            let waiting = frame_at(picture, Progress::Waiting, size, 30.0, true);
+            let first = scene
+                .grounds
+                .iter()
+                .position(|ground| ground.feature.is_some())
+                .unwrap();
+            let key = &picture.features.said.explained.features
+                [scene.grounds[first].feature.unwrap()]
+            .key;
+            let done = vec![key.clone()];
+            let finished = frame_at(picture, Progress::Done(&done), size, 30.0, true);
+            assert!(
+                lightness(&waiting, first) < lightness(&shown, first),
+                "{look}: waiting is dim"
+            );
+            assert!(
+                lightness(&finished, first) > lightness(&waiting, first),
+                "{look}: a feature done is light"
+            );
+            assert!(
+                texts(&waiting, |what| what == Thing::Mark).is_empty(),
+                "{look}: no mark before the agent's words"
+            );
+            assert!(
+                finished
+                    .ops
+                    .iter()
+                    .any(|op| op.what() == Thing::Check(first)),
+                "{look}: a check on the feature done"
+            );
+        }
+    }
+
+    #[test]
+    fn with_less_motion_the_first_frame_is_the_settled_one() {
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let size = (1424.0, 838.0);
+            let first = frame_at(picture, Progress::Shown, size, 0.0, true);
+            let settled = frame_at(picture, Progress::Shown, size, 30.0, true);
+            assert_eq!(
+                format!("{:?}", first.ops),
+                format!("{:?}", settled.ops),
+                "{look}"
+            );
+            // With motion, the grounds settle and the blocks rise.
+            let moving = frame_at(picture, Progress::Shown, size, 0.2, false);
+            assert_ne!(format!("{:?}", moving.ops), format!("{:?}", settled.ops));
+        }
+    }
+
+    #[test]
+    fn the_exact_key_shows_where_there_is_an_exact_picture() {
+        use crate::canvas::parts_frame::ActionKey;
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                let frame = shown(picture, (1424.0, 838.0));
+                let exact = frame
+                    .ops
+                    .iter()
+                    .any(|op| op.what() == Thing::Key(ActionKey::Exact));
+                assert_eq!(
+                    exact,
+                    *project != Project::Typescript,
+                    "{project:?} in {look}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_look_builds_while_the_old_one_fades() {
+        use crate::canvas::parts::PartsState;
+        let strips = in_look(Project::Webapp, "strips")
+            .whole
+            .expect("an exact picture");
+        let islands = in_look(Project::Webapp, "islands")
+            .whole
+            .expect("an exact picture");
+        let root = std::path::Path::new("project");
+        let mut state = PartsState::new();
+        state.open(root, Some(strips.clone()));
+        let _ = state.seconds();
+        assert!(
+            state.fading().is_none(),
+            "nothing fades when a project opens"
+        );
+        state.read_again(root, Some(strips));
+        assert!(state.fading().is_none(), "the same look stays");
+        state.read_again(root, Some(islands));
+        let (old, since) = state.fading().expect("the old look fades");
+        assert_eq!(old.features.as_ref().unwrap().look, Arrangement::Strips);
+        assert!(since < LOOK_CHANGE);
+        // The new look builds from its start.
+        assert!(state.seconds() < 1.0);
+
+        // Its boxes fade out; the words around the picture stay for the
+        // change, then go.
+        let frame = shown(picture(Project::Webapp, "strips"), (1424.0, 838.0));
+        let at_start = fading(frame.ops.clone(), 0.0);
+        assert_eq!(at_start.len(), frame.ops.len());
+        let later = fading(frame.ops.clone(), LOOK_FADE + 0.1);
+        assert!(later.iter().all(|op| matches!(
+            op.what(),
+            Thing::TopLine | Thing::Mark | Thing::Key(_) | Thing::KeyWords(_)
+        )));
+        assert!(!later.is_empty());
+        assert!(fading(frame.ops, LOOK_CHANGE).is_empty());
+    }
+
+    /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
+    /// parts_looks_writes_the_stills -- --ignored` writes one SVG for each
+    /// project in each look into `UND_PARTS_OUT/looks`, at 1424 wide, and
+    /// the web app also at 1100 and 1920.
+    #[test]
+    #[ignore]
+    fn parts_looks_writes_the_stills() {
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let folder = std::path::PathBuf::from(out).join("looks");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let colors = colors();
+        let fonts = fonts_folder();
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    if size.0 != 1424.0 && *project != Project::Webapp {
+                        continue;
+                    }
+                    let frame = shown(picture, size);
+                    let svg = crate::canvas::parts_svg::to_svg(
+                        &frame.ops,
+                        size.0,
+                        size.1,
+                        colors.canvas,
+                        &fonts,
+                    );
+                    let name = format!("{}-{look}-{}.svg", project.name(), size.0);
+                    std::fs::write(folder.join(name), svg).unwrap();
+                }
+            }
+        }
+    }
+
+    /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
+    /// parts_looks_writes_the_clip -- --ignored` writes one SVG a frame,
+    /// at 30 frames a second, into `UND_PARTS_OUT/looks-frames`: the web
+    /// app sample as strips, then islands, then the building. At each
+    /// change the old look fades while the camera turns on, and the new
+    /// one's grounds settle and blocks rise as the camera comes round.
+    #[test]
+    #[ignore]
+    fn parts_looks_writes_the_clip() {
+        use crate::anim::ease_out_cubic;
+        use crate::canvas::stack::StackCamera;
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let folder = std::path::PathBuf::from(out).join("looks-frames");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let colors = colors();
+        let fonts = fonts_folder();
+        let size = (1424.0_f32, 838.0_f32);
+        let looks = ["strips", "islands", "building"];
+        const FPS: f32 = 30.0;
+        // Each look shows this long; a change takes `CHANGE` of it.
+        const HOLD: f32 = 5.0;
+        const CHANGE: f32 = LOOK_CHANGE;
+        // The camera comes round in this long.
+        const SWING_TIME: f32 = 1.2;
+        const SWING: f32 = 10.0;
+        let camera = |turn: f32| StackCamera {
+            turn,
+            ..FIRST_CAMERA
+        };
+        let frame_in = |look: &'static str, t: f32, turn: f32| {
+            let picture = picture(Project::Webapp, look);
+            let features = &picture.features;
+            build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: camera(turn),
+                    colors: &colors,
+                    size,
+                    t,
+                    reduce_motion: false,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: picture.can_follow,
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&features.said),
+                            progress: Progress::Shown,
+                        }),
+                        ..PartsMode::default()
+                    },
+                },
+                measure(),
+            )
+        };
+        let total = (HOLD * looks.len() as f32 * FPS) as usize;
+        for i in 0..total {
+            let time = i as f32 / FPS;
+            let k = ((time / HOLD) as usize).min(looks.len() - 1);
+            let since = time - k as f32 * HOLD;
+            let share = ease_out_cubic((since / SWING_TIME).clamp(0.0, 1.0));
+            // The new look comes round to the first camera.
+            let turn = FIRST_CAMERA.turn - SWING * (1.0 - share) * f32::from(k > 0);
+            let new = frame_in(looks[k], since, turn);
+            let mut ops = Vec::new();
+            if k > 0 && since < CHANGE {
+                // The old look turns on and fades, as `PartsState::fading`
+                // has the app draw it.
+                let old = frame_in(looks[k - 1], 30.0, FIRST_CAMERA.turn + SWING * share);
+                ops = fading(old.ops, since);
+            }
+            ops.extend(new.ops);
+            let svg = crate::canvas::parts_svg::to_svg(&ops, size.0, size.1, colors.canvas, &fonts);
+            std::fs::write(folder.join(format!("f{i:04}.svg")), svg).unwrap();
+        }
+    }
+}

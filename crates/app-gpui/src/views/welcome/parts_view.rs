@@ -63,6 +63,7 @@ impl ShellWindow {
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
             mode: self.parts.mode_now(),
+            fading: self.parts.fading(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {
