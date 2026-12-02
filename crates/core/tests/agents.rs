@@ -1,0 +1,756 @@
+//! Runs fake coding agents, made from the system's own tools, so these
+//! tests pass on Linux, macOS and Windows with no agent installed. No test
+//! here starts a real agent.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use und_core::agents::{
+    changed_files, detect_in, run, AgentCommand, KnownAgent, Limits, OutputKind, RunError,
+    RunEvent, RunOutput,
+};
+use und_core::store::Store;
+use und_core::{scan, ScanOptions};
+
+/// `path` as a path relative to the current folder.
+fn relative_to_current(path: &Path) -> PathBuf {
+    let here = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let there = fs::canonicalize(path).unwrap();
+    let here: Vec<_> = here.components().collect();
+    let there: Vec<_> = there.components().collect();
+    let common = here.iter().zip(&there).take_while(|(a, b)| a == b).count();
+    let mut relative = PathBuf::new();
+    for _ in common..here.len() {
+        relative.push("..");
+    }
+    for part in &there[common..] {
+        relative.push(part);
+    }
+    relative
+}
+
+/// A new empty folder for one test, next to the build, so a relative path
+/// to it exists on every system.
+fn work_folder(name: &str) -> PathBuf {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "und-agents-{name}-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// What a fake agent does.
+enum Fake<'a> {
+    /// Prints this file.
+    Canned(&'a Path),
+    /// Sleeps for 30 seconds.
+    Sleeps,
+    /// Starts a program that sleeps, writes that program's id to this
+    /// file, prints `started`, and waits for it.
+    StartsChild(&'a Path),
+    /// Writes two lines to standard error and exits with 3.
+    Fails,
+    /// Prints what arrives on standard input, once it is closed.
+    EchoesStdin,
+    /// Copies this file to `{answer_file}` and prints something else.
+    WritesAnswerFile(&'a Path),
+    /// Starts a program that sleeps 2 to 3 seconds and keeps standard
+    /// output open, then prints `answer` and exits.
+    LeavesChildBehind,
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| word.to_string()).collect()
+}
+
+/// The "other command" for a fake agent: `sh -c` on Unix, `cmd /C` or
+/// `powershell` on Windows.
+#[cfg(unix)]
+fn fake_agent(fake: Fake) -> AgentCommand {
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let command = match fake {
+        Fake::Canned(file) => vec![
+            "sh".into(),
+            "-c".into(),
+            "cat \"$1\"".into(),
+            "_".into(),
+            path(file),
+        ],
+        Fake::Sleeps => words(&["sh", "-c", "sleep 30"]),
+        Fake::StartsChild(pid_file) => vec![
+            "sh".into(),
+            "-c".into(),
+            "sleep 30 & echo $! > \"$1\"; echo started; wait".into(),
+            "_".into(),
+            path(pid_file),
+        ],
+        Fake::Fails => words(&[
+            "sh",
+            "-c",
+            "echo 'something broke' >&2; echo 'more detail' >&2; exit 3",
+        ]),
+        Fake::EchoesStdin => words(&["sh", "-c", "cat"]),
+        Fake::WritesAnswerFile(file) => vec![
+            "sh".into(),
+            "-c".into(),
+            "cp \"$1\" \"$2\"; echo chatter".into(),
+            "_".into(),
+            path(file),
+            "{answer_file}".into(),
+        ],
+        Fake::LeavesChildBehind => words(&["sh", "-c", "(sleep 3 &); echo answer"]),
+    };
+    AgentCommand::Other(command)
+}
+
+#[cfg(windows)]
+fn fake_agent(fake: Fake) -> AgentCommand {
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let command = match fake {
+        Fake::Canned(file) => vec!["cmd".into(), "/C".into(), "type".into(), path(file)],
+        Fake::Sleeps => words(&["cmd", "/C", "ping", "-n", "30", "127.0.0.1"]),
+        Fake::StartsChild(pid_file) => vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!(
+                "$p = Start-Process -FilePath ping -ArgumentList '-n','30','127.0.0.1' \
+                 -PassThru -NoNewWindow; Set-Content -Path '{}' -Value $p.Id; Write-Output started; Start-Sleep 30",
+                path(pid_file)
+            ),
+        ],
+        Fake::Fails => words(&[
+            "cmd",
+            "/C",
+            "echo something broke 1>&2& echo more detail 1>&2& exit 3",
+        ]),
+        Fake::EchoesStdin => words(&["cmd", "/C", "sort"]),
+        Fake::WritesAnswerFile(file) => vec![
+            "cmd".into(),
+            "/C".into(),
+            "copy".into(),
+            "/Y".into(),
+            path(file),
+            "{answer_file}".into(),
+        ],
+        Fake::LeavesChildBehind => words(&[
+            "cmd",
+            "/C",
+            "start /B ping -n 3 127.0.0.1 & echo answer",
+        ]),
+    };
+    AgentCommand::Other(command)
+}
+
+/// Whether a process with this id still runs. A killed process may stay
+/// a zombie for a moment until its new parent reaps it, so this waits up
+/// to two seconds for it to go.
+fn still_running(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !process_exists(pid) {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|word| word == pid.to_string())
+}
+
+/// Runs `cmd` with no stop flag and returns its result with the process id
+/// it reported.
+fn run_fake(
+    cmd: &AgentCommand,
+    task: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> (Result<RunOutput, RunError>, Option<u32>, Vec<RunEvent>) {
+    let mut events = Vec::new();
+    let result = run(cmd, task, Limits::with_timeout(timeout), cancel, |event| {
+        events.push(event)
+    });
+    let pid = events.iter().find_map(|event| match event {
+        RunEvent::Started { pid } => Some(*pid),
+        _ => None,
+    });
+    (result, pid, events)
+}
+
+const ANSWER: &str = r#"{"features":[{"key":"upload","name":"uploading a video"}]}"#;
+
+#[test]
+fn a_canned_answer_comes_back() {
+    let work = work_folder("canned");
+    let canned = work.join("answer.json");
+    fs::write(&canned, ANSWER).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (result, pid, events) = run_fake(
+        &fake_agent(Fake::Canned(&canned)),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    let output = result.unwrap();
+    assert_eq!(output.text.trim(), ANSWER);
+    assert!(!output.used_exact);
+    assert_eq!(output.used_tokens, ("task".len() + output.text.len()) / 4);
+    assert!(pid.is_some());
+    assert_eq!(events.last(), Some(&RunEvent::Finished));
+    assert!(events.contains(&RunEvent::Output {
+        bytes: output.text.len()
+    }));
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn a_slow_agent_is_stopped_at_the_timeout() {
+    let work = work_folder("slow");
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let (result, pid, _) = run_fake(
+        &fake_agent(Fake::Sleeps),
+        "task",
+        Duration::from_secs(1),
+        &cancel,
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let error = result.unwrap_err();
+    assert!(matches!(error, RunError::TimedOut { .. }));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} took longer than 1 second, und stopped it",
+            if cfg!(windows) { "cmd" } else { "sh" }
+        )
+    );
+    assert!(!still_running(pid.unwrap()));
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn a_stopped_agent_is_gone() {
+    let work = work_folder("cancel");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    let (result, pid, _) = run_fake(
+        &fake_agent(Fake::Sleeps),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(matches!(result, Err(RunError::Cancelled { .. })));
+    assert!(!still_running(pid.unwrap()));
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn what_the_agent_started_is_stopped_too() {
+    let work = work_folder("child");
+    let pid_file = work.join("child.pid");
+    let cancel = AtomicBool::new(false);
+    // The fake prints a line once its child runs and the id is written.
+    // That output, with the id in place, stops the run, so the test waits for an event instead of
+    // a fixed time (PowerShell alone takes seconds to start on Windows).
+    // Timeout and stop kill the tree the same way; the timeout itself is
+    // tested above.
+    let result = run(
+        &fake_agent(Fake::StartsChild(&pid_file)),
+        "task",
+        Limits::with_timeout(Duration::from_secs(30)),
+        &cancel,
+        |event| {
+            // The child's own output may come first; stop once the id is
+            // there.
+            let written =
+                fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<u32>().is_ok());
+            if matches!(event, RunEvent::Output { .. }) && written {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(
+        matches!(result, Err(RunError::Cancelled { .. })),
+        "{result:?}"
+    );
+    let child: u32 = fs::read_to_string(&pid_file)
+        .expect("the fake agent wrote its child's id")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!still_running(child), "the agent's child still runs");
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn an_error_says_the_first_line_of_standard_error() {
+    let work = work_folder("fails");
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(
+        &fake_agent(Fake::Fails),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, RunError::Failed { said: Some(said), .. } if said == "something broke"),
+        "{error:?}"
+    );
+    assert!(error
+        .to_string()
+        .ends_with("stopped with an error, it said something broke"));
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn the_task_arrives_on_standard_input_and_it_is_closed() {
+    let work = work_folder("stdin");
+    let cancel = AtomicBool::new(false);
+    // Already in sorted order, as the Windows fake sorts the lines.
+    let task = "a first line\nb second line\n";
+    let (result, _, _) = run_fake(
+        &fake_agent(Fake::EchoesStdin),
+        task,
+        Duration::from_secs(20),
+        &cancel,
+    );
+    // The fake only ends once standard input is closed.
+    let text = result.unwrap().text;
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    assert_eq!(lines, ["a first line", "b second line"]);
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn an_answer_file_wins_over_standard_output() {
+    let work = work_folder("answer-file");
+    let canned = work.join("canned.json");
+    fs::write(&canned, ANSWER).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(
+        &fake_agent(Fake::WritesAnswerFile(&canned)),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    assert_eq!(result.unwrap().text, ANSWER);
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn a_missing_program_is_not_installed() {
+    let work = work_folder("missing");
+    let cancel = AtomicBool::new(false);
+    let cmd = AgentCommand::Other(words(&["und-no-such-agent-here", "--flag"]));
+    let (result, pid, _) = run_fake(&cmd, "task", Duration::from_secs(5), &cancel);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "und-no-such-agent-here is not installed on this computer"
+    );
+    assert!(pid.is_none());
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(Vec::new()),
+        "task",
+        Duration::from_secs(5),
+        &cancel,
+    );
+    assert_eq!(result.unwrap_err(), RunError::NoCommand);
+    fs::remove_dir_all(&work).unwrap();
+}
+
+/// Not a real test: when an agent run starts this test program with
+/// `UND_TASK=1`, this prints the arguments, the working folder and
+/// `NO_COLOR` as one JSON line, so a test sees exactly what arrived.
+#[test]
+fn fake_agent_that_prints_its_arguments() {
+    if std::env::var_os("UND_TASK").is_none() {
+        return;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let line = serde_json::json!({
+        "args": args,
+        "cwd": std::env::current_dir().unwrap(),
+        "no_color": std::env::var("NO_COLOR").ok(),
+        "files": fs::read_dir(".")
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    });
+    println!("UND-FAKE {line}");
+}
+
+/// What the fake above saw, read from a run's answer.
+fn fake_saw(text: &str) -> serde_json::Value {
+    // The test harness prints the test's name on the same line first.
+    let line = text
+        .lines()
+        .find_map(|line| line.split_once("UND-FAKE ").map(|(_, json)| json))
+        .unwrap_or_else(|| panic!("the fake printed no line: {text}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn fake_args(seen: &serde_json::Value) -> Vec<String> {
+    seen["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The words that make the test program run only the fake above:
+/// `--exact` with its name. Words after them are test name filters to the
+/// harness, which match nothing.
+const FAKE_FILTER: &[&str] = &[
+    "fake_agent_that_prints_its_arguments",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+];
+
+const TRICKY: &str = r#"a "b" c's & d | e; $HOME %PATH% ^ < > !x!"#;
+
+#[test]
+fn an_argument_with_spaces_and_quotes_stays_one_argument() {
+    let program = std::env::current_exe().unwrap();
+    let mut command = vec![program.to_str().unwrap().to_string()];
+    command.extend(FAKE_FILTER.iter().map(|word| word.to_string()));
+    command.push(TRICKY.into());
+    command.push("in {project}".into());
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(command),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    let seen = fake_saw(&result.unwrap().text);
+    let args = fake_args(&seen);
+    assert!(args.iter().any(|arg| arg == TRICKY), "{args:?}");
+    // There is no `{project}` placeholder: the agent never learns where the
+    // project is.
+    assert!(args.iter().any(|arg| arg == "in {project}"), "{args:?}");
+    assert_eq!(seen["no_color"], "1");
+}
+
+#[test]
+fn the_agent_runs_in_an_empty_task_folder_not_in_the_project() {
+    let program = std::env::current_exe().unwrap();
+    let mut command = vec![program.to_str().unwrap().to_string()];
+    command.extend(FAKE_FILTER.iter().map(|word| word.to_string()));
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(command),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    let seen = fake_saw(&result.unwrap().text);
+    let cwd = PathBuf::from(seen["cwd"].as_str().unwrap());
+    let name = cwd.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(name.starts_with("und-task-"), "{cwd:?}");
+    assert_ne!(cwd, std::env::current_dir().unwrap());
+    // The task went on standard input, so no copy of it was written, and
+    // the folder is gone after the run.
+    assert_eq!(seen["files"], serde_json::json!([]));
+    assert!(!cwd.exists(), "the task folder is still there");
+}
+
+/// npm installs agents as `.cmd` files, which Windows runs through
+/// `cmd.exe`. A shim like npm's passes the words on with `%*`.
+#[cfg(windows)]
+#[test]
+fn an_argument_reaches_a_program_behind_a_cmd_file_unchanged() {
+    let work = work_folder("cmd-shim");
+    let program = std::env::current_exe().unwrap();
+    let shim = work.join("fake-agent.cmd");
+    fs::write(
+        &shim,
+        format!(
+            "@\"{}\" {} %*\r\n",
+            program.display(),
+            FAKE_FILTER.join(" ")
+        ),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(vec![shim.to_str().unwrap().to_string(), TRICKY.into()]),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    let args = fake_args(&fake_saw(&result.unwrap().text));
+    assert!(args.iter().any(|arg| arg == TRICKY), "{args:?}");
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn output_over_the_limit_is_too_long() {
+    let work = work_folder("too-long");
+    let canned = work.join("big.txt");
+    fs::write(&canned, "x".repeat(5000)).unwrap();
+    let cancel = AtomicBool::new(false);
+    let limits = Limits {
+        timeout: Duration::from_secs(20),
+        max_output: 1000,
+    };
+    let result = run(
+        &fake_agent(Fake::Canned(&canned)),
+        "task",
+        limits,
+        &cancel,
+        |_| {},
+    );
+    assert!(
+        matches!(result, Err(RunError::TooLong { limit: 1000, .. })),
+        "{result:?}"
+    );
+    fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn a_program_left_holding_the_output_does_not_hang_the_run() {
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let (result, _, _) = run_fake(
+        &fake_agent(Fake::LeavesChildBehind),
+        "task",
+        Duration::from_secs(20),
+        &cancel,
+    );
+    assert!(result.unwrap().text.contains("answer"));
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A known agent whose "program" prints the task file: the task here is
+/// what a real agent would print, a warning line and then its JSON.
+static PRINTS_ITS_TASK: KnownAgent = KnownAgent {
+    id: "fake",
+    name: "Fake Agent",
+    binary: "fake",
+    extra_paths: &[],
+    #[cfg(unix)]
+    template: &["-c", "cat \"$1\"", "_", "{task_file}"],
+    #[cfg(windows)]
+    template: &["/C", "type", "{task_file}"],
+    stdin: false,
+    output: OutputKind::JsonField("result"),
+    overhead_tokens: 0,
+};
+
+#[test]
+fn a_warning_before_the_json_is_skipped() {
+    let program = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe")
+    } else {
+        PathBuf::from("/bin/sh")
+    };
+    let cmd = AgentCommand::Known {
+        agent: &PRINTS_ITS_TASK,
+        path: program,
+    };
+    let task = "warning: the model is slow today\n\
+        {\"type\":\"result\",\"result\":\"the answer\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n";
+    let cancel = AtomicBool::new(false);
+    let (result, _, _) = run_fake(&cmd, task, Duration::from_secs(20), &cancel);
+    let output = result.unwrap();
+    assert_eq!(output.text, "the answer");
+    assert_eq!(output.used_tokens, 10);
+    assert!(output.used_exact);
+}
+
+/// Removes a file when dropped, so a failing test leaves none behind.
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes a fake agent program at `path` that prints `planted` (on
+/// Windows as a `.cmd` file next to it as well).
+fn plant(path: &Path) -> Vec<PathBuf> {
+    fs::write(path, "#!/bin/sh\necho planted\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut planted = vec![path.to_path_buf()];
+    if cfg!(windows) {
+        let cmd = path.with_extension("cmd");
+        fs::write(&cmd, "@echo planted\r\n").unwrap();
+        planted.push(cmd);
+    }
+    planted
+}
+
+#[test]
+fn a_program_in_a_relative_folder_is_never_found() {
+    let cancel = AtomicBool::new(false);
+    // A program in the current folder: not found by its bare name (only
+    // absolute `PATH` folders are searched) and refused as `./name`.
+    let name = format!("und-planted-{}", std::process::id());
+    let _cleanup = RemoveOnDrop(plant(Path::new(&name)));
+    // A program in another folder named by a relative path: refused too.
+    let work = work_folder("relative");
+    let elsewhere = work.join("und-planted");
+    let _cleanup_elsewhere = RemoveOnDrop(plant(&elsewhere));
+    let relative = relative_to_current(&elsewhere);
+    assert!(relative.is_file(), "the planted file is there");
+    for program in [
+        name.clone(),
+        format!(".{}{name}", std::path::MAIN_SEPARATOR),
+        relative.to_str().unwrap().to_string(),
+    ] {
+        let (result, pid, _) = run_fake(
+            &AgentCommand::Other(vec![program.clone()]),
+            "task",
+            Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(
+            matches!(result, Err(RunError::NotInstalled { .. })),
+            "{program}: {result:?}"
+        );
+        assert!(pid.is_none(), "{program} was started");
+    }
+    // The absolute path to the same file does run.
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(vec![if cfg!(windows) {
+            elsewhere
+                .with_extension("cmd")
+                .to_str()
+                .unwrap()
+                .to_string()
+        } else {
+            elsewhere.to_str().unwrap().to_string()
+        }]),
+        "task",
+        Duration::from_secs(5),
+        &cancel,
+    );
+    assert!(result.unwrap().text.contains("planted"));
+}
+
+#[test]
+fn detect_in_finds_a_fake_agent_and_reads_its_version() {
+    let work = work_folder("detect");
+    if cfg!(windows) {
+        fs::write(
+            work.join("claude.cmd"),
+            "@echo 9.9.9 (fake Claude Code)\r\n",
+        )
+        .unwrap();
+    } else {
+        let program = work.join("claude");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho '9.9.9 (fake Claude Code)'\necho second\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let found = detect_in(std::slice::from_ref(&work));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].agent.id, "claude");
+    assert!(found[0].path.starts_with(&work));
+    assert_eq!(
+        found[0].version.as_deref(),
+        Some("9.9.9 (fake Claude Code)")
+    );
+    assert!(detect_in(&[work.join("empty")]).is_empty());
+    // The same folder named relative to the current folder is skipped, as
+    // is the current folder itself.
+    let relative = relative_to_current(&work);
+    assert!(relative.is_relative() && relative.is_dir());
+    assert!(detect_in(&[relative, PathBuf::from("."), PathBuf::new()]).is_empty());
+    fs::remove_dir_all(&work).unwrap();
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn changed_files_reports_changed_and_gone_files() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
+    let work = work_folder("unchanged");
+    let project = work.join("shop");
+    copy_folder(&fixture, &project);
+    let db_path = work.join("graph.db");
+    scan(&ScanOptions {
+        root: project.clone(),
+        db_path: Some(db_path.clone()),
+        force: false,
+    })
+    .unwrap();
+    let store = Store::open(&db_path).unwrap();
+    assert!(changed_files(&store, &project).unwrap().is_clean());
+
+    fs::write(project.join("src/app.ts"), "// changed by an agent\n").unwrap();
+    fs::remove_file(project.join("src/store.ts")).unwrap();
+    let check = changed_files(&store, &project).unwrap();
+    assert_eq!(check.changed, ["src/app.ts"]);
+    assert_eq!(check.gone, ["src/store.ts"]);
+    assert!(check.unreadable.is_empty());
+    assert!(!check.is_clean());
+    drop(store);
+    fs::remove_dir_all(&work).unwrap();
+}

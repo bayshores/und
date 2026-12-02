@@ -1453,7 +1453,7 @@ pub(crate) fn clean_text(raw: &str, code_names: &HashSet<&str>) -> String {
 /// `text` without terminal escape codes (`ESC [ ... m`, `ESC ] ... BEL`),
 /// without signs that change the direction of text or are invisible, and
 /// with every other control sign but the line break turned into a space.
-fn strip_controls(raw: &str) -> String {
+pub(crate) fn strip_controls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
