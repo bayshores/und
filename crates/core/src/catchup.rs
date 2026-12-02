@@ -13,7 +13,9 @@
 //! answers: the marks only say what is true now.
 //!
 //! Everything is kept in `.und/understood.json` inside the project. It
-//! never leaves the computer, and git ignores the `.und` folder.
+//! never leaves the computer, and git ignores the `.und` folder. It names
+//! the map it was written for, and is used only next to that map, when
+//! the map is the person's own (`und_folder`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,7 @@ use crate::model::NodeKind;
 use crate::rehearse::Question;
 use crate::store::DATA_DIR;
 use crate::trail::{TrailEvent, TrailKind};
+use crate::und_folder::{map_if_mine, own_map, read_text, write_text};
 use crate::view::GraphIndex;
 
 /// The most stops a catch-up has. It is meant to take about a minute.
@@ -52,6 +55,10 @@ pub struct Understood {
     /// hash the file had then.
     #[serde(default)]
     pub known: BTreeMap<String, String>,
+    /// The id of the map it was written for, only in the file: `save`
+    /// writes it and `load` takes it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    map: Option<String>,
 }
 
 /// What a mark on a file says.
@@ -78,39 +85,36 @@ impl Understood {
     }
 
     /// What is remembered for the project in `root`. Nothing, for a
-    /// project without the file.
+    /// project without the file, and for one whose map is not the
+    /// person's own or is not the map it was written for.
     pub fn load(root: &Path) -> Result<Understood> {
-        let path = Understood::default_path(root);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Understood::default())
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("couldn't read {}", path.display()))
-            }
+        let Some(map) = map_if_mine(root)? else {
+            return Ok(Understood::default());
         };
-        serde_json::from_str(&text).with_context(|| format!("{} cannot be read", path.display()))
+        let path = Understood::default_path(root);
+        let Some(text) = read_text(&path)? else {
+            return Ok(Understood::default());
+        };
+        let mut read: Understood = serde_json::from_str(&text)
+            .with_context(|| format!("{} cannot be read", path.display()))?;
+        if read.map.take().as_deref() != Some(map.as_str()) {
+            return Ok(Understood::default());
+        }
+        Ok(read)
     }
 
-    /// Writes it. The file is written beside its place first and then
-    /// moved there, so a reader never sees half of it.
+    /// Writes it, for the person's own map of the project. The file is
+    /// written beside its place first and then moved there, so a reader
+    /// never sees half of it.
     pub fn save(&self, root: &Path) -> Result<()> {
-        let path = Understood::default_path(root);
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)
-                .with_context(|| format!("couldn't make {}", folder.display()))?;
-            // Keep our data out of the user's git history, as the map does.
-            let ignore_file = folder.join(".gitignore");
-            if !ignore_file.exists() {
-                let _ = std::fs::write(&ignore_file, "*\n");
-            }
-        }
-        let beside = path.with_extension("json.new");
-        std::fs::write(&beside, serde_json::to_string_pretty(self)? + "\n")
-            .with_context(|| format!("couldn't write {}", beside.display()))?;
-        std::fs::rename(&beside, &path)
-            .with_context(|| format!("couldn't write {}", path.display()))
+        let file = Understood {
+            map: Some(own_map(root)?),
+            ..self.clone()
+        };
+        write_text(
+            &Understood::default_path(root),
+            &(serde_json::to_string_pretty(&file)? + "\n"),
+        )
     }
 
     /// The person answered a question about `path` right, while the
@@ -651,6 +655,9 @@ mod tests {
         understood.caught_up(42, Some("abc".to_string()));
         // An older catch-up never moves the mark back.
         understood.caught_up(7, None);
+        // Without a map of the person's own, nothing is kept.
+        assert!(understood.save(&root).is_err());
+        crate::store::Store::open(&crate::store::Store::default_path(&root)).unwrap();
         understood.save(&root).unwrap();
         assert!(Understood::default_path(&root).starts_with(root.join(DATA_DIR)));
 

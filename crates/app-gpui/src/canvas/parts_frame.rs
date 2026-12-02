@@ -129,6 +129,8 @@ pub enum Thing {
     TopLine,
     Key(ActionKey),
     KeyWords(ActionKey),
+    /// The quiet words after a key's own: the agent and the tokens.
+    KeyTail(ActionKey),
     /// The numbered flag on stop number `n` of a followed request.
     Flag(usize),
     /// The reading panel: its sentence, the file's place, the code and
@@ -152,9 +154,17 @@ pub enum Thing {
     /// While a feature is walked, the call that leads to its stop number
     /// `n`, as a line on the ground.
     Call(usize),
-    /// The way of feature `n` drawn as a line, with the dots on its stops
+    /// The way of feature `n` drawn as a line, with the rings on its stops
     /// (`ways_lines`).
     WayLine(usize),
+    /// The gold edge of a feature that uses a changed file, by ground.
+    Edge(usize),
+    /// Under the headline of board B6: the features whose code is gone.
+    Gone,
+    /// The cursor of a typed feature name.
+    Caret,
+    /// The sentence of a refused feature name.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -173,6 +183,11 @@ pub enum NoteKind {
     Reading,
     /// "uploading a video, done. click it to look".
     Finished,
+    /// "`src/api.ts` changed, so this may be out of date", on the
+    /// changed feature number `n` of board B6.
+    Changed(u8),
+    /// "these didn't change", with a line to each feature that did not.
+    Unchanged,
 }
 
 impl NoteKind {
@@ -187,6 +202,8 @@ impl NoteKind {
             NoteKind::Reading => 0,
             NoteKind::Finished => 1,
             NoteKind::Said(_) => 2,
+            NoteKind::Unchanged => 0,
+            NoteKind::Changed(n) => 1 + usize::from(n) % 2,
         }
     }
 }
@@ -218,6 +235,10 @@ pub enum ActionKey {
     /// On a found place, P: pins its file for the agent, or unpins it.
     Pin,
     Unpin,
+    /// On board B6, Enter: the features that changed are explained again.
+    Update,
+    /// On board B6, Esc: the picture by feature as it is.
+    Later,
     /// On the picture by feature, Enter: walks the lead feature.
     Walk,
     /// On the picture by feature, E: the exact picture instead.
@@ -226,6 +247,14 @@ pub enum ActionKey {
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
     GotIt,
+    /// Next to a selected feature's name, Enter: walks that feature.
+    WalkThis,
+    /// Next to a selected feature's name, R: its name becomes a typed line.
+    Rename,
+    /// Next to a selected feature's name, H: hides the feature.
+    Hide,
+    /// Next to a typed name, Enter: keeps it.
+    KeepName,
 }
 
 impl ActionKey {
@@ -237,12 +266,18 @@ impl ActionKey {
             | ActionKey::Done
             | ActionKey::NextRequest
             | ActionKey::OpenFound
-            | ActionKey::Walk => "Enter",
+            | ActionKey::Walk
+            | ActionKey::WalkThis
+            | ActionKey::KeepName => "Enter",
+            ActionKey::Rename => "R",
+            ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
             ActionKey::Building => "B",
+            ActionKey::Update => "Enter",
+            ActionKey::Later => "Esc",
             ActionKey::Next => "→",
             ActionKey::Back => "←",
         }
@@ -262,10 +297,16 @@ impl ActionKey {
             ActionKey::OpenFound => "show me its code",
             ActionKey::Pin => "pin it for my agent",
             ActionKey::Unpin => "unpin it",
+            ActionKey::Update => "update it",
+            ActionKey::Later => "later",
             ActionKey::Walk => "walk me through it",
             ActionKey::Exact => "show the exact picture",
             ActionKey::ByFeature => "show what it does",
             ActionKey::GotIt => "got it",
+            ActionKey::WalkThis => "walk me through it",
+            ActionKey::Rename => "rename it",
+            ActionKey::Hide => "hide it",
+            ActionKey::KeepName => "keep this name",
         }
     }
 
@@ -274,6 +315,7 @@ impl ActionKey {
         matches!(
             self,
             ActionKey::Main
+                | ActionKey::Update
                 | ActionKey::Open
                 | ActionKey::FollowThis
                 | ActionKey::Next
@@ -281,6 +323,8 @@ impl ActionKey {
                 | ActionKey::NextRequest
                 | ActionKey::OpenFound
                 | ActionKey::Walk
+                | ActionKey::WalkThis
+                | ActionKey::KeepName
         )
     }
 }
@@ -356,7 +400,6 @@ pub enum DrawOp {
 }
 
 impl DrawOp {
-    #[cfg(test)]
     pub fn what(&self) -> Thing {
         match self {
             DrawOp::Polygon { what, .. }
@@ -1042,6 +1085,26 @@ pub struct PartsMode<'a> {
     /// The walked feature's way, the stop the reader is (or was last) at,
     /// and how far the view has come to frame its stops (0 to 1, eased).
     pub walk_view: Option<(&'a Way, usize, f32)>,
+    /// The feature selected on the picture by feature, with its typed
+    /// name (`parts_edit`).
+    pub edit: Option<EditView<'a>>,
+    /// A feature being hidden: its ground, and how far it has sunk (0 to
+    /// 1). It sinks and fades out.
+    pub hiding: Option<(usize, f32)>,
+    /// After a feature was hidden: the picture before, and how far the
+    /// other features have come from their old places (0 to 1).
+    pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,
+}
+
+/// The selected feature as the frame draws it.
+#[derive(Clone, Copy, Debug)]
+pub struct EditView<'a> {
+    /// The feature's ground.
+    pub ground: usize,
+    /// The name being typed in place of the name.
+    pub typing: Option<&'a str>,
+    /// The sentence of a refused name.
+    pub refused: Option<&'a str>,
 }
 
 /// A painted frame.
@@ -1232,6 +1295,37 @@ pub(crate) fn lay_out(
         width,
         line_height,
     }
+}
+
+/// A note's sentence, wrapped so that no row it wraps to holds a single
+/// word: narrower until the last word has company, as a person would
+/// break the line.
+fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
+    let alone = |laid: &Laid| {
+        (1..laid.rows).any(|row| {
+            let words: Vec<&Placed> = laid.words.iter().filter(|w| w.row == row).collect();
+            let groups: std::collections::BTreeSet<usize> = words.iter().map(|w| w.group).collect();
+            // A row a piece begins on its own (the place under a warning)
+            // is not a wrapped one.
+            groups.len() == 1 && !words.first().is_some_and(|w| pieces[w.piece].new_row)
+        })
+    };
+    let first = lay_out(pieces, width, NOTE_HEIGHT, measure);
+    if !alone(&first) {
+        return first;
+    }
+    let mut narrower = first.width;
+    for _ in 0..16 {
+        narrower -= 16.0;
+        if narrower < width * 0.5 {
+            break;
+        }
+        let laid = lay_out(pieces, narrower, NOTE_HEIGHT, measure);
+        if !alone(&laid) {
+            return laid;
+        }
+    }
+    first
 }
 
 /// The boxes of each run: words of one piece next to each other on a row
@@ -1427,9 +1521,12 @@ fn note_pieces(
         }
         // The found places and the agent's notes speak for themselves
         // (`parts_found`, `parts_features`).
-        NoteKind::Match(_) | NoteKind::Said(_) | NoteKind::Reading | NoteKind::Finished => {
-            Vec::new()
-        }
+        NoteKind::Match(_)
+        | NoteKind::Said(_)
+        | NoteKind::Reading
+        | NoteKind::Finished
+        | NoteKind::Changed(_)
+        | NoteKind::Unchanged => Vec::new(),
     }
 }
 
@@ -1609,7 +1706,129 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
         NoteKind::Said(_) => (true, point(-92.0, 183.0), WARNING_WIDTH),
         NoteKind::Reading => (false, point(170.0, 220.0), NOTE_WIDTH),
         NoteKind::Finished => (false, point(260.0, -170.0), NOTE_WIDTH),
+        NoteKind::Changed(n) if n % 2 == 0 => (true, point(-120.0, -70.0), WARNING_WIDTH),
+        NoteKind::Changed(_) => (false, point(120.0, 70.0), WARNING_WIDTH),
+        NoteKind::Unchanged => (false, point(150.0, -90.0), NOTE_WIDTH),
     }
+}
+
+/// The corners of `b`, as an outline.
+fn rect_hull(b: &Bounds<f32>) -> Vec<Pt> {
+    hull_of(vec![
+        b.origin,
+        point(b.origin.x + b.size.width, b.origin.y),
+        point(b.origin.x + b.size.width, b.origin.y + b.size.height),
+        point(b.origin.x, b.origin.y + b.size.height),
+    ])
+}
+
+/// `true` when a note's line from `from` to `to` crosses no block,
+/// bridge, tag or name. The thing its dot stands on does not count.
+fn line_is_free(from: Pt, to: Pt, busy: &[Busy], names: &[Vec<Pt>]) -> bool {
+    let crosses = |hull: &[Pt]| !ring_contains(hull, from) && length_inside(hull, from, to) > 0.5;
+    !busy
+        .iter()
+        .filter(|shape| shape.no_line)
+        .any(|shape| crosses(&shape.hull))
+        && !names.iter().any(|hull| crosses(hull))
+}
+
+/// What a note's place pays when the line from its dot runs across a
+/// block, a bridge, a tag or a name: more than any other place costs.
+const LINE_BLOCKED: f32 = 1.0e6;
+
+/// Between a building's right side and a gold note of board B6 beside it.
+const NOTE_ROOM_GAP: f32 = 60.0;
+
+/// What a note's line pays for crossing the line of another note.
+const LINE_CROSSING: f32 = 400.0;
+
+/// `true` when the segments `a`-`b` and `c`-`d` cross, not at an end.
+fn segments_cross(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    let cross = |o: Pt, p: Pt, q: Pt| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
+}
+
+/// How far apart, side to side, the notes of board B6 keep.
+const NOTES_APART: f32 = 60.0;
+
+/// At most this many features of board B6 get a gold note; the others
+/// keep the gold edge alone, so the notes do not crowd the picture.
+const CHANGED_NOTES: usize = 3;
+
+/// Where a note's dot stands on ground `g`: on its top, as near its far
+/// end as it can, where it is clear of every block, bridge and feature
+/// name, so the dot reads as on the ground itself.
+fn ground_dot(scene: &PartsScene, view: &FrameView, g: usize, names: &[Bounds<f32>]) -> Pt {
+    let a = scene.grounds[g].area;
+    // A floor of the building shows no top but the floor above's: the dot
+    // stands on its right corner, half way up, so the note stands beside
+    // the building, across from the floor names.
+    if looks::is_building(scene) {
+        return looks::floor_dot(view, &a);
+    }
+    let top = a.y + a.height;
+    let hulls: Vec<Vec<Pt>> = scene
+        .items()
+        .into_iter()
+        .filter(|item| matches!(item, PartsItem::Block(_) | PartsItem::Bridge(_)))
+        .map(|item| {
+            hull_of(
+                scene
+                    .area(item)
+                    .corners()
+                    .iter()
+                    .map(|&(x, y, z)| view.at(x, y, z))
+                    .collect(),
+            )
+        })
+        .collect();
+    let clear = |p: Pt| {
+        let near = [
+            p,
+            point(p.x - 10.0, p.y),
+            point(p.x + 10.0, p.y),
+            point(p.x, p.y - 10.0),
+            point(p.x, p.y + 10.0),
+        ];
+        near.iter()
+            .all(|q| !hulls.iter().any(|hull| in_hull(hull, *q)))
+            && !names.iter().any(|name| {
+                overlaps(
+                    name,
+                    &Bounds {
+                        origin: p,
+                        size: size(0.0, 0.0),
+                    },
+                    8.0,
+                )
+            })
+    };
+    let steps = 24;
+    for k in 1..steps {
+        let z = a.z + a.depth * (1.0 - k as f32 / steps as f32);
+        for share in [0.5, 0.3, 0.7, 0.15, 0.85] {
+            let p = view.at(a.x + a.width * share, top, z);
+            if clear(p) {
+                return p;
+            }
+        }
+    }
+    view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0)
+}
+
+/// `true` when `p` is inside the counterclockwise outline `hull`.
+fn in_hull(hull: &[Pt], p: Pt) -> bool {
+    if hull.len() < 3 {
+        return false;
+    }
+    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let signs: Vec<f32> = (0..hull.len())
+        .map(|i| cross(hull[i], hull[(i + 1) % hull.len()], p))
+        .collect();
+    signs.iter().all(|s| *s >= 0.0) || signs.iter().all(|s| *s <= 0.0)
 }
 
 /// The top left of a note's sentence of `width` whose line ends at
@@ -1644,6 +1863,8 @@ struct Busy {
     hard: bool,
     /// What a note's line pays for each pixel it runs across this shape.
     line_cost: f32,
+    /// A note's line never runs across it: a block, a bridge or a tag.
+    no_line: bool,
 }
 
 /// The outline around points (Andrew's monotone chain), counterclockwise
@@ -1782,6 +2003,7 @@ fn busy_shapes(
             hull,
             hard: true,
             line_cost: 60.0,
+            no_line: true,
         });
     }
     // On the picture by feature the grounds are full of names and lanes: a
@@ -1805,6 +2027,7 @@ fn busy_shapes(
             hull,
             hard,
             line_cost: 12.0,
+            no_line: !matches!(item, PartsItem::Ground(_)),
         });
     }
     busy
@@ -1817,13 +2040,15 @@ fn busy_shapes(
 /// of its line and whether the sentence is left of it.
 #[allow(clippy::too_many_arguments)]
 fn choose_note_place(
-    anchor: Pt,
+    (anchor, more): (Pt, &[Pt]),
+    lines: &[(Pt, Pt)],
     preferred: (bool, Pt),
     laid: (f32, f32),
     room: (f32, f32),
     taken: &[Bounds<f32>],
     busy: &[Busy],
     was: Option<Pt>,
+    strict: bool,
 ) -> (Pt, bool) {
     let (width, height) = laid;
     let (preferred_left, offset) = preferred;
@@ -1852,9 +2077,29 @@ fn choose_note_place(
                 cost += if shape.hard { area } else { area * 0.15 };
             }
             // The line should not run across other blocks and bridges
-            // either; it starts on its own thing.
-            if shape.hard && !ring_contains(&shape.hull, anchor) {
-                cost += shape.line_cost * length_inside(&shape.hull, anchor, text_at);
+            // either; it starts on its own thing. So for each line of a
+            // note with more than one dot.
+            for &from in std::iter::once(&anchor).chain(more) {
+                if shape.hard && !ring_contains(&shape.hull, from) {
+                    cost += shape.line_cost * length_inside(&shape.hull, from, text_at);
+                }
+            }
+            // On board B6 the line from its own dot never runs across a
+            // block, a bridge, a tag or a name, where any place is free.
+            if strict
+                && shape.no_line
+                && !ring_contains(&shape.hull, anchor)
+                && length_inside(&shape.hull, anchor, text_at) > 0.5
+            {
+                cost += LINE_BLOCKED;
+            }
+        }
+        // Nor across the lines of the notes placed before it.
+        for &from in std::iter::once(&anchor).chain(more) {
+            for &(a, b) in lines {
+                if segments_cross(from, text_at, a, b) {
+                    cost += LINE_CROSSING;
+                }
             }
         }
         let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
@@ -2111,6 +2356,10 @@ struct KeyPlace {
     words: String,
     words_x: f32,
     words_width: f32,
+    /// Quiet words after the key's own, where they begin: on the row, or
+    /// under the key's words when the row would not fit the window.
+    tail: Vec<Piece>,
+    tail_at: Pt,
 }
 
 /// Where each block's name lies on the screen when the picture is at
@@ -2686,8 +2935,35 @@ fn key_row(
     room: (f32, f32),
     measure: &dyn Measure,
     words_of: &dyn Fn(ActionKey) -> String,
+    tail_of: &dyn Fn(ActionKey) -> Vec<Piece>,
 ) -> (Vec<KeyPlace>, f32) {
     let row_y = room.1 - ROW_FROM_BOTTOM;
+    let tail_width = |key: ActionKey| {
+        let tail = tail_of(key);
+        if tail.is_empty() {
+            0.0
+        } else {
+            14.0 + lay_out(&tail, f32::MAX, KEY_WORDS_HEIGHT, measure).size().0
+        }
+    };
+    // The whole row, with the quiet words on it.
+    let wide: f32 = keys
+        .iter()
+        .map(|&key| {
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            KEY_DEPTH * 0.866
+                + key_width(key.label()) * 0.866
+                + 14.0
+                + measure.width(&words_of(key), KEY_WORDS_SIZE, weight, false)
+                + tail_width(key)
+                + 44.0
+        })
+        .sum();
+    let tails_below = LEFT + wide - 44.0 > room.0 - LEFT;
     let mut x = LEFT;
     let mut places = Vec::new();
     for &key in keys {
@@ -2708,14 +2984,28 @@ fn key_row(
         };
         let words = words_of(key);
         let words_width = measure.width(&words, KEY_WORDS_SIZE, weight, false);
+        let tail = tail_of(key);
+        let (tail_at, beside) = if tails_below {
+            (
+                point(words_x, row_y + KEY_WORDS_HEIGHT / 2.0 - 2.0),
+                (tail_width(key) - 14.0 - words_width).max(0.0),
+            )
+        } else {
+            (
+                point(words_x + words_width + 14.0, row_y - KEY_WORDS_HEIGHT / 2.0),
+                tail_width(key),
+            )
+        };
         places.push(KeyPlace {
             key,
             origin: point(origin_x, origin_y),
             words,
             words_x,
-            words_width,
+            words_width: words_width + beside,
+            tail,
+            tail_at,
         });
-        x = x + 14.0 + words_width + 44.0;
+        x = x + 14.0 + words_width + beside + 44.0;
     }
     (places, row_y)
 }
@@ -2785,7 +3075,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let (line_w, mut line_h) = line.size();
     // Under the agent's words, the mark that says who wrote them.
     let mark = explained.filter(|_| following.is_none()).and_then(|ex| {
-        let pieces = features::mark_pieces(&ex, colors)?;
+        let pieces =
+            features::mark_pieces(&ex, colors).or_else(|| features::gone_pieces(&ex, colors))?;
         let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
         let origin = point(LEFT, line_origin.y + line_h + 4.0);
         Some((pieces, laid, origin))
@@ -2809,6 +3100,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         origin: line_origin,
         size: size(line_w, line_h),
     };
+    // Board B6 shows the features as they are, not dim.
+    let dims = dims && explained.is_none_or(|ex| ex.out_of_date().is_none());
 
     // The key row.
     let mut keys = Vec::new();
@@ -2827,8 +3120,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             keys.extend([ActionKey::Back, ActionKey::GotIt]);
         }
+        (None, _) if explained.is_some_and(|ex| ex.out_of_date().is_some()) => {
+            keys.extend([ActionKey::Update, ActionKey::Later]);
+        }
         (None, _) if explained.is_some() => {
-            if mode.walk.is_some() {
+            if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
             }
             // A project laid out as areas has no exact picture to show.
@@ -2863,7 +3159,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (ActionKey::Walk, Some(name)) => format!("walk me through {}", name.to_lowercase()),
         _ => key.words().to_string(),
     };
-    let (key_places, row_y) = key_row(&keys, room, measure, &words_of);
+    let tail_of = |key: ActionKey| match (key, explained.and_then(|ex| ex.out_of_date())) {
+        (ActionKey::Update, Some(out)) => features::update_tail(out, colors, KEY_WORDS_SIZE),
+        _ => Vec::new(),
+    };
+    let (key_places, row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
     for place in &key_places {
         let left = place.origin.x - KEY_DEPTH * 0.866;
         hits.push(Hit {
@@ -2933,11 +3233,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             if let Some(said) = explained.and_then(|ex| ex.words) {
                 let mut probe = Vec::new();
-                for (_, area) in
-                    looks::feature_name_ops(&mut probe, scene, &view, said, colors, measure, |_| {
-                        1.0
-                    })
-                {
+                for (_, area) in looks::feature_name_ops(
+                    &mut probe,
+                    scene,
+                    &view,
+                    said,
+                    colors,
+                    measure,
+                    None,
+                    |_| 1.0,
+                ) {
                     keep(area.origin);
                     keep(point(
                         area.origin.x + area.size.width,
@@ -2961,6 +3266,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     colors,
                     measure,
                     (NAME_ROOM_SIDE, width - NAME_ROOM_SIDE),
+                    // The gold notes of board B6 stand at the right of it,
+                    // across from the names.
+                    if explained.is_some_and(|ex| ex.out_of_date().is_some()) {
+                        WARNING_WIDTH + NOTE_ROOM_GAP
+                    } else {
+                        0.0
+                    },
                 ),
                 None => view,
             })
@@ -3007,6 +3319,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         on_left: bool,
         text_at: Pt,
         goal: Pt,
+        /// More dots, each with its own line to the same sentence.
+        more: Vec<Pt>,
     }
     let mut plans: Vec<NotePlan> = Vec::new();
     // They wait while the view glides back from a walked feature's
@@ -3032,9 +3346,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if let Some(said) = explained.and_then(|ex| ex.words) {
             if looks::is_building(scene) {
                 let mut probe = Vec::new();
-                for (_, area) in
-                    looks::feature_name_ops(&mut probe, scene, view, said, colors, measure, |_| 1.0)
-                {
+                for (_, area) in looks::feature_name_ops(
+                    &mut probe,
+                    scene,
+                    view,
+                    said,
+                    colors,
+                    measure,
+                    None,
+                    |_| 1.0,
+                ) {
                     taken.push(Bounds {
                         origin: point(area.origin.x - clear, area.origin.y - clear),
                         size: size(
@@ -3064,7 +3385,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 )));
             }
         }
-        let busy = busy_shapes(scene, view, words, measure);
+        let mut busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
             (None, Some(_)) if walking => Vec::new(),
@@ -3082,11 +3403,67 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 if ex.warning().is_some() {
                     kinds.push(NoteKind::Said(0));
                 }
+                let changed = ex.changed_grounds(scene).len().min(CHANGED_NOTES);
+                kinds.extend((0..changed).map(|n| NoteKind::Changed(n as u8)));
+                if !ex.unchanged_grounds(scene).is_empty() {
+                    kinds.push(NoteKind::Unchanged);
+                }
                 kinds
             }
             (None, None) => NoteKind::ALL.to_vec(),
         };
         let on_block = |at: BlockRef| note_dot(view, &scene.block(at).area);
+        // On board B6 a dot stands on the ground of its feature, where no
+        // block, bridge or name is.
+        let names: Vec<Bounds<f32>> = match explained.and_then(|ex| ex.words) {
+            Some(said) => looks::feature_name_ops(
+                &mut Vec::new(),
+                scene,
+                view,
+                said,
+                colors,
+                measure,
+                None,
+                |_| 1.0,
+            )
+            .into_iter()
+            .map(|(_, area)| area)
+            .collect(),
+            None => Vec::new(),
+        };
+        let on_ground = |g: usize| ground_dot(scene, view, g, &names);
+        // The lines of the notes placed so far.
+        let mut drawn_lines: Vec<(Pt, Pt)> = Vec::new();
+        // The names a note's line keeps off: the features' and the parts'.
+        let mut name_rects: Vec<Vec<Pt>> = names.iter().map(rect_hull).collect();
+        for (g, name) in words.grounds.iter().enumerate() {
+            if let Some(at) = ground_name_at(scene, view, g) {
+                let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+                name_rects.push(rect_hull(&Bounds {
+                    origin: at,
+                    size: size(width, 26.0),
+                }));
+            }
+        }
+        // On board B6 the notes and their lines keep off the feature names
+        // as off a block.
+        if explained.is_some_and(|ex| ex.out_of_date().is_some()) {
+            for hull in &name_rects {
+                busy.push(Busy {
+                    bounds: bounds_of(hull),
+                    hull: hull.clone(),
+                    hard: true,
+                    line_cost: 60.0,
+                    no_line: true,
+                });
+            }
+        }
+        let unchanged: Vec<Pt> = explained
+            .map(|ex| ex.unchanged_grounds(scene))
+            .unwrap_or_default()
+            .into_iter()
+            .map(on_ground)
+            .collect();
         for kind in kinds {
             let anchor = match kind {
                 NoteKind::Start => words.start.as_ref().map(|spot| on_block(spot.block)),
@@ -3115,6 +3492,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 NoteKind::Said(_) => explained
                     .and_then(|ex| ex.warning())
                     .map(|warning| looks::warning_dot(scene, view, warning)),
+                NoteKind::Changed(n) => explained
+                    .and_then(|ex| ex.changed_grounds(scene).get(usize::from(n)).copied())
+                    .map(|(g, _)| on_ground(g)),
+                NoteKind::Unchanged => unchanged.first().copied(),
             };
             let Some(anchor) = anchor else {
                 continue;
@@ -3143,31 +3524,72 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         )
                     })
                     .unwrap_or_default(),
+                (NoteKind::Changed(n), _) => explained
+                    .and_then(|ex| ex.changed_grounds(scene).get(usize::from(n)).copied())
+                    .map(|(_, paths)| features::changed_pieces(paths, colors, NOTE_SIZE))
+                    .unwrap_or_default(),
+                (NoteKind::Unchanged, _) => explained
+                    .map(|ex| features::unchanged_pieces(&ex, colors, NOTE_SIZE))
+                    .unwrap_or_default(),
                 _ => note_pieces(kind, words, scene, colors),
             };
             if pieces.is_empty() {
                 continue;
             }
             let (preferred_left, offset, width) = note_offset(kind);
-            let mut laid = lay_out(&pieces, width, NOTE_HEIGHT, measure);
+            let mut laid = lay_out_note(&pieces, width, measure);
             let was = follow[kind.index()];
+            let more: Vec<Pt> = if kind == NoteKind::Unchanged {
+                unchanged.iter().skip(1).copied().collect()
+            } else {
+                Vec::new()
+            };
             let (goal, on_left) = choose_note_place(
-                anchor,
+                (anchor, &more),
+                &drawn_lines,
                 (preferred_left, offset),
                 laid.size(),
                 room,
                 &taken,
                 &busy,
                 was,
+                matches!(kind, NoteKind::Changed(_) | NoteKind::Unchanged),
             );
             if on_left {
                 laid.align_right();
             }
+            // A line of the note on the features that did not change that
+            // would cross a block, a bridge, a tag or a name is left out:
+            // the features whose lines are free carry the note, and if none
+            // is, the nearest one.
+            let (anchor, more) = if kind == NoteKind::Unchanged {
+                let free: Vec<Pt> = std::iter::once(anchor)
+                    .chain(more.iter().copied())
+                    .filter(|&from| line_is_free(from, goal, &busy, &name_rects))
+                    .collect();
+                match free.split_first() {
+                    Some((first, rest)) => (*first, rest.to_vec()),
+                    None => (anchor, Vec::new()),
+                }
+            } else {
+                (anchor, more)
+            };
             let (w, h) = laid.size();
+            // Two notes of board B6 side by side on one line would read as
+            // one sentence: beside each other they keep well apart.
+            let apart = if matches!(kind, NoteKind::Changed(_) | NoteKind::Unchanged) {
+                NOTES_APART
+            } else {
+                0.0
+            };
+            let origin = note_origin(goal, on_left, w);
             taken.push(Bounds {
-                origin: note_origin(goal, on_left, w),
-                size: size(w, h),
+                origin: point(origin.x - apart, origin.y),
+                size: size(w + 2.0 * apart, h),
             });
+            for &from in std::iter::once(&anchor).chain(&more) {
+                drawn_lines.push((from, goal));
+            }
             // The sentence follows its place with a spring
             // (`PartsMemo::take`), inside the window.
             let text_at = was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room));
@@ -3179,6 +3601,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 on_left,
                 text_at,
                 goal,
+                more,
             });
         }
     }
@@ -3201,7 +3624,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             _ => None,
         }
     });
+    let edit = mode
+        .edit
+        .filter(|_| explained.is_some() && following.is_none());
+    let picked = |g: usize| edit.is_some_and(|edit| edit.ground == g);
     let lit_ground = |g: usize| match pointed {
+        _ if picked(g) => true,
         Some(Target::Word(Names::Ground(lit))) => lit == g,
         Some(Target::Word(Names::Project)) => true,
         Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
@@ -3250,6 +3678,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: (1.0 - settle) * GROUND_SETTLE_PX,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Ground(g));
+                if let Some(ex) = explained.filter(|_| following.is_none()) {
+                    if ex.changed_grounds(scene).iter().any(|(at, _)| *at == g) {
+                        features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
+                    }
+                }
                 if let Some(following) = following.as_ref().filter(|_| walking) {
                     call_line_ops(&mut ops, scene, &view, following, g, colors, rm);
                 }
@@ -3324,7 +3757,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     GroundSide::Sends => colors.sends,
                     GroundSide::Answers => colors.answers,
                 };
-                let lit = chosen(Target::Block(at));
+                // The blocks of a selected feature are lit with its edge.
+                let lit = chosen(Target::Block(at)) || picked(at.ground);
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
@@ -3617,16 +4051,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
+    let typed_name = edit.and_then(|edit| Some((edit.ground, edit.typing?)));
+    let mut picked_name = None;
     if let Some(said) = explained.and_then(|ex| ex.words) {
-        let boxes = looks::feature_name_ops(&mut ops, scene, &view, said, colors, measure, |g| {
-            if rm {
-                1.0
-            } else {
-                crate::anim::ease_out_cubic(
-                    ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
-                )
-            }
-        });
+        let boxes = looks::feature_name_ops(
+            &mut ops,
+            scene,
+            &view,
+            said,
+            colors,
+            measure,
+            typed_name,
+            |g| {
+                if rm {
+                    1.0
+                } else {
+                    crate::anim::ease_out_cubic(
+                        ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+                    )
+                }
+            },
+        );
         // A name the window would cut (the view frames a walked
         // feature's stops) is left out whole, and so is one that falls into
         // the top line or the keys.
@@ -3644,6 +4089,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             |op| !matches!(op, DrawOp::Text { what: Thing::FeatureName(g), .. } if cut.contains(g)),
         );
         let boxes = boxes.into_iter().filter(|(g, _)| !cut.contains(g));
+        let boxes: Vec<(usize, Bounds<f32>)> = boxes.collect();
+        picked_name = edit.and_then(|edit| boxes.iter().find(|(g, _)| *g == edit.ground).copied());
         // A click on a feature's name walks it.
         for (g, area) in boxes {
             hits.push(Hit {
@@ -3661,10 +4108,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .and_then(|ex| ex.words)
         .map(|said| {
             let mut probe = Vec::new();
-            looks::feature_name_ops(&mut probe, scene, &view, said, colors, measure, |_| 1.0)
-                .into_iter()
-                .map(|(_, area)| area)
-                .collect()
+            looks::feature_name_ops(
+                &mut probe,
+                scene,
+                &view,
+                said,
+                colors,
+                measure,
+                None,
+                |_| 1.0,
+            )
+            .into_iter()
+            .map(|(_, area)| area)
+            .collect()
         })
         .unwrap_or_default();
     let tag_at = tag_shares_at_rest(scene, &view, words, &feature_names, measure);
@@ -3783,7 +4239,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             pieces,
             *origin,
             |_| (alpha, 0.0),
-            Thing::Mark,
+            if explained.is_some_and(|ex| ex.out_of_date().is_some()) {
+                Thing::Gone
+            } else {
+                Thing::Mark
+            },
         );
     }
     if let Some((pieces, laid, origin)) = &left_out {
@@ -3832,32 +4292,35 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let arrival = note_arrival(t - NOTE_STAGGER * number as f32, rm);
         let what = Thing::Note(plan.kind);
         let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
-        if arrival.line > 0.0 {
-            let to = point(
-                plan.anchor.x + (plan.text_at.x - plan.anchor.x) * arrival.line,
-                plan.anchor.y + (plan.text_at.y - plan.anchor.y) * arrival.line,
-            );
-            let color = match plan.kind {
-                NoteKind::Said(_) => colors.claim.opacity(0.8),
-                _ => colors.note_line,
-            };
-            ops.push(DrawOp::Line {
-                from: plan.anchor,
-                to,
-                width: 1.0,
-                color,
-                what,
-            });
-        }
-        if arrival.dot > 0.0 {
-            let radius = DOT_RADIUS * arrival.dot;
-            ops.push(DrawOp::Ellipse {
-                center: plan.anchor,
-                rx: radius,
-                ry: radius,
-                color: colors.text.opacity(arrival.dot),
-                what,
-            });
+        for &anchor in std::iter::once(&plan.anchor).chain(&plan.more) {
+            if arrival.line > 0.0 {
+                let to = point(
+                    anchor.x + (plan.text_at.x - anchor.x) * arrival.line,
+                    anchor.y + (plan.text_at.y - anchor.y) * arrival.line,
+                );
+                let color = match plan.kind {
+                    NoteKind::Said(_) => colors.claim.opacity(0.8),
+                    NoteKind::Changed(_) => colors.warning.opacity(0.8),
+                    _ => colors.note_line,
+                };
+                ops.push(DrawOp::Line {
+                    from: anchor,
+                    to,
+                    width: 1.0,
+                    color,
+                    what,
+                });
+            }
+            if arrival.dot > 0.0 {
+                let radius = DOT_RADIUS * arrival.dot;
+                ops.push(DrawOp::Ellipse {
+                    center: anchor,
+                    rx: radius,
+                    ry: radius,
+                    color: colors.text.opacity(arrival.dot),
+                    what,
+                });
+            }
         }
         let words_alpha = arrival.words;
         text_ops(
@@ -4030,6 +4493,111 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 halo: None,
                 what: Thing::KeyWords(place.key),
             });
+            if !place.tail.is_empty() {
+                let laid = lay_out(&place.tail, f32::MAX, KEY_WORDS_HEIGHT, measure);
+                text_ops(
+                    &mut ops,
+                    &laid,
+                    &place.tail,
+                    place.tail_at,
+                    |_| (words_in, 0.0),
+                    Thing::KeyTail(place.key),
+                );
+            }
+        }
+    }
+
+    // Next to a selected feature's name: its keys, or while its name is
+    // typed, the cursor and what Enter does or why the name was refused.
+    if let (Some(edit), Some((g, name))) = (edit, picked_name) {
+        // The keys step past what they would cover: a block, a name, a
+        // tag or a note.
+        let obstacles: Vec<Bounds<f32>> = ops
+            .iter()
+            .filter(|op| match op.what() {
+                Thing::Block(_)
+                | Thing::BlockName(_)
+                | Thing::FileName(_)
+                | Thing::GroundName(_)
+                | Thing::Tag(_)
+                | Thing::Note(_)
+                | Thing::Stub(_) => true,
+                Thing::FeatureName(other) => other != g,
+                _ => false,
+            })
+            .filter_map(|op| op_bounds(op, measure))
+            .collect();
+        let room = mode.fit_width.unwrap_or(room.0);
+        let covered = beside_name_ops(
+            &mut ops, &mut hits, edit, name, &obstacles, room, colors, press, t, rm, measure,
+        );
+        // What the keys still lie over steps back, so they read clearly.
+        if !covered.is_empty() {
+            // A block steps back whole, with its name.
+            let mut stepped: Vec<Thing> = Vec::new();
+            for op in &ops {
+                if let Thing::Block(at) = op.what() {
+                    if op_bounds(op, measure)
+                        .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
+                        && !stepped.contains(&Thing::Block(at))
+                    {
+                        stepped.extend([Thing::Block(at), Thing::BlockName(at)]);
+                    }
+                }
+            }
+            for op in &mut ops {
+                if stepped.contains(&op.what()) {
+                    *op = fade_op(op.clone(), UNDER_KEYS);
+                    continue;
+                }
+                let under = match op.what() {
+                    Thing::FileName(_) | Thing::Tag(_) | Thing::Bridge(_) => true,
+                    Thing::FeatureName(other) => other != g,
+                    _ => false,
+                };
+                if under
+                    && op_bounds(op, measure)
+                        .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
+                {
+                    *op = fade_op(op.clone(), UNDER_KEYS);
+                }
+            }
+        }
+    }
+    // A feature being hidden sinks and fades; after it, the others come
+    // from their old places.
+    if !rm {
+        if let Some((g, share)) = mode.hiding {
+            let share = crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            for op in &mut ops {
+                if ground_of(scene, op.what()) == Some(g) {
+                    *op = fade_op(
+                        shift_op(op.clone(), point(0.0, SINK_PX * share)),
+                        1.0 - share,
+                    );
+                }
+            }
+        }
+        if let (Some((old, old_explained, share)), Some(said)) =
+            (mode.closing, explained.and_then(|ex| ex.words))
+        {
+            let left = 1.0 - crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            let from: Vec<Option<Pt>> = (0..scene.grounds.len())
+                .map(|g| {
+                    let key = &said.explained.features.get(scene.grounds[g].feature?)?.key;
+                    let was = crate::canvas::parts_edit::ground_of(old, old_explained, key)?;
+                    let (a, b) = (old.grounds[was].area, scene.grounds[g].area);
+                    let (p, q) = (view.at(a.x, a.y, a.z), view.at(b.x, b.y, b.z));
+                    Some(point((p.x - q.x) * left, (p.y - q.y) * left))
+                })
+                .collect();
+            if left > 0.0 {
+                for op in &mut ops {
+                    if let Some(by) = ground_of(scene, op.what()).and_then(|g| from[g]) {
+                        *op = shift_op(op.clone(), by);
+                    }
+                }
+            }
         }
     }
 
@@ -4040,6 +4608,445 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         view: Some(view),
         pointed,
     }
+}
+
+/// How far a hidden feature sinks, in pixels.
+const SINK_PX: f32 = 28.0;
+/// Between a feature's name and the keys next to it, and between them.
+const BESIDE_GAP: f32 = 18.0;
+const BESIDE_KEY_GAP: f32 = 26.0;
+/// The height a key with its words takes on the line.
+const BESIDE_BAND: f32 = 30.0;
+/// What the keys next to a name lie over is drawn at this share of its
+/// opacity.
+const UNDER_KEYS: f32 = 0.22;
+/// The cursor of a typed name, for the name's line.
+const NAME_CARET_SHARE: f32 = 0.8;
+
+/// The ground a drawing command belongs to, for the motion of a feature
+/// being hidden or closing up: its ground, its slabs, blocks, names and
+/// edges, and the bridges it sends.
+fn ground_of(scene: &PartsScene, what: Thing) -> Option<usize> {
+    match what {
+        Thing::Ground(g)
+        | Thing::Rim(g)
+        | Thing::GroundName(g)
+        | Thing::FeatureName(g)
+        | Thing::Edge(g) => Some(g),
+        Thing::Slab(at) | Thing::FileName(at) => Some(at.ground),
+        Thing::Block(at) | Thing::BlockName(at) => Some(at.ground),
+        Thing::Bridge(b) | Thing::Tag(b) | Thing::Light(b) => {
+            Some(scene.bridges.get(b)?.from_slab.ground)
+        }
+        _ => None,
+    }
+}
+
+/// A drawing command moved by `by`.
+fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
+    let at = |p: Pt| point(p.x + by.x, p.y + by.y);
+    match op {
+        DrawOp::Polygon {
+            points,
+            fill,
+            edge,
+            what,
+        } => DrawOp::Polygon {
+            points: points.into_iter().map(at).collect(),
+            fill,
+            edge,
+            what,
+        },
+        DrawOp::Line {
+            from,
+            to,
+            width,
+            color,
+            what,
+        } => DrawOp::Line {
+            from: at(from),
+            to: at(to),
+            width,
+            color,
+            what,
+        },
+        DrawOp::Ring {
+            points,
+            width,
+            color,
+            what,
+        } => DrawOp::Ring {
+            points: points.into_iter().map(at).collect(),
+            width,
+            color,
+            what,
+        },
+        DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color,
+            what,
+        } => DrawOp::Ellipse {
+            center: at(center),
+            rx,
+            ry,
+            color,
+            what,
+        },
+        DrawOp::Rect {
+            bounds,
+            radius,
+            fill,
+            border,
+            what,
+        } => DrawOp::Rect {
+            bounds: Bounds {
+                origin: at(bounds.origin),
+                size: bounds.size,
+            },
+            radius,
+            fill,
+            border,
+            what,
+        },
+        DrawOp::Text {
+            text,
+            at: place,
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        } => DrawOp::Text {
+            text,
+            at: at(place),
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        },
+        DrawOp::Key {
+            axes,
+            origin,
+            label,
+            state,
+            palette,
+            what,
+        } => DrawOp::Key {
+            axes,
+            origin: at(origin),
+            label,
+            state,
+            palette,
+            what,
+        },
+    }
+}
+
+/// A drawing command at `share` of its opacity.
+fn fade_op(op: DrawOp, share: f32) -> DrawOp {
+    let f = |color: Hsla| color.opacity(color.a * share);
+    match op {
+        DrawOp::Polygon {
+            points,
+            fill,
+            edge,
+            what,
+        } => DrawOp::Polygon {
+            points,
+            fill: f(fill),
+            edge: edge.map(f),
+            what,
+        },
+        DrawOp::Line {
+            from,
+            to,
+            width,
+            color,
+            what,
+        } => DrawOp::Line {
+            from,
+            to,
+            width,
+            color: f(color),
+            what,
+        },
+        DrawOp::Ring {
+            points,
+            width,
+            color,
+            what,
+        } => DrawOp::Ring {
+            points,
+            width,
+            color: f(color),
+            what,
+        },
+        DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color,
+            what,
+        } => DrawOp::Ellipse {
+            center,
+            rx,
+            ry,
+            color: f(color),
+            what,
+        },
+        DrawOp::Rect {
+            bounds,
+            radius,
+            fill,
+            border,
+            what,
+        } => DrawOp::Rect {
+            bounds,
+            radius,
+            fill: f(fill),
+            border: border.map(f),
+            what,
+        },
+        DrawOp::Text {
+            text,
+            at,
+            size,
+            line_height,
+            color,
+            weight,
+            mono,
+            halo,
+            what,
+        } => DrawOp::Text {
+            text,
+            at,
+            size,
+            line_height,
+            color: f(color),
+            weight,
+            mono,
+            halo,
+            what,
+        },
+        other => other,
+    }
+}
+
+/// The box a drawing command covers on the screen, for the shapes and
+/// words the keys next to a name must not cover.
+fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
+    let around = |points: &[Pt]| {
+        let first = *points.first()?;
+        let (mut lo, mut hi) = (first, first);
+        for p in points {
+            lo = point(lo.x.min(p.x), lo.y.min(p.y));
+            hi = point(hi.x.max(p.x), hi.y.max(p.y));
+        }
+        Some(Bounds {
+            origin: lo,
+            size: size(hi.x - lo.x, hi.y - lo.y),
+        })
+    };
+    match op {
+        DrawOp::Polygon { points, .. } | DrawOp::Ring { points, .. } => around(points),
+        DrawOp::Line { from, to, .. } => around(&[*from, *to]),
+        DrawOp::Rect { bounds, .. } => Some(*bounds),
+        DrawOp::Text {
+            text,
+            at,
+            size: font,
+            line_height,
+            weight,
+            mono,
+            ..
+        } => Some(Bounds {
+            origin: *at,
+            size: size(measure.width(text, *font, *weight, *mono), *line_height),
+        }),
+        _ => None,
+    }
+}
+
+/// The keys next to a selected feature's name, on the name's line:
+/// `Enter` "walk me through it", `R` "rename it", `H` "hide it". While the
+/// name is typed: the cursor after it, then `Enter` "keep this name", or
+/// the sentence of a refused name.
+#[allow(clippy::too_many_arguments, reason = "what the keys need to be drawn")]
+fn beside_name_ops(
+    ops: &mut Vec<DrawOp>,
+    hits: &mut Vec<Hit>,
+    edit: EditView,
+    name: Bounds<f32>,
+    obstacles: &[Bounds<f32>],
+    room: f32,
+    colors: &PartsColors,
+    press: Option<(ActionKey, f32)>,
+    t: f32,
+    rm: bool,
+    measure: &dyn Measure,
+) -> Vec<Bounds<f32>> {
+    let middle = name.origin.y + name.size.height / 2.0;
+    let mut x = name.origin.x + name.size.width;
+    if edit.typing.is_some() {
+        let height = name.size.height * NAME_CARET_SHARE;
+        let on = rm || (t * 1.1).fract() < 0.6;
+        if on {
+            ops.push(DrawOp::Rect {
+                bounds: Bounds {
+                    origin: point(x + 3.0, middle - height / 2.0),
+                    size: size(2.0, height),
+                },
+                radius: 0.0,
+                fill: colors.accent,
+                border: None,
+                what: Thing::Caret,
+            });
+        }
+        x += 5.0;
+        if let Some(refused) = edit.refused {
+            ops.push(DrawOp::Text {
+                text: refused.to_string(),
+                at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
+                size: KEY_WORDS_SIZE,
+                line_height: KEY_WORDS_HEIGHT,
+                color: colors.text,
+                weight: FontWeight::NORMAL,
+                mono: false,
+                halo: None,
+                what: Thing::Refused,
+            });
+            return Vec::new();
+        }
+    }
+    let keys: &[ActionKey] = if edit.typing.is_some() {
+        &[ActionKey::KeepName]
+    } else {
+        &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
+    };
+    x += BESIDE_GAP;
+    // Each key with its words, as one piece on the line.
+    let pieces: Vec<f32> = keys
+        .iter()
+        .map(|key| {
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            (KEY_DEPTH + key_width(key.label())) * 0.866
+                + 14.0
+                + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
+        })
+        .collect();
+    let band = |x: f32, width: f32| Bounds {
+        origin: point(x, middle - BESIDE_BAND / 2.0),
+        size: size(width, BESIDE_BAND),
+    };
+    // Where every piece goes: past anything it would cover, while the
+    // line still fits in the window; else where it would have gone.
+    let mut places = Vec::new();
+    let mut at = x;
+    for &width in &pieces {
+        let mut tries = 0;
+        while let Some(block) = obstacles
+            .iter()
+            .filter(|o| overlaps(&band(at, width), o, 0.0))
+            .map(|o| o.origin.x + o.size.width)
+            .reduce(f32::max)
+        {
+            at = block + 10.0;
+            tries += 1;
+            if tries > 20 {
+                break;
+            }
+        }
+        places.push(at);
+        at += width + BESIDE_KEY_GAP;
+    }
+    // When stepping past does not fit, the keys stand right after the
+    // name and what they lie over steps back (the bands returned).
+    let mut covered = Vec::new();
+    if at - BESIDE_KEY_GAP > room - 12.0 {
+        // Right after the name; on a name near the window's right edge,
+        // ending just before the name instead.
+        let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len() - 1) as f32;
+        let mut at = if x + total > room - 12.0 {
+            (name.origin.x - BESIDE_GAP - total).max(12.0)
+        } else {
+            x
+        };
+        places.clear();
+        for &width in &pieces {
+            places.push(at);
+            covered.push(band(at, width));
+            at += width + BESIDE_KEY_GAP;
+        }
+    }
+    for (&key, &x) in keys.iter().zip(&places) {
+        let width = key_width(key.label());
+        let origin_x = x + KEY_DEPTH * 0.866;
+        let origin_y = middle
+            - ((width + KEY_DEPTH) / 2.0
+                - crate::canvas::draw::key::BASE_HEIGHT
+                - crate::canvas::draw::key::CAP_BOX_HEIGHT)
+                / 2.0;
+        let pressed = match press {
+            Some((down, since)) if down == key => keycap_press(since, 0.0, rm),
+            _ => 0.0,
+        };
+        let main = key.is_main();
+        let mut palette = colors.keys;
+        if main {
+            palette.main.cap = brighten(palette.main.cap, 0.06 * pressed);
+        }
+        ops.push(DrawOp::Key {
+            axes: KEY_AXES,
+            origin: point(origin_x, origin_y),
+            label: key.label(),
+            state: KeyState {
+                main,
+                pressed,
+                lift: 0.0,
+            },
+            palette: Box::new(palette),
+            what: Thing::Key(key),
+        });
+        let words_x = origin_x + width * 0.866 + 14.0;
+        let weight = if main {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let words = key.words();
+        let words_width = measure.width(words, KEY_WORDS_SIZE, weight, false);
+        ops.push(DrawOp::Text {
+            text: words.to_string(),
+            at: point(words_x, middle - KEY_WORDS_HEIGHT / 2.0),
+            size: KEY_WORDS_SIZE,
+            line_height: KEY_WORDS_HEIGHT,
+            color: colors.text,
+            weight,
+            mono: false,
+            halo: None,
+            what: Thing::KeyWords(key),
+        });
+        hits.push(Hit {
+            target: Target::Key(key),
+            area: Bounds {
+                origin: point(x, middle - 30.0),
+                size: size(words_x + words_width - x, 60.0),
+            },
+            group: 0,
+        });
+    }
+    covered
 }
 
 fn motion_sweep_start() -> f32 {
@@ -4419,7 +5426,9 @@ mod tests {
                         NoteKind::Match(_)
                         | NoteKind::Said(_)
                         | NoteKind::Reading
-                        | NoteKind::Finished => unreachable!("no typed words or agent here"),
+                        | NoteKind::Finished
+                        | NoteKind::Changed(_)
+                        | NoteKind::Unchanged => unreachable!("no typed words or agent here"),
                     };
                     assert!(
                         ring_contains(&roof(&view, thing), note.anchor),
@@ -4654,6 +5663,9 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
             },
         };
         build_frame(&input, &CharMeasure)

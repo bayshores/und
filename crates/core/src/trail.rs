@@ -3,7 +3,9 @@
 //! what the agent did while they were not looking.
 //!
 //! It is kept in its own SQLite file, `.und/trail.db`, next to the map.
-//! Nothing in it leaves the computer. It holds paths, tool names and
+//! It names the map it was kept for, and is used only next to that map,
+//! when the map is the person's own (`Trail::of_project`). Nothing in it
+//! leaves the computer. It holds paths, tool names and
 //! search words. It never holds what is inside a file, and it never
 //! holds the text of a prompt.
 //!
@@ -16,11 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::store::DATA_DIR;
+use crate::und_folder::{map_if_mine, open_database};
 
 /// The longest text kept for a search or a question. Longer text is cut.
 const DETAIL_CHARS: usize = 200;
@@ -127,10 +130,45 @@ impl Trail {
         root.join(DATA_DIR).join("trail.db")
     }
 
-    /// Open the trail, creating the file if needed. The folder must
-    /// exist: a trail is only kept for a project und was used on.
-    pub fn open(path: &Path) -> Result<Trail> {
-        let conn = Connection::open(path)
+    /// The trail of the project in `root`, made when missing. `None`
+    /// when und was never used on the project (it has no `.und` folder),
+    /// or its map is not the person's own. A trail kept for another map,
+    /// or for none, starts empty; the numbers of its events go on.
+    pub fn of_project(root: &Path) -> Result<Option<Trail>> {
+        let data = root.join(DATA_DIR);
+        if !std::fs::symlink_metadata(&data).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+        let Some(map) = map_if_mine(root)? else {
+            return Ok(None);
+        };
+        let trail = Trail::open(&Trail::default_path(root))?;
+        let kept_for: Option<String> = trail
+            .conn
+            .query_row(
+                "SELECT value FROM trail_meta WHERE key = 'map'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if kept_for.as_deref() != Some(map.as_str()) {
+            let tx = trail.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM events", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trail_meta (key, value) VALUES ('map', ?1)",
+                params![map],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some(trail))
+    }
+
+    /// Open the trail file at `path`, creating it if needed, without
+    /// asking whose it is (`of_project` does). The folder must exist: a
+    /// trail is only kept for a project und was used on. No part of it is
+    /// followed when it is a link.
+    pub(crate) fn open(path: &Path) -> Result<Trail> {
+        let (conn, _) = open_database(path)
             .with_context(|| format!("could not open the trail {}", path.display()))?;
         // Several hooks can write at the same moment: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -145,7 +183,8 @@ impl Trail {
                  path    TEXT,
                  detail  TEXT
              );
-             CREATE INDEX IF NOT EXISTS events_by_session ON events (session, id);",
+             CREATE INDEX IF NOT EXISTS events_by_session ON events (session, id);
+             CREATE TABLE IF NOT EXISTS trail_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         Ok(Trail { conn })
     }

@@ -200,8 +200,9 @@ const LEAST_NAME_SIZE: f32 = 16.0;
 
 /// The features' names: lying on their strips or islands at the far end
 /// (`parts_features::feature_name_ops`), or beside the building, one per
-/// floor. Returns where each name is, by ground, for the clicks that
-/// walk a feature.
+/// floor. `typed` is a name being typed in place of ground's. Returns
+/// where each name is, by ground, for the clicks that walk a feature.
+#[allow(clippy::too_many_arguments)]
 pub fn feature_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -209,13 +210,15 @@ pub fn feature_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, Bounds<f32>)> {
     if is_building(scene) {
-        return floor_name_ops(ops, scene, view, words, colors, measure, alpha);
+        return floor_name_ops(ops, scene, view, words, colors, measure, typed, alpha);
     }
     let from = ops.len();
-    let mut boxes = features::feature_name_ops(ops, scene, view, words, colors, measure, alpha);
+    let mut boxes =
+        features::feature_name_ops(ops, scene, view, words, colors, measure, typed, alpha);
     if !shows_part_names(scene) {
         at_least_least_size(&mut ops[from..], &mut boxes, measure);
     }
@@ -253,6 +256,13 @@ fn at_least_least_size(
     }
 }
 
+/// Where a note's dot stands on a floor of the building (`a`): on the
+/// corner at the right end of its right face, half way up, the side
+/// across from the floor names. Its windows end a gap before the corner.
+pub fn floor_dot(view: &FrameView, a: &Box3) -> Pt {
+    view.at(a.x + a.width, a.y + a.height / 2.0, a.z)
+}
+
 /// Most a floor's name grows to, in pixels.
 const MOST_NAME_SIZE: f32 = 26.0;
 
@@ -262,6 +272,7 @@ const MOST_NAME_SIZE: f32 = 26.0;
 /// and shrinks with the picture, as the names on strips do, but never past
 /// the height of the lowest floor on the screen or `MOST_NAME_SIZE`, nor
 /// below `LEAST_NAME_SIZE`.
+#[allow(clippy::too_many_arguments)]
 fn floor_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -269,6 +280,7 @@ fn floor_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, Bounds<f32>)> {
     const LINE: f32 = 1.3;
@@ -321,7 +333,13 @@ fn floor_name_ops(
         if opacity <= 0.0 {
             continue;
         }
-        let name = feature.name.to_lowercase();
+        // A name being typed stands where the name stands; a name the
+        // person gave is in the accent color, as on strips.
+        let (name, color) = match typed {
+            Some((at, text)) if at == g => (text.to_string(), colors.text),
+            _ if features::renamed(feature) => (feature.name.to_lowercase(), colors.accent),
+            _ => (feature.name.to_lowercase(), colors.text),
+        };
         let width = measure.width(&name, size, FontWeight::BOLD, false);
         let at = point(right - width, (low.y + high.y) / 2.0 - size * LINE / 2.0);
         boxes.push((
@@ -336,7 +354,7 @@ fn floor_name_ops(
             at,
             size,
             line_height: size * LINE,
-            color: colors.text.opacity(opacity),
+            color: color.opacity(opacity),
             weight: FontWeight::BOLD,
             mono: false,
             halo: None,
@@ -349,7 +367,8 @@ fn floor_name_ops(
 /// `view`, made smaller and moved right where the building's floor
 /// names would reach out of `across` (the left and right ends of the room
 /// on the screen), so the names and the building fit in it side by side,
-/// in its middle. Any other picture keeps `view`.
+/// in its middle, with `right_room` pixels free at the building's right
+/// (for the gold notes of board B6). Any other picture keeps `view`.
 pub fn room_for_floor_names(
     mut view: FrameView,
     scene: &PartsScene,
@@ -357,6 +376,7 @@ pub fn room_for_floor_names(
     colors: &PartsColors,
     measure: &dyn Measure,
     across: (f32, f32),
+    right_room: f32,
 ) -> FrameView {
     if !is_building(scene) {
         return view;
@@ -365,7 +385,16 @@ pub fn room_for_floor_names(
     // than the building: a few rounds find the scale.
     for _ in 0..6 {
         let mut probe = Vec::new();
-        let names = feature_name_ops(&mut probe, scene, &view, words, colors, measure, |_| 1.0);
+        let names = feature_name_ops(
+            &mut probe,
+            scene,
+            &view,
+            words,
+            colors,
+            measure,
+            None,
+            |_| 1.0,
+        );
         let (mut low, mut high) = (f32::MAX, f32::MIN);
         let (mut up, mut down) = (f32::MAX, f32::MIN);
         for (_, area) in &names {
@@ -381,6 +410,8 @@ pub fn room_for_floor_names(
                 down = down.max(at.y);
             }
         }
+        // And room at the right, beside the building, as wide as asked.
+        high += right_room;
         let room = across.1 - across.0;
         let k = (room / (high - low).max(1.0)).min(1.0);
         if k > 0.999 && low >= across.0 - 0.5 {

@@ -574,6 +574,7 @@ mod tests {
             doc: None,
             summary: summary.map(str::to_string),
             loc: Some(40),
+            body_hash: None,
         }
     }
 

@@ -1,6 +1,8 @@
 use super::extract;
 use crate::lang::Grammar;
-use crate::model::{DataAccess, DataShape, DefKind, FileFacts, ImportKind, RefKind};
+use crate::model::{
+    CommandHandler, DataAccess, DataShape, DefKind, FileFacts, ImportKind, RefKind,
+};
 
 #[test]
 fn finds_definitions_and_nesting() {
@@ -1001,6 +1003,245 @@ fn count() -> usize {
             ("add", "SCANS".to_string(), Change),
             ("add", "WORDS".to_string(), Read),
             ("count", "SCANS".to_string(), Read),
+        ]
+    );
+}
+
+/// The commands of a file as `name line handler`, where the handler is
+/// `def:<name>` or `call:<qualifier>::<name>`.
+fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
+    let facts = extract(grammar, source).unwrap();
+    let listed = facts
+        .commands
+        .iter()
+        .map(|command| {
+            let handler = match &command.handler {
+                CommandHandler::Def(def) => format!("def:{}", facts.defs[*def].name),
+                CommandHandler::Named {
+                    name, qualifier, ..
+                } => match qualifier {
+                    Some(qualifier) => format!("call:{qualifier}::{name}"),
+                    None => format!("call:{name}"),
+                },
+            };
+            format!("{} {} {handler}", command.name, command.line)
+        })
+        .collect();
+    (listed, facts.commands_left_out)
+}
+
+#[test]
+fn clap_derive_names_follow_rename_rules_and_self_arms() {
+    let source = r#"
+use clap::Subcommand;
+
+#[derive(Subcommand)]
+#[command(rename_all = "snake_case")]
+enum Command {
+    EnrichPlan,
+    #[command(name = "ls")]
+    ListAll,
+    #[command(name = NAME)]
+    Hidden,
+    Twice,
+}
+
+impl Command {
+    fn run(self) -> Result<()> {
+        match self {
+            Self::EnrichPlan => plan::make(),
+            Self::ListAll => { list(); Ok(()) }
+            Self::Hidden => hidden(),
+            Self::Twice => once(),
+        }
+    }
+    fn again(&self) {
+        match self {
+            Command::Twice => twice(),
+            _ => {}
+        }
+    }
+    fn label(&self) -> &str {
+        match self {
+            Command::EnrichPlan => "plan",
+            _ => "other",
+        }
+    }
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Rust, source);
+    assert_eq!(listed, ["enrich_plan 7 call:plan::make", "ls 9 call:list"]);
+    // A name from a constant, and a command picked by two `match`es.
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn clap_builder_commands_lead_to_the_arm_that_picks_them() {
+    let source = r#"
+use clap::Command;
+
+fn cli() -> Command {
+    Command::new("tool")
+        .subcommand(Command::new("scan").about("Read the code."))
+        .subcommand(
+            Command::new("remote")
+                .subcommand(Command::new("add"))
+                .subcommand(Command::new(name)),
+        )
+}
+
+fn main() {
+    let matches = cli().get_matches();
+    match matches.subcommand() {
+        Some(("scan", sub)) => scan::run(sub),
+        Some(("remote", sub)) => {
+            if let Some(m) = sub.subcommand_matches("add") {
+                remote_add(m);
+            }
+        }
+        _ => {}
+    }
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Rust, source);
+    assert_eq!(
+        listed,
+        ["scan 6 call:scan::run", "remote add 9 call:remote_add"]
+    );
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn argparse_commands_need_a_name_and_a_func() {
+    let source = r#"
+import argparse
+from tool import handlers
+
+def scan(args):
+    pass
+
+def build(subparsers):
+    subparsers.add_parser("lost").set_defaults(func=scan)
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers()
+    commands.add_parser("scan").set_defaults(func=scan)
+    remote = commands.add_parser("remote")
+    remote_commands = remote.add_subparsers()
+    add = remote_commands.add_parser("add")
+    add.set_defaults(func=handlers.remote_add)
+    commands.add_parser(f"x{1}").set_defaults(func=scan)
+    commands.add_parser("quiet")
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert_eq!(
+        listed,
+        [
+            "scan 14 def:scan",
+            "remote add 17 call:handlers::remote_add"
+        ]
+    );
+    // Under subparsers handed in from elsewhere, an f-string name, and a
+    // parser with no `func`.
+    assert_eq!(left_out, 3);
+}
+
+#[test]
+fn click_and_typer_commands_are_their_functions() {
+    let source = r#"
+import click
+import typer
+
+@click.group()
+def cli():
+    pass
+
+@cli.group()
+def remote():
+    pass
+
+@remote.command()
+def add_url():
+    pass
+
+@cli.command()
+def sync_cmd():
+    pass
+
+@click.command(name="prune")
+def prune_old():
+    pass
+
+cli.add_command(prune_old)
+
+app = typer.Typer()
+pins = typer.Typer()
+app.add_typer(pins, name="pin")
+
+@app.command()
+def show_all():
+    pass
+
+@pins.command("rm")
+def remove():
+    pass
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert_eq!(
+        listed,
+        [
+            "remote add-url 14 def:add_url",
+            "prune 22 def:prune_old",
+            "show-all 32 def:show_all",
+            "pin rm 36 def:remove",
+        ]
+    );
+    // `sync_cmd` is `sync-cmd` before click 8.2 and `sync` after it.
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_typer_app_with_one_command_runs_it_without_a_name() {
+    let source = r#"
+import typer
+
+app = typer.Typer()
+
+@app.command()
+def main(name: str):
+    print(name)
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn clap_derive_splits_names_like_clap() {
+    let source = r#"
+#[derive(Subcommand)]
+enum Command {
+    HTTPServer,
+    PromptPack,
+    V2Import,
+}
+
+fn main() {
+    match Cli::parse().command {
+        Command::HTTPServer => serve(),
+        Command::PromptPack => prompt(),
+        Command::V2Import => import(),
+    }
+}
+"#;
+    let (listed, _) = commands(Grammar::Rust, source);
+    assert_eq!(
+        listed,
+        [
+            "http-server 4 call:serve",
+            "prompt-pack 5 call:prompt",
+            "v2-import 6 call:import",
         ]
     );
 }

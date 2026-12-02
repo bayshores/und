@@ -531,6 +531,14 @@ impl GraphIndex {
         &self.nodes
     }
 
+    /// The hash of the own lines of a function or class (see
+    /// `body_hash`), or `None` when it is not known: for a node that is
+    /// neither, and for a map saved before the hash existed. Not known
+    /// is never the same as changed.
+    pub fn body_hash(&self, node: usize) -> Option<&str> {
+        self.nodes.get(node)?.body_hash.as_deref()
+    }
+
     pub fn edges(&self) -> &[Edge] {
         &self.edges
     }

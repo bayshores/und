@@ -28,10 +28,11 @@ use anyhow::{Context, Result};
 
 /// The sentence und says about a database that someone else made.
 pub const FOREIGN_MAP: &str =
-    "this project came with a map that someone else made, so und shows none of the words in it";
+    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
 /// The sentence und says once after it sealed an older map of the person
-/// and deleted the words `und enrich` had written into it.
-pub const DROPPED_WORDS: &str = "und deleted the summaries, lessons and tour that und enrich wrote into this older map, because it cannot tell who wrote them, and `und enrich-plan` writes them again";
+/// and deleted the words `und enrich` had written into it, or the trail,
+/// pins and marks next to it.
+pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
@@ -50,7 +51,7 @@ impl std::fmt::Display for NotYours {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{FOREIGN_MAP}. Run `{FRESH_COMMAND}` to start a map of your own"
+            "{FOREIGN_MAP}. run `{FRESH_COMMAND}` to replace it with a map of your own"
         )
     }
 }
@@ -59,7 +60,7 @@ impl std::error::Error for NotYours {}
 
 /// The sentence und says when a project's `.und` folder, or a file in it,
 /// is a link to another place.
-pub const LINKED_MAP: &str = "und does not open this project's map, because its .und folder or a file in it is a link to another place. Delete the .und folder, then scan again";
+pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. delete the .und folder, then run `und scan`";
 
 /// The error of opening a map through a link (`LINKED_MAP`). Nothing was
 /// written.
@@ -99,7 +100,7 @@ impl std::fmt::Display for NoKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "und cannot use its key in {} ({}), so it opens no map until that is fixed",
+            "und keeps a key in {} to tell your maps from other people's. it could not use that key because {}. und opens no map until that is fixed",
             self.folder.display(),
             self.reason
         )
@@ -107,6 +108,19 @@ impl std::fmt::Display for NoKey {
 }
 
 impl std::error::Error for NoKey {}
+
+/// `error` as a reason after "because": its own sentence, with the
+/// system's error in round brackets after it.
+fn because(error: &anyhow::Error) -> String {
+    let mut chain = error.chain();
+    let first = chain.next().map(ToString::to_string).unwrap_or_default();
+    let rest: Vec<String> = chain.map(ToString::to_string).collect();
+    if rest.is_empty() {
+        first
+    } else {
+        format!("{first} ({})", rest.join(", "))
+    }
+}
 
 /// The key `Store::open` judges maps with: the person's (see
 /// `use_person_settings`), or one for this process only.
@@ -138,7 +152,7 @@ pub(crate) fn key_for_store() -> Result<PersonKey> {
     }
     let key = PersonKey::in_folder(&folder).map_err(|error| NoKey {
         folder: folder.clone(),
-        reason: format!("{error:#}"),
+        reason: because(&error),
     })?;
     *person = Some(key.clone());
     Ok(key)
@@ -166,7 +180,7 @@ impl PersonKey {
             return Ok(key);
         }
         fs::create_dir_all(folder)
-            .with_context(|| format!("could not create the folder {}", folder.display()))?;
+            .with_context(|| format!("und could not make the folder {}", folder.display()))?;
         let key = PersonKey::random();
         let mut name = [0u8; 8];
         getrandom::fill(&mut name).expect("the system gives random bytes");
@@ -184,8 +198,7 @@ impl PersonKey {
         });
         if let Err(error) = written {
             let _ = fs::remove_file(&draft);
-            return Err(error)
-                .with_context(|| format!("could not write the key {}", path.display()));
+            return Err(error).with_context(|| format!("und could not write {}", path.display()));
         }
         let linked = fs::hard_link(&draft, &path);
         let _ = fs::remove_file(&draft);
@@ -193,7 +206,7 @@ impl PersonKey {
             Ok(()) => Ok(key),
             // Another program made it first: use its key.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                read_key(&path)?.context("the key file is gone again")
+                read_key(&path)?.with_context(|| format!("{} was deleted while und was reading it", path.display()))
             }
             // The draft was just written in this folder, so this refusal is
             // the file system's: some (FAT, exFAT, some network shares) have
@@ -206,11 +219,11 @@ impl PersonKey {
                 ) =>
             {
                 Err(anyhow::anyhow!(
-                    "its file system does not allow hard links, which und needs so that two programs starting at once never make two keys"
+                    "the drive the folder is on does not allow hard links, which und needs to make the key safely"
                 ))
             }
             Err(error) => {
-                Err(error).with_context(|| format!("could not write the key {}", path.display()))
+                Err(error).with_context(|| format!("und could not write {}", path.display()))
             }
         }
     }
@@ -239,25 +252,25 @@ impl PersonKey {
 fn read_key(path: &Path) -> Result<Option<PersonKey>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => {
-            anyhow::bail!("{} is a link or a folder, not a key file", path.display())
+            anyhow::bail!("{} is a link or a folder, not a file", path.display())
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()))
+            return Err(error).with_context(|| format!("und could not read {}", path.display()))
         }
     }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()))
+            return Err(error).with_context(|| format!("und could not read {}", path.display()))
         }
     };
     let text = text.trim();
     let mut bytes = [0u8; 32];
     if text.len() != 64 || !is_hex(text) {
-        anyhow::bail!("{} holds no key", path.display());
+        anyhow::bail!("{} does not hold a key that und wrote", path.display());
     }
     for (at, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16)?;

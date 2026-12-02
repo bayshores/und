@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 
+use crate::body_hash::body_hashes;
 use crate::extract::extract;
 use crate::lang::FileClass;
 use crate::manifest::{read_manifests, read_readmes};
@@ -89,6 +90,10 @@ enum FileOutcome {
 struct Processed {
     hash: String,
     facts: FileFacts,
+    /// The hash of the own lines of each of `facts.defs` (`body_hash`),
+    /// made from the text read now, also when the facts come from the
+    /// cache.
+    body_hashes: Vec<Option<String>>,
     reparsed: bool,
 }
 
@@ -158,10 +163,13 @@ pub fn scan_with_progress(
     let mut summaries = Vec::new();
     let mut problems = Vec::new();
     let mut hashes: Vec<Option<(String, bool)>> = Vec::with_capacity(found.len());
+    // The hash of the own lines of each definition, per file.
+    let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
     for (file, outcome) in found.iter().zip(processed) {
         let mut facts = None;
         let mut hash = None;
         let mut loc = None;
+        let mut body = Vec::new();
         match outcome {
             FileOutcome::Other { loc: other_loc } => {
                 loc = other_loc;
@@ -179,10 +187,12 @@ pub fn scan_with_progress(
                 }
                 loc = done.facts.loc;
                 hash = Some((done.hash, done.reparsed));
+                body = done.body_hashes;
                 facts = Some(done.facts);
             }
         }
         hashes.push(hash);
+        body_of.push(body);
         project_files.push(ProjectFile {
             path: file.path.clone(),
             class: file.class,
@@ -196,6 +206,26 @@ pub fn scan_with_progress(
         stats,
         unlinked,
     } = build_graph(&root, &project_files);
+
+    // The hash of each function's and class's own lines goes onto its
+    // node. A node is found by its file, name and lines.
+    let mut by_lines: std::collections::HashMap<(&str, &str, u32, u32), &str> =
+        std::collections::HashMap::new();
+    for (file, body) in project_files.iter().zip(&body_of) {
+        let Some(facts) = &file.facts else { continue };
+        for (def, hash) in facts.defs.iter().zip(body) {
+            if let Some(hash) = hash {
+                by_lines.insert((&file.path, &def.name, def.start_line, def.end_line), hash);
+            }
+        }
+    }
+    for node in &mut graph.nodes {
+        if let (Some(path), Some(start), Some(end)) = (&node.path, node.start_line, node.end_line) {
+            node.body_hash = by_lines
+                .get(&(path.as_str(), node.name.as_str(), start, end))
+                .map(|hash| hash.to_string());
+        }
+    }
 
     // What the manifests and READMEs say, for the map's parts.
     let paths: Vec<&str> = project_files.iter().map(|f| f.path.as_str()).collect();
@@ -271,26 +301,30 @@ fn process_file(
 ) -> Result<Processed, String> {
     let bytes = std::fs::read(root.join(path)).map_err(|e| format!("could not read: {e}"))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
+    // Source files are nearly always UTF-8. Bytes that are not get replaced
+    // by a placeholder character instead of failing the whole file.
+    let source = String::from_utf8_lossy(&bytes);
 
     if let Some(cached) = cached {
         if cached.hash == hash {
-            if let Ok(facts) = serde_json::from_str(&cached.facts_json) {
+            if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
+                let body_hashes = body_hashes(&source, &facts.defs);
                 return Ok(Processed {
                     hash,
                     facts,
+                    body_hashes,
                     reparsed: false,
                 });
             }
         }
     }
 
-    // Source files are nearly always UTF-8. Bytes that are not get replaced
-    // by a placeholder character instead of failing the whole file.
-    let source = String::from_utf8_lossy(&bytes);
     let facts = extract(grammar, &source).map_err(|e| format!("could not parse: {e}"))?;
+    let body_hashes = body_hashes(&source, &facts.defs);
     Ok(Processed {
         hash,
         facts,
+        body_hashes,
         reparsed: true,
     })
 }
