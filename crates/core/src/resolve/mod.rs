@@ -16,7 +16,7 @@
 //! A missing edge is better than a wrong one.
 
 pub mod go;
-mod http;
+pub(crate) mod http;
 pub mod python;
 pub mod rust;
 pub mod tsjs;
@@ -1900,9 +1900,14 @@ fn last_part(path: &str) -> &str {
 /// Graph ids for the definitions of one file: `path#Outer.inner`. If two
 /// definitions would get the same id, later ones get `~2`, `~3`, ...
 fn make_def_ids(file: &ProjectFile) -> Vec<String> {
-    let Some(facts) = &file.facts else {
-        return Vec::new();
-    };
+    match &file.facts {
+        Some(facts) => def_ids(&file.path, facts),
+        None => Vec::new(),
+    }
+}
+
+/// `make_def_ids` for a file's path and facts, as the store keeps them.
+pub(crate) fn def_ids(path: &str, facts: &FileFacts) -> Vec<String> {
     let mut qualified: Vec<String> = Vec::with_capacity(facts.defs.len());
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut ids = Vec::with_capacity(facts.defs.len());
@@ -1918,9 +1923,9 @@ fn make_def_ids(file: &ProjectFile) -> Vec<String> {
         let count = seen.entry(name.clone()).or_insert(0);
         *count += 1;
         ids.push(if *count == 1 {
-            format!("{}#{}", file.path, name)
+            format!("{path}#{name}")
         } else {
-            format!("{}#{}~{}", file.path, name, count)
+            format!("{path}#{name}~{count}")
         });
         qualified.push(name);
     }

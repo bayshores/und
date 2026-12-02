@@ -7,6 +7,7 @@
 //! links are always marked as likely, never as certain.
 
 use super::ProjectFile;
+use crate::model::FileFacts;
 
 /// The parts of an address: `/scans/*/video` -> `scans`, `*`, `video`.
 fn parts(path: &str) -> Vec<&str> {
@@ -43,42 +44,48 @@ fn fit(request: &[&str], answer: &[&str]) -> Option<usize> {
     Some(fixed * 4 + if extra == 0 { 2 } else { 0 })
 }
 
-/// Calls `link(from, to, line)` for each request and the code that
-/// answers it. `def_ids[file][def]` is the graph id of a definition.
-pub(super) fn link_requests(
-    files: &[ProjectFile],
-    def_ids: &[Vec<String>],
-    link: &mut dyn FnMut(&str, &str, u32),
-) {
-    let id = |file: usize, def: Option<usize>| match def {
-        Some(def) => def_ids[file][def].as_str(),
-        None => files[file].path.as_str(),
-    };
-    let mut answers: Vec<(Option<&str>, Vec<&str>, &str)> = Vec::new();
-    for (file, project_file) in files.iter().enumerate() {
-        let Some(facts) = &project_file.facts else {
+/// One request and the routes that fit it best.
+pub(crate) struct Fit {
+    /// The file the request is in: its place in the list given to
+    /// `fit_requests`.
+    pub file: usize,
+    /// The request's place in that file's `requests`.
+    pub request: usize,
+    /// The routes that fit best, as (file, place in that file's
+    /// `routes`), at most one per answering definition. Empty when no
+    /// route fits. More than two is too wide a guess to link.
+    pub routes: Vec<RouteRef>,
+}
+
+/// A route: (file, its place in that file's `routes`).
+pub(crate) type RouteRef = (usize, usize);
+
+/// The most routes a request may fit and still be linked: the same
+/// address in two servers can be either.
+pub(crate) const MOST_ROUTES: usize = 2;
+
+/// Fits every request of `files` to the routes of `files` by method and
+/// address. `None` stands for a file without facts.
+pub(crate) fn fit_requests(files: &[Option<&FileFacts>]) -> Vec<Fit> {
+    let mut answers: Vec<(Option<&str>, Vec<&str>, RouteRef)> = Vec::new();
+    for (file, facts) in files.iter().enumerate() {
+        let Some(facts) = facts else {
             continue;
         };
-        for route in &facts.routes {
-            answers.push((
-                route.method.as_deref(),
-                parts(&route.path),
-                id(file, route.in_def),
-            ));
+        for (place, route) in facts.routes.iter().enumerate() {
+            answers.push((route.method.as_deref(), parts(&route.path), (file, place)));
         }
     }
-    if answers.is_empty() {
-        return;
-    }
-    for (file, project_file) in files.iter().enumerate() {
-        let Some(facts) = &project_file.facts else {
+    let mut fits = Vec::new();
+    for (file, facts) in files.iter().enumerate() {
+        let Some(facts) = facts else {
             continue;
         };
-        for request in &facts.requests {
+        for (place, request) in facts.requests.iter().enumerate() {
             let wanted = parts(&request.path);
-            let mut best: Vec<&str> = Vec::new();
+            let mut best: Vec<RouteRef> = Vec::new();
             let mut best_fit = 0;
-            for (method, answer, target) in &answers {
+            for (method, answer, route) in &answers {
                 if let (Some(a), Some(b)) = (request.method.as_deref(), method) {
                     if a != *b {
                         continue;
@@ -91,20 +98,50 @@ pub(super) fn link_requests(
                     best_fit = score;
                     best.clear();
                 }
-                if score == best_fit && !best.contains(target) {
-                    best.push(target);
+                // Two routes answered by the same definition count once.
+                let answered_by = |&(f, r): &RouteRef| (f, route_def(files, f, r));
+                let target = answered_by(route);
+                if score == best_fit && !best.iter().any(|other| answered_by(other) == target) {
+                    best.push(*route);
                 }
             }
-            // The same address in two servers can be either; more than
-            // two is too wide a guess to draw.
-            if best.len() > 2 {
-                continue;
-            }
-            let from = id(file, request.in_def);
-            for target in best {
-                if target != from {
-                    link(from, target, request.line);
-                }
+            fits.push(Fit {
+                file,
+                request: place,
+                routes: best,
+            });
+        }
+    }
+    fits
+}
+
+/// The definition that answers route `route` of file `file`.
+fn route_def(files: &[Option<&FileFacts>], file: usize, route: usize) -> Option<usize> {
+    files[file].and_then(|facts| facts.routes[route].in_def)
+}
+
+/// Calls `link(from, to, line)` for each request and the code that
+/// answers it. `def_ids[file][def]` is the graph id of a definition.
+pub(super) fn link_requests(
+    files: &[ProjectFile],
+    def_ids: &[Vec<String>],
+    link: &mut dyn FnMut(&str, &str, u32),
+) {
+    let id = |file: usize, def: Option<usize>| match def {
+        Some(def) => def_ids[file][def].as_str(),
+        None => files[file].path.as_str(),
+    };
+    let facts: Vec<Option<&FileFacts>> = files.iter().map(|file| file.facts.as_ref()).collect();
+    for fit in fit_requests(&facts) {
+        if fit.routes.len() > MOST_ROUTES {
+            continue;
+        }
+        let request = &facts[fit.file].expect("a fit is made from facts").requests[fit.request];
+        let from = id(fit.file, request.in_def);
+        for (file, route) in fit.routes {
+            let target = id(file, route_def(&facts, file, route));
+            if target != from {
+                link(from, target, request.line);
             }
         }
     }
