@@ -118,6 +118,92 @@ pub struct Recipe {
     pub show: Vec<String>,
 }
 
+/// The recipe fields the person chose (`Store::set_recipe_edits`). Each
+/// one set wins over the agent's recipe; the rest stay the agent's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeEdits {
+    pub arrangement: Option<Arrangement>,
+    /// Feature keys, from the back of the picture to the front. Keys that
+    /// are gone are dropped and new features are added at the end.
+    pub order: Option<Vec<String>>,
+    /// A key that is gone or hidden falls back to the first in the order.
+    pub lead: Option<String>,
+    /// Whether ways are drawn as lines. Only stored here; it is drawn by
+    /// the work of #232.
+    pub ways: Option<bool>,
+}
+
+impl RecipeEdits {
+    pub fn is_empty(&self) -> bool {
+        self == &RecipeEdits::default()
+    }
+}
+
+/// Which picture the map shows first for a project. The person's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShownBy {
+    /// The picture by feature.
+    #[default]
+    WhatItDoes,
+    /// The exact picture of web app and server.
+    WhereItRuns,
+    /// The building of folders.
+    Folder,
+}
+
+impl ShownBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShownBy::WhatItDoes => "what-it-does",
+            ShownBy::WhereItRuns => "where-it-runs",
+            ShownBy::Folder => "folder",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<ShownBy> {
+        [ShownBy::WhatItDoes, ShownBy::WhereItRuns, ShownBy::Folder]
+            .into_iter()
+            .find(|shown_by| shown_by.as_str() == text)
+    }
+
+    /// The choices offered: "where it runs" only for a project with a web
+    /// app and a server (`has_parts`).
+    pub fn offered(has_parts: bool) -> &'static [ShownBy] {
+        if has_parts {
+            &[ShownBy::WhatItDoes, ShownBy::WhereItRuns, ShownBy::Folder]
+        } else {
+            &[ShownBy::WhatItDoes, ShownBy::Folder]
+        }
+    }
+}
+
+/// The words the agent is asked to write in. The person's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Words {
+    /// For someone new to programming.
+    #[default]
+    Plain,
+    /// For a programmer who is new to this project.
+    Programmer,
+}
+
+impl Words {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Words::Plain => "plain",
+            Words::Programmer => "programmer",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<Words> {
+        [Words::Plain, Words::Programmer]
+            .into_iter()
+            .find(|words| words.as_str() == text)
+    }
+}
+
 /// One stop on the way through a feature (filled in by the second task).
 /// `at` and `line` are checked against the map; `text` is the agent's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +306,9 @@ pub struct Explained {
     /// The features the person hid, in their stored order. They are in
     /// neither `features` nor the recipe, and can be shown again.
     pub hidden: Vec<Feature>,
+    /// The recipe fields that are the person's (`arrangement`, `order`,
+    /// `lead`, `ways`), not the agent's.
+    pub recipe_edited: Vec<String>,
 }
 
 /// A part of an answer that was not stored, and why.

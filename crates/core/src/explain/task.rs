@@ -20,7 +20,7 @@ use std::path::{Component, Path};
 
 use anyhow::{bail, Result};
 
-use super::{cut, normalize_path, strip_controls};
+use super::{cut, normalize_path, strip_controls, Words};
 use crate::lang::is_test_path;
 use crate::layout_parts::build_parts;
 use crate::manifest::Manifest;
@@ -224,7 +224,10 @@ pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> 
     let listed = ranked.len().min(FUNCTIONS_LISTED);
     let has_parts = build_parts(index, requests).is_ok();
 
-    let mut text = FEATURES_TASK.to_string();
+    let mut text = match store.words()? {
+        Words::Plain => FEATURES_TASK.to_string(),
+        Words::Programmer => FEATURES_TASK.replace(PLAIN_ABOUT, PROGRAMMER_ABOUT),
+    };
     text.push('\n');
     text.push_str(DATA_START);
     text.push_str("\n# Project\n");
@@ -505,6 +508,14 @@ fn request_lines(
 // Task B: the way through one feature
 // ---------------------------------------------------------------------------
 
+/// The line of task A about a feature's sentence, for each `Words`.
+const PLAIN_ABOUT: &str = "one plain sentence of at most 160 characters for someone new to programming. No jargon and no file names.";
+const PROGRAMMER_ABOUT: &str = "one sentence of at most 160 characters for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
+
+/// The words of task B about each stop's sentence, for each `Words`.
+const PLAIN_STOP: &str = "At most 240 characters, for someone new to programming, no jargon.";
+const PROGRAMMER_STOP: &str = "At most 240 characters, for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
+
 /// The fixed instructions of task B.
 pub const WAY_TASK: &str = r#"Walk a newcomer through one feature of a software project.
 
@@ -561,6 +572,11 @@ pub fn way_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) -> Re
         (&feature.key, &feature.name, &feature.about),
         &feature.body.functions,
     );
+    // The instructions come first, before any text of the project.
+    let body = match store.words()? {
+        Words::Plain => body,
+        Words::Programmer => body.replacen(PLAIN_STOP, PROGRAMMER_STOP, 1),
+    };
     Ok(finish_task(body, STOP_ANSWER_TOKENS * STOPS_ASSUMED))
 }
 

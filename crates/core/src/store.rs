@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
 
-use crate::explain::{check_name, strip_controls, Explained, Feature, FeatureBody, NewFeature};
+use crate::explain::{
+    check_name, strip_controls, Arrangement, Explained, Feature, FeatureBody, NewFeature,
+    RecipeEdits, ShownBy, Words,
+};
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 
@@ -902,7 +905,7 @@ impl Store {
         let recipe = self
             .meta("explain_recipe")?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        let recipe = crate::explain::stored_recipe(recipe.as_ref(), &features);
+        let (recipe, recipe_edited) = self.recipe_with_edits(recipe, &features)?;
         let agent = match self.meta("explain_agent")? {
             Some(agent) => agent,
             None => first_agent,
@@ -913,7 +916,148 @@ impl Store {
             features,
             recipe,
             hidden,
+            recipe_edited,
         }))
+    }
+
+    /// The agent's stored recipe with the person's fields put over it one
+    /// by one, then checked and completed against the shown features.
+    /// Returns the recipe and the names of the fields that are the
+    /// person's: a `lead` that is gone or hidden is not.
+    fn recipe_with_edits(
+        &self,
+        agent: Option<serde_json::Value>,
+        features: &[Feature],
+    ) -> Result<(crate::explain::Recipe, Vec<String>)> {
+        let edits = self.recipe_edits()?;
+        if edits.is_empty() {
+            let recipe = crate::explain::stored_recipe(agent.as_ref(), features);
+            return Ok((recipe, Vec::new()));
+        }
+        // A recipe und cannot read counts as none: the person's fields
+        // then go over und's default.
+        let mut raw = match agent {
+            Some(serde_json::Value::Object(raw)) => raw,
+            _ => serde_json::Map::new(),
+        };
+        let mut edited = Vec::new();
+        if let Some(arrangement) = edits.arrangement {
+            raw.insert("arrangement".into(), arrangement.as_str().into());
+            edited.push("arrangement".to_string());
+        }
+        if let Some(order) = &edits.order {
+            raw.insert("order".into(), order.clone().into());
+            edited.push("order".to_string());
+        }
+        if let Some(lead) = &edits.lead {
+            if features.iter().any(|feature| &feature.key == lead) {
+                raw.insert("lead".into(), lead.as_str().into());
+                edited.push("lead".to_string());
+            } else {
+                raw.remove("lead");
+            }
+        }
+        if edits.ways.is_some() {
+            edited.push("ways".to_string());
+        }
+        let raw = serde_json::Value::Object(raw);
+        let recipe = crate::explain::stored_recipe(Some(&raw), features);
+        Ok((recipe, edited))
+    }
+
+    /// The recipe fields the person chose for this project. A value that
+    /// is not one und knows counts as not chosen: a `.und` folder can come
+    /// with a project someone else made.
+    pub fn recipe_edits(&self) -> Result<RecipeEdits> {
+        let Some(text) = self.meta("recipe_edits")? else {
+            return Ok(RecipeEdits::default());
+        };
+        let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(&text) else {
+            return Ok(RecipeEdits::default());
+        };
+        let key = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .map(clean_person_text)
+                .filter(|key| !key.is_empty())
+        };
+        Ok(RecipeEdits {
+            arrangement: raw
+                .get("arrangement")
+                .and_then(|value| serde_json::from_value::<Arrangement>(value.clone()).ok()),
+            order: raw.get("order").and_then(|value| {
+                value
+                    .as_array()
+                    .map(|keys| keys.iter().filter_map(key).collect())
+            }),
+            lead: raw.get("lead").and_then(key),
+            ways: raw.get("ways").and_then(serde_json::Value::as_bool),
+        })
+    }
+
+    /// Store the recipe fields the person chose; a field left `None` is the
+    /// agent's again. The agent's own recipe is not changed.
+    pub fn set_recipe_edits(&self, edits: &RecipeEdits) -> Result<()> {
+        if edits.is_empty() {
+            self.remove_meta("recipe_edits")?;
+            return self.mark_changed();
+        }
+        let mut raw = serde_json::Map::new();
+        if let Some(arrangement) = edits.arrangement {
+            raw.insert("arrangement".into(), arrangement.as_str().into());
+        }
+        if let Some(order) = &edits.order {
+            raw.insert("order".into(), order.clone().into());
+        }
+        if let Some(lead) = &edits.lead {
+            raw.insert("lead".into(), lead.as_str().into());
+        }
+        if let Some(ways) = edits.ways {
+            raw.insert("ways".into(), ways.into());
+        }
+        self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
+        self.mark_changed()
+    }
+
+    /// Which picture the map shows first. Not chosen (or a value und does
+    /// not know): the picture by feature when features are stored, else
+    /// the building of folders. Whether "where it runs" can be shown is
+    /// the caller's to check (`ShownBy::offered`).
+    pub fn shown_by(&self) -> Result<ShownBy> {
+        if let Some(shown_by) = self
+            .meta("shown_by")?
+            .and_then(|text| ShownBy::from_name(&text))
+        {
+            return Ok(shown_by);
+        }
+        let features: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM features", [], |row| row.get(0))?;
+        Ok(if features > 0 {
+            ShownBy::WhatItDoes
+        } else {
+            ShownBy::Folder
+        })
+    }
+
+    pub fn set_shown_by(&self, shown_by: ShownBy) -> Result<()> {
+        self.set_meta("shown_by", shown_by.as_str())?;
+        self.mark_changed()
+    }
+
+    /// The words the agent is asked to write in; `Plain` unless the person
+    /// chose otherwise.
+    pub fn words(&self) -> Result<Words> {
+        Ok(self
+            .meta("explain_words")?
+            .and_then(|text| Words::from_name(&text))
+            .unwrap_or_default())
+    }
+
+    /// Choose the words for the next questions to the agent. The stored
+    /// features keep the words they were written in.
+    pub fn set_words(&self, words: Words) -> Result<()> {
+        self.set_meta("explain_words", words.as_str())
     }
 
     /// Replace the stored features with a checked answer, in one
