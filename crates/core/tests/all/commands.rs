@@ -213,7 +213,7 @@ fn und_s_commands_lead_into_und_core() {
             "pin add core/src/pins.rs",
             "pin list core/src/pins.rs",
             "pin remove core/src/pins.rs",
-            "prompt-pack core/src/store.rs",
+            "prompt-pack core/src/path_text.rs",
             "query core/src/store.rs",
             "rehearse core/src/scan.rs",
             "scan core/src/store.rs",
