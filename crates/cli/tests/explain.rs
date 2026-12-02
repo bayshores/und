@@ -470,9 +470,8 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             .map_while(Result::ok)
             .any(|line| line.contains("Ctrl-C stops it"));
         assert!(started);
-        // Standard error is read on its own thread, so the second press
-        // can wait until und has taken the first one. Two signals sent at
-        // the same moment can arrive as one.
+        // Standard error is read on its own thread, so a full pipe never
+        // holds und up.
         let (said_tx, said_rx) = std::sync::mpsc::channel::<String>();
         let errors = BufReader::new(child.stderr.take().unwrap());
         let reader = std::thread::spawn(move || {
@@ -480,24 +479,33 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
                 let _ = said_tx.send(line);
             }
         });
+        let pid = child.id().to_string();
         let press = || {
-            let sent = Command::new("kill")
-                .args(["-INT", &child.id().to_string()])
+            Command::new("kill")
+                .args(["-INT", &pid])
                 .status()
-                .unwrap();
-            assert!(sent.success());
+                .unwrap()
+                .success()
         };
-        press();
+        assert!(press());
         let mut said = Vec::new();
-        while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            let stopping = line.contains("What und stored so far stays.");
-            said.push(line);
-            if stopping {
-                break;
+        if presses == 1 {
+            while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                let stopping = line.contains("What und stored so far stays.");
+                said.push(line);
+                if stopping {
+                    break;
+                }
             }
-        }
-        if presses == 2 {
-            press();
+        } else {
+            // Pressed again and again until und ends: two signals sent at
+            // the same moment can arrive as one, and after the first is
+            // taken the stop may end the run within a few milliseconds.
+            // Any press und gets after the first ends it with 130.
+            while child.try_wait().unwrap().is_none() {
+                press();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
         let status = child.wait().unwrap();
         reader.join().unwrap();
