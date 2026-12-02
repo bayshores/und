@@ -309,6 +309,28 @@ The line is split into words the way a shell splits it, but no shell runs it, so
 
 **From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the ways through them, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
 
+**Make it yours.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, also when its new answer has the same features.
+
+```sh
+und explain my-project --rename looking-at-past-scans "browse scans"   # your own name for a feature
+und explain my-project --rename looking-at-past-scans ""               # the agent's name again
+und explain my-project --hide uploading-a-video                        # leave a feature out of the picture
+und explain my-project --show uploading-a-video                        # bring it back
+und explain my-project --move "src/client.ts#getJson" --to uploading-a-video
+und explain my-project --look islands                                  # strips, islands or building
+und explain my-project --words programmer                              # plain or programmer
+```
+
+A feature is named by its key, which is its first name with dashes, like `looking-at-past-scans`. `und explain my-project --json` lists the key of every feature. A function is named like `src/client.ts#getJson`, as in the map. Each command prints one sentence of what it changed, and `und explain my-project` lists your changes. If a change cannot be made, for example a name that looks like a file or a key that no feature has, und prints the reason and ends with an error.
+
+- **Names.** A name you gave wins over the agent's name for that feature. An empty name gives the agent's name back.
+- **Hidden features.** A hidden feature stays stored. It is not drawn, and `--show` brings it back.
+- **Moved functions.** A moved function stands in the feature you chose, and no longer in the others.
+- **The look.** `strips`, `islands` or `building` is how the picture arranges the features.
+- **The words.** `plain` is for someone new to programming, `programmer` for a programmer who is new to this project. They are what the agent is asked to write in the next time. Features already stored keep the words they were written in.
+
+The agent's tools in und never write these changes. The links between files never change, whatever the agent or you do: they stay the exact map, read from the code.
+
 Without any of this, und shows the exact map, read from the code.
 
 ## See what your agent did

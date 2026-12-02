@@ -148,6 +148,10 @@ fn edits_survive_a_new_answer() {
     project.answer(&good());
     check();
     assert_eq!(project.moves(), [format!("{GET_JSON} -> {UPLOAD}")]);
+    assert_eq!(
+        store.function_moves().unwrap(),
+        [(GET_JSON.to_string(), UPLOAD.to_string())]
+    );
 
     // An empty name gives the agent's name back.
     store.rename_feature(PAST, Some("  ")).unwrap();
