@@ -126,33 +126,54 @@ jobs:
       - uses: actions/checkout@v4
       # Downloading the packages took 8 seconds from a fast mirror and up
       # to 111 seconds from a slow one. The downloaded packages are kept,
-      # keyed on the runner image and the package list, so a run on the
-      # same image installs them without the network.
+      # keyed on the package list and the runner image, so a run on the
+      # same image installs them without the network. After an image
+      # update, a run starts from the newest kept packages of the same
+      # list, and apt downloads only what changed.
       - name: Name the package cache
         id: apt-key
         run: |
           list=$(echo "$GPUI_PACKAGES" | sha256sum | cut -c1-16)
-          echo "key=gpui-apt-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
+          echo "prefix=gpui-apt-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
+          echo "key=gpui-apt-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Restore the downloaded packages
         id: apt-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/gpui-debs
           key: ${{ steps.apt-key.outputs.key }}
+          restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
             sudo dpkg -i ~/gpui-debs/*.deb
           else
-            rm -rf ~/gpui-debs
+            # apt takes a kept package when its version is still the one
+            # to install, and downloads the others.
             mkdir -p ~/gpui-debs/partial
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends \
               -o Dir::Cache::archives="$HOME/gpui-debs" \
               -o APT::Keep-Downloaded-Packages=true $GPUI_PACKAGES
             sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
+            # Keep only the versions now installed, so a later run on this
+            # image never gets two versions of one package.
+            for deb in ~/gpui-debs/*.deb; do
+              name=$(dpkg-deb -f "$deb" Package)
+              if [ "$(dpkg-deb -f "$deb" Version)" != "$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null)" ]; then
+                sudo rm -f "$deb"
+              fi
+            done
           fi
           echo "$(ls ~/gpui-debs | wc -l) packages kept, $(du -sh ~/gpui-debs | cut -f1)"
+      # Saved right away, not at the end of the job: a newer push cancels
+      # the run, and a cancelled job saves nothing at its end.
+      - name: Save the downloaded packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/gpui-debs
+          key: ${{ steps.apt-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
