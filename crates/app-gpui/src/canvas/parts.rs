@@ -1608,9 +1608,11 @@ mod tests {
 mod feature_screens {
     use super::*;
     use crate::canvas::parts_follow::{build_panel, PanelInput, WaySource};
+    use crate::canvas::parts_frame::Measure;
     use crate::canvas::parts_frame::{build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing};
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
+    use und_core::layout_parts::PartsScene;
 
     fn picture() -> &'static (PathBuf, PartsPicture) {
         static PICTURE: std::sync::OnceLock<(PathBuf, PartsPicture)> = std::sync::OnceLock::new();
@@ -1907,5 +1909,140 @@ mod feature_screens {
             assert_eq!(state.feature_key(key), None, "{key}");
         }
         assert!(state.start_tour(), "way 1 follows the requests");
+    }
+
+    /// Each block's name lies inside its block's top face, left to right,
+    /// at the size it is drawn.
+    fn assert_names_fit(frame: &Frame, scene: &PartsScene, measure: &dyn Measure, label: &str) {
+        let view = frame.view.as_ref().expect("a view");
+        let mut named = 0;
+        for op in &frame.ops {
+            let DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                what: Thing::BlockName(block),
+                ..
+            } = op
+            else {
+                continue;
+            };
+            named += 1;
+            let slab = scene.slab(und_core::layout_parts::SlabRef {
+                ground: block.ground,
+                slab: block.slab,
+            });
+            let a = scene.block(*block).area;
+            let top = slab.area.y + slab.area.height + a.height;
+            let roof = [
+                view.at(a.x, top, a.z),
+                view.at(a.x + a.width, top, a.z),
+                view.at(a.x + a.width, top, a.z + a.depth),
+                view.at(a.x, top, a.z + a.depth),
+            ];
+            let left = roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let right = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let width = measure.width(text, *size, gpui::FontWeight::NORMAL, true);
+            assert!(
+                at.x >= left - 0.5 && at.x + width <= right + 0.5,
+                "{label}: {text} ({width:.0} px at {:.0}) is wider than its roof ({left:.0} to {right:.0})",
+                at.x
+            );
+            // Its line lies across the middle of the roof.
+            let middle = at.y + line_height / 2.0;
+            let (low, high) = (
+                roof.iter().map(|p| p.y).fold(f32::MAX, f32::min),
+                roof.iter().map(|p| p.y).fold(f32::MIN, f32::max),
+            );
+            assert!(
+                middle > low && middle < high,
+                "{label}: {text} is off its roof"
+            );
+            assert!(*size >= 8.0, "{label}: {text} is drawn at {size:.1} px");
+        }
+        assert!(named > 0, "{label}: no names");
+    }
+
+    #[test]
+    fn every_block_name_fits_its_roof_at_any_window_size() {
+        let (_, picture) = picture();
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        for window in [1100.0_f32, 1424.0, 1920.0] {
+            for walking in [false, true] {
+                for turn in [0.0_f32, 90.0, 180.0, 270.0] {
+                    let mut state = state();
+                    state.show_by_feature();
+                    if walking {
+                        assert!(run(&mut state, "enter"));
+                    }
+                    let mode = state.mode_now();
+                    let (scene, words) = mode.scene(picture);
+                    let room = if walking {
+                        (window - crate::views::frame::PANEL_WIDTH - 6.0, 838.0)
+                    } else {
+                        (window, 838.0)
+                    };
+                    let frame = build_frame(
+                        &FrameInput {
+                            scene,
+                            words,
+                            camera: crate::canvas::stack::StackCamera {
+                                turn: FIRST_CAMERA.turn + turn,
+                                ..FIRST_CAMERA
+                            },
+                            colors: &colors,
+                            size: room,
+                            t: 30.0,
+                            reduce_motion: true,
+                            pointer: None,
+                            press: None,
+                            follow: [None; 3],
+                            mode: mode.with(picture, room.0, true),
+                        },
+                        &measure,
+                    );
+                    let label = format!("{window} px, walking {walking}, turned {turn}");
+                    assert_names_fit(&frame, scene, &measure, &label);
+                    // No feature's name is cut by the window's edge.
+                    for op in &frame.ops {
+                        if let DrawOp::Text {
+                            text,
+                            at,
+                            size,
+                            weight,
+                            what: Thing::FeatureName(_),
+                            ..
+                        } = op
+                        {
+                            let width = measure.width(text, *size, *weight, false);
+                            assert!(
+                                at.x >= 0.0 && at.x + width <= room.0 + 0.5,
+                                "{label}: {text} is cut"
+                            );
+                        }
+                    }
+                    // On the picture by feature every block has its name.
+                    let blocks = frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| match op.what() {
+                            Thing::Block(at) => Some(at),
+                            _ => None,
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let names = frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| match op.what() {
+                            Thing::BlockName(at) => Some(at),
+                            _ => None,
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(blocks, names, "{label}");
+                }
+            }
+        }
     }
 }

@@ -64,6 +64,11 @@ const KEY_WORDS_HEIGHT: f32 = 26.0;
 const PICTURE_TOP: f32 = 120.0;
 const PICTURE_BOTTOM: f32 = 95.0;
 const PICTURE_SIDE: f32 = 48.0;
+/// The side margin the picture by feature may shrink to, so that the
+/// blocks' names fit on a narrow window.
+const NAME_ROOM_SIDE: f32 = 12.0;
+/// The room left at each end of a block's name on its top face.
+const NAME_END_ROOM: f32 = 6.0;
 /// A note keeps this far from the edges and from other text.
 const EDGE: f32 = 16.0;
 const NOTE_PAD: f32 = 8.0;
@@ -76,7 +81,7 @@ const WARNING_WIDTH: f32 = 300.0;
 /// Names on blocks, beside slabs and on bridges, in the code font.
 const BLOCK_NAME_SIZE: f32 = 11.0;
 /// How much smaller a block's name may get to fit on its roof.
-const MIN_NAME_SHRINK: f32 = 0.75;
+const MIN_NAME_SHRINK: f32 = 8.0 / BLOCK_NAME_SIZE;
 const FILE_NAME_SIZE: f32 = 11.0;
 const TAG_SIZE: f32 = 11.5;
 const TAG_HEIGHT: f32 = 19.0;
@@ -2118,15 +2123,11 @@ fn rest_block_names(
                     view.at(a.x + a.width, top, a.z + a.depth),
                     view.at(a.x, top, a.z + a.depth),
                 ];
-                let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
-                    - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
-                let shrink = ((reach - 8.0) / width).clamp(MIN_NAME_SHRINK, 1.0);
-                let fits = width * shrink + 8.0 <= reach + 0.01;
-                if !fits && !by_feature {
-                    continue;
-                }
-                let k = if fits { shrink } else { 1.0 };
-                let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+                let (k, middle) = match name_fit(&roof, width) {
+                    Some(fit) => fit,
+                    None if by_feature => (MIN_NAME_SHRINK, roof_middle(&roof)),
+                    None => continue,
+                };
                 names.push(Bounds {
                     origin: point(middle.x - width * k / 2.0, middle.y - 9.0 * k),
                     size: size(width * k, 18.0 * k),
@@ -2214,6 +2215,123 @@ fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> 
         (corners[leftmost].y + corners[next].y) / 2.0,
     );
     Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
+}
+
+/// The middle of a block's top face on the screen.
+fn roof_middle(roof: &[Pt; 4]) -> Pt {
+    point(
+        roof.iter().map(|p| p.x).sum::<f32>() / 4.0,
+        roof.iter().map(|p| p.y).sum::<f32>() / 4.0,
+    )
+}
+
+/// The largest share of the normal size (down to `MIN_NAME_SHRINK`) at
+/// which a name `width` wide at the normal size is no wider than its
+/// block's top face on the screen, with a little room at both ends, and
+/// the middle of its line: the middle of the face. `None` when it is wider
+/// even at the smallest size.
+fn name_fit(roof: &[Pt; 4], width: f32) -> Option<(f32, Pt)> {
+    let left = roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+    let right = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+    let k = ((right - left - 2.0 * NAME_END_ROOM) / width).min(1.0);
+    (k >= MIN_NAME_SHRINK - 1e-4).then(|| (k, roof_middle(roof)))
+}
+
+/// `view`, moved in on the stops of the walked feature by as much as
+/// every block's name needs to fit its roof at the smallest size, and
+/// centered on those stops. `view` itself when the names fit already.
+/// How much larger the picture must be drawn for every block's name to
+/// fit its roof at the smallest size: 1 when they fit already.
+fn names_need(
+    view: &FrameView,
+    scene: &PartsScene,
+    words: &PartsWords,
+    measure: &dyn Measure,
+) -> f32 {
+    let mut need: f32 = 1.0;
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            for (b, block) in slab.blocks.iter().enumerate() {
+                let a = block.area;
+                let y = slab.area.y + slab.area.height + a.height;
+                let corners = [
+                    view.at(a.x, y, a.z),
+                    view.at(a.x + a.width, y, a.z),
+                    view.at(a.x + a.width, y, a.z + a.depth),
+                    view.at(a.x, y, a.z + a.depth),
+                ];
+                let xs = corners.map(|p| p.x);
+                let ys = corners.map(|p| p.y);
+                let roof = [
+                    point(xs[0], ys[0]),
+                    point(xs[1], ys[1]),
+                    point(xs[2], ys[2]),
+                    point(xs[3], ys[3]),
+                ];
+                let width = measure.width(
+                    &words.blocks[g][s][b],
+                    BLOCK_NAME_SIZE,
+                    FontWeight::NORMAL,
+                    true,
+                );
+                // How much larger the roof must be for the name to fit.
+                let middle = roof_middle(&roof);
+                let grown = |by: f32| {
+                    roof.map(|p| {
+                        point(
+                            middle.x + (p.x - middle.x) * by,
+                            middle.y + (p.y - middle.y) * by,
+                        )
+                    })
+                };
+                let mut by = 1.0;
+                while name_fit(&grown(by), width).is_none() && by < 4.0 {
+                    by += 0.02;
+                }
+                need = need.max(by);
+            }
+        }
+    }
+    need
+}
+
+fn closer_on_walk(
+    view: FrameView,
+    scene: &PartsScene,
+    words: &PartsWords,
+    following: &Following,
+    room: (f32, f32),
+    top: f32,
+    measure: &dyn Measure,
+) -> FrameView {
+    let need = names_need(&view, scene, words, measure);
+    if need <= 1.0 {
+        return view;
+    }
+    let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+    for stop in &following.way.stops {
+        let area = match stop.on {
+            StopOn::Block(at) => scene.block(at).area,
+            StopOn::Slab(at) => scene.slab(at).area,
+            StopOn::Nowhere => continue,
+        };
+        for (x, y, z) in area.corners() {
+            let p = view.at(x, y, z);
+            low = point(low.x.min(p.x), low.y.min(p.y));
+            high = point(high.x.max(p.x), high.y.max(p.y));
+        }
+    }
+    if low.x > high.x {
+        return view;
+    }
+    let center = point((low.x + high.x) / 2.0, (low.y + high.y) / 2.0);
+    let goal = point(room.0 / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
+    FrameView {
+        left: goal.x - (center.x - view.left) * need,
+        top: goal.y - (center.y - view.top) * need,
+        scale: view.scale * need,
+        ..view
+    }
 }
 
 /// The point at `share` (0 to 1) along a bridge's length, on its top.
@@ -2447,6 +2565,88 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         bare,
         picture_top,
     );
+    // While a feature is walked the picture is narrower, beside the
+    // reading panel. When a block's name would not fit its roof even at
+    // the smallest size, the camera moves in on the feature's stops.
+    let view = match (view, &following) {
+        (Some(view), Some(following)) if walking => Some(closer_on_walk(
+            view,
+            scene,
+            words,
+            following,
+            (mode.fit_width.unwrap_or(room.0), room.1),
+            picture_top.unwrap_or(PICTURE_TOP),
+            measure,
+        )),
+        // On the picture by feature, the picture may take the side margins
+        // for that, but no more.
+        (Some(view), None) if explained.is_some() => {
+            let need = names_need(&view, scene, words, measure);
+            let width = mode.fit_width.unwrap_or(room.0);
+            let top = picture_top.unwrap_or(PICTURE_TOP);
+            let middle = point(width / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
+            // As far as every block, and the names of the parts and the
+            // features, stay inside the window; the bare ends of a ground
+            // may go past its edge.
+            let mut most = f32::MAX;
+            let mut keep = |p: Pt| {
+                let (low, high) = (
+                    point(NAME_ROOM_SIDE, top - 24.0),
+                    point(width - NAME_ROOM_SIDE, room.1 - PICTURE_BOTTOM + 24.0),
+                );
+                for (at, middle, low, high) in [
+                    (p.x, middle.x, low.x, high.x),
+                    (p.y, middle.y, low.y, high.y),
+                ] {
+                    if at > middle + 0.5 {
+                        most = most.min((high - middle) / (at - middle));
+                    } else if at < middle - 0.5 {
+                        most = most.min((middle - low) / (middle - at));
+                    }
+                }
+            };
+            for ground in &scene.grounds {
+                for slab in &ground.slabs {
+                    for block in &slab.blocks {
+                        for (x, y, z) in block.area.corners() {
+                            keep(view.at(x, y, z));
+                        }
+                    }
+                }
+            }
+            for g in 0..scene.grounds.len() {
+                if let Some(at) = ground_name_at(scene, &view, g) {
+                    keep(at);
+                }
+            }
+            if let Some(said) = explained.and_then(|ex| ex.words) {
+                let mut probe = Vec::new();
+                for (_, area) in features::feature_name_ops(
+                    &mut probe,
+                    scene,
+                    &view,
+                    said,
+                    colors,
+                    measure,
+                    |_| 1.0,
+                ) {
+                    keep(area.origin);
+                    keep(point(
+                        area.origin.x + area.size.width,
+                        area.origin.y + area.size.height,
+                    ));
+                }
+            }
+            let grow = need.min(most).max(1.0);
+            Some(FrameView {
+                left: middle.x - (middle.x - view.left) * grow,
+                top: middle.y - (middle.y - view.top) * grow,
+                scale: view.scale * grow,
+                ..view
+            })
+        }
+        (view, _) => view,
+    };
 
     // The notes: their dots, sentences and places. While a request is
     // followed the reading panel speaks instead.
@@ -2879,8 +3079,6 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     view.at(a.x + a.width, top, a.z + a.depth),
                     view.at(a.x, top, a.z + a.depth),
                 ];
-                let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
-                    - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
                 let pointed_here = chosen(Target::Block(at));
                 let look = match (&following, found) {
                     (Some(following), _) => Some(following.block_look(at)),
@@ -2888,19 +3086,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (None, None) => explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                 };
                 let on_way = look.is_some_and(|look| look != Look::Dim);
-                // A name a little wider than its roof gets a little smaller;
-                // on the picture by feature every block keeps its name.
-                let shrink = ((reach - 8.0) / width).clamp(MIN_NAME_SHRINK, 1.0);
-                let fits = width * shrink + 8.0 <= reach + 0.01;
-                if !fits && !pointed_here && !on_way && !by_feature {
-                    continue;
-                }
-                let (size, width) = if fits {
-                    (BLOCK_NAME_SIZE * shrink, width * shrink)
-                } else {
-                    (BLOCK_NAME_SIZE, width)
+                // A name lies inside its roof, a little smaller when the
+                // roof is narrow. On the picture by feature every block keeps
+                // its name: while a feature is walked the camera moves in
+                // until each fits (`closer_on_walk`).
+                let (k, middle) = match name_fit(&roof, width) {
+                    Some(fit) => fit,
+                    None if pointed_here || on_way || by_feature => {
+                        (MIN_NAME_SHRINK, roof_middle(&roof))
+                    }
+                    None => continue,
                 };
-                let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+                let (size, width) = (BLOCK_NAME_SIZE * k, width * k);
                 let color = look.map_or(colors.text, |look| name_color(look, colors));
                 ops.push(DrawOp::Text {
                     text: name.clone(),
@@ -2913,7 +3110,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     color: color.opacity(alpha),
                     weight: FontWeight::NORMAL,
                     mono: true,
-                    halo: pointed_here.then_some(colors.canvas.opacity(0.9 * alpha)),
+                    // Dark letters on a lit roof keep a light edge, so the
+                    // ends of a name stay readable where the roof narrows.
+                    halo: if color.l < 0.5 {
+                        Some(colors.white.opacity(0.85 * alpha))
+                    } else {
+                        pointed_here.then_some(colors.canvas.opacity(0.9 * alpha))
+                    },
                     what: Thing::BlockName(at),
                 });
             }
@@ -3011,6 +3214,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     )
                 }
             });
+        // A name the window would cut (the camera moved in on a walked
+        // feature) is left out whole.
+        let width = mode.fit_width.unwrap_or(room.0);
+        let cut: Vec<usize> = boxes
+            .iter()
+            .filter(|(_, area)| area.origin.x < 0.0 || area.origin.x + area.size.width > width)
+            .map(|(g, _)| *g)
+            .collect();
+        ops.retain(
+            |op| !matches!(op, DrawOp::Text { what: Thing::FeatureName(g), .. } if cut.contains(g)),
+        );
+        let boxes = boxes.into_iter().filter(|(g, _)| !cut.contains(g));
         // A click on a feature's name walks it.
         for (g, area) in boxes {
             hits.push(Hit {

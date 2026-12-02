@@ -707,7 +707,7 @@ mod tests {
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
         assert!(state.show_by_feature());
-        let write = |name: &str, state: &PartsState| {
+        let write = |name: &str, state: &PartsState, window: (f32, f32)| {
             let mode = state.mode_now();
             let room = if state.follow.is_some() {
                 (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
@@ -750,16 +750,20 @@ mod tests {
             }
             std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
         };
-        write("b3", &state);
+        write("b3", &state, window);
+        write("b3-1100", &state, (1100.0, window.1));
         assert!(state.run_feature_action(ActionKey::Walk));
-        write("b4-first", &state);
+        write("b4-first", &state, window);
+        write("b4-first-1100", &state, (1100.0, window.1));
         for _ in 0..3 {
             assert!(state.step(1));
         }
-        write("b4", &state);
+        write("b4", &state, window);
+        write("b4-1100", &state, (1100.0, window.1));
+        write("b4-1920", &state, (1920.0, 1080.0));
         assert!(state.run_feature_action(ActionKey::GotIt));
         assert!(state.run_feature_action(ActionKey::Exact));
-        write("exact", &state);
+        write("exact", &state, window);
     }
 
     /// Plays the screens of the picture by feature through the app's own
