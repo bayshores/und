@@ -103,20 +103,16 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
-      - name: Time each test (measuring aid)
+      - name: Time the core tests by thread count (measuring aid)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          echo "processors: $NUMBER_OF_PROCESSORS"
           powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
-          start=$(date +%s)
-          RUSTC_BOOTSTRAP=1 cargo test -- --test-threads=1 -Z unstable-options --report-time > "$RUNNER_TEMP/out.txt" 2>&1 || true
-          echo "one test at a time, with the rebuild: $(( $(date +%s) - start )) s"
-          grep -E "Running|Finished|test result" "$RUNNER_TEMP/out.txt"
-          sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/T \2 \1/p' "$RUNNER_TEMP/out.txt"
-          RUSTC_BOOTSTRAP=1 cargo test -p und-core --test all -- -Z unstable-options --report-time > "$RUNNER_TEMP/par.txt" 2>&1 || true
-          grep -E "test result" "$RUNNER_TEMP/par.txt"
-          sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/P \2 \1/p' "$RUNNER_TEMP/par.txt"
+          for round in 1 2; do
+            for threads in 1 2 4 8; do
+              cargo test -q -p und-core --test all -- --test-threads=$threads 2>&1 | grep "test result" | sed "s/^/round $round threads $threads: /"
+            done
+          done
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
