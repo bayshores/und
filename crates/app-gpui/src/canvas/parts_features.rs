@@ -518,6 +518,21 @@ fn name_steps() -> ((f32, f32), (f32, f32)) {
     )
 }
 
+/// Measures text before a window exists, on the wide side of the app's
+/// faces, so that room made with it is enough.
+pub struct WideMeasure;
+
+impl Measure for WideMeasure {
+    fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+        let per = if mono || weight == FontWeight::BOLD {
+            0.62
+        } else {
+            0.58
+        };
+        text.chars().count() as f32 * size * per
+    }
+}
+
 /// The width and height of a feature's name, in scene units.
 fn name_size(name: &str, measure: &dyn Measure) -> (f32, f32) {
     let width = measure.width(name, FEATURE_NAME_SIZE, FontWeight::BOLD, false) / FEATURE_NAME_SIZE
@@ -552,7 +567,8 @@ pub fn feature_name_ops(
     colors: &PartsColors,
     measure: &dyn Measure,
     alpha: impl Fn(usize) -> f32,
-) {
+) -> Vec<(usize, gpui::Bounds<f32>)> {
+    let mut boxes = Vec::new();
     let (_, up) = name_steps();
     for (g, ground) in scene.grounds.iter().enumerate() {
         let Some(feature) = ground.feature.and_then(|f| words.explained.features.get(f)) else {
@@ -571,6 +587,16 @@ pub fn feature_name_ops(
             a.z + a.depth - NAME_TOP_GAP,
         );
         let size = NAME_SIZE * view.scale;
+        boxes.push((
+            g,
+            gpui::Bounds {
+                origin: corner,
+                size: gpui::size(
+                    measure.width(&name, size, FontWeight::BOLD, false),
+                    size * NAME_LINE,
+                ),
+            },
+        ));
         ops.push(DrawOp::Text {
             text: name,
             at: corner,
@@ -583,6 +609,7 @@ pub fn feature_name_ops(
             what: Thing::FeatureName(g),
         });
     }
+    boxes
 }
 
 /// The stub of a warning: a short bar in the warning color lying on the
@@ -1039,8 +1066,11 @@ mod tests {
             texts(&frame, |what| what == Thing::Mark).join(" "),
             "Claude Code wrote this"
         );
-        // No keys yet: they come with the screens.
-        assert!(texts(&frame, |what| matches!(what, Thing::KeyWords(_))).is_empty());
+        // With no way to walk, only the key for the exact picture.
+        assert_eq!(
+            texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
+            ["show the exact picture"]
+        );
     }
 
     #[test]
@@ -1448,6 +1478,60 @@ mod tests {
                         assert!(
                             !bounds.intersects(name),
                             "{label}: the tag of bridge {t} covers the name of {at:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_keeps_clear_of_every_part_name() {
+        use crate::canvas::parts_frame::PART_NAME_CLEAR;
+        let warned = sample::webapp("notes-clear", true, &CharMeasure);
+        let eight = sample::many(8, &CharMeasure);
+        for (label, picture) in [("webapp", &warned), ("eight", &eight)] {
+            for (view, camera) in four_views().into_iter().enumerate() {
+                let mode = ExplainedMode {
+                    agent: "Claude Code",
+                    words: Some(&picture.said),
+                    progress: Progress::Shown,
+                };
+                let frame = frame_from(&picture.scene, &picture.words, mode, 30.0, true, camera);
+                let label = format!("{label}, view {view}");
+                let names: Vec<gpui::Bounds<f32>> = frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op.what(), Thing::GroundName(_)))
+                    .filter_map(letters_of)
+                    .collect();
+                assert!(!names.is_empty(), "{label}");
+                let notes: Vec<gpui::Bounds<f32>> = frame
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(op, DrawOp::Text { .. }) && matches!(op.what(), Thing::Note(_))
+                    })
+                    .filter_map(letters_of)
+                    .collect();
+                // The sample with eight features has no warning.
+                assert!(
+                    label.starts_with("eight") || !notes.is_empty(),
+                    "{label}: no note"
+                );
+                for note in &notes {
+                    for name in &names {
+                        // Apart by the room in one direction at least: then
+                        // they share no line either within that distance.
+                        let apart_x = note.origin.x
+                            >= name.origin.x + name.size.width + PART_NAME_CLEAR
+                            || name.origin.x >= note.origin.x + note.size.width + PART_NAME_CLEAR;
+                        let apart_y = note.origin.y
+                            >= name.origin.y + name.size.height + PART_NAME_CLEAR
+                            || name.origin.y >= note.origin.y + note.size.height + PART_NAME_CLEAR;
+                        assert!(
+                            apart_x || apart_y,
+                            "{label}: a note at {note:?} is near a part name at {name:?}"
                         );
                     }
                 }

@@ -1,5 +1,6 @@
-//! Following one request on the new picture (board A2): the way of each
-//! bridge, read from the project once; how each box looks while one is
+//! Following one request on the new picture (board A2), or walking one
+//! feature an agent explained (board B4): the way of each bridge or
+//! feature, read from the project once; how each box looks while one is
 //! followed; the numbered flags on the stops; the top line; and the
 //! reading panel with its sentence and the real code.
 //!
@@ -34,7 +35,15 @@ pub enum StopOn {
     Nowhere,
 }
 
-/// One function on the way of a request.
+/// A note an agent wrote about a stop's function, shown under its code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaidNote {
+    pub kind: und_core::explain::NoteKind,
+    pub line: u32,
+    pub text: String,
+}
+
+/// One function on the way of a request, or of a feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WayStop {
     /// The function's node (`GraphIndex::nodes()`).
@@ -46,22 +55,50 @@ pub struct WayStop {
     /// The line where the next thing happens, counted from 1.
     pub line: u32,
     pub leads: Leads,
-    pub side: GroundSide,
+    /// The side of the ground it stands on, when it stands on one: its
+    /// name takes the part's color.
+    pub side: Option<GroundSide>,
     pub on: StopOn,
     /// About twelve lines of the file around `line`: (number, text).
     pub code: Vec<(u32, String)>,
+    /// The agent's sentence about this stop; `None` on a request's way,
+    /// whose sentence is made from the code's own names.
+    pub said: Option<String>,
+    /// The agent's notes about this stop's function.
+    pub notes: Vec<SaidNote>,
 }
 
-/// The way of the request of one bridge.
+/// What a way goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaySource {
+    /// The request of one bridge.
+    Request(usize),
+    /// A feature an agent explained, by key.
+    Feature(String),
+}
+
+/// The way of the request of one bridge, or through one feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
-    pub bridge: usize,
-    /// "POST /scans".
-    pub request: String,
+    pub source: WaySource,
+    /// "POST /scans", or the feature's name: "uploading a video".
+    pub title: String,
     /// `false` when no calls lead from where the web app starts to the
     /// sender: the way begins at the sender.
     pub from_start: bool,
     pub stops: Vec<WayStop>,
+    /// The agent that wrote the sentences, for the mark line.
+    pub agent: Option<String>,
+}
+
+impl Way {
+    /// The bridge of a request's way.
+    pub fn bridge(&self) -> Option<usize> {
+        match self.source {
+            WaySource::Request(bridge) => Some(bridge),
+            WaySource::Feature(_) => None,
+        }
+    }
 }
 
 /// How many lines of code the panel shows around a stop's line.
@@ -182,11 +219,11 @@ pub fn ways_of(
                         .clone()
                         .unwrap_or_else(|| nodes[stop.file].id.clone());
                     let (on, side) = stop_on(scene, stop.node, stop.file);
-                    let side = side.unwrap_or(if stop.leads == Leads::Answers {
+                    let side = side.or(Some(if stop.leads == Leads::Answers {
                         GroundSide::Answers
                     } else {
                         GroundSide::Sends
-                    });
+                    }));
                     let code = source(&path)
                         .map(|text| code_around(&text, stop.line))
                         .unwrap_or_default();
@@ -199,17 +236,163 @@ pub fn ways_of(
                         side,
                         on,
                         code,
+                        said: None,
+                        notes: Vec::new(),
                     }
                 })
                 .collect();
             Some(Way {
-                bridge: b,
-                request: request_words(bridge.method.as_deref(), &bridge.path),
+                source: WaySource::Request(b),
+                title: request_words(bridge.method.as_deref(), &bridge.path),
                 from_start: chain.from_start,
                 stops,
+                agent: None,
             })
         })
         .collect()
+}
+
+/// The way through each feature of `explained`, by feature, on `scene`
+/// (the picture by feature, or any other): the agent's stops with its
+/// sentences and notes. A stop whose file changed since the agent read it
+/// is left out, as its line may be wrong; a feature with no stop left is
+/// walked through its blocks in order, each with the feature's sentence.
+pub fn walks_of(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    explained: &und_core::explain::Explained,
+    root: Option<&Path>,
+) -> Vec<Way> {
+    let texts: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    let source = |path: &str| -> Option<String> {
+        let root = root?;
+        texts
+            .borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| std::fs::read_to_string(root.join(path)).ok())
+            .clone()
+    };
+    let nodes = index.nodes();
+    let file_of = |id: &str| id.split('#').next().unwrap_or(id).to_string();
+    let stop_at = |node: usize, line: u32, said: String, notes: Vec<SaidNote>| {
+        let file = index.file_of(node).unwrap_or(node);
+        let path = nodes[file]
+            .path
+            .clone()
+            .unwrap_or_else(|| nodes[file].id.clone());
+        let (on, side) = stop_on(scene, node, file);
+        let code = source(&path)
+            .map(|text| code_around(&text, line))
+            .unwrap_or_default();
+        WayStop {
+            node,
+            name: nodes[node].name.clone(),
+            path,
+            line,
+            leads: if side == Some(GroundSide::Answers) {
+                Leads::Answers
+            } else {
+                Leads::Calls
+            },
+            side,
+            on,
+            code,
+            said: Some(said),
+            notes,
+        }
+    };
+    explained
+        .features
+        .iter()
+        .map(|feature| {
+            let fresh = |id: &str| !feature.stale_files.contains(&file_of(id));
+            let notes_at = |id: &str| -> Vec<SaidNote> {
+                feature
+                    .body
+                    .notes
+                    .iter()
+                    .filter(|note| note.at == id && fresh(&note.at))
+                    .map(|note| SaidNote {
+                        kind: note.kind,
+                        line: note.line,
+                        text: note.text.clone(),
+                    })
+                    .collect()
+            };
+            let mut stops: Vec<WayStop> = feature
+                .body
+                .way
+                .iter()
+                .filter(|stop| fresh(&stop.at))
+                .filter_map(|stop| {
+                    let node = index.node_index(&stop.at)?;
+                    Some(stop_at(
+                        node,
+                        stop.line,
+                        stop.text.clone(),
+                        notes_at(&stop.at),
+                    ))
+                })
+                .collect();
+            if stops.is_empty() {
+                // Its blocks in the order of the agent's functions.
+                stops = feature
+                    .body
+                    .functions
+                    .iter()
+                    .filter_map(|id| {
+                        let node = index.node_index(id)?;
+                        let line = nodes[node].start_line.unwrap_or(1);
+                        Some(stop_at(node, line, feature.about.clone(), notes_at(id)))
+                    })
+                    .filter(|stop| stop.on != StopOn::Nowhere)
+                    .collect();
+            }
+            Way {
+                source: WaySource::Feature(feature.key.clone()),
+                title: feature.name.to_lowercase(),
+                from_start: true,
+                stops,
+                agent: Some(feature.agent.clone()),
+            }
+        })
+        .collect()
+}
+
+/// "upload a video" from "uploading a video": the feature's name as what
+/// a person does. `None` when the name does not start with an -ing word.
+pub fn doing(name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    let (first, rest) = name.split_once(' ').unwrap_or((name.as_str(), ""));
+    let stem = first.strip_suffix("ing").filter(|stem| stem.len() >= 2)?;
+    let bytes = stem.as_bytes();
+    let n = bytes.len();
+    let vowel = |c: u8| b"aeiou".contains(&c);
+    let last = bytes[n - 1];
+    let verb = if n >= 3 && last == bytes[n - 2] && !b"lsz".contains(&last) {
+        // "running" -> "run", "stopping" -> "stop".
+        stem[..n - 1].to_string()
+    } else if b"vc".contains(&last) || stem.ends_with("us") {
+        // "saving" -> "save", "placing" -> "place", "using" -> "use".
+        format!("{stem}e")
+    } else if n >= 3
+        && !vowel(last)
+        && vowel(bytes[n - 2])
+        && !vowel(bytes[n - 3])
+        && !b"wxyrn".contains(&last)
+        && !stem.ends_with("it")
+    {
+        // "making" -> "make", "deleting" -> "delete"; "upload", "open",
+        // "edit" keep their ending.
+        format!("{stem}e")
+    } else {
+        stem.to_string()
+    };
+    Some(if rest.is_empty() {
+        verb
+    } else {
+        format!("{verb} {rest}")
+    })
 }
 
 /// The request being followed, at one moment.
@@ -278,11 +461,30 @@ impl Following<'_> {
         self.look_at(StopOn::Block(at), self.stop)
     }
 
+    /// A request's bridge is lit; on a feature's way, a bridge between two
+    /// of its stops is.
     pub fn bridge_look(&self, bridge: usize) -> Look {
-        if bridge == self.way.bridge {
+        if self.way.bridge() == Some(bridge) {
             Look::Lit
         } else {
             Look::Dim
+        }
+    }
+
+    /// `bridge_look`, knowing the scene: on a feature's way, a bridge from
+    /// one of its stops to another is lit.
+    pub fn bridge_look_on(&self, scene: &PartsScene, bridge: usize) -> Look {
+        match (&self.way.source, scene.bridges.get(bridge)) {
+            (WaySource::Feature(_), Some(b)) => {
+                let on_way = |on: StopOn| self.way.stops.iter().any(|stop| stop.on == on);
+                let from = b.from_block.is_some_and(|at| on_way(StopOn::Block(at)));
+                if from && on_way(StopOn::Block(b.to_block)) {
+                    Look::Lit
+                } else {
+                    Look::Dim
+                }
+            }
+            _ => self.bridge_look(bridge),
         }
     }
 
@@ -319,6 +521,7 @@ impl Following<'_> {
     /// The light that runs along the bridge once when the step crosses
     /// it, from the stop that sends to the one that answers.
     pub fn crossing_light(&self, reduce_motion: bool) -> Option<BridgeLight> {
+        self.way.bridge()?;
         let before = self.came_from?;
         let crossed = self.way.stops.get(before)?.leads == Leads::Sends
             && self.way.stops.get(self.stop)?.leads == Leads::Answers;
@@ -389,10 +592,22 @@ const LINE_SIZE: f32 = 26.0;
 /// to the server", or from the first function when no click is known.
 pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Vec<Piece> {
     let way = following.way;
+    if let WaySource::Feature(_) = way.source {
+        // "what happens when you upload a video", or the feature's name.
+        return match doing(&way.title) {
+            Some(doing) => vec![Piece::plain(
+                &format!("what happens when you {doing}"),
+                colors.text,
+                LINE_SIZE,
+            )
+            .bold()],
+            None => vec![Piece::plain(&way.title, colors.text, LINE_SIZE).bold()],
+        };
+    }
     let first = way.stops.first();
     let mut pieces = vec![
         Piece::plain("following", colors.text, LINE_SIZE).bold(),
-        Piece::plain(&way.request, colors.bridge_word, LINE_SIZE)
+        Piece::plain(&way.title, colors.bridge_word, LINE_SIZE)
             .bold()
             .whole(),
     ];
@@ -403,7 +618,7 @@ pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Ve
         Some(first) => {
             pieces.push(Piece::plain("from", colors.text, LINE_SIZE).bold());
             pieces.push(
-                Piece::plain(&first.name, colors.part_color(first.side), LINE_SIZE)
+                Piece::plain(&first.name, side_color(first.side, colors), LINE_SIZE)
                     .bold()
                     .mono(),
             );
@@ -542,13 +757,25 @@ const CODE_GAP: f32 = 33.0;
 const CODE_SIZE: f32 = 13.5;
 const CODE_ROW: f32 = 22.0;
 const CODE_ITEM_GAP: f32 = 6.0;
+/// The mark line under the agent's sentence, and the notes under the code.
+const MARK_GAP: f32 = 8.0;
+const MARK_SIZE: f32 = 16.0;
+const MARK_ROW: f32 = 22.0;
+const NOTES_GAP: f32 = 16.0;
+const NOTE_SIZE: f32 = 15.0;
+const NOTE_ROW: f32 = 22.0;
 /// The right edge of the line numbers, and the left edge of the code.
 const NUMBER_RIGHT: f32 = 48.0;
 const CODE_LEFT: f32 = 65.0;
 
+/// The color of a name on `side`; the text color off any ground.
+fn side_color(side: Option<GroundSide>, colors: &PartsColors) -> Hsla {
+    side.map_or(colors.text, |side| colors.part_color(side))
+}
+
 /// A code name in a sentence: the code font, in its part's color.
-fn name_piece(name: &str, side: GroundSide, colors: &PartsColors) -> Piece {
-    Piece::plain(name, colors.part_color(side), SENTENCE_SIZE)
+fn name_piece(name: &str, side: Option<GroundSide>, colors: &PartsColors) -> Piece {
+    Piece::plain(name, side_color(side, colors), SENTENCE_SIZE)
         .bold()
         .mono()
         .whole()
@@ -563,6 +790,9 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
     let Some(stop) = way.stops.get(number) else {
         return Vec::new();
     };
+    if let Some(said) = &stop.said {
+        return said_pieces(said, way, colors);
+    }
     let this = name_piece(&stop.name, stop.side, colors);
     let request = || {
         Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
@@ -570,7 +800,7 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
             .whole()
     };
     let asked = || {
-        Piece::plain(&way.request, colors.bridge_word, SENTENCE_SIZE)
+        Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
             .bold()
             .whole()
     };
@@ -609,6 +839,52 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
             this,
         ],
     }
+}
+
+/// The agent's sentence about a stop: the names of the way's functions
+/// in the code font and their part's color, "web app" and "server" in
+/// theirs.
+fn said_pieces(said: &str, way: &Way, colors: &PartsColors) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut plain = String::new();
+    let flush = |plain: &mut String, pieces: &mut Vec<Piece>| {
+        if !plain.trim().is_empty() {
+            pieces.push(words_piece(plain.trim(), colors));
+        }
+        plain.clear();
+    };
+    for word in said.split_whitespace() {
+        let bare = word.trim_end_matches([',', '.', ';', ':', '!', '?']);
+        let rest = &word[bare.len()..];
+        let named = way
+            .stops
+            .iter()
+            .find(|stop| stop.name == bare)
+            .map(|stop| name_piece(bare, stop.side, colors));
+        let named = named.or_else(|| match bare {
+            "server" => Some(
+                Piece::plain(bare, colors.server, SENTENCE_SIZE)
+                    .bold()
+                    .whole(),
+            ),
+            _ => None,
+        });
+        match named {
+            Some(piece) => {
+                flush(&mut plain, &mut pieces);
+                pieces.push(piece);
+                if !rest.is_empty() {
+                    pieces.push(words_piece(rest, colors));
+                }
+            }
+            None => {
+                plain.push_str(word);
+                plain.push(' ');
+            }
+        }
+    }
+    flush(&mut plain, &mut pieces);
+    pieces
 }
 
 /// What the panel shows at one moment.
@@ -672,7 +948,23 @@ fn stop_panel_ops(
         |_| (alpha, 0.0),
         Thing::PanelSentence,
     );
-    let place_top = PANEL_TOP + laid.size().1 + PLACE_GAP - SENTENCE_HEIGHT / 2.0;
+    let mut sentence_bottom = PANEL_TOP + laid.size().1;
+    // The agent's words carry the mark that says who wrote them.
+    if let (Some(agent), Some(_)) = (&way.agent, &stop.said) {
+        ops.push(DrawOp::Text {
+            text: format!("{agent} wrote this"),
+            at: point(PANEL_PAD, sentence_bottom + MARK_GAP),
+            size: MARK_SIZE,
+            line_height: MARK_ROW,
+            color: colors.accent.opacity(alpha),
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::Mark,
+        });
+        sentence_bottom += MARK_GAP + MARK_ROW;
+    }
+    let place_top = sentence_bottom + PLACE_GAP - SENTENCE_HEIGHT / 2.0;
     ops.push(DrawOp::Text {
         text: stop.path.clone(),
         at: point(PANEL_PAD, place_top),
@@ -745,7 +1037,49 @@ fn stop_panel_ops(
         }
         y += height + CODE_ITEM_GAP;
     }
+    // Under the code, the agent's notes on this stop: a warning in the red
+    // of an agent's claim (gold is for what und read from the code), a fact
+    // in the quiet color, names of code in the code font.
+    y += NOTES_GAP;
+    for note in &stop.notes {
+        let color = match note.kind {
+            und_core::explain::NoteKind::Warning => colors.claim,
+            und_core::explain::NoteKind::Fact => colors.text_quiet,
+        };
+        let pieces = note_pieces(&note.text, way, color);
+        let laid = lay_out(&pieces, room.0 - 2.0 * PANEL_PAD, NOTE_ROW, measure);
+        if y + laid.size().1 > room.1 - 8.0 {
+            break;
+        }
+        text_ops(
+            ops,
+            &laid,
+            &pieces,
+            point(PANEL_PAD, y),
+            |_| (alpha, 0.0),
+            Thing::PanelNote,
+        );
+        y += laid.size().1 + CODE_ITEM_GAP * 2.0;
+    }
     band
+}
+
+/// A note's words: the names of the way's functions, and words written
+/// in capitals like `SCANS`, in the code font.
+fn note_pieces(text: &str, way: &Way, color: Hsla) -> Vec<Piece> {
+    text.split_whitespace()
+        .map(|word| {
+            let bare = word.trim_end_matches([',', '.', ';', ':', '!', '?']);
+            let code = way.stops.iter().any(|stop| stop.name == bare)
+                || (bare.len() > 1 && bare.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
+            let piece = Piece::plain(word, color, NOTE_SIZE);
+            if code {
+                piece.mono()
+            } else {
+                piece
+            }
+        })
+        .collect()
 }
 
 /// The reading panel: one sentence, the file's place, and the real code
@@ -818,6 +1152,28 @@ mod tests {
             rows.concat(),
             "const answer = await fetch(path, { method: 'POST' });"
         );
+    }
+
+    #[test]
+    fn a_feature_name_becomes_what_a_person_does() {
+        for (name, said) in [
+            ("uploading a video", Some("upload a video")),
+            ("Looking at past scans", Some("look at past scans")),
+            (
+                "keeping scans on the server",
+                Some("keep scans on the server"),
+            ),
+            ("deleting a scan", Some("delete a scan")),
+            ("making a note", Some("make a note")),
+            ("saving notes", Some("save notes")),
+            ("running tests", Some("run tests")),
+            ("editing a tag", Some("edit a tag")),
+            ("opening a file", Some("open a file")),
+            ("listing users", Some("list users")),
+            ("past scans", None),
+        ] {
+            assert_eq!(doing(name).as_deref(), said, "{name}");
+        }
     }
 
     #[test]

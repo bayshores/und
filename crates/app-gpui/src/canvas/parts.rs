@@ -20,7 +20,8 @@ use und_core::view::GraphIndex;
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
-use crate::canvas::parts_follow::{glide_width, ways_of, Following, StopOn, Way};
+use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
+use crate::canvas::parts_follow::{glide_width, walks_of, ways_of, Following, StopOn, Way};
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
     frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsMode, PartsWords, Target, FIRST_CAMERA,
@@ -44,6 +45,76 @@ pub struct PartsPicture {
     pub ways: Vec<Option<Way>>,
     /// Every request of the project, to find one by its words.
     pub requests: Requests,
+    /// The picture by feature, when an agent explained the project.
+    pub features: Option<FeaturePicture>,
+}
+
+/// The picture of a project by what it does (board B3), from the
+/// features an agent stored, and the way through each feature.
+#[derive(Debug, Clone)]
+pub struct FeaturePicture {
+    pub scene: PartsScene,
+    pub words: PartsWords,
+    pub said: FeatureWords,
+    /// The way through each feature, by feature (`Explained::features`).
+    pub walks: Vec<Way>,
+}
+
+impl FeaturePicture {
+    /// The picture by feature of `explained`. `None` when the project
+    /// does not fit it.
+    pub fn of(
+        index: &GraphIndex,
+        requests: &Requests,
+        explained: &und_core::explain::Explained,
+        project: &str,
+        root: Option<&Path>,
+    ) -> Option<Self> {
+        // The names are measured before any window exists: an estimate on
+        // the wide side, so they keep their room.
+        let measure = crate::canvas::parts_features::WideMeasure;
+        let depth = |feature: &und_core::explain::Feature| {
+            crate::canvas::parts_features::name_depth(feature, &measure)
+        };
+        let scene =
+            und_core::layout_features::build_feature_strips(index, requests, explained, &depth)
+                .ok()?;
+        Some(Self {
+            words: PartsWords::of(index, &scene, project),
+            said: FeatureWords::of(index, &scene, explained),
+            walks: walks_of(index, &scene, explained, root),
+            scene,
+        })
+    }
+
+    /// The feature the main key walks: the recipe's lead, when it has a
+    /// way.
+    pub fn lead(&self) -> Option<usize> {
+        let explained = &self.said.explained;
+        let lead = explained
+            .features
+            .iter()
+            .position(|feature| feature.key == explained.recipe.lead)
+            .unwrap_or(0);
+        self.walks
+            .get(lead)
+            .filter(|walk| !walk.stops.is_empty())
+            .map(|_| lead)
+    }
+
+    /// The feature of ground `g`, on a strip.
+    pub fn feature_of(&self, g: usize) -> Option<usize> {
+        self.scene.grounds.get(g)?.feature
+    }
+
+    /// The feature of the strip in place `number` (1 is the back one).
+    pub fn feature_at(&self, number: usize) -> Option<usize> {
+        self.scene
+            .grounds
+            .iter()
+            .filter_map(|ground| ground.feature)
+            .nth(number.checked_sub(1)?)
+    }
 }
 
 impl PartsPicture {
@@ -64,6 +135,7 @@ impl PartsPicture {
             words,
             ways,
             requests: requests.clone(),
+            features: None,
         })
     }
 
@@ -76,7 +148,20 @@ impl PartsPicture {
         root: &Path,
     ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
-        Self::of(index, &requests, project, Some(root))
+        let mut picture = Self::of(index, &requests, project, Some(root))?;
+        if let Ok(Some(explained)) = store.explained() {
+            picture.features =
+                FeaturePicture::of(index, &requests, &explained, project, Some(root));
+        }
+        Some(picture)
+    }
+
+    /// The way `at` points to.
+    pub fn way(&self, at: WayAt) -> Option<&Way> {
+        match at {
+            WayAt::Request(bridge) => self.ways.get(bridge)?.as_ref(),
+            WayAt::Feature(feature) => self.features.as_ref()?.walks.get(feature),
+        }
     }
 
     /// The first bridge whose request can be followed.
@@ -85,13 +170,35 @@ impl PartsPicture {
     }
 }
 
+/// Which way is followed: a request's, by bridge, or a feature's, by its
+/// place in `Explained::features`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayAt {
+    Request(usize),
+    Feature(usize),
+}
+
+/// What a key does on the screens of the picture by feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureKey {
+    /// Presses this key of the row.
+    Press(ActionKey),
+    /// A number key: walks this feature, with no key on screen.
+    Walk(usize),
+    /// The key does nothing here.
+    Nothing,
+}
+
 /// What is chosen on the picture at one moment (`PartsState::mode_now`).
 #[derive(Debug, Clone, Default)]
 pub struct ModeNow {
     pub selected: Option<Target>,
-    /// The followed bridge, the stop, seconds since the step, and the
-    /// stop before.
-    pub follow: Option<(usize, usize, f32, Option<usize>)>,
+    /// The followed way, the stop, seconds since the step, and the stop
+    /// before.
+    pub follow: Option<(WayAt, usize, f32, Option<usize>)>,
+    /// `Some(true)` while the picture by feature shows, `Some(false)`
+    /// while the exact picture shows in its place.
+    pub by_feature: Option<bool>,
     /// The width the picture glides from, and how far it is.
     pub reframe: Option<(f32, f32)>,
     /// The requests are followed one after the other, and one more comes
@@ -99,6 +206,10 @@ pub struct ModeNow {
     pub next_request: bool,
     /// The places that match typed words.
     pub found: Option<Rc<FoundState>>,
+    /// The walked feature, and how far the view has come to frame its
+    /// stops: 0 is the whole picture, 1 the stops. It glides in when the
+    /// walk begins and back out when it ends.
+    pub walk_view: Option<(WayAt, usize, f32)>,
 }
 
 impl ModeNow {
@@ -109,14 +220,18 @@ impl ModeNow {
         width: f32,
         reduce_motion: bool,
     ) -> PartsMode<'a> {
-        let following = self.follow.and_then(|(bridge, stop, since, came_from)| {
+        let following = self.follow.and_then(|(at, stop, since, came_from)| {
             Some(Following {
-                way: picture.ways.get(bridge)?.as_ref()?,
+                way: picture.way(at)?,
                 stop,
                 since,
                 came_from,
             })
         });
+        let features = picture
+            .features
+            .as_ref()
+            .filter(|_| self.by_feature == Some(true));
         PartsMode {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
@@ -128,7 +243,37 @@ impl ModeNow {
             bare: false,
             next_request: self.next_request,
             found: self.found.as_deref(),
-            explained: None,
+            explained: features.map(|features| ExplainedMode {
+                agent: &features.said.explained.agent,
+                words: Some(&features.said),
+                progress: Progress::Shown,
+            }),
+            walk: features.and_then(|features| {
+                Some(
+                    features.said.explained.features[features.lead()?]
+                        .name
+                        .as_str(),
+                )
+            }),
+            exact_back: self.by_feature == Some(false),
+            walk_view: self
+                .walk_view
+                .map(|(at, stop, share)| match reduce_motion {
+                    true if self.follow.is_some() => (at, stop, 1.0),
+                    true => (at, stop, 0.0),
+                    false => (at, stop, share),
+                })
+                .filter(|(_, _, share)| *share > 0.0)
+                .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
+        }
+    }
+
+    /// The scene and words that show: the picture by feature's while it
+    /// shows, else the exact picture's.
+    pub fn scene<'a>(&self, picture: &'a PartsPicture) -> (&'a PartsScene, &'a PartsWords) {
+        match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => (&features.scene, &features.words),
+            _ => (&picture.scene, &picture.words),
         }
     }
 }
@@ -136,13 +281,15 @@ impl ModeNow {
 /// A request being followed.
 #[derive(Debug, Clone, Copy)]
 pub struct FollowState {
-    pub bridge: usize,
+    pub way: WayAt,
     pub stop: usize,
     /// When the reader came to `stop`.
     step_at: Instant,
     came_from: Option<usize>,
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
+    /// When following began.
+    began: Instant,
 }
 
 /// A note's text following its dot.
@@ -266,6 +413,9 @@ pub struct PartsState {
     activation: Option<Subscription>,
     /// The request being followed.
     pub follow: Option<FollowState>,
+    /// The feature walk that ended, and when its view began to glide
+    /// back to the whole picture.
+    walk_left: Option<(WayAt, usize, Instant)>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The requests are followed one after the other (way 1 of the first
@@ -276,6 +426,10 @@ pub struct PartsState {
     /// The picture's width before the reading panel came or went, and
     /// when: the picture glides to its new width.
     reframe: Option<(f32, Instant)>,
+    /// `Some(true)` while the picture by feature shows (way 1 of the
+    /// first screen, for a project an agent explained), `Some(false)`
+    /// while `E` shows the exact picture in its place.
+    pub by_feature: Option<bool>,
 }
 
 impl Default for PartsState {
@@ -300,10 +454,12 @@ impl PartsState {
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
             follow: None,
+            walk_left: None,
             selected: None,
             tour: false,
             found: None,
             reframe: None,
+            by_feature: None,
         }
     }
 
@@ -329,6 +485,7 @@ impl PartsState {
         self.found = None;
         self.selected = None;
         self.reframe = None;
+        self.by_feature = None;
         self.memo.borrow_mut().reset();
     }
 
@@ -346,6 +503,11 @@ impl PartsState {
         self.tour = false;
         self.found = None;
         self.selected = None;
+        let explained = self
+            .picture
+            .as_ref()
+            .is_some_and(|(_, p)| p.features.is_some());
+        self.by_feature = self.by_feature.filter(|_| explained);
     }
 
     /// The picture of `root`, when it has one.
@@ -453,22 +615,175 @@ impl PartsState {
         if picture.ways.get(bridge).is_none_or(Option::is_none) {
             return false;
         }
+        self.begin(WayAt::Request(bridge));
+        true
+    }
+
+    /// Follows the way `at`, from its first stop.
+    fn begin(&mut self, at: WayAt) {
         let camera_before = self
             .follow
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
+        let began = self.follow.map_or_else(Instant::now, |follow| follow.began);
+        self.walk_left = None;
         if self.follow.is_none() {
             self.start_reframe();
         }
         self.follow = Some(FollowState {
-            bridge,
+            way: at,
             stop: 0,
             step_at: Instant::now(),
             came_from: None,
             camera_before,
+            began,
         });
         self.selected = None;
         self.pointed = None;
+    }
+
+    // -----------------------------------------------------------------
+    // The picture by feature
+    // -----------------------------------------------------------------
+
+    /// Shows the picture by feature. `false` when no agent explained the
+    /// project.
+    pub fn show_by_feature(&mut self) -> bool {
+        let explained = self
+            .picture
+            .as_ref()
+            .is_some_and(|(_, picture)| picture.features.is_some());
+        if !explained {
+            return false;
+        }
+        self.follow = None;
+        self.tour = false;
+        self.found = None;
+        self.selected = None;
+        self.pointed = None;
+        self.by_feature = Some(true);
         true
+    }
+
+    /// `true` while the picture by feature shows.
+    pub fn shows_by_feature(&self) -> bool {
+        self.by_feature == Some(true)
+    }
+
+    /// `E`: the exact picture in place of the picture by feature, and
+    /// back. `false` when the picture by feature was not shown.
+    pub fn switch_exact(&mut self) -> bool {
+        let Some(by_feature) = self.by_feature else {
+            return false;
+        };
+        self.follow = None;
+        self.selected = None;
+        self.pointed = None;
+        self.by_feature = Some(!by_feature);
+        true
+    }
+
+    /// Walks feature `feature` (its place in `Explained::features`), from
+    /// its first stop. `false` when it has no stop or the picture by
+    /// feature does not show.
+    pub fn start_walk(&mut self, feature: usize) -> bool {
+        if !self.shows_by_feature() {
+            return false;
+        }
+        let walks = self
+            .picture
+            .as_ref()
+            .and_then(|(_, picture)| picture.features.as_ref())
+            .and_then(|features| features.walks.get(feature))
+            .is_some_and(|walk| !walk.stops.is_empty());
+        if !walks {
+            return false;
+        }
+        self.tour = false;
+        self.begin(WayAt::Feature(feature));
+        true
+    }
+
+    /// What `key` does on the picture by feature, while a feature is
+    /// walked, and on the exact picture shown in its place. `None` when
+    /// these screens leave the key to the picture's other keys.
+    pub fn feature_key(&self, key: &str) -> Option<FeatureKey> {
+        let walking = self
+            .follow
+            .is_some_and(|follow| matches!(follow.way, WayAt::Feature(_)));
+        if walking {
+            let at_last = self
+                .way()
+                .zip(self.follow)
+                .is_some_and(|(way, follow)| follow.stop + 1 >= way.stops.len());
+            return Some(match key {
+                "right" if !at_last => FeatureKey::Press(ActionKey::Next),
+                "enter" if !at_last => FeatureKey::Press(ActionKey::Next),
+                "enter" | "g" => FeatureKey::Press(ActionKey::GotIt),
+                "left" => FeatureKey::Press(ActionKey::Back),
+                "r" => return None,
+                _ => FeatureKey::Nothing,
+            });
+        }
+        match self.by_feature {
+            Some(true) if self.follow.is_none() && self.found.is_none() => Some(match key {
+                "enter" => FeatureKey::Press(ActionKey::Walk),
+                "e" => FeatureKey::Press(ActionKey::Exact),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                    let number = key.parse::<usize>().unwrap_or(1);
+                    match self.features().and_then(|f| f.feature_at(number)) {
+                        Some(feature) => FeatureKey::Walk(feature),
+                        None => FeatureKey::Nothing,
+                    }
+                }
+                "r" | "q" | "b" => return None,
+                _ => FeatureKey::Nothing,
+            }),
+            Some(false) if key == "e" && self.follow.is_none() && self.found.is_none() => {
+                Some(FeatureKey::Press(ActionKey::ByFeature))
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs an action of the picture by feature. `false` when it changed
+    /// nothing.
+    pub fn run_feature_action(&mut self, key: ActionKey) -> bool {
+        match key {
+            ActionKey::Walk => match self.features().and_then(FeaturePicture::lead) {
+                Some(lead) => self.start_walk(lead),
+                None => false,
+            },
+            ActionKey::Exact | ActionKey::ByFeature => self.switch_exact(),
+            ActionKey::GotIt => self.leave(false),
+            ActionKey::Next => self.step(1),
+            ActionKey::Back => self.step(-1),
+            _ => false,
+        }
+    }
+
+    /// A click on the picture by feature: a feature's name, or a block on
+    /// its strip, walks that feature. `false` when it was not for it.
+    pub fn click_feature(&mut self, target: Option<Target>) -> bool {
+        if !self.shows_by_feature() || self.follow.is_some() {
+            return false;
+        }
+        let ground = match target {
+            Some(Target::Feature(g)) => g,
+            Some(Target::Block(at)) => at.ground,
+            _ => return false,
+        };
+        match self
+            .features()
+            .and_then(|features| features.feature_of(ground))
+        {
+            Some(feature) => self.start_walk(feature),
+            None => false,
+        }
+    }
+
+    /// The picture by feature of the open project, when it has one.
+    pub fn features(&self) -> Option<&FeaturePicture> {
+        self.picture.as_ref()?.1.features.as_ref()
     }
 
     /// One stop on (`1`) or back (`-1`). `false` when there is none.
@@ -504,7 +819,10 @@ impl PartsState {
     pub fn next_request(&self) -> Option<usize> {
         let follow = self.follow.filter(|_| self.tour)?;
         let (_, picture) = self.picture.as_ref()?;
-        (follow.bridge + 1..picture.ways.len()).find(|&b| picture.ways[b].is_some())
+        let WayAt::Request(bridge) = follow.way else {
+            return None;
+        };
+        (bridge + 1..picture.ways.len()).find(|&b| picture.ways[b].is_some())
     }
 
     /// On to the next request, from its first stop. `false` when there is
@@ -525,6 +843,19 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
+        if matches!(follow.way, WayAt::Feature(_)) {
+            // How far the view had come, so that it glides back from there.
+            let share = self.walk_share(follow.began);
+            let back =
+                Duration::from_secs_f32((1.0 - share).max(0.0) * CAMERA_GLIDE_MS as f32 / 1000.0);
+            self.walk_left = Some((
+                follow.way,
+                follow.stop,
+                Instant::now()
+                    .checked_sub(back)
+                    .unwrap_or_else(Instant::now),
+            ));
+        }
         self.start_reframe();
         self.move_camera(follow.camera_before, glides);
         true
@@ -585,7 +916,7 @@ impl PartsState {
     pub fn way(&self) -> Option<&Way> {
         let follow = self.follow?;
         let (_, picture) = self.picture.as_ref()?;
-        picture.ways.get(follow.bridge)?.as_ref()
+        picture.way(follow.way)
     }
 
     /// The file and the lit line the reading panel shows.
@@ -687,9 +1018,10 @@ impl PartsState {
     pub fn mode_now(&self) -> ModeNow {
         ModeNow {
             selected: self.selected,
+            by_feature: self.by_feature,
             follow: self.follow.map(|follow| {
                 (
-                    follow.bridge,
+                    follow.way,
                     follow.stop,
                     follow.step_at.elapsed().as_secs_f32(),
                     follow.came_from,
@@ -698,7 +1030,25 @@ impl PartsState {
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
             found: self.found.clone(),
+            walk_view: match (self.follow, self.walk_left) {
+                (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
+                    follow.way,
+                    follow.stop,
+                    ease_out_cubic(self.walk_share(follow.began)),
+                )),
+                (None, Some((at, stop, left))) => {
+                    let share = 1.0 - self.walk_share(left);
+                    (share > 0.0).then(|| (at, stop, ease_out_cubic(share)))
+                }
+                _ => None,
+            },
         }
+    }
+
+    /// How far a glide that began at `began` has come, 0 to 1, before
+    /// easing.
+    fn walk_share(&self, began: Instant) -> f32 {
+        (began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0)
     }
 
     fn glide_running(&self) -> bool {
@@ -1024,6 +1374,81 @@ pub(crate) mod sample {
         let _ = std::fs::remove_dir_all(&root);
         (root, picture, index)
     }
+
+    /// The way of "uploading a video" an agent might write for
+    /// `fixtures/webapp` (board B4), with a warning about `SCANS`.
+    pub const UPLOAD_WAY: &str = r#"{
+        "key": "uploading-a-video",
+        "way": [
+            {"at": "src/main.tsx#start", "line": 4, "text": "this is where the app starts. it asks for a new scan first"},
+            {"at": "src/api.ts#createScan", "line": 6, "text": "createScan asks the server for a new scan"},
+            {"at": "src/client.ts#postJson", "line": 10, "text": "postJson sends the request to the server"},
+            {"at": "backend/app/api/scans.py#create_scan", "line": 12, "text": "this is where the server creates the scan. it picks the next number, saves an empty scan in SCANS and sends the number back"},
+            {"at": "src/api.ts#uploadVideo", "line": 13, "text": "uploadVideo sends the video itself"},
+            {"at": "backend/app/api/scans.py#upload_video", "line": 18, "text": "the server keeps the video with its scan"}
+        ],
+        "notes": [
+            {"at": "backend/app/api/scans.py#create_scan", "line": 12, "kind": "warning",
+             "text": "SCANS only lives in memory, so every scan is gone when the server restarts"}
+        ]
+    }"#;
+
+    fn copy_folder(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// `fixtures/webapp` in a folder of its own, scanned, with the canned
+    /// features of `good.json` and the way of "uploading a video" stored;
+    /// `change` may then change its files before it is scanned again.
+    pub fn explained(name: &str, change: impl FnOnce(&Path)) -> (PathBuf, PartsPicture) {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!(
+            "und-explained-{name}-{}-{number}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        copy_folder(&repository.join("fixtures/webapp"), &root);
+        let options = ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        };
+        let report = scan(&options).expect("the fixture scans");
+        let mut store = Store::open(&report.db_path).unwrap();
+        let answer =
+            std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                .unwrap();
+        und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+            .expect("the answer is stored");
+        let report_way = und_core::explain::apply_way(&mut store, "uploading-a-video", UPLOAD_WAY)
+            .expect("the way is stored");
+        assert!(report_way.dropped.is_empty(), "{:?}", report_way.dropped);
+        drop(store);
+        change(&root);
+        let report = scan(&ScanOptions {
+            force: false,
+            ..options
+        })
+        .expect("the fixture scans again");
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
+            .expect("the fixture fits");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+        (root, picture)
+    }
 }
 
 #[cfg(test)]
@@ -1138,7 +1563,7 @@ mod tests {
 
         assert!(state.start_tour());
         for (k, &bridge) in ways.iter().enumerate() {
-            assert_eq!(state.follow.unwrap().bridge, bridge);
+            assert_eq!(state.follow.unwrap().way, WayAt::Request(bridge));
             assert_eq!(state.follow.unwrap().stop, 0, "each request from its start");
             let more = k + 1 < ways.len();
             assert_eq!(state.mode_now().next_request, more);
@@ -1226,5 +1651,564 @@ mod tests {
             panic!("a block")
         };
         assert_eq!((back.ground, back.slab), (start.ground, start.slab));
+    }
+}
+
+/// The screens of the picture by feature (boards B3 and B4): what they
+/// draw and what their keys do, with a canned answer stored on
+/// `fixtures/webapp`.
+#[cfg(test)]
+mod feature_screens {
+    use super::*;
+    use crate::canvas::parts_follow::{build_panel, PanelInput, WaySource};
+    use crate::canvas::parts_frame::Measure;
+    use crate::canvas::parts_frame::{
+        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, BLOCK_NAME_SIZE, PICTURE_BOTTOM,
+    };
+    use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+    use crate::theme::ThemeTokens;
+    use und_core::layout_parts::PartsScene;
+
+    fn picture() -> &'static (PathBuf, PartsPicture) {
+        static PICTURE: std::sync::OnceLock<(PathBuf, PartsPicture)> = std::sync::OnceLock::new();
+        PICTURE.get_or_init(|| sample::explained("screens", |_| {}))
+    }
+
+    fn state() -> PartsState {
+        let (root, picture) = picture();
+        let mut state = PartsState::new();
+        state.open(root, Some(picture.clone()));
+        state
+    }
+
+    fn frame(state: &PartsState, picture: &PartsPicture) -> Frame {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(picture);
+        let room = if state.follow.is_some() {
+            (1000.0, 838.0)
+        } else {
+            (1424.0, 838.0)
+        };
+        build_frame(
+            &FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(picture, room.0, true),
+            },
+            &FontMeasure::new(&fonts_folder()),
+        )
+    }
+
+    fn texts(ops: &[DrawOp], what: impl Fn(Thing) -> bool) -> String {
+        ops.iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn run(state: &mut PartsState, key: &str) -> bool {
+        match state.feature_key(key) {
+            Some(FeatureKey::Press(action)) => state.run_feature_action(action),
+            Some(FeatureKey::Walk(feature)) => state.start_walk(feature),
+            Some(FeatureKey::Nothing) | None => false,
+        }
+    }
+
+    #[test]
+    fn way_one_shows_the_project_by_what_it_does() {
+        let (_, picture) = picture();
+        let mut state = state();
+        assert!(state.show_by_feature());
+        let frame = frame(&state, picture);
+        let line = texts(&frame.ops, |what| what == Thing::TopLine);
+        assert!(
+            line.starts_with("scan-videos lets you upload a video"),
+            "{line}"
+        );
+        assert_eq!(
+            texts(&frame.ops, |what| what == Thing::Mark),
+            "Claude Code wrote this"
+        );
+        let names = texts(&frame.ops, |what| matches!(what, Thing::FeatureName(_)));
+        assert_eq!(
+            names,
+            "uploading a video looking at past scans keeping scans on the server"
+        );
+        assert_eq!(
+            texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
+            "walk me through uploading a video show the exact picture"
+        );
+        assert!(frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Walk)));
+        assert!(frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Exact)));
+    }
+
+    #[test]
+    fn e_shows_the_exact_picture_and_e_again_comes_back() {
+        let (_, picture) = picture();
+        let mut state = state();
+        // Before way 1, `E` is not a key of these screens.
+        assert_eq!(state.feature_key("e"), None);
+        state.show_by_feature();
+        assert_eq!(
+            state.feature_key("e"),
+            Some(FeatureKey::Press(ActionKey::Exact))
+        );
+        assert!(run(&mut state, "e"));
+        assert_eq!(state.by_feature, Some(false));
+        let exact = frame(&state, picture);
+        assert!(!exact
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::FeatureName(_))));
+        let keys = texts(&exact.ops, |what| matches!(what, Thing::KeyWords(_)));
+        assert!(
+            keys.starts_with("follow one request show what it does"),
+            "{keys}"
+        );
+        assert!(run(&mut state, "e"));
+        assert!(state.shows_by_feature());
+        let back = frame(&state, picture);
+        assert!(back
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::FeatureName(_))));
+    }
+
+    #[test]
+    fn enter_walks_the_lead_feature_with_the_agents_words() {
+        let (_, picture) = picture();
+        let mut state = state();
+        state.show_by_feature();
+        assert!(run(&mut state, "enter"));
+        let way = state.way().expect("a feature is walked");
+        assert_eq!(
+            way.source,
+            WaySource::Feature("uploading-a-video".to_string())
+        );
+        assert_eq!(way.stops.len(), 6);
+        let frame = frame(&state, picture);
+        assert_eq!(
+            texts(&frame.ops, |what| what == Thing::TopLine),
+            "what happens when you upload a video"
+        );
+        // A numbered flag on each stop that stands on the picture.
+        let flags: std::collections::BTreeSet<usize> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op.what() {
+                Thing::Flag(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let standing = way
+            .stops
+            .iter()
+            .filter(|stop| stop.on != StopOn::Nowhere)
+            .count();
+        assert_eq!(flags.len(), standing);
+        assert!(standing >= 5, "{standing} stops stand on the picture");
+        assert_eq!(
+            texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
+            "next back got it"
+        );
+
+        // The panel at the server's stop: the agent's sentence, the mark,
+        // the file, the code with its line lit, and the warning.
+        while state.follow.unwrap().stop < 3 {
+            assert!(run(&mut state, "right"));
+        }
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let mode = state.mode_now();
+        let following = mode.with(picture, 1000.0, true).following.unwrap();
+        let (ops, out) = build_panel(
+            &PanelInput {
+                following,
+                colors: &colors,
+                size: (420.0, 838.0),
+                reduce_motion: true,
+            },
+            &FontMeasure::new(&fonts_folder()),
+        );
+        let sentence = texts(&ops, |what| what == Thing::PanelSentence);
+        assert!(
+            sentence.starts_with("this is where the server creates the scan"),
+            "{sentence}"
+        );
+        assert_eq!(
+            texts(&ops, |what| what == Thing::Mark),
+            "Claude Code wrote this"
+        );
+        assert_eq!(
+            texts(&ops, |what| what == Thing::PanelPlace),
+            "backend/app/api/scans.py"
+        );
+        assert!(out.band.is_some(), "the stop's line is lit");
+        let warning = ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                text,
+                color,
+                what: Thing::PanelNote,
+                ..
+            } if text == "SCANS" => Some(*color),
+            _ => None,
+        });
+        assert_eq!(warning, Some(colors.claim));
+    }
+
+    #[test]
+    fn the_walk_moves_with_the_arrows_and_leaves_with_g_or_escape() {
+        let mut state = state();
+        state.show_by_feature();
+        assert!(run(&mut state, "enter"));
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(!run(&mut state, "left"), "nothing before the first stop");
+        assert!(run(&mut state, "right"));
+        assert!(run(&mut state, "right"));
+        assert_eq!(state.follow.unwrap().stop, 2);
+        assert!(run(&mut state, "left"));
+        assert_eq!(state.follow.unwrap().stop, 1);
+        // On the last stop there is no next; Enter is "got it" there.
+        while state.follow.unwrap().stop < 5 {
+            assert!(run(&mut state, "right"));
+        }
+        assert_eq!(state.feature_key("right"), Some(FeatureKey::Nothing));
+        assert_eq!(
+            state.feature_key("enter"),
+            Some(FeatureKey::Press(ActionKey::GotIt))
+        );
+        assert!(run(&mut state, "g"));
+        assert!(state.follow.is_none());
+        assert!(state.shows_by_feature(), "back on the picture by feature");
+        // Escape leaves the walk too.
+        assert!(run(&mut state, "enter"));
+        assert!(state.leave(false));
+        assert!(state.follow.is_none() && state.shows_by_feature());
+        // A number key walks the feature in that place.
+        assert!(run(&mut state, "2"));
+        let way = state.way().unwrap();
+        assert_eq!(
+            way.source,
+            WaySource::Feature("looking-at-past-scans".to_string())
+        );
+        // It has no way of its own: its blocks, with the feature's words.
+        assert!(way.stops.iter().all(|stop| stop.said.as_deref()
+            == Some("the web app asks the server for the scans it keeps and shows them")));
+    }
+
+    #[test]
+    fn a_click_on_a_features_name_walks_it() {
+        let (_, picture) = picture();
+        let mut state = state();
+        state.show_by_feature();
+        let frame = frame(&state, picture);
+        let name = frame
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.target, Target::Feature(_)))
+            .expect("a name to click");
+        assert!(state.click_feature(Some(name.target)));
+        assert!(matches!(
+            state.follow.map(|follow| follow.way),
+            Some(WayAt::Feature(_))
+        ));
+    }
+
+    #[test]
+    fn a_stop_whose_file_changed_is_left_out() {
+        let (_, picture) = sample::explained("changed", |root| {
+            let file = root.join("backend/app/api/scans.py");
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, format!("# moved\n{text}")).unwrap();
+        });
+        let features = picture.features.as_ref().unwrap();
+        let lead = features.lead().unwrap();
+        let walk = &features.walks[lead];
+        assert_eq!(
+            walk.stops.len(),
+            4,
+            "the two stops in scans.py are left out"
+        );
+        assert!(walk
+            .stops
+            .iter()
+            .all(|stop| stop.path != "backend/app/api/scans.py"));
+    }
+
+    #[test]
+    fn with_no_stored_features_nothing_changes() {
+        let (root, picture) = sample::picture("no-features");
+        assert!(picture.features.is_none());
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(!state.show_by_feature());
+        for key in ["enter", "e", "1", "g"] {
+            assert_eq!(state.feature_key(key), None, "{key}");
+        }
+        assert!(state.start_tour(), "way 1 follows the requests");
+    }
+
+    /// Each block's name lies inside its block's top face, left to right,
+    /// at the size it is drawn.
+    fn assert_names_fit(frame: &Frame, scene: &PartsScene, measure: &dyn Measure, label: &str) {
+        let view = frame.view.as_ref().expect("a view");
+        let mut named = 0;
+        for op in &frame.ops {
+            let DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                what: Thing::BlockName(block),
+                ..
+            } = op
+            else {
+                continue;
+            };
+            named += 1;
+            let slab = scene.slab(und_core::layout_parts::SlabRef {
+                ground: block.ground,
+                slab: block.slab,
+            });
+            let a = scene.block(*block).area;
+            let top = slab.area.y + slab.area.height + a.height;
+            let roof = [
+                view.at(a.x, top, a.z),
+                view.at(a.x + a.width, top, a.z),
+                view.at(a.x + a.width, top, a.z + a.depth),
+                view.at(a.x, top, a.z + a.depth),
+            ];
+            let left = roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let right = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            let width = measure.width(text, *size, gpui::FontWeight::NORMAL, true);
+            assert!(
+                at.x >= left - 0.5 && at.x + width <= right + 0.5,
+                "{label}: {text} ({width:.0} px at {:.0}) is wider than its roof ({left:.0} to {right:.0})",
+                at.x
+            );
+            // Its line lies across the middle of the roof.
+            let middle = at.y + line_height / 2.0;
+            let (low, high) = (
+                roof.iter().map(|p| p.y).fold(f32::MAX, f32::min),
+                roof.iter().map(|p| p.y).fold(f32::MIN, f32::max),
+            );
+            assert!(
+                middle > low && middle < high,
+                "{label}: {text} is off its roof"
+            );
+            assert!(*size >= 8.0, "{label}: {text} is drawn at {size:.1} px");
+        }
+        assert!(named > 0, "{label}: no names");
+    }
+
+    #[test]
+    fn every_block_name_fits_its_roof_at_any_window_size() {
+        let (_, picture) = picture();
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        for window in [1100.0_f32, 1424.0, 1920.0] {
+            for walking in [false, true] {
+                for turn in [0.0_f32, 90.0, 180.0, 270.0] {
+                    let mut state = state();
+                    state.show_by_feature();
+                    if walking {
+                        assert!(run(&mut state, "enter"));
+                    }
+                    // While walking, at each of the feature's stops in turn.
+                    let stops = state.features().map_or(0, |features| {
+                        features.walks[features.lead().unwrap()].stops.len()
+                    });
+                    for step in 0..if walking { stops } else { 1 } {
+                        if step > 0 {
+                            assert!(state.step(1));
+                        }
+                        let mode = state.mode_now();
+                        let (scene, words) = mode.scene(picture);
+                        let room = if walking {
+                            (window - crate::views::frame::PANEL_WIDTH - 6.0, 838.0)
+                        } else {
+                            (window, 838.0)
+                        };
+                        let frame = build_frame(
+                            &FrameInput {
+                                scene,
+                                words,
+                                camera: crate::canvas::stack::StackCamera {
+                                    turn: FIRST_CAMERA.turn + turn,
+                                    ..FIRST_CAMERA
+                                },
+                                colors: &colors,
+                                size: room,
+                                t: 30.0,
+                                reduce_motion: true,
+                                pointer: None,
+                                press: None,
+                                follow: [None; 3],
+                                mode: mode.with(picture, room.0, true),
+                            },
+                            &measure,
+                        );
+                        let label =
+                            format!("{window} px, walking {walking}, turned {turn}, step {step}");
+                        assert_names_fit(&frame, scene, &measure, &label);
+                        // No feature's name is cut by the window's edge.
+                        for op in &frame.ops {
+                            if let DrawOp::Text {
+                                text,
+                                at,
+                                size,
+                                weight,
+                                what: Thing::FeatureName(_),
+                                ..
+                            } = op
+                            {
+                                let width = measure.width(text, *size, *weight, false);
+                                assert!(
+                                    at.x >= 0.0 && at.x + width <= room.0 + 0.5,
+                                    "{label}: {text} is cut"
+                                );
+                            }
+                        }
+                        // While a feature is walked, the view frames its stops: each
+                        // of their blocks is named at the normal size (at 1100 px
+                        // at least 10 px) and lies inside the picture; in a narrow
+                        // window at least the stop the reader is at. A name is
+                        // left out rather than drawn under 10 px.
+                        if walking {
+                            let (at, at_stop, _, _) = mode.follow.unwrap();
+                            let way = picture.way(at).unwrap();
+                            let least = if window >= 1424.0 {
+                                BLOCK_NAME_SIZE
+                            } else {
+                                10.0
+                            };
+                            for (stop_at, stop) in way.stops.iter().enumerate() {
+                                let StopOn::Block(block) = stop.on else {
+                                    continue;
+                                };
+                                // In a narrow window the other stops may be out of
+                                // the frame, their names left out.
+                                if window < 1424.0 && stop_at != at_stop {
+                                    continue;
+                                }
+                                let (name, at, size) = frame
+                                    .ops
+                                    .iter()
+                                    .find_map(|op| match op {
+                                        DrawOp::Text {
+                                            text,
+                                            at,
+                                            size,
+                                            what: Thing::BlockName(b),
+                                            ..
+                                        } if *b == block => Some((text, *at, *size)),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| panic!("{label}: a stop has no name"));
+                                assert!(size >= least - 0.01, "{label}: {name} is {size} px");
+                                let width =
+                                    measure.width(name, size, gpui::FontWeight::NORMAL, true);
+                                let inside = at.x >= 0.0
+                                    && at.x + width <= room.0
+                                    && at.y >= 0.0
+                                    && at.y <= room.1 - PICTURE_BOTTOM;
+                                assert!(inside, "{label}: {name} is outside the picture");
+                            }
+                            for op in &frame.ops {
+                                if let DrawOp::Text {
+                                    text,
+                                    size,
+                                    what: Thing::BlockName(_),
+                                    ..
+                                } = op
+                                {
+                                    assert!(*size >= 10.0 - 0.01, "{label}: {text} is {size} px");
+                                }
+                            }
+                            continue;
+                        }
+                        // A note keeps clear of every part's name, in every
+                        // direction, so the two never read as one line.
+                        let letters = |op: &DrawOp| match op {
+                            DrawOp::Text {
+                                text,
+                                at,
+                                size,
+                                weight,
+                                mono,
+                                ..
+                            } => Some((
+                                text.clone(),
+                                *at,
+                                measure.width(text, *size, *weight, *mono),
+                                *size,
+                            )),
+                            _ => None,
+                        };
+                        let clear = crate::canvas::parts_frame::PART_NAME_CLEAR;
+                        for name in frame
+                            .ops
+                            .iter()
+                            .filter(|op| matches!(op.what(), Thing::GroundName(_)))
+                            .filter_map(letters)
+                        {
+                            for note in frame
+                                .ops
+                                .iter()
+                                .filter(|op| matches!(op.what(), Thing::Note(_)))
+                                .filter_map(letters)
+                            {
+                                let apart_x = note.1.x >= name.1.x + name.2 + clear
+                                    || name.1.x >= note.1.x + note.2 + clear;
+                                let apart_y = note.1.y >= name.1.y + 1.2 * name.3 + clear
+                                    || name.1.y >= note.1.y + 1.2 * note.3 + clear;
+                                assert!(
+                                    apart_x || apart_y,
+                                    "{label}: the note word {:?} is near the part name {:?}",
+                                    note.0,
+                                    name.0
+                                );
+                            }
+                        }
+                        // On the picture by feature every block has its name.
+                        let blocks = frame
+                            .ops
+                            .iter()
+                            .filter_map(|op| match op.what() {
+                                Thing::Block(at) => Some(at),
+                                _ => None,
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let names = frame
+                            .ops
+                            .iter()
+                            .filter_map(|op| match op.what() {
+                                Thing::BlockName(at) => Some(at),
+                                _ => None,
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!(blocks, names, "{label}");
+                    }
+                }
+            }
+        }
     }
 }

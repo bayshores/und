@@ -4,7 +4,7 @@
 //! the two when both exist.
 
 use super::*;
-use crate::canvas::parts::{PartsClick, PRESS_DOWN};
+use crate::canvas::parts::{FeatureKey, PartsClick, PRESS_DOWN};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{
@@ -121,6 +121,10 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.click_feature(target) {
+            cx.notify();
+            return;
+        }
         match target {
             Some(Target::Block(block)) if self.parts.found.is_some() => {
                 // On the found places, a click on a numbered one chooses it.
@@ -147,7 +151,8 @@ impl ShellWindow {
     fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
         let file = self.project.as_ref().and_then(|proj| {
             let picture = self.parts.picture(&proj.root)?;
-            Some(picture.words.file_ids[block.ground][block.slab].clone())
+            let (_, words) = self.parts.mode_now().scene(&picture);
+            Some(words.file_ids[block.ground][block.slab].clone())
         });
         if let Some(file) = file {
             self.select_on_map(&file, cx);
@@ -194,6 +199,20 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // The picture by feature, a feature walked, and the exact picture
+        // shown in its place have keys of their own.
+        if let Some(action) = self.parts.feature_key(key) {
+            match action {
+                FeatureKey::Press(action) => self.press_action(action, cx),
+                FeatureKey::Walk(feature) => {
+                    if self.parts.start_walk(feature) {
+                        cx.notify();
+                    }
+                }
+                FeatureKey::Nothing => {}
+            }
+            return true;
+        }
         if key == "r" {
             // A quarter turn, as on the building.
             self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
@@ -362,6 +381,11 @@ impl ShellWindow {
             }
             ActionKey::Next | ActionKey::Back => {
                 if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                    cx.notify();
+                }
+            }
+            ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
+                if self.parts.run_feature_action(key) {
                     cx.notify();
                 }
             }
