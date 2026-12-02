@@ -1471,6 +1471,9 @@ impl ShellWindow {
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
+        if self.ways_in_typing(event, cx) {
+            return;
+        }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
     }
 

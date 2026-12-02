@@ -22,6 +22,7 @@ pub mod catchup;
 pub mod enrich;
 pub mod export;
 pub mod extract;
+pub mod find_words;
 pub mod impact;
 pub mod lang;
 pub mod layout;

@@ -20,7 +20,8 @@ use und_core::view::GraphIndex;
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
-use crate::canvas::parts_follow::{glide_width, ways_of, Following, Way};
+use crate::canvas::parts_follow::{glide_width, ways_of, Following, StopOn, Way};
+use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
     frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsMode, PartsWords, Target, FIRST_CAMERA,
 };
@@ -41,6 +42,8 @@ pub struct PartsPicture {
     /// By bridge: the way of its request, `None` when it cannot be
     /// followed.
     pub ways: Vec<Option<Way>>,
+    /// Every request of the project, to find one by its words.
+    pub requests: Requests,
 }
 
 impl PartsPicture {
@@ -56,7 +59,12 @@ impl PartsPicture {
         let scene = build_parts(index, requests).ok()?;
         let words = PartsWords::of(index, &scene, project);
         let ways = ways_of(index, &scene, requests, root);
-        Some(Self { scene, words, ways })
+        Some(Self {
+            scene,
+            words,
+            ways,
+            requests: requests.clone(),
+        })
     }
 
     /// The picture of a scanned project, from the requests its store
@@ -78,7 +86,7 @@ impl PartsPicture {
 }
 
 /// What is chosen on the picture at one moment (`PartsState::mode_now`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ModeNow {
     pub selected: Option<Target>,
     /// The followed bridge, the stop, seconds since the step, and the
@@ -89,12 +97,14 @@ pub struct ModeNow {
     /// The requests are followed one after the other, and one more comes
     /// after this one.
     pub next_request: bool,
+    /// The places that match typed words.
+    pub found: Option<Rc<FoundState>>,
 }
 
 impl ModeNow {
     /// The frame's view of it, for `picture` at `width`.
     pub fn with<'a>(
-        &self,
+        &'a self,
         picture: &'a PartsPicture,
         width: f32,
         reduce_motion: bool,
@@ -117,6 +127,7 @@ impl ModeNow {
                 .map(|(from, share)| glide_width(from, width, share)),
             bare: false,
             next_request: self.next_request,
+            found: self.found.as_deref(),
         }
     }
 }
@@ -259,6 +270,8 @@ pub struct PartsState {
     /// The requests are followed one after the other (way 1 of the first
     /// screen): the last stop of one leads to the next.
     tour: bool,
+    /// The places that match typed words (way 3 of the first screen).
+    pub found: Option<Rc<FoundState>>,
     /// The picture's width before the reading panel came or went, and
     /// when: the picture glides to its new width.
     reframe: Option<(f32, Instant)>,
@@ -288,6 +301,7 @@ impl PartsState {
             follow: None,
             selected: None,
             tour: false,
+            found: None,
             reframe: None,
         }
     }
@@ -311,6 +325,7 @@ impl PartsState {
         self.press = None;
         self.follow = None;
         self.tour = false;
+        self.found = None;
         self.selected = None;
         self.reframe = None;
         self.memo.borrow_mut().reset();
@@ -328,6 +343,7 @@ impl PartsState {
         // The ways may have changed with the code.
         self.follow = None;
         self.tour = false;
+        self.found = None;
         self.selected = None;
     }
 
@@ -358,6 +374,7 @@ impl PartsState {
         self.press = None;
         self.follow = None;
         self.tour = false;
+        self.found = None;
         self.selected = None;
         self.reframe = None;
         true
@@ -501,12 +518,66 @@ impl PartsState {
     /// Stops following: the picture is as it was before.
     pub fn leave(&mut self, glides: bool) -> bool {
         self.tour = false;
+        if self.found.take().is_some() {
+            return true;
+        }
         let Some(follow) = self.follow.take() else {
             return false;
         };
         self.start_reframe();
         self.move_camera(follow.camera_before, glides);
         true
+    }
+
+    /// Shows the places that match typed words, the best one chosen.
+    /// `false` when none of them is on the picture.
+    pub fn show_found(&mut self, typed: &str, places: Vec<FoundPlace>) -> bool {
+        if places.is_empty() {
+            return false;
+        }
+        self.follow = None;
+        self.tour = false;
+        self.selected = None;
+        self.found = Some(Rc::new(FoundState {
+            typed: typed.to_string(),
+            places,
+            chosen: 0,
+            pinned: false,
+        }));
+        true
+    }
+
+    /// Chooses the next found place (`by` 1) or the one before (-1).
+    pub fn choose_found(&mut self, by: isize) -> bool {
+        let Some(found) = self.found.as_mut() else {
+            return false;
+        };
+        let count = found.places.len() as isize;
+        let to = (found.chosen as isize + by).clamp(0, count - 1) as usize;
+        if to == found.chosen {
+            return false;
+        }
+        Rc::make_mut(found).chosen = to;
+        true
+    }
+
+    /// Chooses the found place on `on`. `false` when no place is there.
+    pub fn choose_found_on(&mut self, on: StopOn) -> bool {
+        let Some(found) = self.found.as_mut() else {
+            return false;
+        };
+        let Some(at) = found.places.iter().position(|place| place.on == on) else {
+            return false;
+        };
+        Rc::make_mut(found).chosen = at;
+        true
+    }
+
+    /// Tells whether the chosen found place's file is pinned.
+    pub fn set_found_pinned(&mut self, pinned: bool) {
+        if let Some(found) = self.found.as_mut().filter(|found| found.pinned != pinned) {
+            Rc::make_mut(found).pinned = pinned;
+        }
     }
 
     /// The way being followed.
@@ -625,6 +696,7 @@ impl PartsState {
             }),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
+            found: self.found.clone(),
         }
     }
 
@@ -920,6 +992,15 @@ pub(crate) mod sample {
     /// The picture of a project of the files of `groups`, written to a
     /// folder of its own and scanned.
     pub fn picture_of(name: &str, groups: &[&[(&str, &str)]]) -> (PathBuf, PartsPicture) {
+        let (root, picture, _) = picture_and_index(name, groups);
+        (root, picture)
+    }
+
+    /// The same, with the project's graph.
+    pub fn picture_and_index(
+        name: &str,
+        groups: &[&[(&str, &str)]],
+    ) -> (PathBuf, PartsPicture, GraphIndex) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
@@ -940,7 +1021,7 @@ pub(crate) mod sample {
         let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
             .expect("the sample fits");
         let _ = std::fs::remove_dir_all(&root);
-        (root, picture)
+        (root, picture, index)
     }
 }
 

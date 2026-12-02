@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::canvas::parts::{PartsClick, PRESS_DOWN};
+use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{
     render_parts_canvas, render_parts_panel, PartsActions, PartsCanvasProps,
@@ -121,6 +122,13 @@ impl ShellWindow {
             return;
         };
         match target {
+            Some(Target::Block(block)) if self.parts.found.is_some() => {
+                // On the found places, a click on a numbered one chooses it.
+                if self.parts.choose_found_on(StopOn::Block(block)) {
+                    self.sync_found_pin();
+                    cx.notify();
+                }
+            }
             Some(Target::Block(block)) => {
                 self.parts.leave(false);
                 self.open_parts_block(block, cx);
@@ -190,6 +198,36 @@ impl ShellWindow {
             // A quarter turn, as on the building.
             self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
             cx.notify();
+            return true;
+        }
+        // On the found places: the arrow keys and Tab go from place to
+        // place, Enter opens the code, P pins the file.
+        if self.parts.found.is_some() {
+            let pinned = self.parts.found.as_ref().is_some_and(|found| found.pinned);
+            match key {
+                "enter" => self.press_action(ActionKey::OpenFound, cx),
+                "p" => self.press_action(
+                    if pinned {
+                        ActionKey::Unpin
+                    } else {
+                        ActionKey::Pin
+                    },
+                    cx,
+                ),
+                "left" | "right" | "up" | "down" | "tab" => {
+                    let by = if key == "left" || key == "up" || (key == "tab" && back) {
+                        -1
+                    } else {
+                        1
+                    };
+                    if self.parts.choose_found(by) {
+                        self.sync_found_pin();
+                        cx.notify();
+                    }
+                }
+                "q" | "b" | "o" | "f" => {}
+                _ => return false,
+            }
             return true;
         }
         if let Some(at_last) = self
@@ -330,6 +368,26 @@ impl ShellWindow {
             ActionKey::NextRequest => {
                 if self.parts.go_to_next_request() {
                     cx.notify();
+                }
+            }
+            ActionKey::OpenFound => {
+                let place = self.parts.found.as_ref().and_then(|found| {
+                    let place = found.chosen_place()?;
+                    Some((place.path.clone(), place.line))
+                });
+                if let Some((path, line)) = place {
+                    self.open_project_file(&path, line, cx);
+                }
+            }
+            ActionKey::Pin | ActionKey::Unpin => {
+                let path = self
+                    .parts
+                    .found
+                    .as_ref()
+                    .and_then(|found| Some(found.chosen_place()?.path.clone()));
+                if let Some(path) = path {
+                    self.toggle_pin(&path, cx);
+                    self.sync_found_pin();
                 }
             }
             ActionKey::Done => {
