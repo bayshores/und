@@ -211,6 +211,7 @@ impl Store {
                  file TEXT NOT NULL,
                  file_hash TEXT NOT NULL,
                  source TEXT NOT NULL,
+                 label TEXT,
                  added_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS feature_edits (
@@ -260,6 +261,20 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
+        }
+
+        // Upgrade a `screens` table from before `screens.label`.
+        let has_label = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(screens)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "label")
+        };
+        if !has_label {
+            store
+                .conn
+                .execute("ALTER TABLE screens ADD COLUMN label TEXT", [])?;
         }
 
         // Facts made by an older extractor are no longer trusted.
@@ -649,14 +664,15 @@ impl Store {
     pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
         self.own()?;
         self.conn.execute(
-            "INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 screen.image_hash,
                 screen.function,
                 screen.file,
                 screen.file_hash,
                 screen.source.as_str(),
+                screen.label,
                 screen.added_at
             ],
         )?;
@@ -672,23 +688,26 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut statement = self.conn.prepare(
-            "SELECT id, image_hash, function, file, file_hash, source, added_at
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at
              FROM screens ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
         let mut screens = Vec::new();
         for row in rows {
-            let (id, image_hash, function, file, file_hash, source, added_at) = row?;
+            let ((id, image_hash, function, file), file_hash, source, label, added_at) = row?;
             let Some(source) = crate::screens::Source::from_name(&source) else {
                 continue;
             };
@@ -699,6 +718,7 @@ impl Store {
                 file,
                 file_hash,
                 source,
+                label: label.as_deref().and_then(crate::screens::label),
                 added_at,
                 image: PathBuf::new(),
             });

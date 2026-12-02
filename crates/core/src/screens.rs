@@ -110,6 +110,9 @@ pub struct Screen {
     pub file: String,
     pub file_hash: String,
     pub source: Source,
+    /// Who added it, as they named themselves (an agent's own name), for
+    /// showing only: cleaned and short (`label`). It decides nothing.
+    pub label: Option<String>,
     /// Milliseconds since 1970.
     pub added_at: i64,
     /// The stored PNG in the person's settings folder (`list`, `add`).
@@ -127,12 +130,36 @@ impl Screen {
 /// Why a screenshot was not added, in one sentence for the person. Nothing
 /// was written.
 #[derive(Debug)]
-pub struct NotAdded(pub String);
+pub struct NotAdded {
+    pub sentence: String,
+    /// The sentence says something about a file that may not be an image
+    /// at all: that it is not there, not readable, a link, too large, or
+    /// not a PNG, JPEG or WebP. A caller that takes paths from an agent
+    /// says one sentence for all of these instead (`UNUSABLE_FILE`), so
+    /// that adding a screenshot cannot be used to look around the disk.
+    pub about_the_file: bool,
+}
 
 impl std::fmt::Display for NotAdded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.sentence)
     }
+}
+
+/// One sentence for every refusal that is `about_the_file`, for a caller
+/// that takes paths from an agent.
+pub const UNUSABLE_FILE: &str = "und did not add the screenshot, because that path is not a PNG, JPEG or WebP image of at most 20 MB that und can read. save the screenshot as an ordinary PNG file and give its path";
+
+/// The most characters of a label (`Screen::label`).
+pub const LABEL_LIMIT: usize = 40;
+
+/// `given` as a label: no escape codes or line breaks, at most
+/// `LABEL_LIMIT` characters. `None` when nothing is left.
+pub fn label(given: &str) -> Option<String> {
+    let clean = strip_controls(given).replace(['\n', '\r', '\t'], " ");
+    let clean: String = clean.trim().chars().take(LABEL_LIMIT).collect();
+    let clean = clean.trim_end().to_string();
+    (!clean.is_empty()).then_some(clean)
 }
 
 impl std::error::Error for NotAdded {}
@@ -140,7 +167,20 @@ impl std::error::Error for NotAdded {}
 /// The sentence is cleaned here, so that a file name or function id with
 /// escape codes or line breaks in it cannot reach a terminal or a log.
 fn refuse(sentence: String) -> anyhow::Error {
-    NotAdded(strip_controls(&sentence).replace('\n', " ")).into()
+    NotAdded {
+        sentence: strip_controls(&sentence).replace('\n', " "),
+        about_the_file: false,
+    }
+    .into()
+}
+
+/// `refuse` for a sentence that is `about_the_file`.
+fn refuse_file(sentence: String) -> anyhow::Error {
+    NotAdded {
+        sentence: strip_controls(&sentence).replace('\n', " "),
+        about_the_file: true,
+    }
+    .into()
 }
 
 /// The folder that holds the screenshots: the person's settings folder,
@@ -215,6 +255,7 @@ pub fn add(
     image: &Path,
     function: &str,
     source: Source,
+    label: Option<&str>,
 ) -> Result<Screen> {
     let name = image
         .file_name()
@@ -224,25 +265,30 @@ pub fn add(
     let bytes = match read_plain(image, FILE_LIMIT) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
-            return Err(refuse(format!(
+            return Err(refuse_file(format!(
                 "{name} is not there, so und did not add it"
             )))
         }
         Err(ReadFailed::Refused(NotRead::Link)) => {
-            return Err(refuse(format!(
+            return Err(refuse_file(format!(
                 "{name} is a link, so und did not add it. add the file it points to"
             )))
         }
         Err(ReadFailed::Refused(NotRead::NotPlain)) => {
-            return Err(refuse(format!(
+            return Err(refuse_file(format!(
                 "{name} is not an ordinary file, so und did not add it"
             )))
         }
         Err(ReadFailed::Refused(NotRead::TooLarge)) => return Err(too_large(&name)),
-        Err(ReadFailed::Other(error)) => return Err(error),
+        Err(ReadFailed::Other(error)) => {
+            return Err(refuse_file(format!(
+                "und could not read {name} ({}), so it did not add it",
+                error.root_cause()
+            )))
+        }
     };
     store_image(
-        store, shelf, &bytes, &name, &map, function, &file, &file_hash, source,
+        store, shelf, &bytes, &name, &map, function, &file, &file_hash, source, label,
     )
 }
 
@@ -253,6 +299,7 @@ pub fn add_bytes(
     bytes: &[u8],
     function: &str,
     source: Source,
+    label: Option<&str>,
 ) -> Result<Screen> {
     let (map, file, file_hash) = check_target(store, function)?;
     if bytes.len() as u64 > FILE_LIMIT {
@@ -268,11 +315,12 @@ pub fn add_bytes(
         &file,
         &file_hash,
         source,
+        label,
     )
 }
 
 fn too_large(name: &str) -> anyhow::Error {
-    refuse(format!(
+    refuse_file(format!(
         "{name} is over {} MB, so und did not add it. use a smaller screenshot",
         FILE_LIMIT >> 20
     ))
@@ -300,6 +348,7 @@ fn store_image(
     file: &str,
     file_hash: &str,
     source: Source,
+    label: Option<&str>,
 ) -> Result<Screen> {
     let png = clean_png(bytes, name)?;
     let image_hash = blake3::hash(&png).to_hex().to_string();
@@ -318,6 +367,7 @@ fn store_image(
         file: file.to_string(),
         file_hash: file_hash.to_string(),
         source,
+        label: label.and_then(self::label),
         added_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as i64),
@@ -385,12 +435,12 @@ fn format_of(bytes: &[u8]) -> Option<ImageFormat> {
 /// decoded.
 fn clean_png(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let Some(format) = format_of(bytes) else {
-        return Err(refuse(format!(
+        return Err(refuse_file(format!(
             "{name} is not a PNG, JPEG or WebP image, so und did not add it"
         )));
     };
     let unreadable = |error: image::ImageError| {
-        refuse(format!(
+        refuse_file(format!(
             "und could not read the image in {name} ({error}), so it did not add it"
         ))
     };
