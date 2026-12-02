@@ -411,7 +411,7 @@ fn reach_order(calls: &BTreeMap<usize, Vec<usize>>, nodes: &[usize]) -> Vec<usiz
 /// True when `feature` lists the request of `bridge`, written as
 /// `METHOD /path` with each part that changes as `*`, as `explain` stores
 /// it.
-fn covers_request(feature: &Feature, bridge: &PartsBridge) -> bool {
+pub(crate) fn covers_request(feature: &Feature, bridge: &PartsBridge) -> bool {
     feature.body.requests.iter().any(|request| {
         let Some((method, path)) = request.split_once(' ') else {
             return false;
@@ -1112,7 +1112,7 @@ fn place_answering(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -1146,7 +1146,11 @@ mod tests {
 
     /// A fixture scanned in a folder of its own, with a canned answer of an
     /// agent stored: its map, its requests and the stored features.
-    fn fixture(name: &str, answer: &str, test: &str) -> (GraphIndex, Requests, Explained) {
+    pub(crate) fn fixture(
+        name: &str,
+        answer: &str,
+        test: &str,
+    ) -> (GraphIndex, Requests, Explained) {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let work =
             std::env::temp_dir().join(format!("und-layout-features-{test}-{}", std::process::id()));
@@ -1171,11 +1175,11 @@ mod tests {
         (index, requests, explained)
     }
 
-    fn webapp(test: &str) -> (GraphIndex, Requests, Explained) {
+    pub(crate) fn webapp(test: &str) -> (GraphIndex, Requests, Explained) {
         fixture("webapp", "good.json", test)
     }
 
-    fn feature(key: &str, functions: &[&str], requests: &[&str]) -> Feature {
+    pub(crate) fn feature(key: &str, functions: &[&str], requests: &[&str]) -> Feature {
         Feature {
             key: key.to_string(),
             name: key.replace('-', " "),
@@ -1196,7 +1200,11 @@ mod tests {
         }
     }
 
-    fn explained(features: Vec<Feature>, home: &[(&str, &str)], show: &[&str]) -> Explained {
+    pub(crate) fn explained(
+        features: Vec<Feature>,
+        home: &[(&str, &str)],
+        show: &[&str],
+    ) -> Explained {
         let order: Vec<String> = features.iter().map(|f| f.key.clone()).collect();
         Explained {
             agent: "Claude Code".to_string(),
@@ -1797,7 +1805,7 @@ mod tests {
     /// and a server of four files that answers them, and `count`
     /// features: feature `k` covers both functions of file `k` and its
     /// requests.
-    fn many(count: usize) -> (GraphIndex, Requests, Explained) {
+    pub(crate) fn many(count: usize) -> (GraphIndex, Requests, Explained) {
         let mut sources: Vec<(String, String)> = Vec::new();
         let mut servers = vec![String::from("from fastapi import FastAPI\napp = FastAPI()\n\n"); 4];
         for file in 0..16 {
@@ -2141,7 +2149,7 @@ mod tests {
     /// The scene as the first camera sees it: each box as its three seen
     /// faces, in paint order, with the names of blocks, strips and
     /// bridges.
-    fn picture(index: &GraphIndex, scene: &PartsScene, names: &[String]) -> String {
+    pub(crate) fn picture(index: &GraphIndex, scene: &PartsScene, names: &[String]) -> String {
         let projection = StackProjection::new(45.0, 35.264);
         let (mx, mz) = scene.middle();
         let point = |x: f32, y: f32, z: f32| projection.project(x - mx, y, z - mz);
@@ -2261,7 +2269,7 @@ mod tests {
     }
 
     /// The ground plan seen from above, larger `z` at the top.
-    fn plan(index: &GraphIndex, scene: &PartsScene) -> String {
+    pub(crate) fn plan(index: &GraphIndex, scene: &PartsScene) -> String {
         let bounds = scene.bounds();
         let top = bounds.z + bounds.depth;
         let mut shapes = Vec::new();
