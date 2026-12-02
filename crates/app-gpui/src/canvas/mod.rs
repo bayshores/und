@@ -2,6 +2,11 @@
 
 pub mod draw;
 pub mod overview;
+pub mod parts;
+pub mod parts_frame;
+pub mod parts_paint;
+#[cfg(test)]
+mod parts_svg;
 pub mod stack;
 pub mod territory;
 

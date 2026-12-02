@@ -1,0 +1,2920 @@
+//! The new picture of a project with a web app and a server, worked out
+//! as a list of drawing commands with no window.
+//!
+//! `build_frame` takes the scene, the camera, the colors, the size of the
+//! picture, the time since the picture appeared and where the pointer is,
+//! and gives back every shape, line and word to paint, in painting order,
+//! each tagged with what it stands for, and the places the pointer can
+//! point at. The painter (`parts_paint.rs`) only hands the commands to
+//! GPUI, and a test writes the same commands into an SVG file, so the
+//! picture can be checked without a window.
+//!
+//! The numbers (sizes, places, colors, timings) are those of board A1 and
+//! of its clip, `docs/und-guide-motion/b1.html`.
+
+use gpui::{point, size, Bounds, FontWeight, Hsla, Rgba};
+use und_core::layout_parts::{
+    BlockRef, Box3, GroundSide, MarkKind, PartsItem, PartsScene, SlabRef,
+};
+use und_core::layout_stack::StackProjection;
+use und_core::parts::PartKind;
+use und_core::view::GraphIndex;
+
+use crate::anim::motion::{
+    accent_sweep, block_rise, block_rise_start, breathing, bridge_grow, bridge_light,
+    ground_settle, key_drop, keycap_press, note_arrival, span, word_arrival, GROUND_SETTLE_PX,
+    TOP_LINE_WORDS,
+};
+use crate::canvas::draw::key::{
+    key_width, Axes, Faces, KeyColors, KeyPalette, KeyState, KEY_DEPTH,
+};
+use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
+use crate::canvas::draw::shape::{ring_contains, Pt};
+use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::stack::StackCamera;
+use crate::theme::{ThemeMode, ThemeTokens};
+
+/// The camera of board A1: the two ground axes at 30 degrees to the
+/// horizontal, one unit up as long as one unit along them.
+pub const FIRST_CAMERA: StackCamera = StackCamera {
+    turn: 45.0,
+    tilt: 35.264,
+    zoom: 1.0,
+    pan_x: 0.0,
+    pan_y: 0.0,
+};
+
+/// Where the top line and the key row start from the left edge.
+const LEFT: f32 = 36.0;
+/// The top of the top line.
+const LINE_TOP: f32 = 32.0;
+const LINE_SIZE: f32 = 26.0;
+const LINE_HEIGHT: f32 = 32.5;
+const LINE_WIDTH: f32 = 700.0;
+/// The middle of the key row, up from the bottom edge.
+const ROW_FROM_BOTTOM: f32 = 48.0;
+const KEY_WORDS_SIZE: f32 = 18.0;
+const KEY_WORDS_HEIGHT: f32 = 26.0;
+/// Room kept free for the top line, the key row and the sides when the
+/// picture is fitted.
+const PICTURE_TOP: f32 = 120.0;
+const PICTURE_BOTTOM: f32 = 95.0;
+const PICTURE_SIDE: f32 = 48.0;
+/// A note keeps this far from the edges and from other text.
+const EDGE: f32 = 16.0;
+const NOTE_PAD: f32 = 8.0;
+const NOTE_SIZE: f32 = 16.0;
+const NOTE_HEIGHT: f32 = 23.2;
+/// The code place under a note's sentence.
+const PLACE_SIZE: f32 = 15.0;
+const NOTE_WIDTH: f32 = 380.0;
+const WARNING_WIDTH: f32 = 300.0;
+/// Names on blocks, beside slabs and on bridges, in the code font.
+const BLOCK_NAME_SIZE: f32 = 11.0;
+const FILE_NAME_SIZE: f32 = 11.0;
+const TAG_SIZE: f32 = 11.5;
+const TAG_HEIGHT: f32 = 19.0;
+/// How far above its bridge's middle a tag's middle stands.
+const TAG_RISE: f32 = 26.0;
+const GROUND_NAME_SIZE: f32 = 18.0;
+/// How far a lit bridge lifts, in pixels.
+const BRIDGE_LIFT_PX: f32 = 4.0;
+/// How much a lit block or bridge mixes toward white.
+const LIT_BRIGHTEN: f32 = 0.22;
+/// A block or slab takes this long to rise (as `motion::block_rise`).
+const RISE_LEN: f32 = 0.32;
+/// The first key drops at this time, each next one this much later, and
+/// its words arrive a little after it (as `motion::key_drop`).
+const KEY_FIRST_START: f32 = 4.1;
+const KEY_STEP: f32 = 0.12;
+/// Each note arrives this much after the one before.
+const NOTE_STAGGER: f32 = 0.12;
+/// A ground's name arrives from this time, each next one 80 ms later.
+const GROUND_NAME_START: f32 = 0.25;
+/// Tags on the bridges arrive after the bridges.
+const TAG_START: f32 = 1.12;
+const TAG_STEP: f32 = 0.05;
+const TAG_LEN: f32 = 0.3;
+
+/// What a drawing command stands for. Tests find commands by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thing {
+    Ground(usize),
+    Slab(SlabRef),
+    Block(BlockRef),
+    Bridge(usize),
+    /// The lit edge of a ground while its name is pointed at.
+    Rim(usize),
+    /// The light that travels along a bridge while idle.
+    Light(usize),
+    BlockName(BlockRef),
+    FileName(SlabRef),
+    GroundName(usize),
+    Tag(usize),
+    Note(NoteKind),
+    TopLine,
+    Key(ActionKey),
+    KeyWords(ActionKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoteKind {
+    /// "it starts here", on the block where the web app starts.
+    Start,
+    /// What a bridge is, on one bridge.
+    Bridge,
+    /// A request no route answers, on the block that sends it.
+    Warning,
+}
+
+impl NoteKind {
+    pub const ALL: [NoteKind; 3] = [NoteKind::Start, NoteKind::Bridge, NoteKind::Warning];
+
+    pub fn index(self) -> usize {
+        match self {
+            NoteKind::Start => 0,
+            NoteKind::Bridge => 1,
+            NoteKind::Warning => 2,
+        }
+    }
+}
+
+/// The keys of the action row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionKey {
+    /// Enter: opens the code of the block where the web app starts.
+    Main,
+    /// Q: goes to the quiz.
+    Quiz,
+    /// B: shows the building instead.
+    Building,
+}
+
+impl ActionKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            ActionKey::Main => "Enter",
+            ActionKey::Quiz => "Q",
+            ActionKey::Building => "B",
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            ActionKey::Main => "show me where it starts",
+            ActionKey::Quiz => "quiz me",
+            ActionKey::Building => "show the building",
+        }
+    }
+}
+
+/// One thing to paint. `what` tells which thing of the picture it is
+/// part of, for the tests and the SVG check.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "`what` is read by the tests and the SVG check")
+)]
+pub enum DrawOp {
+    /// A filled shape, with a 1 px edge around it when `edge` is set.
+    Polygon {
+        points: Vec<Pt>,
+        fill: Hsla,
+        edge: Option<Hsla>,
+        what: Thing,
+    },
+    Line {
+        from: Pt,
+        to: Pt,
+        width: f32,
+        color: Hsla,
+        what: Thing,
+    },
+    /// A closed ring of lines.
+    Ring {
+        points: Vec<Pt>,
+        width: f32,
+        color: Hsla,
+        what: Thing,
+    },
+    Ellipse {
+        center: Pt,
+        rx: f32,
+        ry: f32,
+        color: Hsla,
+        what: Thing,
+    },
+    /// A rectangle with round corners, for the tags on the bridges and the
+    /// line under a pointed word.
+    Rect {
+        bounds: Bounds<f32>,
+        radius: f32,
+        fill: Hsla,
+        border: Option<Hsla>,
+        what: Thing,
+    },
+    /// One run of text on one line. `at` is the top left corner of its
+    /// line box; the letters sit in the middle of `line_height`. `halo`
+    /// is a dark rim that keeps it readable over the picture.
+    Text {
+        text: String,
+        at: Pt,
+        size: f32,
+        line_height: f32,
+        color: Hsla,
+        weight: FontWeight,
+        mono: bool,
+        halo: Option<Hsla>,
+        what: Thing,
+    },
+    /// An angled keycap (`canvas::draw::key`).
+    Key {
+        axes: Axes,
+        origin: Pt,
+        label: &'static str,
+        state: KeyState,
+        palette: Box<KeyPalette>,
+        what: Thing,
+    },
+}
+
+impl DrawOp {
+    #[cfg(test)]
+    pub fn what(&self) -> Thing {
+        match self {
+            DrawOp::Polygon { what, .. }
+            | DrawOp::Line { what, .. }
+            | DrawOp::Ring { what, .. }
+            | DrawOp::Ellipse { what, .. }
+            | DrawOp::Rect { what, .. }
+            | DrawOp::Text { what, .. }
+            | DrawOp::Key { what, .. } => *what,
+        }
+    }
+}
+
+/// What a word in a sentence names, and so what lights up while the
+/// pointer is on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    Ground(usize),
+    /// Every ground that answers requests.
+    Answering,
+    Bridges,
+    /// The project: every ground.
+    Project,
+}
+
+/// What the pointer can be on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Block(BlockRef),
+    Bridge(usize),
+    Word(Names),
+    Key(ActionKey),
+}
+
+/// A place the pointer can point at. Words of one run share a `group`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub target: Target,
+    pub area: Bounds<f32>,
+    pub group: usize,
+}
+
+/// Where a note ended up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteOut {
+    pub kind: NoteKind,
+    /// The dot, on its thing.
+    pub anchor: Pt,
+    /// Where the line ends, next to the sentence.
+    pub text_at: Pt,
+    /// Where the line will end when the sentence has caught up.
+    pub goal: Pt,
+    /// The rectangle of the sentence.
+    pub bounds: Bounds<f32>,
+}
+
+/// How the scene lands on screen in this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameView {
+    pub projection: StackProjection,
+    /// The screen point of the scene's middle on the ground.
+    pub left: f32,
+    pub top: f32,
+    pub scale: f32,
+    pub middle: (f32, f32),
+}
+
+impl FrameView {
+    /// The camera's view of `scene` in a picture of `room` (width,
+    /// height), fitted as `PartsScene::fit` does, with room kept for the
+    /// top line and the key row. `None` when the picture is too small.
+    pub fn new(scene: &PartsScene, camera: StackCamera, room: (f32, f32)) -> Option<Self> {
+        let width = room.0 - 2.0 * PICTURE_SIDE;
+        let height = room.1 - PICTURE_TOP - PICTURE_BOTTOM;
+        if width < 40.0 || height < 40.0 {
+            return None;
+        }
+        // `fit` keeps room for every turn. At the first turn the picture
+        // takes less, so it is drawn larger, by as much as fills the room
+        // at that turn, and centered on what is seen there. The scale
+        // then stays while the picture turns, as on the building.
+        let first = StackProjection::new(FIRST_CAMERA.turn, FIRST_CAMERA.tilt);
+        let (fit, _) = scene.fit(&first, width, height);
+        let middle = scene.middle();
+        let (mut low_x, mut low_y) = (f32::MAX, f32::MAX);
+        let (mut high_x, mut high_y) = (f32::MIN, f32::MIN);
+        for item in scene.items() {
+            for (x, y, z) in scene.area(item).corners() {
+                let (flat_x, flat_y) = first.project(x - middle.0, y, z - middle.1);
+                low_x = low_x.min(flat_x);
+                high_x = high_x.max(flat_x);
+                low_y = low_y.min(flat_y);
+                high_y = high_y.max(flat_y);
+            }
+        }
+        let seen = ((high_x - low_x) * fit, (high_y - low_y) * fit);
+        let fill = (width / seen.0.max(1.0))
+            .min(height / seen.1.max(1.0))
+            .max(1.0);
+        let base = fit * fill;
+        let (center_x, center_y) = ((low_x + high_x) / 2.0, (low_y + high_y) / 2.0);
+        Some(Self {
+            projection: StackProjection::new(camera.turn, camera.tilt),
+            left: PICTURE_SIDE + width / 2.0 - center_x * base * camera.zoom + camera.pan_x,
+            top: PICTURE_TOP + height / 2.0 - center_y * base * camera.zoom + camera.pan_y,
+            scale: base * camera.zoom,
+            middle,
+        })
+    }
+
+    /// The screen point of scene point (`x`, `y`, `z`); `y` is up.
+    pub fn at(&self, x: f32, y: f32, z: f32) -> Pt {
+        let (flat_x, flat_y) = self
+            .projection
+            .project(x - self.middle.0, y, z - self.middle.1);
+        point(
+            self.left + flat_x * self.scale,
+            self.top + flat_y * self.scale,
+        )
+    }
+
+    /// The box of the scene seen at a screen point.
+    pub fn item_at(&self, scene: &PartsScene, at: Pt) -> Option<PartsItem> {
+        scene.item_at(
+            &self.projection,
+            (at.x - self.left) / self.scale,
+            (at.y - self.top) / self.scale,
+        )
+    }
+}
+
+/// Measures text. The app measures with the window's text system; a test
+/// estimates from the number of characters.
+pub trait Measure {
+    fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32;
+}
+
+/// A place in the code, said as `src/main.tsx:3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSpot {
+    pub block: BlockRef,
+    /// The file's path in the project.
+    pub path: String,
+    pub line: u32,
+}
+
+impl CodeSpot {
+    pub fn said(&self) -> String {
+        format!("{}:{}", self.path, self.line)
+    }
+}
+
+/// A request that no route of the project answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub request: String,
+    pub spot: CodeSpot,
+}
+
+/// The words of the picture, read from the project once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartsWords {
+    pub project: String,
+    /// Each ground's name: its kind in lowercase ("web app"), or the
+    /// part's own name when two grounds are of one kind.
+    pub grounds: Vec<String>,
+    pub kinds: Vec<PartKind>,
+    /// File names beside the slabs, by ground and slab.
+    pub files: Vec<Vec<String>>,
+    /// The file id (path) of each slab, for a click on one of its blocks.
+    pub file_ids: Vec<Vec<String>>,
+    /// Names on the blocks, by ground, slab and block.
+    pub blocks: Vec<Vec<Vec<String>>>,
+    /// "POST /scans" on each bridge.
+    pub tags: Vec<String>,
+    pub start: Option<CodeSpot>,
+    pub warning: Option<Warning>,
+}
+
+/// The lowercase name of a kind of part.
+pub fn kind_name(kind: PartKind) -> String {
+    kind.name().to_lowercase()
+}
+
+/// "POST /scans", or the path alone when the method is not known.
+fn request_words(method: Option<&str>, path: &str) -> String {
+    match method {
+        Some(method) => format!("{} {path}", method.to_uppercase()),
+        None => path.to_string(),
+    }
+}
+
+impl PartsWords {
+    pub fn of(index: &GraphIndex, scene: &PartsScene, project: &str) -> Self {
+        let nodes = index.nodes();
+        let parts = index.parts();
+        let kinds: Vec<PartKind> = scene.grounds.iter().map(|ground| ground.kind).collect();
+        let grounds = scene
+            .grounds
+            .iter()
+            .map(|ground| {
+                let twin = scene
+                    .grounds
+                    .iter()
+                    .filter(|other| other.kind == ground.kind)
+                    .count()
+                    > 1;
+                if twin {
+                    parts.get(ground.part).map_or_else(
+                        || ground.name.to_lowercase(),
+                        |part| part.name.to_lowercase(),
+                    )
+                } else {
+                    kind_name(ground.kind)
+                }
+            })
+            .collect();
+        let file_name = |file: usize| {
+            let node = &nodes[file];
+            let path = node.path.as_deref().unwrap_or(&node.id);
+            path.rsplit('/').next().unwrap_or(path).to_string()
+        };
+        let path_of = |node: usize| {
+            let node = &nodes[node];
+            node.path.clone().unwrap_or_else(|| node.id.clone())
+        };
+        let files = scene
+            .grounds
+            .iter()
+            .map(|ground| {
+                ground
+                    .slabs
+                    .iter()
+                    .map(|slab| file_name(slab.file))
+                    .collect()
+            })
+            .collect();
+        let file_ids = scene
+            .grounds
+            .iter()
+            .map(|ground| {
+                ground
+                    .slabs
+                    .iter()
+                    .map(|slab| nodes[slab.file].id.clone())
+                    .collect()
+            })
+            .collect();
+        let blocks = scene
+            .grounds
+            .iter()
+            .map(|ground| {
+                ground
+                    .slabs
+                    .iter()
+                    .map(|slab| {
+                        slab.blocks
+                            .iter()
+                            .map(|block| {
+                                if block.node == slab.file {
+                                    file_name(slab.file)
+                                } else {
+                                    nodes[block.node].name.clone()
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let tags = scene
+            .bridges
+            .iter()
+            .map(|bridge| request_words(bridge.method.as_deref(), &bridge.path))
+            .collect();
+        let mut start = None;
+        let mut warning = None;
+        for (g, ground) in scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                for (b, block) in slab.blocks.iter().enumerate() {
+                    let at = BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    };
+                    if block.starts && start.is_none() && ground.side == GroundSide::Sends {
+                        let line = if block.node == slab.file {
+                            1
+                        } else {
+                            nodes[block.node].start_line.unwrap_or(1)
+                        };
+                        start = Some(CodeSpot {
+                            block: at,
+                            path: path_of(slab.file),
+                            line,
+                        });
+                    }
+                    let no_route = block
+                        .marks
+                        .iter()
+                        .find(|mark| mark.kind == MarkKind::NoRoute);
+                    if let (Some(mark), None) = (no_route, &warning) {
+                        warning = Some(Warning {
+                            request: request_words(mark.method.as_deref(), &mark.path),
+                            spot: CodeSpot {
+                                block: at,
+                                path: path_of(mark.place.file),
+                                line: mark.place.line,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        Self {
+            project: project.to_string(),
+            grounds,
+            kinds,
+            files,
+            file_ids,
+            blocks,
+            tags,
+            start,
+            warning,
+        }
+    }
+}
+
+/// The colors of the picture, from the theme.
+#[derive(Clone, Copy, Debug)]
+pub struct PartsColors {
+    pub canvas: Hsla,
+    pub text: Hsla,
+    pub text_quiet: Hsla,
+    pub accent: Hsla,
+    pub web_app: Hsla,
+    pub server: Hsla,
+    pub bridge_word: Hsla,
+    pub warning: Hsla,
+    pub ground: Faces,
+    pub slab: Faces,
+    pub sends: Faces,
+    pub answers: Faces,
+    pub bridge: Faces,
+    pub tag_fill: Hsla,
+    pub tag_edge: Hsla,
+    pub note_line: Hsla,
+    pub light: Hsla,
+    pub white: Hsla,
+    pub keys: KeyPalette,
+}
+
+fn color(value: u32) -> Hsla {
+    gpui::rgb(value).into()
+}
+
+/// `share` of the way from `a` to `b`, mixed as light, alpha included.
+pub fn mix(a: Hsla, b: Hsla, share: f32) -> Hsla {
+    let (p, q) = (Rgba::from(a), Rgba::from(b));
+    let k = share.clamp(0.0, 1.0);
+    Rgba {
+        r: p.r + (q.r - p.r) * k,
+        g: p.g + (q.g - p.g) * k,
+        b: p.b + (q.b - p.b) * k,
+        a: p.a + (q.a - p.a) * k,
+    }
+    .into()
+}
+
+/// The four tones of a box (top, the two sides, edge) from one color.
+/// `lift` says how light the top is against `base`: about a half for a
+/// block, more for a bridge, little for a ground. The sides are the top
+/// in shade, as on board A1: the side across `x` at 71 percent of the
+/// top's lightness, the side across `z` at 57 percent.
+pub fn faces_of(base: Hsla, lift: f32, mode: ThemeMode) -> Faces {
+    let tone = |share: f32| -> Hsla {
+        let lightness = match mode {
+            ThemeMode::Dark => base.l * lift * share,
+            // On a light ground the boxes are light, and their sides darker.
+            ThemeMode::Light => {
+                (base.l + (1.0 - base.l) * (1.0 - lift) * 0.8) * (0.7 + 0.3 * share)
+            }
+        };
+        Hsla {
+            h: base.h,
+            s: base.s * 0.55,
+            l: lightness.clamp(0.0, 1.0),
+            a: 1.0,
+        }
+    };
+    let edge = match mode {
+        ThemeMode::Dark => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 0.03 + 0.12 * lift.min(1.0),
+        },
+        ThemeMode::Light => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 0.06 + 0.12 * lift.min(1.0),
+        },
+    };
+    Faces {
+        top: tone(1.0),
+        left: tone(0.71),
+        right: tone(0.57),
+        edge,
+    }
+}
+
+/// Faces mixed toward white by `share`, the edge kept.
+fn brighten(faces: Faces, share: f32) -> Faces {
+    if share <= 0.0 {
+        return faces;
+    }
+    let white = color(0xFFFFFF);
+    Faces {
+        top: mix(faces.top, white, share),
+        left: mix(faces.left, white, share),
+        right: mix(faces.right, white, share),
+        edge: faces.edge,
+    }
+}
+
+fn faded(faces: Faces, alpha: f32) -> Faces {
+    Faces {
+        top: faces.top.opacity(alpha),
+        left: faces.left.opacity(alpha),
+        right: faces.right.opacity(alpha),
+        edge: faces.edge.opacity(alpha),
+    }
+}
+
+impl PartsColors {
+    pub fn of(theme: &ThemeTokens) -> Self {
+        let mode = theme.mode;
+        let canvas = color(theme.canvas_bg);
+        let text = color(theme.text_primary);
+        let web_app = color(theme.accent_web_app);
+        let server = color(theme.accent_server);
+        let bridge_word = color(theme.accent_bridge);
+        let white = color(0xFFFFFF);
+        let edge = |alpha: f32| match mode {
+            ThemeMode::Dark => white.opacity(alpha),
+            ThemeMode::Light => color(0x000000).opacity(alpha * 0.6),
+        };
+        // The keys: the main one light, the others dark, both with the
+        // cool tint of the picture.
+        let cap_main = mix(text, web_app, 0.3);
+        let base_main = mix(cap_main, canvas, 0.3);
+        let plain = |share: f32| mix(canvas, web_app, share);
+        let keys = KeyPalette {
+            main: KeyColors {
+                base: Faces {
+                    top: base_main,
+                    left: mix(cap_main, canvas, 0.43),
+                    right: mix(cap_main, canvas, 0.55),
+                    edge: edge(0.33),
+                },
+                cap: Faces {
+                    top: cap_main,
+                    left: mix(cap_main, canvas, 0.15),
+                    right: mix(cap_main, canvas, 0.27),
+                    edge: edge(0.6),
+                },
+                label: canvas,
+            },
+            plain: KeyColors {
+                base: Faces {
+                    top: plain(0.12),
+                    left: plain(0.09),
+                    right: plain(0.05),
+                    edge: edge(0.16),
+                },
+                cap: Faces {
+                    top: plain(0.2),
+                    left: plain(0.15),
+                    right: plain(0.11),
+                    edge: edge(0.22),
+                },
+                label: text,
+            },
+        };
+        // The grounds and slabs take the cool tint of the board for every
+        // part: a server ground in its warm color would compete with its
+        // blocks. A bridge carries the web app's blue with the bridge's
+        // cyan in it; the bright cyan is kept for words and a lit bridge.
+        let bridge_base = mix(bridge_word, web_app, 0.75);
+        Self {
+            canvas,
+            text,
+            text_quiet: color(theme.text_secondary),
+            accent: color(theme.accent_primary),
+            web_app,
+            server,
+            bridge_word,
+            warning: color(theme.accent_warning),
+            ground: faces_of(web_app, 0.135, mode),
+            slab: faces_of(web_app, 0.181, mode),
+            sends: faces_of(web_app, 0.505, mode),
+            answers: faces_of(server, 0.505, mode),
+            bridge: faces_of(bridge_base, 0.69, mode),
+            tag_fill: canvas.opacity(0.94),
+            tag_edge: edge(0.18),
+            note_line: text.opacity(0.333),
+            light: mix(bridge_word, white, 0.7),
+            white,
+            keys,
+        }
+    }
+
+    fn part_color(&self, side: GroundSide) -> Hsla {
+        match side {
+            GroundSide::Sends => self.web_app,
+            GroundSide::Answers => self.server,
+        }
+    }
+}
+
+/// Everything the frame depends on.
+pub struct FrameInput<'a> {
+    pub scene: &'a PartsScene,
+    pub words: &'a PartsWords,
+    pub camera: StackCamera,
+    pub colors: &'a PartsColors,
+    /// Width and height of the picture, in pixels.
+    pub size: (f32, f32),
+    /// Seconds since the picture appeared for this project.
+    pub t: f32,
+    pub reduce_motion: bool,
+    /// The pointer, in the picture's own coordinates.
+    pub pointer: Option<Pt>,
+    /// A key going down: which, and seconds since it was pressed.
+    pub press: Option<(ActionKey, f32)>,
+    /// Where each note's text follows its dot to (by `NoteKind::index`):
+    /// the dot's place eased by a spring. `None` is the dot's place now.
+    pub follow: [Option<Pt>; 3],
+}
+
+/// A painted frame.
+pub struct Frame {
+    pub ops: Vec<DrawOp>,
+    pub hits: Vec<Hit>,
+    pub notes: Vec<NoteOut>,
+    pub view: Option<FrameView>,
+    /// What the pointer is on, for the tests.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
+    pub pointed: Option<Target>,
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// A run of a sentence with one look.
+#[derive(Clone, Debug)]
+struct Piece {
+    text: String,
+    color: Hsla,
+    bold: bool,
+    mono: bool,
+    size: f32,
+    names: Option<Names>,
+    /// Starts a new row.
+    new_row: bool,
+    /// Is never broken between rows (a request like `DELETE /scans/*`).
+    whole: bool,
+}
+
+impl Piece {
+    fn plain(text: &str, color: Hsla, size: f32) -> Self {
+        Self {
+            text: text.to_string(),
+            color,
+            bold: false,
+            mono: false,
+            size,
+            names: None,
+            new_row: false,
+            whole: false,
+        }
+    }
+
+    fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+
+    fn naming(mut self, names: Names) -> Self {
+        self.names = Some(names);
+        self
+    }
+
+    fn on_new_row(mut self) -> Self {
+        self.new_row = true;
+        self
+    }
+
+    fn whole(mut self) -> Self {
+        self.whole = true;
+        self
+    }
+
+    fn weight(&self) -> FontWeight {
+        if self.bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        }
+    }
+}
+
+/// A word where it landed, relative to the sentence's top left.
+#[derive(Clone, Debug)]
+struct Placed {
+    piece: usize,
+    text: String,
+    x: f32,
+    row: usize,
+    width: f32,
+    /// The group of words that arrive together (a word and what sticks
+    /// to it).
+    group: usize,
+}
+
+struct Laid {
+    words: Vec<Placed>,
+    rows: usize,
+    row_widths: Vec<f32>,
+    width: f32,
+    line_height: f32,
+}
+
+impl Laid {
+    fn size(&self) -> (f32, f32) {
+        (self.width, self.rows as f32 * self.line_height)
+    }
+
+    /// Moves each row right so that all rows end at the widest one.
+    fn align_right(&mut self) {
+        for word in &mut self.words {
+            word.x += self.width - self.row_widths[word.row];
+        }
+    }
+}
+
+/// Characters that stick to the word before them (as in `draw::text`).
+const NO_SPACE_BEFORE: &[char] = &[',', '.', ';', ':', '!', '?', ')'];
+
+fn lay_out(pieces: &[Piece], max_width: f32, line_height: f32, measure: &dyn Measure) -> Laid {
+    let mut words: Vec<Placed> = Vec::new();
+    let mut row_widths: Vec<f32> = Vec::new();
+    let mut first_row = 0;
+    let mut group = 0;
+    // Each run of pieces up to a new row is wrapped on its own.
+    let mut start = 0;
+    while start < pieces.len() {
+        let mut end = start + 1;
+        while end < pieces.len() && !pieces[end].new_row {
+            end += 1;
+        }
+        let mut items: Vec<(usize, &str, bool)> = Vec::new();
+        for (index, piece) in pieces.iter().enumerate().take(end).skip(start) {
+            let parts: Vec<&str> = if piece.whole {
+                vec![piece.text.trim()]
+            } else {
+                piece.text.split_whitespace().collect()
+            };
+            for (number, word) in parts.into_iter().enumerate() {
+                let space_before = if number > 0 {
+                    true
+                } else {
+                    !items.is_empty() && !word.starts_with(NO_SPACE_BEFORE)
+                };
+                items.push((index, word, space_before));
+            }
+        }
+        let sized: Vec<Word> = items
+            .iter()
+            .map(|&(index, word, space_before)| {
+                let piece = &pieces[index];
+                Word {
+                    width: measure.width(word, piece.size, piece.weight(), piece.mono),
+                    space_before,
+                }
+            })
+            .collect();
+        let space = measure.width(" ", pieces[start].size, FontWeight::NORMAL, false);
+        let placed = wrap_words(&sized, space, max_width);
+        let rows = placed.last().map_or(1, |p| p.row + 1);
+        row_widths.resize(first_row + rows, 0.0);
+        for (k, (&(index, word, space_before), at)) in items.iter().zip(&placed).enumerate() {
+            if k == 0 || space_before {
+                group += 1;
+            }
+            let row = first_row + at.row;
+            row_widths[row] = row_widths[row].max(at.x + sized[k].width);
+            words.push(Placed {
+                piece: index,
+                text: word.to_string(),
+                x: at.x,
+                row,
+                width: sized[k].width,
+                group,
+            });
+        }
+        first_row += rows;
+        start = end;
+    }
+    let width = row_widths.iter().copied().fold(0.0, f32::max);
+    Laid {
+        words,
+        rows: first_row.max(1),
+        row_widths,
+        width,
+        line_height,
+    }
+}
+
+/// The boxes of each run: words of one piece next to each other on a row
+/// make one box. (piece, bounds relative to the sentence's top left).
+fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
+    let mut boxes: Vec<(usize, Bounds<f32>)> = Vec::new();
+    for word in &laid.words {
+        let top = word.row as f32 * laid.line_height;
+        match boxes.last_mut() {
+            Some((piece, bounds)) if *piece == word.piece && bounds.origin.y == top => {
+                bounds.size.width = word.x + word.width - bounds.origin.x;
+            }
+            _ => boxes.push((
+                word.piece,
+                Bounds {
+                    origin: point(word.x, top),
+                    size: size(word.width, laid.line_height),
+                },
+            )),
+        }
+    }
+    boxes
+}
+
+fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>, pad: f32) -> bool {
+    a.origin.x < b.origin.x + b.size.width + pad
+        && b.origin.x < a.origin.x + a.size.width + pad
+        && a.origin.y < b.origin.y + b.size.height + pad
+        && b.origin.y < a.origin.y + a.size.height + pad
+}
+
+fn contains(area: &Bounds<f32>, at: Pt) -> bool {
+    at.x >= area.origin.x
+        && at.x < area.origin.x + area.size.width
+        && at.y >= area.origin.y
+        && at.y < area.origin.y + area.size.height
+}
+
+fn shifted(bounds: Bounds<f32>, origin: Pt) -> Bounds<f32> {
+    Bounds {
+        origin: point(bounds.origin.x + origin.x, bounds.origin.y + origin.y),
+        size: bounds.size,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sentences
+// ---------------------------------------------------------------------------
+
+/// "a" or "an" before a word.
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+/// "server", "2 servers", "the library" style counts of the answering
+/// kinds, in the order they first appear.
+fn answering_kinds(words: &PartsWords, scene: &PartsScene) -> Vec<(String, usize)> {
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for (ground, kind) in scene.grounds.iter().zip(&words.kinds) {
+        if ground.side != GroundSide::Answers {
+            continue;
+        }
+        let name = kind_name(*kind);
+        match kinds.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((name, 1)),
+        }
+    }
+    kinds
+}
+
+/// The words of the top line, as plain text: "scan-videos is a web app
+/// that talks to its own server".
+#[cfg(test)]
+pub fn top_line_text(words: &PartsWords, scene: &PartsScene) -> String {
+    top_line_pieces(words, scene, &PartsColors::plain())
+        .iter()
+        .map(|piece| piece.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn top_line_pieces(words: &PartsWords, scene: &PartsScene, colors: &PartsColors) -> Vec<Piece> {
+    let sends = scene
+        .grounds
+        .iter()
+        .position(|ground| ground.side == GroundSide::Sends)
+        .map_or_else(|| "project".to_string(), |g| kind_name(words.kinds[g]));
+    let kinds = answering_kinds(words, scene);
+    let one = kinds.len() == 1 && kinds[0].1 == 1;
+    let said: Vec<String> = kinds
+        .iter()
+        .map(|(name, count)| {
+            if *count == 1 {
+                name.clone()
+            } else {
+                format!("{count} {name}s")
+            }
+        })
+        .collect();
+    let to = if one {
+        format!("its own {}", said[0])
+    } else {
+        format!("its {}", said.join(" and its "))
+    };
+    let rest = format!("is {} {sends} that talks to {to}", article(&sends));
+    vec![
+        Piece::plain(&words.project, colors.accent, LINE_SIZE)
+            .bold()
+            .naming(Names::Project),
+        Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+    ]
+}
+
+/// The name of the answering side in a sentence: "the server", "a
+/// server" when there are several.
+fn answering_said(words: &PartsWords, scene: &PartsScene) -> (String, String) {
+    let kinds = answering_kinds(words, scene);
+    let name = kinds
+        .first()
+        .map_or_else(|| "server".to_string(), |(name, _)| name.clone());
+    let several = kinds.iter().map(|(_, count)| count).sum::<usize>() > 1;
+    (if several { "a" } else { "the" }.to_string(), name)
+}
+
+fn note_pieces(
+    kind: NoteKind,
+    words: &PartsWords,
+    scene: &PartsScene,
+    colors: &PartsColors,
+) -> Vec<Piece> {
+    let sends = scene
+        .grounds
+        .iter()
+        .position(|ground| ground.side == GroundSide::Sends)
+        .unwrap_or(0);
+    let sends_name = words.grounds.get(sends).cloned().unwrap_or_default();
+    let (the, server) = answering_said(words, scene);
+    let text = colors.text;
+    match kind {
+        NoteKind::Start => {
+            let place = words.start.as_ref().map(CodeSpot::said).unwrap_or_default();
+            vec![
+                Piece::plain("it starts here", text, NOTE_SIZE),
+                Piece::plain(&place, colors.accent, PLACE_SIZE)
+                    .mono()
+                    .on_new_row(),
+            ]
+        }
+        NoteKind::Bridge => vec![
+            Piece::plain("each", text, NOTE_SIZE),
+            Piece::plain("bridge", colors.bridge_word, NOTE_SIZE)
+                .bold()
+                .naming(Names::Bridges),
+            Piece::plain("is one request from the", text, NOTE_SIZE),
+            Piece::plain(&sends_name, colors.web_app, NOTE_SIZE)
+                .bold()
+                .naming(Names::Ground(sends)),
+            Piece::plain(&format!("to {the}"), text, NOTE_SIZE),
+            Piece::plain(&server, colors.server, NOTE_SIZE)
+                .bold()
+                .naming(Names::Answering),
+        ],
+        NoteKind::Warning => {
+            let Some(warning) = &words.warning else {
+                return Vec::new();
+            };
+            let lead = if the == "the" {
+                "nothing on the"
+            } else {
+                "nothing on any"
+            };
+            vec![
+                Piece::plain(lead, colors.warning, NOTE_SIZE),
+                Piece::plain(&server, colors.server, NOTE_SIZE)
+                    .bold()
+                    .naming(Names::Answering),
+                Piece::plain("answers", colors.warning, NOTE_SIZE),
+                Piece::plain(&warning.request, colors.warning, NOTE_SIZE)
+                    .mono()
+                    .bold()
+                    .whole(),
+                Piece::plain(&warning.spot.said(), colors.accent, PLACE_SIZE)
+                    .mono()
+                    .on_new_row(),
+            ]
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartsColors {
+    /// Plain colors for tests and for words where color does not matter.
+    fn plain() -> Self {
+        Self::of(&ThemeTokens::static_noir())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The frame
+// ---------------------------------------------------------------------------
+
+/// Which side of its line a note's sentence is on, and where the line
+/// ends at rest, from the dot, in pixels. From board A1.
+fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
+    match kind {
+        NoteKind::Start => (true, point(-110.0, -31.0), NOTE_WIDTH),
+        NoteKind::Bridge => (false, point(105.0, -93.0), NOTE_WIDTH),
+        NoteKind::Warning => (true, point(-92.0, 183.0), WARNING_WIDTH),
+    }
+}
+
+/// The top left of a note's sentence of `width` whose line ends at
+/// `text_at`.
+fn note_origin(text_at: Pt, on_left: bool, width: f32) -> Pt {
+    let x = if on_left {
+        text_at.x - TEXT_GAP - width
+    } else {
+        text_at.x + TEXT_GAP
+    };
+    point(x, text_at.y - NOTE_HEIGHT / 2.0)
+}
+
+/// Keeps a note's sentence inside the window: moves the end of its line
+/// as little as that takes.
+fn keep_inside(text_at: Pt, on_left: bool, laid: (f32, f32), room: (f32, f32)) -> Pt {
+    let (width, height) = laid;
+    let origin = note_origin(text_at, on_left, width);
+    let max_x = (room.0 - EDGE - width).max(EDGE);
+    let max_y = (room.1 - EDGE - height).max(EDGE);
+    point(
+        text_at.x + origin.x.clamp(EDGE, max_x) - origin.x,
+        text_at.y + origin.y.clamp(EDGE, max_y) - origin.y,
+    )
+}
+
+/// A shape of the picture on screen that a note's sentence should not
+/// cover: a block or a bridge with its tag (`hard`), or a ground.
+struct Busy {
+    hull: Vec<Pt>,
+    bounds: Bounds<f32>,
+    hard: bool,
+}
+
+/// The outline around points (Andrew's monotone chain), counterclockwise
+/// on screen.
+fn hull_of(mut points: Vec<Pt>) -> Vec<Pt> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut hull: Vec<Pt> = Vec::with_capacity(points.len() + 1);
+    for pass in 0..2 {
+        let start = hull.len();
+        let ordered: Box<dyn Iterator<Item = &Pt>> = if pass == 0 {
+            Box::new(points.iter())
+        } else {
+            Box::new(points.iter().rev())
+        };
+        for &p in ordered {
+            while hull.len() >= start + 2
+                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+fn bounds_of(points: &[Pt]) -> Bounds<f32> {
+    let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+    for p in points {
+        low = point(low.x.min(p.x), low.y.min(p.y));
+        high = point(high.x.max(p.x), high.y.max(p.y));
+    }
+    Bounds {
+        origin: low,
+        size: size(high.x - low.x, high.y - low.y),
+    }
+}
+
+/// How many square pixels of `rect` the convex `hull` covers.
+fn covered_area(hull: &[Pt], rect: &Bounds<f32>) -> f32 {
+    let (x0, y0) = (rect.origin.x, rect.origin.y);
+    let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
+    let mut poly: Vec<Pt> = hull.to_vec();
+    // Cut the outline by each side of the rectangle in turn: a side is
+    // across x or y, which way is inside, and where it is.
+    for (across_x, way, value) in [
+        (true, 1.0, x0),
+        (true, -1.0, x1),
+        (false, 1.0, y0),
+        (false, -1.0, y1),
+    ] {
+        let inside = |p: Pt, value: f32| way * (if across_x { p.x } else { p.y } - value);
+        if poly.is_empty() {
+            return 0.0;
+        }
+        let mut next = Vec::with_capacity(poly.len() + 2);
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            let (da, db) = (inside(a, value), inside(b, value));
+            if da >= 0.0 {
+                next.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                next.push(point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+            }
+        }
+        poly = next;
+    }
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    (0..poly.len())
+        .map(|k| {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum::<f32>()
+        .abs()
+        / 2.0
+}
+
+/// How long a stretch of the line from `from` to `to` runs inside the
+/// convex `hull`, in pixels.
+fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
+    if hull.len() < 3 {
+        return 0.0;
+    }
+    let n = hull.len() as f32;
+    let middle = hull.iter().fold(point(0.0, 0.0), |sum, p| {
+        point(sum.x + p.x / n, sum.y + p.y / n)
+    });
+    let cross = |a: Pt, b: Pt, p: Pt| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for k in 0..hull.len() {
+        let (a, b) = (hull[k], hull[(k + 1) % hull.len()]);
+        let side = cross(a, b, middle).signum();
+        // Inside where `side * cross` is not below 0; it changes linearly
+        // along the line.
+        let start = side * cross(a, b, from);
+        let end = side * cross(a, b, to);
+        if start < 0.0 && end < 0.0 {
+            return 0.0;
+        }
+        if start < 0.0 {
+            low = low.max(start / (start - end));
+        } else if end < 0.0 {
+            high = high.min(start / (start - end));
+        }
+    }
+    (high - low).max(0.0) * (to.x - from.x).hypot(to.y - from.y)
+}
+
+/// The shapes of the picture at rest, as the first view puts them.
+fn busy_shapes(scene: &PartsScene, view: &FrameView) -> Vec<Busy> {
+    let mut busy = Vec::new();
+    for item in scene.items() {
+        let hard = match item {
+            PartsItem::Block(_) | PartsItem::Bridge(_) => true,
+            PartsItem::Ground(_) => false,
+            PartsItem::Slab(_) => continue,
+        };
+        let mut points: Vec<Pt> = scene
+            .area(item)
+            .corners()
+            .iter()
+            .map(|&(x, y, z)| view.at(x, y, z))
+            .collect();
+        // A bridge's tag stands above its middle.
+        if let PartsItem::Bridge(_) = item {
+            let lifted: Vec<Pt> = points
+                .iter()
+                .map(|p| point(p.x, p.y - TAG_RISE - TAG_HEIGHT / 2.0))
+                .collect();
+            points.extend(lifted);
+        }
+        let hull = hull_of(points);
+        busy.push(Busy {
+            bounds: bounds_of(&hull),
+            hull,
+            hard,
+        });
+    }
+    busy
+}
+
+/// Where a note's sentence goes: near the place of board A1, but where it
+/// covers as little of the picture as it can, never another note or the
+/// top line, and inside the window. Near where it was in the last frame
+/// (`was`), so it does not jump while the picture turns. Returns the end
+/// of its line and whether the sentence is left of it.
+#[allow(clippy::too_many_arguments)]
+fn choose_note_place(
+    anchor: Pt,
+    preferred: (bool, Pt),
+    laid: (f32, f32),
+    room: (f32, f32),
+    taken: &[Bounds<f32>],
+    busy: &[Busy],
+    was: Option<Pt>,
+) -> (Pt, bool) {
+    let (width, height) = laid;
+    let (preferred_left, offset) = preferred;
+    let score = |text_at: Pt, on_left: bool| -> Option<f32> {
+        let origin = note_origin(text_at, on_left, width);
+        let mine = Bounds {
+            origin,
+            size: size(width, height),
+        };
+        if origin.x < EDGE
+            || origin.y < EDGE
+            || origin.x + width > room.0 - EDGE
+            || origin.y + height > room.1 - EDGE
+            || taken.iter().any(|other| overlaps(&mine, other, NOTE_PAD))
+        {
+            return None;
+        }
+        let padded = Bounds {
+            origin: point(origin.x - NOTE_PAD, origin.y - NOTE_PAD),
+            size: size(width + 2.0 * NOTE_PAD, height + 2.0 * NOTE_PAD),
+        };
+        let mut cost = 0.0;
+        for shape in busy {
+            if overlaps(&padded, &shape.bounds, 0.0) {
+                let area = covered_area(&shape.hull, &padded);
+                cost += if shape.hard { area } else { area * 0.15 };
+            }
+            // The line should not run across other blocks and bridges
+            // either; it starts on its own thing.
+            if shape.hard && !ring_contains(&shape.hull, anchor) {
+                cost += 12.0 * length_inside(&shape.hull, anchor, text_at);
+            }
+        }
+        let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
+        cost += 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
+        if let Some(was) = was {
+            cost += 0.3 * (text_at.x - was.x).hypot(text_at.y - was.y);
+        }
+        Some(cost)
+    };
+    let mut best: Option<(f32, Pt, bool)> = None;
+    let mut consider = |text_at: Pt, on_left: bool| {
+        if let Some(cost) = score(text_at, on_left) {
+            if best.is_none_or(|(least, _, _)| cost < least) {
+                best = Some((cost, text_at, on_left));
+            }
+        }
+    };
+    consider(
+        point(anchor.x + offset.x, anchor.y + offset.y),
+        preferred_left,
+    );
+    for radius in [110.0, 160.0, 220.0, 290.0, 370.0] {
+        for step in 0..16 {
+            let angle = step as f32 / 16.0 * std::f32::consts::TAU;
+            let (dx, dy) = (radius * angle.cos(), radius * 0.75 * angle.sin());
+            // The sentence is on the far side of its line from the dot.
+            consider(point(anchor.x + dx, anchor.y + dy), dx < 0.0);
+        }
+    }
+    match best {
+        Some((_, text_at, on_left)) => (text_at, on_left),
+        // Nowhere free: as before, moved past what it covers.
+        None => (
+            place_note(
+                point(anchor.x + offset.x, anchor.y + offset.y),
+                preferred_left,
+                laid,
+                room,
+                taken,
+            ),
+            preferred_left,
+        ),
+    }
+}
+
+/// Moves a note's sentence into the picture and off the other text:
+/// first inside the edges, then up or down past what it covers, the
+/// shorter way that stays inside. Returns the moved line end.
+fn place_note(
+    text_at: Pt,
+    on_left: bool,
+    laid: (f32, f32),
+    room: (f32, f32),
+    taken: &[Bounds<f32>],
+) -> Pt {
+    let (width, height) = laid;
+    let mut at = text_at;
+    let clamp = |at: &mut Pt| {
+        let origin = note_origin(*at, on_left, width);
+        let min_x = EDGE;
+        let max_x = (room.0 - EDGE - width).max(min_x);
+        let min_y = EDGE;
+        let max_y = (room.1 - EDGE - height).max(min_y);
+        at.x += origin.x.clamp(min_x, max_x) - origin.x;
+        at.y += origin.y.clamp(min_y, max_y) - origin.y;
+    };
+    clamp(&mut at);
+    for _ in 0..8 {
+        let origin = note_origin(at, on_left, width);
+        let mine = Bounds {
+            origin,
+            size: size(width, height),
+        };
+        let Some(other) = taken.iter().find(|other| overlaps(&mine, other, NOTE_PAD)) else {
+            break;
+        };
+        let down = other.origin.y + other.size.height + NOTE_PAD - origin.y;
+        let up = other.origin.y - NOTE_PAD - (origin.y + height);
+        let fits = |dy: f32| origin.y + dy >= EDGE && origin.y + dy + height <= room.1 - EDGE;
+        let dy = match (fits(down), fits(up)) {
+            (true, true) if down.abs() <= up.abs() => down,
+            (true, true) | (false, true) => up,
+            (true, false) => down,
+            // No room above or below: beside it instead.
+            (false, false) => {
+                let right = other.origin.x + other.size.width + NOTE_PAD - origin.x;
+                at.x += right;
+                clamp(&mut at);
+                continue;
+            }
+        };
+        at.y += dy;
+        clamp(&mut at);
+    }
+    at
+}
+
+/// The state of one box in this frame.
+struct Shown {
+    area: Box3,
+    faces: Faces,
+    alpha: f32,
+    /// Pixels up on screen (a settling ground, a lit bridge).
+    lift_px: f32,
+}
+
+fn box_ops(ops: &mut Vec<DrawOp>, view: &FrameView, shown: &Shown, what: Thing) {
+    let Shown {
+        area,
+        faces,
+        alpha,
+        lift_px,
+    } = shown;
+    if *alpha <= 0.0 || area.height <= 0.0 && area.width <= 0.0 {
+        return;
+    }
+    let faces = faded(*faces, alpha.clamp(0.0, 1.0));
+    let (x0, x1) = (area.x, area.x + area.width);
+    let (y0, y1) = (area.y, area.y + area.height);
+    let (z0, z1) = (area.z, area.z + area.depth);
+    let at = |x: f32, y: f32, z: f32| {
+        let p = view.at(x, y, z);
+        point(p.x, p.y - lift_px)
+    };
+    let side_x = if view.projection.sees_low_x() { x0 } else { x1 };
+    let side_z = if view.projection.sees_low_z() { z0 } else { z1 };
+    let quads = [
+        (
+            vec![
+                at(side_x, y1, z0),
+                at(side_x, y1, z1),
+                at(side_x, y0, z1),
+                at(side_x, y0, z0),
+            ],
+            faces.left,
+        ),
+        (
+            vec![
+                at(x0, y1, side_z),
+                at(x1, y1, side_z),
+                at(x1, y0, side_z),
+                at(x0, y0, side_z),
+            ],
+            faces.right,
+        ),
+        (
+            vec![
+                at(x0, y1, z0),
+                at(x1, y1, z0),
+                at(x1, y1, z1),
+                at(x0, y1, z1),
+            ],
+            faces.top,
+        ),
+    ];
+    for (points, fill) in quads {
+        ops.push(DrawOp::Polygon {
+            points,
+            fill,
+            edge: Some(faces.edge),
+            what,
+        });
+    }
+}
+
+/// The text ops of a laid out sentence with its top left at `origin`.
+fn text_ops(
+    ops: &mut Vec<DrawOp>,
+    laid: &Laid,
+    pieces: &[Piece],
+    origin: Pt,
+    alpha: impl Fn(&Placed) -> (f32, f32),
+    what: Thing,
+) {
+    for word in &laid.words {
+        let piece = &pieces[word.piece];
+        let (opacity, rise) = alpha(word);
+        if opacity <= 0.0 {
+            continue;
+        }
+        ops.push(DrawOp::Text {
+            text: word.text.clone(),
+            at: point(
+                origin.x + word.x,
+                origin.y + word.row as f32 * laid.line_height + rise,
+            ),
+            size: piece.size,
+            line_height: laid.line_height,
+            color: piece.color.opacity(opacity),
+            weight: piece.weight(),
+            mono: piece.mono,
+            halo: None,
+            what,
+        });
+    }
+}
+
+/// Hits for the words of `pieces` that name something.
+fn word_hits(hits: &mut Vec<Hit>, laid: &Laid, pieces: &[Piece], origin: Pt, group: &mut usize) {
+    for (piece, bounds) in piece_boxes(laid) {
+        if let Some(names) = pieces[piece].names {
+            *group += 1;
+            hits.push(Hit {
+                target: Target::Word(names),
+                area: shifted(bounds, origin),
+                group: *group,
+            });
+        }
+    }
+}
+
+/// A line under each box of the pointed run.
+fn underline_ops(
+    ops: &mut Vec<DrawOp>,
+    hits: &[Hit],
+    pointed: Option<usize>,
+    color_of: impl Fn(&Hit) -> (Hsla, f32),
+    what: Thing,
+) {
+    let Some(group) = pointed else {
+        return;
+    };
+    for hit in hits.iter().filter(|hit| hit.group == group) {
+        let (color, font) = color_of(hit);
+        let y = hit.area.origin.y + hit.area.size.height / 2.0 + font * 0.36 + 3.0;
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(hit.area.origin.x, y),
+                size: size(hit.area.size.width, 1.5),
+            },
+            radius: 0.0,
+            fill: color,
+            border: None,
+            what,
+        });
+    }
+}
+
+/// The key row: each key's origin on screen, and its words' left edge.
+struct KeyPlace {
+    key: ActionKey,
+    origin: Pt,
+    words_x: f32,
+    words_width: f32,
+}
+
+fn key_row(keys: &[ActionKey], room: (f32, f32), measure: &dyn Measure) -> (Vec<KeyPlace>, f32) {
+    let row_y = room.1 - ROW_FROM_BOTTOM;
+    let mut x = LEFT;
+    let mut places = Vec::new();
+    for &key in keys {
+        let width = key_width(key.label());
+        let depth = KEY_DEPTH;
+        let origin_x = x + depth * 0.866;
+        let origin_y = row_y
+            - ((width + depth) / 2.0
+                - crate::canvas::draw::key::BASE_HEIGHT
+                - crate::canvas::draw::key::CAP_BOX_HEIGHT)
+                / 2.0;
+        x = origin_x + width * 0.866;
+        let words_x = x + 14.0;
+        let weight = if key == ActionKey::Main {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let words_width = measure.width(key.words(), KEY_WORDS_SIZE, weight, false);
+        places.push(KeyPlace {
+            key,
+            origin: point(origin_x, origin_y),
+            words_x,
+            words_width,
+        });
+        x = x + 14.0 + words_width + 44.0;
+    }
+    (places, row_y)
+}
+
+/// The axes of the keys: those of board A1, which do not turn with the
+/// picture.
+pub const KEY_AXES: Axes = Axes {
+    x: Pt { x: 0.866, y: 0.5 },
+    y: Pt { x: -0.866, y: 0.5 },
+    up: Pt { x: 0.0, y: -1.0 },
+};
+
+/// Builds the whole frame.
+pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
+    let FrameInput {
+        scene,
+        words,
+        camera,
+        colors,
+        size: room,
+        t,
+        reduce_motion: rm,
+        pointer,
+        press,
+        follow,
+    } = *input;
+    let mut ops: Vec<DrawOp> = Vec::new();
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut group = 0usize;
+
+    // The top line.
+    let line_pieces = top_line_pieces(words, scene, colors);
+    let line = lay_out(
+        &line_pieces,
+        LINE_WIDTH.min(room.0 - 2.0 * LEFT),
+        LINE_HEIGHT,
+        measure,
+    );
+    let line_origin = point(LEFT, LINE_TOP);
+    word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
+    let (line_w, line_h) = line.size();
+    let line_bounds = Bounds {
+        origin: line_origin,
+        size: size(line_w, line_h),
+    };
+
+    // The key row.
+    let mut keys = Vec::new();
+    if words.start.is_some() {
+        keys.push(ActionKey::Main);
+    }
+    keys.extend([ActionKey::Quiz, ActionKey::Building]);
+    let (key_places, row_y) = key_row(&keys, room, measure);
+    for place in &key_places {
+        let left = place.origin.x - KEY_DEPTH * 0.866;
+        hits.push(Hit {
+            target: Target::Key(place.key),
+            area: Bounds {
+                origin: point(left, row_y - 30.0),
+                size: size(place.words_x + place.words_width - left, 60.0),
+            },
+            group: 0,
+        });
+    }
+    let row_bounds = Bounds {
+        origin: point(0.0, row_y - 34.0),
+        size: size(room.0, room.1 - (row_y - 34.0)),
+    };
+
+    let view = FrameView::new(scene, camera, room);
+
+    // The notes: their dots, sentences and places.
+    struct NotePlan {
+        kind: NoteKind,
+        anchor: Pt,
+        pieces: Vec<Piece>,
+        laid: Laid,
+        on_left: bool,
+        text_at: Pt,
+        goal: Pt,
+    }
+    let mut plans: Vec<NotePlan> = Vec::new();
+    if let Some(view) = &view {
+        let mut taken = vec![line_bounds, row_bounds];
+        let busy = busy_shapes(scene, view);
+        for kind in NoteKind::ALL {
+            let anchor = match kind {
+                NoteKind::Start => words.start.as_ref().map(|spot| {
+                    let a = scene.block(spot.block).area;
+                    view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.75)
+                }),
+                NoteKind::Bridge => scene.bridges.len().checked_sub(1).map(|last| {
+                    let a = scene.bridges[last].area;
+                    view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth * 0.2)
+                }),
+                NoteKind::Warning => words.warning.as_ref().map(|warning| {
+                    let a = scene.block(warning.spot.block).area;
+                    view.at(a.x + a.width * 0.2, a.y + a.height, a.z + a.depth * 0.5)
+                }),
+            };
+            let Some(anchor) = anchor else {
+                continue;
+            };
+            let pieces = note_pieces(kind, words, scene, colors);
+            if pieces.is_empty() {
+                continue;
+            }
+            let (preferred_left, offset, width) = note_offset(kind);
+            let mut laid = lay_out(&pieces, width, NOTE_HEIGHT, measure);
+            let was = follow[kind.index()];
+            let (goal, on_left) = choose_note_place(
+                anchor,
+                (preferred_left, offset),
+                laid.size(),
+                room,
+                &taken,
+                &busy,
+                was,
+            );
+            if on_left {
+                laid.align_right();
+            }
+            let (w, h) = laid.size();
+            taken.push(Bounds {
+                origin: note_origin(goal, on_left, w),
+                size: size(w, h),
+            });
+            // The sentence follows its place with a spring
+            // (`PartsMemo::take`), inside the window.
+            let text_at = was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room));
+            plans.push(NotePlan {
+                kind,
+                anchor,
+                pieces,
+                laid,
+                on_left,
+                text_at,
+                goal,
+            });
+        }
+    }
+    let mut note_groups: Vec<(usize, usize)> = Vec::new();
+    for plan in &plans {
+        let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
+        let first = group;
+        word_hits(&mut hits, &plan.laid, &plan.pieces, origin, &mut group);
+        note_groups.push((first, group));
+    }
+
+    // What the pointer is on: a key, a word, then a block or a bridge.
+    let pointed_hit =
+        pointer.and_then(|at| hits.iter().find(|hit| contains(&hit.area, at)).copied());
+    let pointed = pointed_hit.map(|hit| hit.target).or_else(|| {
+        let at = pointer?;
+        match view.as_ref()?.item_at(scene, at)? {
+            PartsItem::Block(block) => Some(Target::Block(block)),
+            PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
+            _ => None,
+        }
+    });
+    let lit_ground = |g: usize| match pointed {
+        Some(Target::Word(Names::Ground(lit))) => lit == g,
+        Some(Target::Word(Names::Project)) => true,
+        Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
+        _ => false,
+    };
+    let lit_bridge = |b: usize| bridge_lit(pointed, b);
+
+    let Some(view) = view else {
+        return Frame {
+            ops,
+            hits,
+            notes: Vec::new(),
+            view: None,
+            pointed,
+        };
+    };
+
+    // The order in which slabs and blocks rise: the items order, ground by
+    // ground, each slab followed by its blocks.
+    let mut rise_rank = std::collections::HashMap::new();
+    for item in scene.items() {
+        if matches!(item, PartsItem::Slab(_) | PartsItem::Block(_)) {
+            let rank = rise_rank.len();
+            rise_rank.insert(item, rank);
+        }
+    }
+    let rise = |item: PartsItem| -> (f32, f32) {
+        let start = block_rise_start(rise_rank.get(&item).copied().unwrap_or(0));
+        let raw = if rm { 1.0 } else { span(t, start, RISE_LEN) };
+        (block_rise(t, start, rm), raw)
+    };
+    let bridge_count = scene.bridges.len();
+    // The bridge farthest along `x` grows first, as the top one in the clip.
+    let bridge_rank = |b: usize| bridge_count - 1 - b;
+
+    // The boxes, farthest first.
+    for item in scene.paint_order(&view.projection) {
+        match item {
+            PartsItem::Ground(g) => {
+                let settle = ground_settle(t, g, rm);
+                let shown = Shown {
+                    area: scene.grounds[g].area,
+                    faces: colors.ground,
+                    alpha: (settle * 1.5).min(1.0),
+                    lift_px: (1.0 - settle) * GROUND_SETTLE_PX,
+                };
+                box_ops(&mut ops, &view, &shown, Thing::Ground(g));
+                if lit_ground(g) {
+                    let a = scene.grounds[g].area;
+                    let y = a.y + a.height;
+                    let ring = vec![
+                        view.at(a.x, y, a.z),
+                        view.at(a.x + a.width, y, a.z),
+                        view.at(a.x + a.width, y, a.z + a.depth),
+                        view.at(a.x, y, a.z + a.depth),
+                    ];
+                    let tint = colors.part_color(scene.grounds[g].side);
+                    ops.push(DrawOp::Ring {
+                        points: ring.clone(),
+                        width: 9.0,
+                        color: tint.opacity(0.14),
+                        what: Thing::Rim(g),
+                    });
+                    ops.push(DrawOp::Ring {
+                        points: ring,
+                        width: 1.5,
+                        color: tint.opacity(0.9),
+                        what: Thing::Rim(g),
+                    });
+                }
+            }
+            PartsItem::Slab(at) => {
+                let (grow, raw) = rise(item);
+                if raw <= 0.0 {
+                    continue;
+                }
+                let mut area = scene.slab(at).area;
+                area.height *= grow;
+                let shown = Shown {
+                    area,
+                    faces: colors.slab,
+                    alpha: (raw * 5.0).min(1.0),
+                    lift_px: 0.0,
+                };
+                box_ops(&mut ops, &view, &shown, Thing::Slab(at));
+            }
+            PartsItem::Block(at) => {
+                let (grow, raw) = rise(item);
+                if raw <= 0.0 {
+                    continue;
+                }
+                let slab_at = SlabRef {
+                    ground: at.ground,
+                    slab: at.slab,
+                };
+                let slab = scene.slab(slab_at).area;
+                let (slab_grow, _) = rise(PartsItem::Slab(slab_at));
+                let mut area = scene.block(at).area;
+                area.y = slab.y + slab.height * slab_grow;
+                area.height = (area.height * grow).max(0.01);
+                let faces = match scene.grounds[at.ground].side {
+                    GroundSide::Sends => colors.sends,
+                    GroundSide::Answers => colors.answers,
+                };
+                let lit = pointed == Some(Target::Block(at));
+                let shown = Shown {
+                    area,
+                    faces: brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    alpha: (raw * 5.0).min(1.0),
+                    lift_px: 0.0,
+                };
+                box_ops(&mut ops, &view, &shown, Thing::Block(at));
+            }
+            PartsItem::Bridge(b) => {
+                let grow = bridge_grow(t, bridge_rank(b), rm);
+                if grow <= 0.0 {
+                    continue;
+                }
+                let mut area = scene.bridges[b].area;
+                // It grows from the web app's end, at the larger `z`.
+                let far = area.z + area.depth;
+                area.depth *= grow;
+                area.z = far - area.depth;
+                let lit = lit_bridge(b);
+                let shown = Shown {
+                    area,
+                    faces: brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                    alpha: (grow * 4.0).min(1.0),
+                    lift_px: if lit { BRIDGE_LIFT_PX } else { 0.0 },
+                };
+                box_ops(&mut ops, &view, &shown, Thing::Bridge(b));
+            }
+        }
+    }
+
+    // A light travels along each bridge while idle.
+    for (b, bridge) in scene.bridges.iter().enumerate() {
+        let Some(light) = bridge_light(t, bridge_rank(b), rm) else {
+            continue;
+        };
+        let a = bridge.area;
+        let along = 0.03 + 0.94 * light.position;
+        let mut center = view.at(
+            a.x + a.width / 2.0,
+            a.y + a.height,
+            a.z + a.depth * (1.0 - along),
+        );
+        if lit_bridge(b) {
+            center.y -= BRIDGE_LIFT_PX;
+        }
+        let s = light.strength;
+        for (rx, ry, tint, alpha) in [
+            (10.0, 6.5, colors.light, 0.18 * s),
+            (6.0, 3.9, colors.light, 0.35 * s),
+            (3.5, 2.3, mix(colors.light, colors.white, 0.6), 0.6 * s),
+            (1.9, 1.3, colors.white, 0.95 * s),
+        ] {
+            ops.push(DrawOp::Ellipse {
+                center,
+                rx,
+                ry,
+                color: tint.opacity(alpha),
+                what: Thing::Light(b),
+            });
+        }
+    }
+
+    // Names on the blocks, when they fit on the roof at this zoom, and
+    // always on the block under the pointer.
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            let slab_at = SlabRef { ground: g, slab: s };
+            let (slab_grow, _) = rise(PartsItem::Slab(slab_at));
+            for (b, block) in slab.blocks.iter().enumerate() {
+                let at = BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: b,
+                };
+                let (grow, raw) = rise(PartsItem::Block(at));
+                let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let name = &words.blocks[g][s][b];
+                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
+                let a = block.area;
+                let top = slab.area.y + slab.area.height * slab_grow + a.height * grow;
+                let roof = [
+                    view.at(a.x, top, a.z),
+                    view.at(a.x + a.width, top, a.z),
+                    view.at(a.x + a.width, top, a.z + a.depth),
+                    view.at(a.x, top, a.z + a.depth),
+                ];
+                let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+                    - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+                let pointed_here = pointed == Some(Target::Block(at));
+                if width + 8.0 > reach && !pointed_here {
+                    continue;
+                }
+                let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+                ops.push(DrawOp::Text {
+                    text: name.clone(),
+                    at: point(middle.x - width / 2.0, middle.y - 9.0),
+                    size: BLOCK_NAME_SIZE,
+                    line_height: 18.0,
+                    color: colors.text.opacity(alpha),
+                    weight: FontWeight::NORMAL,
+                    mono: true,
+                    halo: pointed_here.then_some(colors.canvas.opacity(0.9 * alpha)),
+                    what: Thing::BlockName(at),
+                });
+            }
+        }
+    }
+
+    // File names beside the slabs, below the corner farthest left.
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            let at = SlabRef { ground: g, slab: s };
+            let (_, raw) = rise(PartsItem::Slab(at));
+            let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let a = slab.area;
+            let corners = [
+                view.at(a.x, a.y, a.z),
+                view.at(a.x + a.width, a.y, a.z),
+                view.at(a.x + a.width, a.y, a.z + a.depth),
+                view.at(a.x, a.y, a.z + a.depth),
+            ];
+            let corner = corners
+                .iter()
+                .copied()
+                .reduce(|best, p| {
+                    if p.x < best.x - 0.5 || (p.x - best.x).abs() <= 0.5 && p.y > best.y {
+                        p
+                    } else {
+                        best
+                    }
+                })
+                .unwrap_or(corners[0]);
+            let name = &words.files[g][s];
+            let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
+            ops.push(DrawOp::Text {
+                text: name.clone(),
+                at: point(corner.x - width / 2.0, corner.y + 14.0 - 9.0),
+                size: FILE_NAME_SIZE,
+                line_height: 18.0,
+                // A step quieter than the names on the blocks, as on
+                // board A1.
+                color: mix(colors.text_quiet, colors.canvas, 0.25).opacity(alpha),
+                weight: FontWeight::NORMAL,
+                mono: true,
+                halo: Some(colors.canvas.opacity(0.9 * alpha)),
+                what: Thing::FileName(at),
+            });
+        }
+    }
+
+    // Each ground's name, below its front left edge, in the part's color.
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        let arrive = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(
+                ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+            )
+        };
+        if arrive <= 0.0 {
+            continue;
+        }
+        let a = ground.area;
+        let corners = [
+            view.at(a.x, a.y, a.z),
+            view.at(a.x + a.width, a.y, a.z),
+            view.at(a.x + a.width, a.y, a.z + a.depth),
+            view.at(a.x, a.y, a.z + a.depth),
+        ];
+        let leftmost = (0..4)
+            .min_by(|&p, &q| corners[p].x.total_cmp(&corners[q].x))
+            .unwrap_or(0);
+        // Of the two edges at the leftmost corner, the one toward the
+        // viewer (the lower one on screen).
+        let next = [(leftmost + 1) % 4, (leftmost + 3) % 4]
+            .into_iter()
+            .max_by(|&p, &q| corners[p].y.total_cmp(&corners[q].y))
+            .unwrap_or(0);
+        let middle = point(
+            (corners[leftmost].x + corners[next].x) / 2.0,
+            (corners[leftmost].y + corners[next].y) / 2.0,
+        );
+        let tint = colors.part_color(ground.side);
+        let tint = if lit_ground(g) {
+            mix(tint, colors.white, 0.5)
+        } else {
+            tint
+        };
+        ops.push(DrawOp::Text {
+            text: words.grounds[g].clone(),
+            at: point(middle.x - 150.0, middle.y + 25.0 - 13.0),
+            size: GROUND_NAME_SIZE,
+            line_height: 26.0,
+            color: tint.opacity(arrive),
+            weight: FontWeight::BOLD,
+            mono: false,
+            halo: None,
+            what: Thing::GroundName(g),
+        });
+    }
+
+    // A tag over the middle of each bridge: its method and path.
+    for (b, bridge) in scene.bridges.iter().enumerate() {
+        let rank = bridge_rank(b) as f32;
+        let arrive = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(span(t, TAG_START + rank * TAG_STEP, TAG_LEN))
+        };
+        if arrive <= 0.0 {
+            continue;
+        }
+        let a = bridge.area;
+        let mut middle = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+        if lit_bridge(b) {
+            middle.y -= BRIDGE_LIFT_PX;
+        }
+        let tag = &words.tags[b];
+        let width = measure.width(tag, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+        let origin = point(
+            middle.x - width / 2.0,
+            middle.y - TAG_RISE + (1.0 - arrive) * 3.0,
+        );
+        let lit = lit_bridge(b);
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin,
+                size: size(width, TAG_HEIGHT),
+            },
+            radius: TAG_HEIGHT / 2.0,
+            fill: colors.tag_fill.opacity(arrive),
+            border: Some(if lit {
+                colors.bridge_word.opacity(0.8 * arrive)
+            } else {
+                colors.tag_edge.opacity(arrive)
+            }),
+            what: Thing::Tag(b),
+        });
+        ops.push(DrawOp::Text {
+            text: tag.clone(),
+            at: point(origin.x + 9.0, origin.y),
+            size: TAG_SIZE,
+            line_height: TAG_HEIGHT,
+            color: if lit { colors.text } else { colors.text_quiet }.opacity(arrive),
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: None,
+            what: Thing::Tag(b),
+        });
+    }
+
+    // The notes.
+    let pointed_group = pointed_hit
+        .filter(|hit| matches!(hit.target, Target::Word(_)))
+        .map(|hit| hit.group);
+    let mut notes = Vec::new();
+    let lifted_bridge = scene
+        .bridges
+        .len()
+        .checked_sub(1)
+        .filter(|&last| lit_bridge(last));
+    for plan in &mut plans {
+        if plan.kind == NoteKind::Bridge && lifted_bridge.is_some() {
+            plan.anchor.y -= BRIDGE_LIFT_PX;
+        }
+    }
+    for (number, plan) in plans.iter().enumerate() {
+        let arrival = note_arrival(t - NOTE_STAGGER * number as f32, rm);
+        let what = Thing::Note(plan.kind);
+        let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
+        if arrival.line > 0.0 {
+            let to = point(
+                plan.anchor.x + (plan.text_at.x - plan.anchor.x) * arrival.line,
+                plan.anchor.y + (plan.text_at.y - plan.anchor.y) * arrival.line,
+            );
+            ops.push(DrawOp::Line {
+                from: plan.anchor,
+                to,
+                width: 1.0,
+                color: colors.note_line,
+                what,
+            });
+        }
+        if arrival.dot > 0.0 {
+            let radius = DOT_RADIUS * arrival.dot;
+            ops.push(DrawOp::Ellipse {
+                center: plan.anchor,
+                rx: radius,
+                ry: radius,
+                color: colors.text.opacity(arrival.dot),
+                what,
+            });
+        }
+        let words_alpha = arrival.words;
+        text_ops(
+            &mut ops,
+            &plan.laid,
+            &plan.pieces,
+            origin,
+            |_| (words_alpha.opacity, words_alpha.rise_px),
+            what,
+        );
+        let (first, last) = note_groups[number];
+        let in_note = pointed_group.filter(|g| *g > first && *g <= last);
+        underline_ops(
+            &mut ops,
+            &hits,
+            in_note,
+            |hit| {
+                let color = match hit.target {
+                    Target::Word(Names::Bridges) => colors.bridge_word,
+                    Target::Word(Names::Answering) => colors.server,
+                    _ => colors.web_app,
+                };
+                (color.opacity(words_alpha.opacity), NOTE_SIZE)
+            },
+            what,
+        );
+        let (w, h) = plan.laid.size();
+        notes.push(NoteOut {
+            kind: plan.kind,
+            anchor: plan.anchor,
+            text_at: plan.text_at,
+            goal: plan.goal,
+            bounds: Bounds {
+                origin,
+                size: size(w, h),
+            },
+        });
+    }
+
+    // The top line: word by word, then the accent sweeps over the name.
+    let groups = line.words.iter().map(|word| word.group).max().unwrap_or(1);
+    let first_group = line.words.first().map_or(1, |word| word.group);
+    let sweep = accent_sweep(t, motion_sweep_start(), rm);
+    for word in &line.words {
+        let piece = &line_pieces[word.piece];
+        let arrival = word_arrival(
+            TOP_LINE_WORDS,
+            word.group - first_group,
+            groups - first_group + 1,
+            t,
+            rm,
+        );
+        if arrival.opacity <= 0.0 {
+            continue;
+        }
+        let at = point(
+            line_origin.x + word.x,
+            line_origin.y + word.row as f32 * LINE_HEIGHT + arrival.rise_px,
+        );
+        let accent = piece.names == Some(Names::Project);
+        if accent && sweep < 1.0 {
+            // The accent arrives from the left: each letter takes it when
+            // the sweep passes it, with a soft edge.
+            let soft = 0.3;
+            let edge = -soft + sweep * (1.0 + soft);
+            let mut x = at.x;
+            let total = word.width.max(1.0);
+            for ch in word.text.chars() {
+                let letter = ch.to_string();
+                let w = measure.width(&letter, piece.size, piece.weight(), false);
+                let place = (x + w / 2.0 - at.x) / total;
+                let share = ((edge + soft - place) / soft).clamp(0.0, 1.0);
+                ops.push(DrawOp::Text {
+                    text: letter,
+                    at: point(x, at.y),
+                    size: piece.size,
+                    line_height: LINE_HEIGHT,
+                    color: mix(colors.text, piece.color, share).opacity(arrival.opacity),
+                    weight: piece.weight(),
+                    mono: false,
+                    halo: None,
+                    what: Thing::TopLine,
+                });
+                x += w;
+            }
+            continue;
+        }
+        ops.push(DrawOp::Text {
+            text: word.text.clone(),
+            at,
+            size: piece.size,
+            line_height: LINE_HEIGHT,
+            color: piece.color.opacity(arrival.opacity),
+            weight: piece.weight(),
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+    }
+    let line_group = pointed_group.filter(|g| {
+        hits.iter()
+            .any(|hit| hit.group == *g && contains(&line_bounds, hit.area.origin))
+    });
+    underline_ops(
+        &mut ops,
+        &hits,
+        line_group,
+        |_| (colors.accent, LINE_SIZE),
+        Thing::TopLine,
+    );
+
+    // The key row.
+    let breath = breathing(t, rm);
+    for (number, place) in key_places.iter().enumerate() {
+        let drop = key_drop(t, number, rm);
+        if drop.opacity <= 0.0 {
+            continue;
+        }
+        let main = place.key == ActionKey::Main;
+        let pressed = match press {
+            Some((key, since)) if key == place.key => keycap_press(since, 0.0, rm),
+            _ => 0.0,
+        };
+        let mut palette = colors.keys;
+        if main {
+            palette.main.cap = brighten(palette.main.cap, breath.brighten + 0.06 * pressed);
+        }
+        let fade = |faces: Faces| faded(faces, drop.opacity);
+        palette.main.base = fade(palette.main.base);
+        palette.main.cap = fade(palette.main.cap);
+        palette.main.label = palette.main.label.opacity(drop.opacity);
+        palette.plain.base = fade(palette.plain.base);
+        palette.plain.cap = fade(palette.plain.cap);
+        palette.plain.label = palette.plain.label.opacity(drop.opacity);
+        ops.push(DrawOp::Key {
+            axes: KEY_AXES,
+            origin: point(place.origin.x, place.origin.y - drop.drop_px),
+            label: place.key.label(),
+            state: KeyState {
+                main,
+                pressed,
+                lift: if main && pressed <= 0.0 {
+                    breath.lift_px
+                } else {
+                    0.0
+                },
+            },
+            palette: Box::new(palette),
+            what: Thing::Key(place.key),
+        });
+        let words_in = if rm {
+            1.0
+        } else {
+            let start = KEY_FIRST_START + KEY_STEP * number as f32;
+            crate::anim::ease_out_cubic(span(t, start + 0.08, 0.26))
+        };
+        if words_in > 0.0 {
+            ops.push(DrawOp::Text {
+                text: place.key.words().to_string(),
+                at: point(place.words_x, row_y - KEY_WORDS_HEIGHT / 2.0),
+                size: KEY_WORDS_SIZE,
+                line_height: KEY_WORDS_HEIGHT,
+                color: colors.text.opacity(words_in),
+                weight: if main {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                },
+                mono: false,
+                halo: None,
+                what: Thing::KeyWords(place.key),
+            });
+        }
+    }
+
+    Frame {
+        ops,
+        hits,
+        notes,
+        view: Some(view),
+        pointed,
+    }
+}
+
+fn motion_sweep_start() -> f32 {
+    crate::anim::motion::ACCENT_SWEEP_START
+}
+
+/// A bridge lights up while the pointer is on it or on the word "bridge".
+fn bridge_lit(pointed: Option<Target>, bridge: usize) -> bool {
+    match pointed {
+        Some(Target::Bridge(b)) => b == bridge,
+        Some(Target::Word(Names::Bridges)) => true,
+        _ => false,
+    }
+}
+
+/// True while something in the frame still moves by itself: the build,
+/// a key going down, or the idle lights and breath.
+pub fn frame_moves(t: f32, reduce_motion: bool, press: Option<(ActionKey, f32)>) -> bool {
+    crate::anim::motion::build_still_moving(t, reduce_motion)
+        || crate::anim::motion::picture_still_moving(t, reduce_motion)
+        || press.is_some_and(|(_, since)| !reduce_motion && since < 0.3)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    use crate::canvas::parts::{sample, PartsPicture};
+
+    /// Widths from the number of characters: the code font is 0.6 of its
+    /// size per character, the text font a little narrower.
+    struct CharMeasure;
+
+    impl Measure for CharMeasure {
+        fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+            let per = if mono {
+                0.6
+            } else if weight == FontWeight::BOLD {
+                0.58
+            } else {
+                0.54
+            };
+            text.chars().count() as f32 * size * per
+        }
+    }
+
+    fn picture() -> PartsPicture {
+        static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
+        PICTURE.get_or_init(|| sample::picture("frame").1).clone()
+    }
+
+    fn colors() -> PartsColors {
+        PartsColors::of(&ThemeTokens::static_noir())
+    }
+
+    fn frame_of(
+        picture: &PartsPicture,
+        camera: StackCamera,
+        room: (f32, f32),
+        t: f32,
+        reduce_motion: bool,
+        pointer: Option<Pt>,
+    ) -> Frame {
+        let colors = colors();
+        let input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera,
+            colors: &colors,
+            size: room,
+            t,
+            reduce_motion,
+            pointer,
+            press: None,
+            follow: [None; 3],
+        };
+        build_frame(&input, &CharMeasure)
+    }
+
+    fn idle(picture: &PartsPicture) -> Frame {
+        frame_of(picture, FIRST_CAMERA, (1424.0, 838.0), 30.0, true, None)
+    }
+
+    fn texts(frame: &Frame, what: impl Fn(Thing) -> bool) -> Vec<String> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn said(frame: &Frame, what: Thing) -> String {
+        texts(frame, |thing| thing == what).join(" ")
+    }
+
+    #[test]
+    fn every_block_and_bridge_is_drawn_with_its_name() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let scene = &picture.scene;
+        for item in scene.items() {
+            let thing = match item {
+                PartsItem::Ground(g) => Thing::Ground(g),
+                PartsItem::Slab(at) => Thing::Slab(at),
+                PartsItem::Block(at) => Thing::Block(at),
+                PartsItem::Bridge(b) => Thing::Bridge(b),
+            };
+            let faces = frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == thing && matches!(op, DrawOp::Polygon { .. }))
+                .count();
+            assert_eq!(faces, 3, "{item:?} shows three faces");
+        }
+        let mut names = texts(&frame, |thing| matches!(thing, Thing::BlockName(_)));
+        names.sort();
+        for name in [
+            "createScan",
+            "deleteScan",
+            "getScan",
+            "listScans",
+            "uploadVideo",
+            "start",
+        ] {
+            assert!(
+                names.iter().any(|shown| shown == name),
+                "{name} in {names:?}"
+            );
+        }
+        for name in ["create_scan", "upload_video", "get_scan", "list_scans"] {
+            assert!(
+                names.iter().any(|shown| shown == name),
+                "{name} in {names:?}"
+            );
+        }
+        let files = texts(&frame, |thing| matches!(thing, Thing::FileName(_)));
+        for file in ["main.tsx", "api.ts", "scans.py"] {
+            assert!(
+                files.iter().any(|shown| shown == file),
+                "{file} in {files:?}"
+            );
+        }
+        assert_eq!(said(&frame, Thing::GroundName(0)), "web app");
+        assert_eq!(said(&frame, Thing::GroundName(1)), "server");
+        let mut tags = texts(&frame, |thing| matches!(thing, Thing::Tag(_)));
+        tags.sort();
+        assert_eq!(
+            tags,
+            [
+                "GET /scans",
+                "GET /scans/*",
+                "POST /scans",
+                "POST /scans/*/video"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_three_notes_say_what_the_board_says() {
+        let picture = picture();
+        let frame = idle(&picture);
+        assert_eq!(
+            said(&frame, Thing::Note(NoteKind::Start)),
+            "it starts here src/main.tsx:3"
+        );
+        assert_eq!(
+            said(&frame, Thing::Note(NoteKind::Bridge)),
+            "each bridge is one request from the web app to the server"
+        );
+        assert_eq!(
+            said(&frame, Thing::Note(NoteKind::Warning)),
+            "nothing on the server answers DELETE /scans/* src/api.ts:20"
+        );
+        // The words that name things are bold and in the thing's color.
+        let colors = colors();
+        let look = |word: &str| {
+            frame.ops.iter().find_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    color,
+                    weight,
+                    what: Thing::Note(NoteKind::Bridge),
+                    ..
+                } if text == word => Some((*color, *weight)),
+                _ => None,
+            })
+        };
+        assert_eq!(look("bridge"), Some((colors.bridge_word, FontWeight::BOLD)));
+        assert_eq!(look("server"), Some((colors.server, FontWeight::BOLD)));
+        assert_eq!(look("request"), Some((colors.text, FontWeight::NORMAL)));
+    }
+
+    #[test]
+    fn the_action_row_has_three_keys_and_only_the_main_words_are_bold() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let keys: Vec<&str> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Key { label, .. } => Some(*label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, ["Enter", "Q", "B"]);
+        let words: Vec<(String, FontWeight)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    weight,
+                    what: Thing::KeyWords(_),
+                    ..
+                } => Some((text.clone(), *weight)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("show me where it starts".to_string(), FontWeight::BOLD),
+                ("quiz me".to_string(), FontWeight::NORMAL),
+                ("show the building".to_string(), FontWeight::NORMAL),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_top_line_names_the_kinds_of_the_parts() {
+        let picture = picture();
+        assert_eq!(
+            top_line_text(&picture.words, &picture.scene),
+            "scan-videos is a web app that talks to its own server"
+        );
+        // A second server.
+        let mut scene = picture.scene.clone();
+        let mut words = picture.words.clone();
+        scene.grounds.push(scene.grounds[1].clone());
+        words.kinds.push(words.kinds[1]);
+        assert_eq!(
+            top_line_text(&words, &scene),
+            "scan-videos is a web app that talks to its 2 servers"
+        );
+        // Parts of other kinds go by their kind names.
+        words.kinds = vec![PartKind::DesktopApp, PartKind::Library, PartKind::Server];
+        assert_eq!(
+            top_line_text(&words, &scene),
+            "scan-videos is a desktop app that talks to its library and its server"
+        );
+        let frame = idle(&picture);
+        let line = said(&frame, Thing::TopLine);
+        assert_eq!(
+            line,
+            "scan-videos is a web app that talks to its own server"
+        );
+    }
+
+    /// The top face of a box, on screen.
+    fn roof(view: &FrameView, area: Box3) -> Vec<Pt> {
+        let top = area.y + area.height;
+        vec![
+            view.at(area.x, top, area.z),
+            view.at(area.x + area.width, top, area.z),
+            view.at(area.x + area.width, top, area.z + area.depth),
+            view.at(area.x, top, area.z + area.depth),
+        ]
+    }
+
+    #[test]
+    fn notes_stay_in_the_window_on_their_things_and_apart() {
+        let picture = picture();
+        let scene = &picture.scene;
+        for room in [(1424.0, 838.0), (1000.0, 640.0), (760.0, 560.0)] {
+            for turn in [45.0, 20.0, 80.0, 150.0, 260.0] {
+                let camera = StackCamera {
+                    turn,
+                    ..FIRST_CAMERA
+                };
+                let frame = frame_of(&picture, camera, room, 30.0, true, None);
+                let view = frame.view.expect("the picture fits the window");
+                assert_eq!(frame.notes.len(), 3, "{room:?} {turn}");
+                for note in &frame.notes {
+                    let b = note.bounds;
+                    assert!(
+                        b.origin.x >= 0.0
+                            && b.origin.y >= 0.0
+                            && b.origin.x + b.size.width <= room.0
+                            && b.origin.y + b.size.height <= room.1,
+                        "{:?} leaves the window {room:?} at {turn}: {b:?}",
+                        note.kind
+                    );
+                    let thing = match note.kind {
+                        NoteKind::Start => {
+                            scene
+                                .block(picture.words.start.as_ref().unwrap().block)
+                                .area
+                        }
+                        NoteKind::Warning => {
+                            scene
+                                .block(picture.words.warning.as_ref().unwrap().spot.block)
+                                .area
+                        }
+                        NoteKind::Bridge => scene.bridges.last().unwrap().area,
+                    };
+                    assert!(
+                        ring_contains(&roof(&view, thing), note.anchor),
+                        "{:?}'s dot is off its thing at {turn}",
+                        note.kind
+                    );
+                }
+                for (k, a) in frame.notes.iter().enumerate() {
+                    for b in &frame.notes[k + 1..] {
+                        assert!(
+                            !overlaps(&a.bounds, &b.bounds, 0.0),
+                            "{:?} covers {:?} in {room:?} at {turn}",
+                            a.kind,
+                            b.kind
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_follows_its_dot_and_stays_in_the_window() {
+        let picture = picture();
+        let colors = colors();
+        let mut input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: (1424.0, 838.0),
+            t: 30.0,
+            reduce_motion: true,
+            pointer: None,
+            press: None,
+            follow: [None; 3],
+        };
+        let rest = build_frame(&input, &CharMeasure);
+        // The text lags far behind its dot: it is still kept inside.
+        input.follow = [Some(point(-900.0, -900.0)); 3];
+        let lagging = build_frame(&input, &CharMeasure);
+        for (before, after) in rest.notes.iter().zip(&lagging.notes) {
+            assert_eq!(before.anchor, after.anchor, "the dot stays on its thing");
+            assert!(after.bounds.origin.x >= 0.0 && after.bounds.origin.y >= 0.0);
+        }
+    }
+
+    /// The commands as text, without those that move while idle.
+    fn still_part(frame: &Frame) -> Vec<String> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| !matches!(op.what(), Thing::Key(ActionKey::Main) | Thing::Light(_)))
+            .map(|op| format!("{op:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn with_less_motion_the_first_frame_is_the_end_state() {
+        let picture = picture();
+        let first = frame_of(&picture, FIRST_CAMERA, (1424.0, 838.0), 0.0, true, None);
+        let late = frame_of(&picture, FIRST_CAMERA, (1424.0, 838.0), 60.0, false, None);
+        assert_eq!(still_part(&first), still_part(&late));
+        assert!(!first
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Light(_))));
+    }
+
+    #[test]
+    fn while_idle_only_the_main_key_and_the_bridge_lights_move() {
+        let picture = picture();
+        let room = (1424.0, 838.0);
+        let one = frame_of(&picture, FIRST_CAMERA, room, 6.0, false, None);
+        let two = frame_of(&picture, FIRST_CAMERA, room, 7.3, false, None);
+        assert_eq!(still_part(&one), still_part(&two));
+        let main = |frame: &Frame| {
+            frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::Key(ActionKey::Main))
+                .map(|op| format!("{op:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(main(&one), main(&two), "the main key breathes");
+    }
+
+    #[test]
+    fn the_picture_builds_from_nothing() {
+        let picture = picture();
+        let start = frame_of(&picture, FIRST_CAMERA, (1424.0, 838.0), 0.0, false, None);
+        assert!(!start.ops.iter().any(|op| matches!(
+            op.what(),
+            Thing::Block(_) | Thing::Bridge(_) | Thing::Key(_)
+        )));
+        let built = frame_of(&picture, FIRST_CAMERA, (1424.0, 838.0), 5.0, false, None);
+        assert!(built.ops.len() > start.ops.len());
+    }
+
+    #[test]
+    fn pointing_at_a_word_lights_its_thing_and_underlines_it() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let hit = frame
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Word(Names::Ground(0)))
+            .expect("the note names the web app");
+        let middle = point(
+            hit.area.origin.x + hit.area.size.width / 2.0,
+            hit.area.origin.y + hit.area.size.height / 2.0,
+        );
+        let pointed = frame_of(
+            &picture,
+            FIRST_CAMERA,
+            (1424.0, 838.0),
+            30.0,
+            true,
+            Some(middle),
+        );
+        assert_eq!(pointed.pointed, Some(Target::Word(Names::Ground(0))));
+        assert!(pointed.ops.iter().any(|op| op.what() == Thing::Rim(0)));
+        assert!(!pointed.ops.iter().any(|op| op.what() == Thing::Rim(1)));
+        let lines = |frame: &Frame| {
+            frame
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Rect {
+                            what: Thing::Note(_),
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(lines(&frame), 0);
+        assert!(lines(&pointed) > 0, "a line under the pointed word");
+    }
+
+    #[test]
+    fn pointing_at_a_block_lights_it_and_tells_which_it_is() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let view = frame.view.unwrap();
+        let at = picture.words.warning.as_ref().unwrap().spot.block;
+        let area = picture.scene.block(at).area;
+        let middle = view.at(
+            area.x + area.width / 2.0,
+            area.y + area.height,
+            area.z + area.depth / 2.0,
+        );
+        let pointed = frame_of(
+            &picture,
+            FIRST_CAMERA,
+            (1424.0, 838.0),
+            30.0,
+            true,
+            Some(middle),
+        );
+        assert_eq!(pointed.pointed, Some(Target::Block(at)));
+    }
+
+    #[test]
+    fn one_frame_is_quick() {
+        let picture = picture();
+        let started = Instant::now();
+        let rounds = 50;
+        for round in 0..rounds {
+            let _ = frame_of(
+                &picture,
+                FIRST_CAMERA,
+                (1424.0, 838.0),
+                5.0 + round as f32 * 0.016,
+                false,
+                None,
+            );
+        }
+        let each = started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+        eprintln!("one frame of the sample: {each:.3} ms");
+        assert!(each < 16.0, "{each} ms");
+    }
+}
