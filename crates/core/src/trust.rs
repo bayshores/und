@@ -28,11 +28,11 @@ use anyhow::{Context, Result};
 
 /// The sentence und says about a database that someone else made.
 pub const FOREIGN_MAP: &str =
-    "someone else made the map in this project, so und shows only what it read from the code, not their summaries, pins or agent trail";
+    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
-pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check: the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
@@ -100,7 +100,7 @@ impl std::fmt::Display for NoKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "und keeps a key in {} to tell your maps from other people's, and could not use it: {}. und opens no map until that is fixed",
+            "und keeps a key in {} to tell your maps from other people's. it could not use that key because {}. und opens no map until that is fixed",
             self.folder.display(),
             self.reason
         )
@@ -108,6 +108,19 @@ impl std::fmt::Display for NoKey {
 }
 
 impl std::error::Error for NoKey {}
+
+/// `error` as a reason after "because": its own sentence, with the
+/// system's error in round brackets after it.
+fn because(error: &anyhow::Error) -> String {
+    let mut chain = error.chain();
+    let first = chain.next().map(ToString::to_string).unwrap_or_default();
+    let rest: Vec<String> = chain.map(ToString::to_string).collect();
+    if rest.is_empty() {
+        first
+    } else {
+        format!("{first} ({})", rest.join(", "))
+    }
+}
 
 /// The key `Store::open` judges maps with: the person's (see
 /// `use_person_settings`), or one for this process only.
@@ -139,7 +152,7 @@ pub(crate) fn key_for_store() -> Result<PersonKey> {
     }
     let key = PersonKey::in_folder(&folder).map_err(|error| NoKey {
         folder: folder.clone(),
-        reason: format!("{error:#}"),
+        reason: because(&error),
     })?;
     *person = Some(key.clone());
     Ok(key)
@@ -206,7 +219,7 @@ impl PersonKey {
                 ) =>
             {
                 Err(anyhow::anyhow!(
-                    "the drive it is on does not allow hard links, which und needs to make the key safely"
+                    "the drive the folder is on does not allow hard links, which und needs to make the key safely"
                 ))
             }
             Err(error) => {
