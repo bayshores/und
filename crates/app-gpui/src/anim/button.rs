@@ -247,6 +247,58 @@ pub fn ripple(since_ms: f32, reduce_motion: bool) -> Option<f32> {
     Some(ease_out_cubic(since_ms / RIPPLE_MS))
 }
 
+// Round 5 of issue #311: only hard edges, fast and exact.
+
+/// A pressed block goes down `PRESS_DEPTH_PX`, at once, and comes back up
+/// in this long (no bounce).
+pub const SINK_RETURN_MS: f32 = 60.0;
+/// The white flash of a press lasts two frames at 60 fps.
+pub const FLASH_MS: f32 = 34.0;
+
+/// How far down a pressed block is, in pixels: all of `PRESS_DEPTH_PX`
+/// while the mouse button is down, then back up in `SINK_RETURN_MS` with
+/// no overshoot. A color-only look does not move.
+pub fn sink_px(held: bool, since_release_ms: Option<f32>, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.0;
+    }
+    if held {
+        return PRESS_DEPTH_PX;
+    }
+    match since_release_ms {
+        Some(since) if (0.0..SINK_RETURN_MS).contains(&since) => {
+            PRESS_DEPTH_PX * (1.0 - ease_out_cubic(since / SINK_RETURN_MS))
+        }
+        _ => 0.0,
+    }
+}
+
+/// How far the white of a press has shot across the block, 0 to 1: over
+/// `SELECT_MS` while the mouse button is down, and it runs back the same
+/// way after the release. With Motion: Less it is all or nothing.
+pub fn press_sweep(
+    held: bool,
+    since_press_ms: f32,
+    since_release_ms: Option<f32>,
+    reduce_motion: bool,
+) -> f32 {
+    if held {
+        return select_sweep(since_press_ms, reduce_motion);
+    }
+    match since_release_ms {
+        Some(since) if !reduce_motion && (0.0..SELECT_MS).contains(&since) => {
+            1.0 - ease_out_cubic(since / SELECT_MS)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Is the block flashing white? Two frames after the press; with Motion:
+/// Less it stays white while the mouse button is down.
+pub fn white_flash(held: bool, since_press_ms: f32, reduce_motion: bool) -> bool {
+    held && (reduce_motion || since_press_ms < FLASH_MS)
+}
+
 /// How far the block has shot across the words, 0 to 1 over `SELECT_MS`.
 /// Fast at the start (ease-out), and all of it at once with Motion: Less.
 pub fn select_sweep(since_ms: f32, reduce_motion: bool) -> f32 {
@@ -687,6 +739,29 @@ mod tests {
         assert!(ripple(100.0, false).is_some());
         assert!(ripple(RIPPLE_MS, false).is_none());
         assert!(ripple(100.0, true).is_none());
+    }
+
+    #[test]
+    fn the_round_five_press_is_hard_fast_and_has_no_bounce() {
+        // Down at once, all of it; back in 60 ms and never above its place.
+        assert_eq!(sink_px(true, None, false), PRESS_DEPTH_PX);
+        assert_eq!(sink_px(false, Some(SINK_RETURN_MS), false), 0.0);
+        let back: Vec<f32> = (0..=6)
+            .map(|n| sink_px(false, Some(n as f32 * 10.0), false))
+            .collect();
+        assert!(back.iter().all(|d| (0.0..=PRESS_DEPTH_PX).contains(d)));
+        assert!(back.windows(2).all(|w| w[1] <= w[0]));
+        assert_eq!(sink_px(true, None, true), 0.0);
+        // The white goes across in `SELECT_MS` and back the same way.
+        assert_eq!(press_sweep(true, SELECT_MS, None, false), 1.0);
+        assert_eq!(press_sweep(false, 0.0, Some(SELECT_MS), false), 0.0);
+        assert_eq!(press_sweep(true, 0.0, None, true), 1.0);
+        assert_eq!(press_sweep(false, 0.0, Some(10.0), true), 0.0);
+        // Two frames of flash, and no more.
+        assert!(white_flash(true, 10.0, false));
+        assert!(!white_flash(true, FLASH_MS, false));
+        assert!(!white_flash(false, 0.0, false));
+        assert!(white_flash(true, 500.0, true));
     }
 
     #[test]

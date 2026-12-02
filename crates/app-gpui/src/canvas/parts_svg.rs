@@ -355,6 +355,8 @@ mod round3;
 
 #[cfg(test)]
 mod round4;
+#[cfg(test)]
+mod round5;
 
 #[cfg(test)]
 mod tests {
