@@ -20,6 +20,7 @@
 
 pub mod catchup;
 pub mod enrich;
+pub mod explain;
 pub mod export;
 pub mod extract;
 pub mod find_words;

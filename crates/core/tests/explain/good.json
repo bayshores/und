@@ -1,0 +1,59 @@
+{
+  "summary": "scan-videos lets you **upload** a video to get it scanned, then look at your past scans.",
+  "features": [
+    {
+      "name": "Uploading a video",
+      "about": "You pick a video and the web app sends it to the server, which keeps it as a new scan.",
+      "functions": [
+        "src/main.tsx#start",
+        "src/api.ts#createScan",
+        "src/api.ts#uploadVideo",
+        "src/client.ts#postJson"
+      ],
+      "requests": [
+        "POST /scans",
+        "POST /scans/{scan_id}/video"
+      ]
+    },
+    {
+      "name": "looking at past scans",
+      "about": "the web app asks the server for the scans it keeps and shows them",
+      "functions": [
+        "src/api.ts#listScans",
+        "getScan",
+        "src/client.ts#getJson",
+        "backend/app/api/scans.py#list_scans",
+        "backend/app/api/scans.py#get_scan"
+      ],
+      "requests": [
+        "get /scans",
+        "GET /scans/:id"
+      ]
+    },
+    {
+      "name": "keeping scans on the server",
+      "about": "the server gives each new scan a number and keeps its video in memory",
+      "functions": [
+        "src/api.ts#createScan",
+        "backend/app/api/scans.py#create_scan",
+        "upload_video"
+      ]
+    }
+  ],
+  "recipe": {
+    "arrangement": "strips",
+    "order": [
+      "uploading-a-video",
+      "looking-at-past-scans",
+      "keeping-scans-on-the-server"
+    ],
+    "lead": "uploading-a-video",
+    "show": [
+      "src/client.ts#postJson",
+      "src/client.ts#getJson"
+    ],
+    "home": {
+      "src/api.ts#createScan": "keeping-scans-on-the-server"
+    }
+  }
+}
