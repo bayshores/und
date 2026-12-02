@@ -313,7 +313,7 @@ fn hostile_answers_are_cleaned_or_dropped() {
         "it is not a list of keys",
         "this is a document of the project, not a function, class or source file",
         "a request is written as a method and a path: POST /scans",
-        "a recipe has only arrangement, order, lead, home and show",
+        "a recipe has only arrangement, order, lead, home, show and ways",
     ] {
         assert!(
             reasons.iter().any(|reason| reason.contains(expected)),

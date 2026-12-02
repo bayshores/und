@@ -6,7 +6,9 @@
 //! An update job (`Job::update`) asks again only about features whose
 //! files changed, with the update task, one call per feature, through the
 //! same workers. It first removes the features whose code is gone, with
-//! no agent call. Only one job runs on a project at a time (`RunLock`).
+//! no agent call. A recipe job (`Job::recipe`) is one call: the person's
+//! words turned into a recipe (`recipe_task`). Only one job runs on a
+//! project at a time (`RunLock`), and none on a map someone else made.
 //!
 //! What a stop means: after it, no new agent starts and the running ones
 //! are killed. An answer that was already received in full is still
@@ -25,18 +27,22 @@ use anyhow::Result;
 
 use super::lock::RunLock;
 use super::{
-    apply_features_in_run, apply_update_in_run, apply_way_in_run, features_task, gone_features,
-    map_looks_different, update_task, way_task, Refused, Task, MAP_LOOKS_DIFFERENT,
+    apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run, apply_way_in_run,
+    features_task, gone_features, map_looks_different, recipe_task, update_task, way_task, Refused,
+    SaidRecipe, Task, MAP_LOOKS_DIFFERENT,
 };
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::requests::requests_in_store;
 use crate::store::{RunOutcome, Store};
+use crate::trust::NotYours;
 use crate::view::GraphIndex;
 use crate::{scan, ScanOptions};
 
 /// How long task A may take, and each task B.
 pub const FEATURES_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const WAY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// How long the recipe task may take: it answers with a few words.
+pub const RECIPE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How many tasks B run at the same time.
 pub const WAYS_AT_ONCE: usize = 2;
 
@@ -110,6 +116,9 @@ pub struct JobReport {
     pub files_changed: bool,
     /// Why the job ended without features, when it did.
     pub error: Option<String>,
+    /// In a recipe job: what the person's words changed, and und's own
+    /// sentence about it.
+    pub said: Option<Box<SaidRecipe>>,
 }
 
 /// What a job asks the agent.
@@ -120,6 +129,8 @@ pub enum Kind {
     /// The update task for each of these features that is shown and out
     /// of date, or, with `all`, shown (after a change of words).
     Update { keys: Vec<String>, all: bool },
+    /// The recipe task for the person's own words.
+    Recipe { sentence: String },
 }
 
 /// One run of the user's agent over a project.
@@ -133,6 +144,8 @@ pub struct Job {
     pub features_timeout: Duration,
     /// How long each task B may take.
     pub way_timeout: Duration,
+    /// How long the recipe task may take.
+    pub recipe_timeout: Duration,
     /// A timeout for one feature's task B instead of `way_timeout`, by
     /// key. For tests only, to let one task time out quickly while the
     /// others have plenty of time.
@@ -189,6 +202,7 @@ impl Job {
             kind: Kind::Explain,
             features_timeout: FEATURES_TIMEOUT,
             way_timeout: WAY_TIMEOUT,
+            recipe_timeout: RECIPE_TIMEOUT,
             way_timeouts: HashMap::new(),
         }
     }
@@ -224,6 +238,24 @@ impl Job {
         }
     }
 
+    /// A job that asks the agent to turn the person's `sentence` into a
+    /// recipe, in one call, and stores what it sets as the person's own
+    /// recipe fields. `estimate` is the token count of `recipe_task`.
+    pub fn recipe(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        sentence: &str,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::Recipe {
+                sentence: sentence.to_string(),
+            },
+            ..Job::new(root, db, agent, estimate)
+        }
+    }
+
     /// Runs the job. `cancel` stops it (see the module comment). Events
     /// go to `on_event` on this thread. An `Err` is a problem of und
     /// itself, like a map that cannot be written; the run row is then
@@ -251,22 +283,45 @@ impl Job {
             force: false,
         })?;
         let mut store = Store::open(&scanned.db_path)?;
+        let end_before = |why: String, on_event: &mut dyn FnMut(JobEvent)| {
+            on_event(JobEvent::Failed(why.clone()));
+            Ok(JobReport {
+                error: Some(why),
+                ..JobReport::default()
+            })
+        };
+        // Nothing is written into a map someone else made, and no agent
+        // is asked about it.
+        if !store.is_mine() {
+            return end_before(NotYours.to_string(), &mut on_event);
+        }
         // Answers about a map that is not the one the features were
         // written for would be about the wrong code: no run, no agent.
-        if matches!(self.kind, Kind::Update { .. }) && map_looks_different(&store)? {
-            on_event(JobEvent::Failed(MAP_LOOKS_DIFFERENT.to_string()));
-            return Ok(JobReport {
-                error: Some(MAP_LOOKS_DIFFERENT.to_string()),
-                ..JobReport::default()
-            });
+        if !matches!(self.kind, Kind::Explain) && map_looks_different(&store)? {
+            return end_before(MAP_LOOKS_DIFFERENT.to_string(), &mut on_event);
         }
+        // The recipe task is made before the run: with no feature shown,
+        // or no words, there is nothing to ask.
+        let recipe = match &self.kind {
+            Kind::Recipe { sentence } => match recipe_task(&store, sentence) {
+                Ok(task) => Some(task),
+                Err(error) => return end_before(error.to_string(), &mut on_event),
+            },
+            _ => None,
+        };
         let run = store.start_explain_run(&self.agent.name(), None, self.estimate as u64)?;
         let mut report = JobReport {
             run,
             ..JobReport::default()
         };
         let worked = catch_unwind(AssertUnwindSafe(|| {
-            self.work(&mut store, cancel, &mut report, &mut on_event)
+            self.work(
+                &mut store,
+                recipe.as_ref(),
+                cancel,
+                &mut report,
+                &mut on_event,
+            )
         }));
         let outcome = match &worked {
             Ok(Ok(outcome)) => *outcome,
@@ -289,10 +344,12 @@ impl Job {
         Ok(report)
     }
 
-    /// Both phases, or the update; the outcome for the run row.
+    /// Both phases, the update, or the recipe (its task in `recipe`); the
+    /// outcome for the run row.
     fn work(
         &self,
         store: &mut Store,
+        recipe: Option<&Task>,
         cancel: &AtomicBool,
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
@@ -306,6 +363,12 @@ impl Job {
             }
             Kind::Update { keys, all } => {
                 self.update_features(store, keys, *all, cancel, report, on_event)?;
+            }
+            Kind::Recipe { .. } => {
+                let task = recipe.expect("a recipe job has its task");
+                if let Some(outcome) = self.say_recipe(store, task, cancel, report, on_event)? {
+                    return Ok(outcome);
+                }
             }
         }
         Ok(if report.files_changed {
@@ -328,32 +391,11 @@ impl Job {
         let index = GraphIndex::new(store.load_graph()?);
         let requests = requests_in_store(&index, store)?;
         let task = features_task(&index, &requests, store)?;
-        let answer = agents::run(
-            &self.agent,
-            &task.text,
-            Limits::with_timeout(self.features_timeout),
-            cancel,
-            |_| {},
-        );
-        let output = match answer {
-            Ok(output) => output,
-            Err(error) => {
-                report.stopped = matches!(error, RunError::Cancelled { .. });
-                report.error = Some(error.to_string());
-                return Ok(Some(if report.stopped {
-                    RunOutcome::Stopped
-                } else {
-                    RunOutcome::Failed
-                }));
-            }
+        let timeout = self.features_timeout;
+        let Some(answer) = self.ask_once(store, &task, timeout, cancel, report, on_event)? else {
+            return Ok(Some(Self::ended(report)));
         };
-        self.count(report, &output, on_event);
-        if let Some(reason) = self.files_changed(store)? {
-            report.files_changed = true;
-            report.error = Some(reason);
-            return Ok(Some(RunOutcome::Refused));
-        }
-        match apply_features_in_run(store, &output.text, &self.agent.name(), report.run) {
+        match apply_features_in_run(store, &answer, &self.agent.name(), report.run) {
             Ok(_) => {
                 // In the order of the picture, the order task B goes in. A
                 // feature the person hid gets no task B, so no tokens.
@@ -370,6 +412,73 @@ impl Job {
                 report.error = Some(error.downcast::<Refused>()?.to_string());
                 Ok(Some(RunOutcome::Refused))
             }
+        }
+    }
+
+    /// The recipe task. `Some(outcome)` when nothing was stored.
+    fn say_recipe(
+        &self,
+        store: &mut Store,
+        task: &Task,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<Option<RunOutcome>> {
+        let timeout = self.recipe_timeout;
+        let Some(answer) = self.ask_once(store, task, timeout, cancel, report, on_event)? else {
+            return Ok(Some(Self::ended(report)));
+        };
+        match apply_said_recipe_in_run(store, &answer, &self.agent.name(), report.run) {
+            Ok(said) => {
+                report.said = Some(Box::new(said));
+                Ok(None)
+            }
+            Err(error) => {
+                report.error = Some(error.downcast::<Refused>()?.to_string());
+                Ok(Some(RunOutcome::Refused))
+            }
+        }
+    }
+
+    /// One call of the agent, for task A or the recipe task: its answer,
+    /// or `None` when the job ends here (the agent failed, the person
+    /// stopped it, or the agent changed a file of the project), with the
+    /// reason in `report.error`.
+    fn ask_once(
+        &self,
+        store: &Store,
+        task: &Task,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<Option<String>> {
+        let limits = Limits::with_timeout(timeout);
+        let output = match agents::run(&self.agent, &task.text, limits, cancel, |_| {}) {
+            Ok(output) => output,
+            Err(error) => {
+                report.stopped = matches!(error, RunError::Cancelled { .. });
+                report.error = Some(error.to_string());
+                return Ok(None);
+            }
+        };
+        self.count(report, &output, on_event);
+        if let Some(reason) = self.files_changed(store)? {
+            report.files_changed = true;
+            report.error = Some(reason);
+            return Ok(None);
+        }
+        Ok(Some(output.text))
+    }
+
+    /// The outcome of a job that `ask_once` ended.
+    fn ended(report: &JobReport) -> RunOutcome {
+        if report.files_changed {
+            RunOutcome::Refused
+        } else if report.stopped {
+            RunOutcome::Stopped
+        } else {
+            RunOutcome::Failed
         }
     }
 
