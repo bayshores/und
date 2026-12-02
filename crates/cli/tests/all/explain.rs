@@ -498,13 +498,18 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
                 }
             }
         } else {
-            // Pressed again and again until und ends: two signals sent at
-            // the same moment can arrive as one, and after the first is
-            // taken the stop may end the run within a few milliseconds.
-            // Any press und gets after the first ends it with 130.
+            // Pressed again and again until und ends, straight from here
+            // and with no pause: two signals sent at the same moment can
+            // arrive as one, and once the first is taken the stop can end
+            // the run within a millisecond. Any press und gets after the
+            // first ends it with 130.
+            let pid = child.id() as libc::pid_t;
             while child.try_wait().unwrap().is_none() {
-                press();
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                // SAFETY: `kill` only sends a signal, to the und this test
+                // started and has not yet waited for, so the id is its own.
+                unsafe {
+                    libc::kill(pid, libc::SIGINT);
+                }
             }
         }
         let status = child.wait().unwrap();
