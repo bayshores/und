@@ -114,6 +114,9 @@ jobs:
           echo "one test at a time, with the rebuild: $(( $(date +%s) - start )) s"
           grep -E "Running|Finished|test result" "$RUNNER_TEMP/out.txt"
           sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/T \2 \1/p' "$RUNNER_TEMP/out.txt"
+          RUSTC_BOOTSTRAP=1 cargo test -p und-core --test all -- -Z unstable-options --report-time > "$RUNNER_TEMP/par.txt" 2>&1 || true
+          grep -E "test result" "$RUNNER_TEMP/par.txt"
+          sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/P \2 \1/p' "$RUNNER_TEMP/par.txt"
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
