@@ -1,0 +1,1 @@
+A tiny command-line tool in Go, with cobra, laid out the way `cobra-cli` makes one: the program's command in `cmd/root.go`, and one file for each command, added to its parent in `init`. The tests scan it and check that each command is found, with its whole name, across the files of the package.

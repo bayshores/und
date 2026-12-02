@@ -1,10 +1,9 @@
 //! The commands of a command-line tool, each with the function that runs
-//! it: the samples in `fixtures/cli-rust` and `fixtures/cli-python`, and
-//! und's own command-line tool.
+//! it: the samples in `fixtures/cli-*`, and und's own command-line tool.
 
 use std::path::{Path, PathBuf};
 
-use und_core::commands::{find_commands, handler_id};
+use und_core::commands::{by_file, find_commands, handler_id};
 use und_core::model::FileFacts;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -25,11 +24,17 @@ fn commands_of(root: &Path, label: &str) -> (Vec<String>, u32) {
     let index = GraphIndex::new(store.load_graph().unwrap());
     let mut found = Vec::new();
     let mut left_out = 0;
-    for (path, file) in store.cached_files().unwrap() {
-        let facts: FileFacts = serde_json::from_str(&file.facts_json).unwrap();
-        left_out += facts.commands_left_out;
-        for command in &facts.commands {
-            let handler = handler_id(&index, &path, &facts, command)
+    let facts: Vec<(String, FileFacts)> = store
+        .cached_files()
+        .unwrap()
+        .into_iter()
+        .map(|(path, file)| (path, serde_json::from_str(&file.facts_json).unwrap()))
+        .collect();
+    for (path, defined) in by_file(&facts) {
+        let facts = &facts.iter().find(|(p, _)| *p == path).unwrap().1;
+        left_out += defined.left_out;
+        for command in &defined.commands {
+            let handler = handler_id(&index, &path, facts, command)
                 .unwrap_or_else(|| "(not found)".to_string());
             found.push(format!("{} -> {handler}", command.name));
         }
@@ -78,6 +83,36 @@ fn a_python_tool_s_commands_lead_to_the_functions_that_run_them() {
     );
     // The parsers made in a loop over `PLUGINS`.
     assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_go_tool_with_one_file_for_each_command_is_put_together_by_package() {
+    // `cobra-cli`'s layout: `rootCmd` in `cmd/root.go`, each command in
+    // its own file, added to its parent in `init`.
+    let (found, left_out) = commands_of(&fixture("cli-go-files"), "go-files");
+    // `done` runs a function written in place at the top of its file.
+    assert_eq!(
+        found,
+        [
+            "add -> cmd/add.go#runAdd",
+            "done -> cmd/done.go",
+            "list -> cmd/list.go#runList",
+            "remote add -> cmd/remote_add.go#addRemote",
+        ]
+    );
+    assert_eq!(left_out, 0);
+
+    let (lines, shared, odd) = joined(&fixture("cli-go-files"), "go-files-joined");
+    assert_eq!(
+        lines,
+        [
+            "add | cmd/add.go#runAdd:17 | store/store.go | cmd/add.go#runAdd:18 > store/store.go#Add:10",
+            "done | cmd/done.go:10 | store/store.go | cmd/done.go:11 > store/store.go#Done:15",
+            "list | cmd/list.go#runList:19 | store/store.go | cmd/list.go#runList:20 > store/store.go#All:5",
+            "remote add | cmd/remote_add.go#addRemote:17 | store/store.go | cmd/remote_add.go#addRemote:18 > store/store.go#AddRemote:20",
+        ]
+    );
+    assert_eq!((shared, odd), (None, None));
 }
 
 /// und's own commands. A new command fails this test until it is added
