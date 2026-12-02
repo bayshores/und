@@ -31,6 +31,9 @@ pub const LIBRARY_NAME: &str = "its library";
 /// The size of a sign's words, and its height.
 pub const SIGN_SIZE: f32 = 13.0;
 pub const SIGN_HEIGHT: f32 = 22.0;
+/// How far a sign's post reaches above the tallest command, and its width.
+const POST_HEIGHT: f32 = 10.0;
+const POST_WIDTH: f32 = 1.5;
 /// The roundness of a sign's corners.
 const SIGN_RADIUS: f32 = 8.0;
 /// The room inside a sign on each side of its words.
@@ -235,9 +238,19 @@ pub fn top_line_pieces(project: &str, colors: &PartsColors, size: f32) -> Vec<Pi
 }
 
 /// The words of the picture's boxes: the grounds are "the tool" and "its
-/// library", the other words those of any picture of parts.
+/// library", the commands' blocks carry no name, the other words are
+/// those of any picture of parts.
 pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> PartsWords {
     let mut words = PartsWords::of(index, scene, project);
+    // The commands' blocks carry no name: the sign names the command, and
+    // the handler's name shows when the command is followed.
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        if ground.side == GroundSide::Sends {
+            for names in &mut words.blocks[g] {
+                names.iter_mut().for_each(String::clear);
+            }
+        }
+    }
     for (g, ground) in scene.grounds.iter().enumerate() {
         words.grounds[g] = match ground.side {
             GroundSide::Sends => TOOL_NAME,
@@ -248,7 +261,8 @@ pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> Par
     words
 }
 
-/// The white signs of the commands, each above the far end of its block.
+/// The white signs of the commands, each on a post above the far end of
+/// its block. Returns where they stand, for the clicks.
 /// `shown` says how far the sign of each slab has come in (0 to 1): it
 /// comes in with its block.
 pub fn sign_ops(
@@ -259,17 +273,32 @@ pub fn sign_ops(
     measure: &dyn Measure,
     colors: &PartsColors,
     shown: &dyn Fn(usize) -> f32,
-) {
+) -> Vec<Option<SignPlace>> {
     let places = sign_places(scene, view, words, measure);
+    let mut posts = ops.len();
     for (slab, text) in words.signs.iter().enumerate() {
         let alpha = shown(slab);
         if alpha <= 0.0 {
             continue;
         }
-        let Some(Some(mut bounds)) = places.get(slab).copied() else {
+        let Some(Some(place)) = places.get(slab).copied() else {
             continue;
         };
-        bounds.origin.y += (1.0 - alpha) * 4.0;
+        let lift = (1.0 - alpha) * 4.0;
+        let mut bounds = place.bounds;
+        bounds.origin.y += lift;
+        // The posts go under every sign, so no post crosses a sign.
+        ops.insert(
+            posts,
+            DrawOp::Line {
+                from: place.foot,
+                to: point(place.top.x, place.top.y + lift),
+                width: POST_WIDTH,
+                color: colors.white.opacity(alpha * 0.8),
+                what: Thing::Sign(slab),
+            },
+        );
+        posts += 1;
         ops.push(DrawOp::Rect {
             bounds,
             radius: SIGN_RADIUS,
@@ -289,6 +318,7 @@ pub fn sign_ops(
             what: Thing::Sign(slab),
         });
     }
+    places
 }
 
 /// A function's name as the code writes it: `Store.open` for a method,
@@ -301,18 +331,29 @@ fn code_name(index: &GraphIndex, node: usize) -> String {
     )
 }
 
-/// Where the sign of each command stands, by slab of the tool's ground:
-/// above the middle of the far edge of its block's roof, as on board A3,
-/// at the height of the tallest command, so that the signs of one row
-/// stand on one line with equal gaps. A sign reaches to the left of that
-/// point; a sign of the front row that would then cover a sign of the
-/// back row reaches to the right instead.
+/// Where the sign of one command stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignPlace {
+    pub bounds: Bounds<f32>,
+    /// Where its post stands: the middle of the far edge of its block's
+    /// roof.
+    pub foot: Pt,
+    /// Where the post meets the sign.
+    pub top: Pt,
+}
+
+/// Where the sign of each command stands, by slab of the tool's ground.
+/// Each stands on a post from the middle of the far edge of its block's
+/// roof, all at the height of the tallest command plus `POST_HEIGHT`, so
+/// that the signs of one row stand on one line with equal gaps. A sign of
+/// the back row reaches to the left of its post, one of the front row to
+/// the right, so the two rows keep apart.
 pub fn sign_places(
     scene: &PartsScene,
     view: &FrameView,
     words: &CommandWords,
     measure: &dyn Measure,
-) -> Vec<Option<Bounds<f32>>> {
+) -> Vec<Option<SignPlace>> {
     let Some(ground) = scene
         .grounds
         .first()
@@ -320,57 +361,36 @@ pub fn sign_places(
     else {
         return Vec::new();
     };
-    let top = ground
+    let tallest = ground
         .slabs
         .iter()
         .filter_map(|slab| slab.blocks.first())
         .map(|block| block.area.y + block.area.height)
         .fold(0.0, f32::max);
-    // The point each sign hangs from, its width, and its row.
-    let hangs: Vec<Option<(Pt, f32, usize)>> = (0..words.signs.len())
+    (0..words.signs.len())
         .map(|slab| {
             let found = ground.slabs.get(slab)?;
             let a = found.blocks.first()?.area;
             let width = measure.width(&words.signs[slab], SIGN_SIZE, FontWeight::NORMAL, true)
                 + 2.0 * SIGN_PAD;
-            let far = view.at(a.x + a.width / 2.0, top, a.z + a.depth);
-            Some((far, width, found.row))
-        })
-        .collect();
-    let left = |(far, width, _): (Pt, f32, usize)| Bounds {
-        origin: point(far.x - width + SIGN_PAD, far.y - SIGN_HEIGHT - 2.0),
-        size: size(width, SIGN_HEIGHT),
-    };
-    let right = |(far, width, _): (Pt, f32, usize)| Bounds {
-        origin: point(far.x - SIGN_PAD, far.y - SIGN_HEIGHT - 2.0),
-        size: size(width, SIGN_HEIGHT),
-    };
-    let back: Vec<Bounds<f32>> = hangs
-        .iter()
-        .flatten()
-        .filter(|hang| hang.2 == 1)
-        .map(|&hang| left(hang))
-        .collect();
-    hangs
-        .iter()
-        .map(|hang| {
-            let hang = (*hang)?;
-            let place = left(hang);
-            if hang.2 == 0 && back.iter().any(|b| overlaps(&place, b)) {
-                Some(right(hang))
+            let foot = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth);
+            let hang = view.at(a.x + a.width / 2.0, tallest, a.z + a.depth);
+            let top = point(hang.x, hang.y - POST_HEIGHT);
+            let x = if found.row == 0 {
+                top.x - SIGN_PAD
             } else {
-                Some(place)
-            }
+                top.x - width + SIGN_PAD
+            };
+            Some(SignPlace {
+                bounds: Bounds {
+                    origin: point(x, top.y - SIGN_HEIGHT),
+                    size: size(width, SIGN_HEIGHT),
+                },
+                foot,
+                top,
+            })
         })
         .collect()
-}
-
-/// `true` when `a` and `b` share some area.
-pub fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>) -> bool {
-    a.origin.x < b.origin.x + b.size.width
-        && b.origin.x < a.origin.x + a.size.width
-        && a.origin.y < b.origin.y + b.size.height
-        && b.origin.y < a.origin.y + a.size.height
 }
 
 /// The program's name as a person types it, from the tool part's
@@ -436,10 +456,11 @@ pub(crate) mod tests {
 
     use crate::canvas::parts::{PartsPicture, PartsState};
     use crate::canvas::parts_frame::{
-        build_frame, ActionKey, Frame, FrameInput, NoteKind, PartsMode, FIRST_CAMERA,
+        build_frame, ActionKey, Frame, FrameInput, NoteKind, PartsMode, Target, FIRST_CAMERA,
     };
     use crate::canvas::parts_svg::{fonts_folder, to_svg, FontMeasure};
     use crate::theme::ThemeTokens;
+    use und_core::layout_parts::BlockRef;
 
     /// The repo's own folders: `fixtures/<name>`, or `crates` for und.
     pub(crate) fn folder(name: &str) -> PathBuf {
@@ -632,6 +653,36 @@ pub(crate) mod tests {
             .join(" ")
     }
 
+    fn text_rects(
+        frame: &Frame,
+        what: impl Fn(Thing) -> bool,
+        measure: &dyn Measure,
+    ) -> Vec<(String, Bounds<f32>)> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    at,
+                    size: font,
+                    line_height,
+                    weight,
+                    mono,
+                    ..
+                } => Some((
+                    text.clone(),
+                    Bounds {
+                        origin: *at,
+                        size: size(measure.width(text, *font, *weight, *mono), *line_height),
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn sign_rects(frame: &Frame) -> Vec<Bounds<f32>> {
         frame
             .ops
@@ -704,6 +755,111 @@ pub(crate) mod tests {
                         );
                     }
                 }
+                // Each sign covers no other sign, no library file's name, no
+                // bridge's landing place and no ground's name.
+                let view = frame.view.as_ref().unwrap();
+                let places = sign_places(&picture.scene, view, words, &measure);
+                let mut kept: Vec<(String, Bounds<f32>)> = text_rects(
+                    &frame,
+                    |thing| {
+                        matches!(thing, Thing::GroundName(_))
+                            || matches!(thing, Thing::BlockName(at) if at.ground == 1)
+                    },
+                    &measure,
+                );
+                for bridge in &picture.scene.bridges {
+                    let a = bridge.area;
+                    let land = view.at(a.x + a.width / 2.0, a.y + a.height, a.z);
+                    kept.push((
+                        format!("the landing of {}", bridge.path),
+                        Bounds {
+                            origin: point(land.x - 3.0, land.y - 3.0),
+                            size: size(6.0, 6.0),
+                        },
+                    ));
+                }
+                for place in places.iter().flatten() {
+                    for (what, rect) in &kept {
+                        assert!(
+                            !overlap(&place.bounds, rect),
+                            "{name} at {room:?}: a sign covers {what}"
+                        );
+                    }
+                }
+                // The signs of each row stand on one straight line with
+                // equal gaps: from one to the next, a whole number of
+                // equal steps (a slot stays empty between two files).
+                for row in [0, 1] {
+                    let tops: Vec<Pt> = places
+                        .iter()
+                        .enumerate()
+                        .filter(|(slab, _)| picture.scene.grounds[0].slabs[*slab].row == row)
+                        .filter_map(|(_, place)| place.map(|place| place.top))
+                        .collect();
+                    let steps: Vec<Pt> = tops
+                        .windows(2)
+                        .map(|w| point(w[1].x - w[0].x, w[1].y - w[0].y))
+                        .collect();
+                    let Some(unit) = steps
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| a.x.abs().total_cmp(&b.x.abs()))
+                    else {
+                        continue;
+                    };
+                    for step in &steps {
+                        let n = (step.x / unit.x).round();
+                        assert!(
+                            n >= 1.0
+                                && (step.x - n * unit.x).abs() < 0.5
+                                && (step.y - n * unit.y).abs() < 0.5,
+                            "{name}: row {row} is not one line with equal gaps"
+                        );
+                    }
+                }
+                // A click on a sign follows its command; on one that leads
+                // nowhere it opens its code. The keys are clicked as well.
+                for (slab, place) in places.iter().enumerate() {
+                    let place = place.unwrap();
+                    let middle = point(
+                        place.bounds.origin.x + place.bounds.size.width / 2.0,
+                        place.bounds.origin.y + place.bounds.size.height / 2.0,
+                    );
+                    let hit = frame
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| hit.area.contains(&middle))
+                        .map(|hit| hit.target);
+                    let from = BlockRef {
+                        ground: 0,
+                        slab,
+                        block: 0,
+                    };
+                    let want = picture
+                        .scene
+                        .bridges
+                        .iter()
+                        .position(|bridge| bridge.from_block == Some(from))
+                        .map_or(Target::Block(from), Target::Bridge);
+                    assert_eq!(hit, Some(want), "{name}: the sign of slab {slab}");
+                }
+                for key in [ActionKey::FollowCommand, ActionKey::OtherCommands] {
+                    let has = frame.hits.iter().any(|hit| hit.target == Target::Key(key));
+                    let shown = key == ActionKey::FollowCommand || words.left_out > 0;
+                    assert_eq!(has, shown, "{name}: {key:?}");
+                }
+                // The commands' blocks carry no name; the files do.
+                assert!(texts(
+                    &frame,
+                    |thing| matches!(thing, Thing::BlockName(at) if at.ground == 0)
+                )
+                .is_empty());
+                assert!(!texts(
+                    &frame,
+                    |thing| matches!(thing, Thing::BlockName(at) if at.ground == 1)
+                )
+                .is_empty());
                 // The grounds' names.
                 assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
                 assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
