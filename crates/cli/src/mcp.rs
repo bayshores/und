@@ -115,8 +115,11 @@ impl Server {
     fn call(&self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+        let answer = self.answer(name, &args);
+        // After the answer: the first one can make the map, and the trail
+        // is kept only next to the person's own map.
         self.remember(name, &args);
-        match self.answer(name, &args) {
+        match answer {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
             Err(err) => json!({
                 "content": [{ "type": "text", "text": format!("{err:#}") }],
@@ -191,6 +194,9 @@ impl Server {
         };
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
+        if !store.is_mine() {
+            return Err(und_core::trust::NotYours.into());
+        }
         if tool == "explain_task" {
             let index = GraphIndex::new(store.load_graph()?);
             let task = match feature {
@@ -545,6 +551,38 @@ mod tests {
     }
 
     #[test]
+    fn a_question_on_a_map_from_someone_else_is_not_added_to_its_trail() {
+        let root =
+            std::env::temp_dir().join(format!("und-mcp-foreign-trail-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        let root = project_root(&root).unwrap();
+        let db = root.join(".und/graph.db");
+        Store::open(&db).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+                [&"ab".repeat(32)],
+            )
+            .unwrap();
+        let server = Server::new(root.clone(), None);
+        server.handle(&request(
+            1,
+            "tools/call",
+            json!({ "name": "find_definition", "arguments": { "name": "add" } }),
+        ));
+        assert!(crate::trail::open(&root).unwrap().is_none());
+        assert!(!root.join(".und/trail.db").exists(), "nothing is written");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn a_question_is_added_to_the_trail_with_the_agents_name() {
         let root = std::env::temp_dir().join(format!("und-mcp-trail-{}", std::process::id()));
         std::fs::remove_dir_all(&root).ok();
@@ -856,6 +894,38 @@ mod tests {
         assert!(store.features().unwrap().is_empty());
         let (text, error) = call(&server, "explain_answer", json!({}));
         assert!(error && text.contains("needs an `answer`"), "{text}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn the_explain_tools_refuse_a_map_from_someone_else() {
+        let (server, root) = webapp("foreign", "Claude Code");
+        let (text, error) = call(
+            &server,
+            "explain_answer",
+            json!({ "answer": canned("good.json") }),
+        );
+        assert!(!error, "{text}");
+        // Another person's seal: the `.und` folder came with the project.
+        let conn = rusqlite::Connection::open(root.join(".und/graph.db")).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+        drop(conn);
+        for (tool, arguments) in [
+            ("explain_task", json!({})),
+            ("explain_task", json!({ "feature": "uploading-a-video" })),
+            ("explain_answer", json!({ "answer": canned("good.json") })),
+        ] {
+            let (text, error) = call(&server, tool, arguments);
+            assert!(error, "{tool}: {text}");
+            assert!(text.contains(und_core::trust::FOREIGN_MAP), "{text}");
+            assert!(text.contains("und scan --fresh"), "{text}");
+        }
+        let store = Store::open(&root.join(".und/graph.db")).unwrap();
+        assert!(store.features().unwrap().is_empty());
         std::fs::remove_dir_all(root).ok();
     }
 

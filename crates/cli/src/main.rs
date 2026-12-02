@@ -56,6 +56,10 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
+        /// Delete the map that came with the project and make your own.
+        /// Use it when someone else made the map.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Read the project, then show its map in your web browser.
     Serve {
@@ -400,6 +404,8 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
     closed_pipe::end_quietly(command)
 }
 
@@ -412,7 +418,8 @@ fn command() -> ExitCode {
             force,
             files,
             unlinked,
-        } => run_scan(path, db, force, files, unlinked),
+            fresh,
+        } => run_scan(path, db, force, files, unlinked, fresh),
         Command::Query {
             what,
             name,
@@ -529,7 +536,11 @@ fn run_scan(
     force: bool,
     list_files: bool,
     list_unlinked: bool,
+    fresh: bool,
 ) -> Result<()> {
+    if fresh {
+        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+    }
     let report = scan(&ScanOptions {
         root: path,
         db_path: db,
@@ -559,6 +570,13 @@ fn run_scan(
         println!();
     }
     print_report(&report);
+    let store = Store::open(&report.db_path)?;
+    if !store.is_mine() {
+        println!("\n{}", und_core::trust::NotYours);
+    }
+    if store.take_dropped_words()? {
+        println!("\n{}", und_core::trust::DROPPED_WORDS);
+    }
     Ok(())
 }
 
@@ -691,6 +709,10 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
         );
     }
     let store = Store::open(&db_path)?;
+    // Not scanned here: what a foreign map holds is not shown.
+    if !store.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
     print!("{}", query_text(what, &store, name)?);
     Ok(())
 }
@@ -779,7 +801,7 @@ fn run_trail(command: TrailCommand) -> Result<()> {
 fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     let file = agents_note::target(path);
     let shown = file.display();
-    if agents_note::has_note(&file) {
+    if agents_note::has_note(&file)? {
         println!("{shown} already has the note about und's map. Nothing to do.");
         return Ok(());
     }
@@ -1154,8 +1176,18 @@ fn run_export(
     let store = Store::open(&report.db_path)?;
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
+    // A file in the project folder under the format's own name may have
+    // come with the project as a link: it is never written through. A
+    // place the person named with --out is theirs, and written as given:
+    // they typed the path, so a link there is followed.
+    let default_place = out.is_none();
     let write = |file: &PathBuf, text: &str| {
-        std::fs::write(file, text).with_context(|| format!("could not write {}", file.display()))
+        if default_place {
+            und_core::project_file::write(file, text)
+        } else {
+            std::fs::write(file, text)
+                .with_context(|| format!("could not write {}", file.display()))
+        }
     };
 
     match format {

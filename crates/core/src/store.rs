@@ -16,22 +16,47 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
     check_name, strip_controls, Arrangement, Explained, Feature, FeatureBody, NewFeature,
-    RecipeEdits, ShownBy, Words,
+    RecipeEdits, ShownBy, Ways, Words,
 };
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
+use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
+use crate::und_folder::{make_folder, open_database, refuse_links, remove};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
 
+/// The keys of `meta` whose values an agent or a person wrote (`und
+/// enrich`'s tour among them). In a database someone else made they read
+/// as missing and cannot be written.
+const WORD_KEYS: [&str; 8] = [
+    "explain_summary",
+    "explain_recipe",
+    "explain_agent",
+    "recipe_edits",
+    "shown_by",
+    "explain_words",
+    "tour",
+    "words_dropped",
+];
+
+/// How long a connection waits for another und program that is writing to
+/// the same map, before it gives up with "database is busy". Set on every
+/// connection in `Store::open`, and only there.
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    /// The database was made by the person running und (`trust.rs`).
+    /// When not, what an agent or a person wrote in it reads as nothing,
+    /// and nothing of the kind is written to it.
+    mine: bool,
 }
 
 /// A file's cached facts, still as JSON text.
@@ -66,17 +91,42 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        if let Some(dir) = db_path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create the folder {}", dir.display()))?;
-            // Keep our data out of the user's git history.
-            let ignore_file = dir.join(".gitignore");
-            if dir.file_name().is_some_and(|n| n == DATA_DIR) && !ignore_file.exists() {
-                let _ = std::fs::write(&ignore_file, "*\n");
-            }
+        Store::open_as(db_path, &key_for_store()?)
+    }
+
+    /// Delete the database at `db_path`, someone else's map, and make a
+    /// new, empty one of the person's own. A scan fills it.
+    pub fn start_fresh(db_path: &Path) -> Result<Store> {
+        // Without the person's key, the new map would be no one's: delete
+        // nothing.
+        let key = key_for_store()?;
+        // Through a linked `.und`, the files deleted would be elsewhere.
+        refuse_links(db_path)?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db_path.as_os_str().to_owned();
+            path.push(suffix);
+            remove(Path::new(&path))?;
         }
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("could not open the database {}", db_path.display()))?;
+        Store::open_as(db_path, &key)
+    }
+
+    /// True when the person running und made this database. When false,
+    /// the features, summaries, lessons, names and choices in it read as
+    /// none, and `trust::NotYours` is the error of every write of them.
+    pub fn is_mine(&self) -> bool {
+        self.mine
+    }
+
+    /// `Store::open` as the person with `key`.
+    pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
+        // A `.und` folder that came with a project could point und, through
+        // a link, at any file of the person.
+        if let Some(dir) = db_path.parent() {
+            make_folder(dir)?;
+        }
+        let (conn, made_now) = open_database(db_path)?;
+        // Before the first statement: switching to WAL is a write too.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -166,9 +216,10 @@ impl Store {
              );",
         )?;
 
-        let store = Store {
+        let mut store = Store {
             conn,
             path: db_path.to_path_buf(),
+            mine: false,
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -191,7 +242,117 @@ impl Store {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
+        store.mine = store.whose(key, made_now)?;
         Ok(store)
+    }
+
+    /// Whether the database is the person's with `key`: its seal fits. A
+    /// database made before seals existed is sealed now when it holds
+    /// nothing an agent or a person wrote in the explain tables, as every
+    /// database of und 0.1.0; one that holds such words is not.
+    fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
+        match (self.meta("map_id")?, self.meta("map_seal")?) {
+            (Some(id), Some(seal)) => Ok(is_map_id(&id) && key.seal(&id) == seal),
+            (None, None) => {
+                let words: i64 = self.conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM features) + (SELECT COUNT(*) FROM feature_edits)
+                          + (SELECT COUNT(*) FROM function_moves)
+                          + (SELECT COUNT(*) FROM explain_runs)
+                          + (SELECT COUNT(*) FROM meta WHERE key IN ('explain_summary',
+                             'explain_recipe', 'explain_agent', 'recipe_edits', 'shown_by',
+                             'explain_words'))",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if words > 0 {
+                    return Ok(false);
+                }
+                if !made_now {
+                    self.drop_unknown_words()?;
+                }
+                let id = new_map_id();
+                self.set_meta("map_seal", &key.seal(&id))?;
+                self.set_meta("map_id", &id)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Before a database of unknown origin is sealed: keep the exact map,
+    /// and drop what a scan does not check. The file cache is emptied (the
+    /// next scan reads every file again), and the words of `und enrich`
+    /// (summaries, lessons, names, tour) are deleted. So are the trail, the
+    /// pins and the marks next to it in `.und` (`trail.db`, `pins.json`,
+    /// `understood.json`): they hold no map id, so nothing tells whose
+    /// they are. When any of these was there, `take_dropped_words` says so
+    /// once. (Next to a database und makes new, the folder is left as it
+    /// is: und may have written a trail a moment before.)
+    fn drop_unknown_words(&mut self) -> Result<()> {
+        const BESIDE: [&str; 5] = [
+            "trail.db",
+            "trail.db-wal",
+            "trail.db-shm",
+            "pins.json",
+            "understood.json",
+        ];
+        let beside: Vec<PathBuf> = match self
+            .path
+            .parent()
+            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
+        {
+            Some(dir) => BESIDE.iter().map(|name| dir.join(name)).collect(),
+            None => Vec::new(),
+        };
+        let files_there = beside
+            .iter()
+            .any(|path| std::fs::symlink_metadata(path).is_ok());
+        let words: i64 = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
+                  + (SELECT COUNT(*) FROM group_names)
+                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')",
+            [],
+            |row| row.get(0),
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
+             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';",
+        )?;
+        if words > 0 || files_there {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        for path in &beside {
+            // A link is removed itself; what it points at stays.
+            remove(path)?;
+        }
+        Ok(())
+    }
+
+    /// True once after und sealed an older database and deleted the words
+    /// `und enrich` had written into it; then `trust::DROPPED_WORDS` is
+    /// the sentence to show.
+    pub fn take_dropped_words(&self) -> Result<bool> {
+        if !self.mine || self.meta("words_dropped")?.is_none() {
+            return Ok(false);
+        }
+        self.remove_meta("words_dropped")?;
+        Ok(true)
+    }
+
+    /// An error unless the database is the person's own.
+    fn own(&self) -> Result<()> {
+        if self.mine {
+            Ok(())
+        } else {
+            Err(NotYours.into())
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -199,6 +360,9 @@ impl Store {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        if !self.mine && WORD_KEYS.contains(&key) {
+            return Ok(None);
+        }
         let mut statement = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = statement.query(params![key])?;
         Ok(match rows.next()? {
@@ -208,6 +372,9 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -217,6 +384,9 @@ impl Store {
     }
 
     pub fn remove_meta(&self, key: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
         Ok(())
@@ -243,6 +413,9 @@ impl Store {
 
     /// Every cached file: path -> (hash, facts).
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -262,14 +435,18 @@ impl Store {
     }
 
     /// Save the result of a scan in one transaction: either all of it is
-    /// written or none of it.
+    /// written or none of it. The transaction takes the write lock at its
+    /// start (immediate), so another und program that is writing makes
+    /// this one wait for the busy timeout, instead of failing halfway.
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
@@ -433,6 +610,9 @@ impl Store {
     /// File path -> its AI-written description. Only descriptions written
     /// for the file as it is now: a changed file has none.
     pub fn summaries(&self) -> Result<HashMap<String, String>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT s.path, s.summary FROM summaries s
              JOIN files f ON f.path = s.path AND f.hash = s.hash",
@@ -443,6 +623,9 @@ impl Store {
 
     /// Group key -> the name an AI gave that group of files.
     pub fn group_names(&self) -> Result<BTreeMap<String, GroupName>> {
+        if !self.mine {
+            return Ok(BTreeMap::new());
+        }
         let mut statement = self
             .conn
             .prepare("SELECT key, name, about FROM group_names")?;
@@ -465,7 +648,10 @@ impl Store {
         names: &[(String, GroupName)],
         current: &BTreeSet<String>,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO group_names (key, name, about) VALUES (?1, ?2, ?3)
@@ -489,7 +675,10 @@ impl Store {
 
     /// Save descriptions as (path, hash of the file they describe, text).
     pub fn save_summaries(&mut self, summaries: &[(String, String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO summaries (path, hash, summary) VALUES (?1, ?2, ?3)
@@ -505,6 +694,7 @@ impl Store {
 
     /// Save the lesson for one file (JSON), tied to the file's content.
     pub fn save_lesson(&self, path: &str, hash: &str, lesson: &str) -> Result<()> {
+        self.own()?;
         self.conn.execute(
             "INSERT INTO lessons (path, hash, lesson) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, lesson = excluded.lesson",
@@ -516,6 +706,9 @@ impl Store {
     /// The lesson for a file (JSON), if one was written for the file as
     /// it is now.
     pub fn lesson(&self, path: &str) -> Result<Option<String>> {
+        if !self.mine {
+            return Ok(None);
+        }
         let mut statement = self.conn.prepare(
             "SELECT l.lesson FROM lessons l
              JOIN files f ON f.path = l.path AND f.hash = l.hash WHERE l.path = ?1",
@@ -529,6 +722,9 @@ impl Store {
 
     /// File path -> its lesson (JSON), for files unchanged since it was written.
     pub fn lessons(&self) -> Result<HashMap<String, String>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT l.path, l.lesson FROM lessons l
              JOIN files f ON f.path = l.path AND f.hash = l.hash",
@@ -551,6 +747,7 @@ impl Store {
         agent_version: Option<&str>,
         estimate: u64,
     ) -> Result<i64> {
+        self.own()?;
         self.conn.execute(
             "INSERT INTO explain_runs (agent, agent_version, started_at, estimate, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -591,6 +788,9 @@ impl Store {
 
     /// The tokens agents used on this project so far, over all runs.
     pub fn explain_tokens_used(&self) -> Result<u64> {
+        if !self.mine {
+            return Ok(0);
+        }
         let used: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(used), 0) FROM explain_runs",
             [],
@@ -605,6 +805,9 @@ impl Store {
     /// checked in `stale_files`. A feature stays when a file changes; it
     /// is only marked.
     pub fn features(&self) -> Result<Vec<Feature>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT key, name, about, place, body, agent, made_at, run FROM features
              ORDER BY place, key",
@@ -798,6 +1001,7 @@ impl Store {
     /// agent's is shown again. The name follows the rules of an agent's
     /// name and must differ from every other shown feature's.
     pub fn rename_feature(&self, key: &str, name: Option<&str>) -> Result<()> {
+        self.own()?;
         self.stored_feature(key)?;
         let name = name.map(clean_person_text).unwrap_or_default();
         if name.is_empty() {
@@ -825,6 +1029,7 @@ impl Store {
     /// Hide a feature from the picture, or show it again. A hidden
     /// feature stays stored and is listed in `Explained::hidden`.
     pub fn hide_feature(&self, key: &str, hidden: bool) -> Result<()> {
+        self.own()?;
         if hidden {
             self.stored_feature(key)?;
             self.conn.execute(
@@ -845,6 +1050,7 @@ impl Store {
     /// agent said. Moving it back to the only feature the agent put it in
     /// removes the move.
     pub fn move_function(&self, function: &str, to_key: &str) -> Result<()> {
+        self.own()?;
         let path: Option<String> = self
             .conn
             .prepare("SELECT path FROM nodes WHERE id = ?1 AND kind = 'function'")?
@@ -896,6 +1102,9 @@ impl Store {
     /// moved to), by function id. A move whose function or feature is gone
     /// is left out, as `features` leaves it out.
     pub fn function_moves(&self) -> Result<Vec<(String, String)>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT m.function, m.feature FROM function_moves m
              JOIN nodes n ON n.id = m.function AND n.kind = 'function'
@@ -993,7 +1202,8 @@ impl Store {
                 raw.remove("lead");
             }
         }
-        if edits.ways.is_some() {
+        if let Some(ways) = edits.ways {
+            raw.insert("ways".into(), ways.as_str().into());
             edited.push("ways".to_string());
         }
         let raw = serde_json::Value::Object(raw);
@@ -1005,6 +1215,9 @@ impl Store {
     /// is not one und knows counts as not chosen: a `.und` folder can come
     /// with a project someone else made.
     pub fn recipe_edits(&self) -> Result<RecipeEdits> {
+        if !self.mine {
+            return Ok(RecipeEdits::default());
+        }
         let Some(text) = self.meta("recipe_edits")? else {
             return Ok(RecipeEdits::default());
         };
@@ -1027,13 +1240,21 @@ impl Store {
                     .map(|keys| keys.iter().filter_map(key).collect())
             }),
             lead: raw.get("lead").and_then(key),
-            ways: raw.get("ways").and_then(serde_json::Value::as_bool),
+            // Stored as "off" or "lines"; the first version stored a bool.
+            ways: match raw.get("ways") {
+                Some(serde_json::Value::String(name)) => Ways::from_name(name),
+                Some(serde_json::Value::Bool(lines)) => {
+                    Some(if *lines { Ways::Lines } else { Ways::Off })
+                }
+                _ => None,
+            },
         })
     }
 
     /// Store the recipe fields the person chose; a field left `None` is the
     /// agent's again. The agent's own recipe is not changed.
     pub fn set_recipe_edits(&self, edits: &RecipeEdits) -> Result<()> {
+        self.own()?;
         if edits.is_empty() {
             self.remove_meta("recipe_edits")?;
             return self.mark_changed();
@@ -1049,7 +1270,7 @@ impl Store {
             raw.insert("lead".into(), lead.as_str().into());
         }
         if let Some(ways) = edits.ways {
-            raw.insert("ways".into(), ways.into());
+            raw.insert("ways".into(), ways.as_str().into());
         }
         self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
         self.mark_changed()
@@ -1060,6 +1281,9 @@ impl Store {
     /// the building of folders. Whether "where it runs" can be shown is
     /// the caller's to check (`ShownBy::offered`).
     pub fn shown_by(&self) -> Result<ShownBy> {
+        if !self.mine {
+            return Ok(ShownBy::Folder);
+        }
         if let Some(shown_by) = self
             .meta("shown_by")?
             .and_then(|text| ShownBy::from_name(&text))
@@ -1077,6 +1301,7 @@ impl Store {
     }
 
     pub fn set_shown_by(&self, shown_by: ShownBy) -> Result<()> {
+        self.own()?;
         self.set_meta("shown_by", shown_by.as_str())?;
         self.mark_changed()
     }
@@ -1084,6 +1309,9 @@ impl Store {
     /// The words the agent is asked to write in; `Plain` unless the person
     /// chose otherwise.
     pub fn words(&self) -> Result<Words> {
+        if !self.mine {
+            return Ok(Words::Plain);
+        }
         Ok(self
             .meta("explain_words")?
             .and_then(|text| Words::from_name(&text))
@@ -1093,6 +1321,7 @@ impl Store {
     /// Choose the words for the next questions to the agent. The stored
     /// features keep the words they were written in.
     pub fn set_words(&self, words: Words) -> Result<()> {
+        self.own()?;
         self.set_meta("explain_words", words.as_str())
     }
 
@@ -1109,6 +1338,7 @@ impl Store {
         recipe_json: &str,
         features: &[NewFeature],
     ) -> Result<()> {
+        self.own()?;
         let made_at = now_ms();
         let tx = self
             .conn
@@ -1223,6 +1453,7 @@ impl Store {
         body: &str,
         files: &[(String, String)],
     ) -> Result<()> {
+        self.own()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1256,6 +1487,7 @@ impl Store {
         files: &[(String, String)],
         run: i64,
     ) -> Result<()> {
+        self.own()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1421,6 +1653,23 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_connection_waits_for_the_busy_timeout_of_the_store() {
+        let db = std::env::temp_dir().join(format!("und-store-busy-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let store = Store::open(&db).unwrap();
+        let waits: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(waits, BUSY_TIMEOUT.as_millis() as i64);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 
     #[test]
     fn the_print_of_the_files_changes_with_a_file_and_only_then() {

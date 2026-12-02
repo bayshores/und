@@ -6326,6 +6326,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "dirs 7.0.0",
+ "getrandom 0.3.4",
  "ignore",
  "libc",
  "rayon",
@@ -6338,6 +6340,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

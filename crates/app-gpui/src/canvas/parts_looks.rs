@@ -253,6 +253,13 @@ fn at_least_least_size(
     }
 }
 
+/// Where a note's dot stands on a floor of the building (`a`): on the
+/// corner at the right end of its right face, half way up, the side
+/// across from the floor names. Its windows end a gap before the corner.
+pub fn floor_dot(view: &FrameView, a: &Box3) -> Pt {
+    view.at(a.x + a.width, a.y + a.height / 2.0, a.z)
+}
+
 /// Most a floor's name grows to, in pixels.
 const MOST_NAME_SIZE: f32 = 26.0;
 
@@ -349,7 +356,8 @@ fn floor_name_ops(
 /// `view`, made smaller and moved right where the building's floor
 /// names would reach out of `across` (the left and right ends of the room
 /// on the screen), so the names and the building fit in it side by side,
-/// in its middle. Any other picture keeps `view`.
+/// in its middle, with `right_room` pixels free at the building's right
+/// (for the gold notes of board B6). Any other picture keeps `view`.
 pub fn room_for_floor_names(
     mut view: FrameView,
     scene: &PartsScene,
@@ -357,6 +365,7 @@ pub fn room_for_floor_names(
     colors: &PartsColors,
     measure: &dyn Measure,
     across: (f32, f32),
+    right_room: f32,
 ) -> FrameView {
     if !is_building(scene) {
         return view;
@@ -381,6 +390,8 @@ pub fn room_for_floor_names(
                 down = down.max(at.y);
             }
         }
+        // And room at the right, beside the building, as wide as asked.
+        high += right_room;
         let room = across.1 - across.0;
         let k = (room / (high - low).max(1.0)).min(1.0);
         if k > 0.999 && low >= across.0 - 0.5 {

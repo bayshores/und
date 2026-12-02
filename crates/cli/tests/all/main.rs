@@ -8,6 +8,10 @@
 //! To add tests, put a new file in this folder and name it below. A file
 //! put directly in `tests/` still runs, as a program of its own.
 
+mod agents_note;
 mod closed_pipe;
+mod common;
 mod explain;
 mod explain_edits;
+mod foreign_map;
+mod foreign_und_files;

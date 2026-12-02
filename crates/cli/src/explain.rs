@@ -59,6 +59,14 @@ pub fn run(options: Options) -> Result<()> {
         force: false,
     })?
     .db_path;
+    let store = Store::open(&db_path)?;
+    if !store.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
+    if store.take_dropped_words()? {
+        eprintln!("{}", und_core::trust::DROPPED_WORDS);
+    }
+    drop(store);
     if options.edits.any() {
         return edits::apply(&db_path, &options.edits);
     }
@@ -501,6 +509,9 @@ fn stop_on_ctrl_c(name: &str) -> Arc<AtomicBool> {
     let stopping = name.to_string();
     let handler = ctrlc::set_handler(move || {
         if flag.swap(true, Ordering::Relaxed) {
+            // The second press ends und at once; the agents and what they
+            // started end first, and their task folders go.
+            agents::stop_all();
             std::process::exit(130);
         }
         eprintln!("\nStopping {stopping}. What und stored so far stays.");

@@ -5,10 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use und_core::project_file;
 
 const START: &str = "<!-- und: start -->";
 const END: &str = "<!-- und: end -->";
+
+/// The largest instructions file that is read, in bytes. A real one is a
+/// few thousand.
+const FILE_LIMIT: u64 = 4 << 20;
 
 /// The note, between two markers, so it is found again and never added twice.
 pub fn note() -> String {
@@ -50,22 +55,19 @@ pub enum Outcome {
     Created,
 }
 
-/// Whether `file` already holds the note.
-pub fn has_note(file: &Path) -> bool {
-    std::fs::read_to_string(file)
-        .map(|text| text.contains(START))
-        .unwrap_or(false)
+/// Whether `file` already holds the note. A link, or a file that is not a
+/// plain file or is too large, is an error that names the file.
+pub fn has_note(file: &Path) -> Result<bool> {
+    Ok(project_file::read(file, FILE_LIMIT)?.is_some_and(|text| text.contains(START)))
 }
 
-/// Adds the note at the end of `file`, once.
+/// Adds the note at the end of `file`, once. `file` is never followed when
+/// it is a link: that is refused and nothing is written.
 pub fn write(file: &Path) -> Result<Outcome> {
-    if !file.exists() {
-        std::fs::write(file, note())
-            .with_context(|| format!("could not write {}", file.display()))?;
+    let Some(text) = project_file::read(file, FILE_LIMIT)? else {
+        project_file::write(file, &note())?;
         return Ok(Outcome::Created);
-    }
-    let text = std::fs::read_to_string(file)
-        .with_context(|| format!("could not read {}", file.display()))?;
+    };
     if text.contains(START) {
         return Ok(Outcome::AlreadyThere);
     }
@@ -76,8 +78,7 @@ pub fn write(file: &Path) -> Result<Outcome> {
     } else {
         "\n\n"
     };
-    std::fs::write(file, format!("{text}{gap}{}", note()))
-        .with_context(|| format!("could not write {}", file.display()))?;
+    project_file::write(file, &format!("{text}{gap}{}", note()))?;
     Ok(Outcome::Added)
 }
 
@@ -120,9 +121,9 @@ mod tests {
     fn makes_the_file_when_the_project_has_none() {
         let dir = folder("none");
         let file = target(&dir);
-        assert!(!has_note(&file));
+        assert!(!has_note(&file).unwrap());
         assert_eq!(write(&file).unwrap(), Outcome::Created);
-        assert!(has_note(&file));
+        assert!(has_note(&file).unwrap());
         std::fs::remove_dir_all(dir).ok();
     }
 }

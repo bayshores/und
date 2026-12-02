@@ -40,7 +40,7 @@ fn work_folder(name: &str) -> PathBuf {
 }
 
 fn und(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_und"));
+    let mut command = crate::common::und_program();
     command
         .args(args)
         .env("UND_AGENT_DIRS", "")
