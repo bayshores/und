@@ -1,0 +1,26 @@
+{
+  "summary": "scan-videos keeps videos",
+  "features": [
+    {
+      "name": "src/api.ts",
+      "about": "the api file",
+      "functions": [
+        "src/api.ts#createScan"
+      ]
+    },
+    {
+      "name": "uploading and then also looking at every scan",
+      "about": "too long a name",
+      "functions": [
+        "src/api.ts#listScans"
+      ]
+    },
+    {
+      "name": "uploading",
+      "about": "",
+      "functions": [
+        "src/api.ts#uploadVideo"
+      ]
+    }
+  ]
+}

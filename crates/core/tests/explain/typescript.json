@@ -1,0 +1,24 @@
+{
+  "summary": "a small program that works out shapes and keeps a list",
+  "features": [
+    {
+      "name": "describing a shape",
+      "about": "the program makes a circle and says how big it is",
+      "functions": [
+        "src/app.ts#main",
+        "src/lib/shapes.ts#Circle",
+        "src/lib/shapes.ts#Shape.describe",
+        "add"
+      ]
+    },
+    {
+      "name": "keeping a list",
+      "about": "items are kept in a list and counted",
+      "functions": [
+        "Store",
+        "src/store.ts#Store.keep",
+        "src/store.ts#Store.report"
+      ]
+    }
+  ]
+}

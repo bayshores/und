@@ -1,0 +1,1577 @@
+//! What the user's own coding agent says the project does, checked
+//! against the exact map.
+//!
+//! An agent finds the features of a project ("uploading a video") and
+//! names the functions and requests each one uses. Its answer is a string
+//! handed to `apply_features`. Every name in it is looked up in the map of
+//! the last scan: a reference to nothing is dropped with a reason, and an
+//! answer that is mostly about nothing is refused as a whole. What is left
+//! is stored in `.und/graph.db`, tied to the content of each file it
+//! points at, so a changed file marks only the features that use it.
+//!
+//! The AI only adds words on top of the exact map. Files, links and
+//! requests are never written by it, and its words reach callers as one
+//! value, `Explained`, never mixed into the exact facts.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::model::NodeKind;
+use crate::requests::{requests_in_store, Requests};
+use crate::store::{RunOutcome, Store};
+use crate::view::GraphIndex;
+
+/// The longest answer that is read, in bytes. A real answer is a few
+/// thousand; anything far past that is not an answer.
+const ANSWER_LIMIT: usize = 1 << 20;
+/// How many `{` are tried as the start of the answer before giving up, so
+/// chatter full of braces cannot make the search slow.
+const STARTS_TRIED: usize = 64;
+/// The most features kept from one answer. The task asks for 2 to 8.
+const FEATURES_KEPT: usize = 16;
+/// The most functions and requests kept for one feature.
+const FUNCTIONS_KEPT: usize = 40;
+const REQUESTS_KEPT: usize = 20;
+/// The longest name of a feature, in characters and in words.
+const NAME_LIMIT: usize = 40;
+const NAME_WORDS: usize = 5;
+/// The longest sentence about a feature, in characters.
+const ABOUT_LIMIT: usize = 200;
+/// The longest sentence about the whole project, in characters.
+const SUMMARY_LIMIT: usize = 300;
+/// The longest name of an agent, in characters.
+const AGENT_LIMIT: usize = 40;
+/// The most functions a recipe may ask to show.
+const SHOW_LIMIT: usize = 6;
+/// How much of an item is quoted in the reason it was dropped.
+const QUOTE_LIMIT: usize = 80;
+
+// ---------------------------------------------------------------------------
+// What is stored, and what callers read
+// ---------------------------------------------------------------------------
+
+/// How the picture groups the features. Only `Strips` is drawn in step 3;
+/// the others are accepted and drawn as strips until step 4 draws them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrangement {
+    #[default]
+    Strips,
+    Islands,
+    Building,
+}
+
+impl Arrangement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arrangement::Strips => "strips",
+            Arrangement::Islands => "islands",
+            Arrangement::Building => "building",
+        }
+    }
+
+    fn from_str(text: &str) -> Option<Arrangement> {
+        match text {
+            "strips" => Some(Arrangement::Strips),
+            "islands" => Some(Arrangement::Islands),
+            "building" => Some(Arrangement::Building),
+            _ => None,
+        }
+    }
+}
+
+/// What the agent chose for the picture: it chooses, it never places or
+/// paints. Every key and id in it was checked against the stored features
+/// and the map, and it is complete: `order` holds every feature once,
+/// `lead` is one of them, and `home` names a feature for every function
+/// that two or more features cover. The choices are the agent's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    pub arrangement: Arrangement,
+    /// Feature keys, from the back of the picture to the front.
+    pub order: Vec<String>,
+    /// The feature the main key walks through, drawn in the accent look.
+    pub lead: String,
+    /// Function id -> the key of the feature it stands on, when more than
+    /// one feature covers it.
+    pub home: BTreeMap<String, String>,
+    /// Up to 6 function ids that get a block although the exact picture
+    /// leaves them out. Each is covered by some feature.
+    pub show: Vec<String>,
+}
+
+/// One stop on the way through a feature (filled in by the second task).
+/// `at` and `line` are checked against the map; `text` is the agent's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    /// A function or class id of the map.
+    pub at: String,
+    /// A line inside that function, counted from 1.
+    pub line: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteKind {
+    /// Something that looks broken.
+    Warning,
+    Fact,
+}
+
+/// A note about one line (filled in by the second task). `at` and `line`
+/// are checked against the map; `kind` and `text` are the agent's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub at: String,
+    pub line: u32,
+    pub kind: NoteKind,
+    pub text: String,
+}
+
+/// What a feature points at, stored as JSON in `features.body`. The ids
+/// and requests are exact (each was found in the map when it was
+/// stored); which of them belong to the feature is the agent's choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureBody {
+    /// Function, class or file ids of the map, in the agent's order.
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// Requests of the scan, as `METHOD /path` with each part that
+    /// changes written `*`. Empty for a project without a server.
+    #[serde(default)]
+    pub requests: Vec<String>,
+    /// The way through the feature, empty until the second task.
+    #[serde(default)]
+    pub way: Vec<Stop>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+}
+
+/// One feature as callers read it (`Store::features`). `name` and `about`
+/// are the agent's words, or the user's where `edited` says so. `key`,
+/// `files` and `stale_files` are und's own and exact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Feature {
+    /// Made by und from the name, stable across runs: "uploading-a-video".
+    pub key: String,
+    pub name: String,
+    pub about: String,
+    /// Its place in the recipe's order, from 0.
+    pub place: usize,
+    pub body: FeatureBody,
+    /// The agent that wrote it, for the mark: "Claude Code".
+    pub agent: String,
+    /// When it was stored, in milliseconds since 1970.
+    pub made_at: i64,
+    /// The `explain_runs` row of the run that wrote it.
+    pub run: i64,
+    /// The files it points at, sorted.
+    pub files: Vec<String>,
+    /// The files that changed or are gone since the answer was checked.
+    /// The feature is still shown, marked out of date.
+    pub stale_files: Vec<String>,
+    /// The fields the user changed (`name`, `about`); their values are
+    /// the user's, not the agent's.
+    pub edited: Vec<String>,
+}
+
+impl Feature {
+    /// True when a file it points at changed since the answer was checked.
+    pub fn is_stale(&self) -> bool {
+        !self.stale_files.is_empty()
+    }
+}
+
+/// Everything an agent wrote about a project, kept apart from the exact
+/// facts so the app can mark it. `agent`, `summary`, the features' words
+/// and the recipe's choices are the agent's; every reference in them was
+/// checked against the map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explained {
+    /// The agent's name for the mark: "Claude Code".
+    pub agent: String,
+    /// One sentence about the whole project.
+    pub summary: String,
+    /// In the order of the picture.
+    pub features: Vec<Feature>,
+    pub recipe: Recipe,
+}
+
+/// A part of an answer that was not stored, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Dropped {
+    /// What was dropped, as the agent wrote it (cut when long):
+    /// `feature "uploading a video"`, `src/api.ts#nothing`.
+    pub what: String,
+    pub reason: String,
+}
+
+/// What `apply_features` did with an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExplainReport {
+    /// The `explain_runs` row of this answer.
+    pub run: i64,
+    /// Keys of the stored features, in the order of the picture.
+    pub stored: Vec<String>,
+    /// Everything left out, each with its reason.
+    pub dropped: Vec<Dropped>,
+    /// How many functions and requests the answer named, and how many of
+    /// them point at nothing in the map.
+    pub references: usize,
+    pub unknown_references: usize,
+    /// True when the answer had no usable recipe and und's default was
+    /// stored instead.
+    pub default_recipe: bool,
+}
+
+/// A checked feature, ready for `Store::save_features`.
+pub(crate) struct NewFeature {
+    pub key: String,
+    pub name: String,
+    pub about: String,
+    pub place: usize,
+    /// `FeatureBody` as JSON.
+    pub body: String,
+    /// (path, hash of the file now), sorted.
+    pub files: Vec<(String, String)>,
+}
+
+// ---------------------------------------------------------------------------
+// Applying an answer
+// ---------------------------------------------------------------------------
+
+/// Check the answer to "find the features" and store what is good, as a
+/// run of its own (`explain_runs`, with no token counts). `agent` is the
+/// agent's name for the mark. A refused answer stores nothing; the error
+/// holds `Refused` with the reason, and the run is noted as refused.
+pub fn apply_features(store: &mut Store, text: &str, agent: &str) -> Result<ExplainReport> {
+    let run = store.start_explain_run(agent, None, 0)?;
+    let result = apply_features_in_run(store, text, agent, run);
+    let outcome = match &result {
+        Ok(_) => RunOutcome::Stored,
+        Err(error) if error.is::<Refused>() => RunOutcome::Refused,
+        Err(_) => RunOutcome::Failed,
+    };
+    store.finish_explain_run(run, outcome, None, false)?;
+    result
+}
+
+/// `apply_features` for a run the caller started with
+/// `Store::start_explain_run` and finishes itself (with the tokens used).
+/// A refused answer is an error that holds `Refused`.
+pub fn apply_features_in_run(
+    store: &mut Store,
+    text: &str,
+    agent: &str,
+    run: i64,
+) -> Result<ExplainReport> {
+    // A product name: only control signs and extra spaces go.
+    let agent = strip_controls(agent);
+    let agent = cut(
+        &agent.split_whitespace().collect::<Vec<_>>().join(" "),
+        AGENT_LIMIT,
+    );
+    if agent.is_empty() {
+        bail!("the agent has no name");
+    }
+    let index = GraphIndex::new(store.load_graph()?);
+    let requests = requests_in_store(&index, store)?;
+    let hashes = store.file_hashes()?;
+    let existing: BTreeSet<String> = store.features()?.into_iter().map(|f| f.key).collect();
+    let map = Facts::new(&index, &requests, &hashes);
+
+    let checked = check_answer(text, &map, &existing).map_err(Refused)?;
+    let recipe_json = serde_json::to_string(&checked.recipe)?;
+    store.save_features(
+        run,
+        &agent,
+        &checked.summary,
+        &recipe_json,
+        &checked.features,
+    )?;
+    let mut report = checked.report;
+    report.run = run;
+    Ok(report)
+}
+
+/// The reason an answer was refused as a whole.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the answer was refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The parts of the map an answer is checked against.
+struct Facts<'a> {
+    index: &'a GraphIndex,
+    /// Function or class name -> its ids.
+    by_name: HashMap<&'a str, Vec<&'a str>>,
+    /// Every name in the map, to tell a code name from a word.
+    names: HashSet<&'a str>,
+    /// `METHOD /path` (method `*` when the code does not say) -> the
+    /// files that send or answer it.
+    requests: HashMap<String, BTreeSet<String>>,
+    hashes: &'a HashMap<String, String>,
+}
+
+impl<'a> Facts<'a> {
+    fn new(
+        index: &'a GraphIndex,
+        requests: &Requests,
+        hashes: &'a HashMap<String, String>,
+    ) -> Facts<'a> {
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut names = HashSet::new();
+        for node in index.nodes() {
+            names.insert(node.name.as_str());
+            if matches!(node.kind, NodeKind::Function | NodeKind::Class) {
+                by_name
+                    .entry(node.name.as_str())
+                    .or_default()
+                    .push(node.id.as_str());
+                // `Class.method` names a method as well as its bare name.
+                if let Some((_, local)) = node.id.split_once('#') {
+                    if local != node.name {
+                        by_name.entry(local).or_default().push(node.id.as_str());
+                    }
+                }
+            }
+        }
+        let path_of = |node: usize| index.nodes()[node].id.clone();
+        let mut found: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for request in &requests.requests {
+            let mut files = BTreeSet::from([path_of(request.from.file)]);
+            if let Some(route) = &request.route {
+                files.insert(path_of(route.place.file));
+            }
+            let method = request.method.as_deref().unwrap_or("*").to_uppercase();
+            let mut add = |method: &str, path: &str| {
+                found
+                    .entry(format!("{method} {}", normalize_path(path)))
+                    .or_default()
+                    .extend(files.iter().cloned());
+            };
+            add(&method, &request.path);
+            if let Some(route) = &request.route {
+                let method = route
+                    .method
+                    .as_deref()
+                    .map(str::to_uppercase)
+                    .unwrap_or(method.clone());
+                add(&method, &route.path);
+            }
+        }
+        Facts {
+            index,
+            by_name,
+            names,
+            requests: found,
+            hashes,
+        }
+    }
+
+    /// The id a function reference stands for, or why it stands for
+    /// nothing. A reference is a function or class id, a bare name that
+    /// exactly one function or class has, or the path of a source file.
+    fn function(&self, raw: &str) -> Result<String, String> {
+        let text = raw.trim().trim_start_matches("./");
+        if text.is_empty() {
+            return Err("the id is empty".to_string());
+        }
+        if let Some(at) = self.index.node_index(text) {
+            let node = &self.index.nodes()[at];
+            return match node.kind {
+                NodeKind::Function | NodeKind::Class => Ok(node.id.clone()),
+                NodeKind::File if self.hashes.contains_key(&node.id) => Ok(node.id.clone()),
+                _ => Err(format!(
+                    "this is a {} of the project, not a function, class or source file",
+                    node.kind.as_str()
+                )),
+            };
+        }
+        if !text.contains(['/', '#']) {
+            match self.by_name.get(text).map(Vec::as_slice) {
+                Some([id]) => return Ok(id.to_string()),
+                Some(ids) if ids.len() > 1 => {
+                    return Err(format!(
+                        "{} functions have this name; write the id, like {}",
+                        ids.len(),
+                        ids[0]
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Err("no function, class or source file of the project has this id".to_string())
+    }
+
+    /// The request a reference stands for, as `METHOD /path`, or why it
+    /// stands for nothing.
+    fn request(&self, raw: &str) -> Result<(String, &BTreeSet<String>), String> {
+        let mut words = raw.split_whitespace();
+        let (Some(method), Some(path), None) = (words.next(), words.next(), words.next()) else {
+            return Err("a request is written as a method and a path: POST /scans".to_string());
+        };
+        if !method.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err("a request is written as a method and a path: POST /scans".to_string());
+        }
+        let method = method.to_uppercase();
+        let path = normalize_path(path);
+        for key in [format!("{method} {path}"), format!("* {path}")] {
+            if let Some(files) = self.requests.get(&key) {
+                return Ok((format!("{method} {path}"), files));
+            }
+        }
+        Err("the scan found no request with this method and path".to_string())
+    }
+
+    /// The path of the file an id is in.
+    fn file_of(&self, id: &str) -> Option<String> {
+        let at = self.index.node_index(id)?;
+        let file = self.index.file_of(at)?;
+        Some(self.index.nodes()[file].id.clone())
+    }
+}
+
+/// An address with each part that changes written `*`, without the
+/// server's address in front and without the query: `/scans/{id}/video`,
+/// `/scans/:id/video` and `http://host/scans/${id}/video?x=1` are all
+/// `/scans/*/video`.
+fn normalize_path(raw: &str) -> String {
+    let mut path = raw.trim();
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = path.strip_prefix(scheme) {
+            path = rest.find('/').map_or("", |at| &rest[at..]);
+        }
+    }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let changes = part.contains('*')
+                || part.starts_with(['{', ':', '<', '$', '['])
+                || part.chars().all(|c| c.is_ascii_digit());
+            if changes {
+                "*"
+            } else {
+                part
+            }
+        })
+        .collect();
+    // A leading `*` is the server's address written as a variable
+    // (`${BASE}/scans`), not a part of the path.
+    let start = parts.iter().take_while(|part| **part == "*").count();
+    let start = if start == parts.len() { 0 } else { start };
+    format!("/{}", parts[start..].join("/"))
+}
+
+/// An answer that passed the checks.
+struct Checked {
+    summary: String,
+    features: Vec<NewFeature>,
+    recipe: Recipe,
+    report: ExplainReport,
+}
+
+/// A feature while it is checked.
+struct Draft {
+    key: String,
+    name: String,
+    about: String,
+    functions: Vec<String>,
+    requests: Vec<String>,
+    files: BTreeSet<String>,
+}
+
+/// Check an answer against the map. `existing` holds the keys of the
+/// features stored now. `Err` is the reason the whole answer is refused.
+fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<Checked, String> {
+    let answer = find_answer(text, "features")?;
+    let mut report = ExplainReport::default();
+    let leave_out = |report: &mut ExplainReport, what: String, reason: String| {
+        report.dropped.push(Dropped {
+            what: cut(&what, QUOTE_LIMIT),
+            reason,
+        });
+    };
+
+    let summary = match answer.get("summary") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(raw)) => {
+            let summary = clean_text(raw, &map.names);
+            let length = summary.chars().count();
+            if length > SUMMARY_LIMIT {
+                leave_out(
+                    &mut report,
+                    "summary".to_string(),
+                    format!("it has {length} characters, the limit is {SUMMARY_LIMIT}"),
+                );
+                String::new()
+            } else {
+                summary
+            }
+        }
+        Some(_) => {
+            leave_out(
+                &mut report,
+                "summary".to_string(),
+                "it is not text".to_string(),
+            );
+            String::new()
+        }
+    };
+
+    let Some(Value::Array(entries)) = answer.get("features") else {
+        return Err("`features` is not a list".to_string());
+    };
+    let mut drafts: Vec<Draft> = Vec::new();
+    let mut names_used: HashSet<String> = HashSet::new();
+    let mut keys_used: HashSet<String> = HashSet::new();
+    for (number, entry) in entries.iter().enumerate() {
+        let label = match entry.get("name").and_then(Value::as_str) {
+            Some(name) => format!("feature \"{}\"", clean_text(name, &map.names)),
+            None => format!("feature {}", number + 1),
+        };
+        let Value::Object(entry) = entry else {
+            leave_out(&mut report, label, "it is not an object".to_string());
+            continue;
+        };
+
+        // Count and check every reference first, so a feature dropped for
+        // its words still counts towards "most references point at nothing".
+        let mut functions: Vec<String> = Vec::new();
+        let mut requests: Vec<String> = Vec::new();
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        let mut broken: Option<String> = None;
+        match entry.get("functions") {
+            Some(Value::Array(list)) => {
+                for item in list {
+                    report.references += 1;
+                    let Some(raw) = item.as_str() else {
+                        report.unknown_references += 1;
+                        leave_out(
+                            &mut report,
+                            item.to_string(),
+                            format!("in {label}: a function id is text"),
+                        );
+                        continue;
+                    };
+                    match map.function(raw) {
+                        Ok(id) if functions.contains(&id) => {}
+                        Ok(_) if functions.len() >= FUNCTIONS_KEPT => leave_out(
+                            &mut report,
+                            raw.to_string(),
+                            format!("in {label}: at most {FUNCTIONS_KEPT} functions are kept"),
+                        ),
+                        Ok(id) => {
+                            files.extend(map.file_of(&id));
+                            functions.push(id);
+                        }
+                        Err(reason) => {
+                            report.unknown_references += 1;
+                            leave_out(
+                                &mut report,
+                                raw.to_string(),
+                                format!("in {label}: {reason}"),
+                            );
+                        }
+                    }
+                }
+            }
+            None => broken = Some("it lists no functions".to_string()),
+            Some(_) => broken = Some("`functions` is not a list".to_string()),
+        }
+        match entry.get("requests") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                for item in list {
+                    report.references += 1;
+                    let Some(raw) = item.as_str() else {
+                        report.unknown_references += 1;
+                        leave_out(
+                            &mut report,
+                            item.to_string(),
+                            format!("in {label}: a request is text"),
+                        );
+                        continue;
+                    };
+                    match map.request(raw) {
+                        Ok((request, _)) if requests.contains(&request) => {}
+                        Ok(_) if requests.len() >= REQUESTS_KEPT => leave_out(
+                            &mut report,
+                            raw.to_string(),
+                            format!("in {label}: at most {REQUESTS_KEPT} requests are kept"),
+                        ),
+                        Ok((request, request_files)) => {
+                            files.extend(request_files.iter().cloned());
+                            requests.push(request);
+                        }
+                        Err(reason) => {
+                            report.unknown_references += 1;
+                            leave_out(
+                                &mut report,
+                                raw.to_string(),
+                                format!("in {label}: {reason}"),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(_) => broken = Some("`requests` is not a list".to_string()),
+        }
+        if let Some(reason) = broken {
+            leave_out(&mut report, label, reason);
+            continue;
+        }
+
+        let name = match entry.get("name") {
+            Some(Value::String(raw)) => clean_text(raw, &map.names),
+            _ => {
+                leave_out(&mut report, label, "it has no name".to_string());
+                continue;
+            }
+        };
+        if let Err(reason) = check_name(&name) {
+            leave_out(&mut report, label, reason);
+            continue;
+        }
+        let about = match entry.get("about") {
+            Some(Value::String(raw)) => clean_text(raw, &map.names),
+            _ => String::new(),
+        };
+        let about_length = about.chars().count();
+        if about_length == 0 || about_length > ABOUT_LIMIT {
+            leave_out(
+                &mut report,
+                label,
+                format!(
+                    "its sentence must have 1 to {ABOUT_LIMIT} characters, it has {about_length}"
+                ),
+            );
+            continue;
+        }
+        if functions.is_empty() {
+            leave_out(
+                &mut report,
+                label,
+                "none of its functions is in the project".to_string(),
+            );
+            continue;
+        }
+        if !names_used.insert(name.to_lowercase()) {
+            leave_out(
+                &mut report,
+                label,
+                "an earlier feature has the same name".to_string(),
+            );
+            continue;
+        }
+        // A key the agent gives back keeps a stored feature's row; any
+        // other key is made by und from the name.
+        let given = match entry.get("key") {
+            Some(Value::String(key)) => Some(key.trim()),
+            _ => None,
+        };
+        let key = match given {
+            Some(key) if keys_used.contains(key) => {
+                leave_out(
+                    &mut report,
+                    label,
+                    "an earlier feature has the same key".to_string(),
+                );
+                continue;
+            }
+            Some(key) if existing.contains(key) => key.to_string(),
+            _ => {
+                let base = key_from_name(&name);
+                let mut key = base.clone();
+                let mut number = 2;
+                while keys_used.contains(&key) {
+                    key = format!("{base}-{number}");
+                    number += 1;
+                }
+                key
+            }
+        };
+        if drafts.len() >= FEATURES_KEPT {
+            leave_out(
+                &mut report,
+                label,
+                format!("at most {FEATURES_KEPT} features are kept"),
+            );
+            continue;
+        }
+        keys_used.insert(key.clone());
+        drafts.push(Draft {
+            key,
+            name,
+            about,
+            functions,
+            requests,
+            files,
+        });
+    }
+
+    if report.references > 0 && report.unknown_references * 2 > report.references {
+        return Err(format!(
+            "{} of its {} functions and requests are not in this project; \
+             it may be about another project",
+            report.unknown_references, report.references
+        ));
+    }
+    if drafts.is_empty() {
+        return Err(match report.dropped.last() {
+            Some(last) => format!(
+                "no feature is left after the checks; the last one dropped: {}: {}",
+                last.what, last.reason
+            ),
+            None => "it lists no features".to_string(),
+        });
+    }
+
+    let covers: Vec<(&str, &[String], usize)> = drafts
+        .iter()
+        .map(|d| (d.key.as_str(), d.functions.as_slice(), d.requests.len()))
+        .collect();
+    let resolve = |raw: &str| map.function(raw).ok();
+    let (recipe, recipe_dropped, default_used) =
+        check_recipe(answer.get("recipe"), &covers, &resolve);
+    report.dropped.extend(recipe_dropped);
+    report.default_recipe = default_used;
+
+    let place: HashMap<&str, usize> = recipe
+        .order
+        .iter()
+        .enumerate()
+        .map(|(at, key)| (key.as_str(), at))
+        .collect();
+    let mut features: Vec<NewFeature> = Vec::new();
+    for draft in drafts {
+        let body = FeatureBody {
+            functions: draft.functions,
+            requests: draft.requests,
+            way: Vec::new(),
+            notes: Vec::new(),
+        };
+        let files = draft
+            .files
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), map.hashes.get(&path)?.clone())))
+            .collect();
+        features.push(NewFeature {
+            place: place[draft.key.as_str()],
+            key: draft.key,
+            name: draft.name,
+            about: draft.about,
+            body: serde_json::to_string(&body).map_err(|error| error.to_string())?,
+            files,
+        });
+    }
+    features.sort_by_key(|feature| feature.place);
+    report.stored = features.iter().map(|f| f.key.clone()).collect();
+    Ok(Checked {
+        summary,
+        features,
+        recipe,
+        report,
+    })
+}
+
+/// Why a feature's name cannot be stored, if it cannot.
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("its name is empty".to_string());
+    }
+    if name.chars().count() > NAME_LIMIT || name.split(' ').count() > NAME_WORDS {
+        return Err(format!(
+            "its name is too long: at most {NAME_WORDS} words and {NAME_LIMIT} characters"
+        ));
+    }
+    if name.contains(['.', '/', '#']) {
+        return Err(
+            "its name looks like a file or function; a name says what a person does".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// A feature's key, made from its name: small letters, spaces to `-`,
+/// other signs left out. "Uploading a video!" is `uploading-a-video`.
+pub fn key_from_name(name: &str) -> String {
+    let mut key = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            key.push(c);
+        } else if (c.is_whitespace() || c == '-' || c == '_')
+            && !key.is_empty()
+            && !key.ends_with('-')
+        {
+            key.push('-');
+        }
+    }
+    let key = key.trim_end_matches('-').to_string();
+    if key.is_empty() {
+        "feature".to_string()
+    } else {
+        key
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The recipe
+// ---------------------------------------------------------------------------
+
+/// The recipe used when an answer has none: features with more requests
+/// first, then by name (here, by key); the first leads; a shared function
+/// stands on the first feature that covers it. `features` are (key,
+/// functions, number of requests).
+fn default_order(features: &[(&str, &[String], usize)]) -> Vec<String> {
+    let mut order: Vec<(&str, usize)> = features
+        .iter()
+        .map(|&(key, _, requests)| (key, requests))
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    order.into_iter().map(|(key, _)| key.to_string()).collect()
+}
+
+/// The default recipe for stored features (`Store::features`).
+pub fn default_recipe(features: &[Feature]) -> Recipe {
+    let covers: Vec<(&str, &[String], usize)> = features
+        .iter()
+        .map(|f| {
+            (
+                f.key.as_str(),
+                f.body.functions.as_slice(),
+                f.body.requests.len(),
+            )
+        })
+        .collect();
+    let order = default_order(&covers);
+    finish_recipe(
+        Arrangement::Strips,
+        order,
+        None,
+        BTreeMap::new(),
+        Vec::new(),
+        &covers,
+    )
+}
+
+/// The recipe of stored features: the stored one checked again, or the
+/// default when it is missing or does not fit.
+pub(crate) fn stored_recipe(stored: Option<&Value>, features: &[Feature]) -> Recipe {
+    let covers: Vec<(&str, &[String], usize)> = features
+        .iter()
+        .map(|f| {
+            (
+                f.key.as_str(),
+                f.body.functions.as_slice(),
+                f.body.requests.len(),
+            )
+        })
+        .collect();
+    let resolve = |id: &str| Some(id.to_string());
+    check_recipe(stored, &covers, &resolve).0
+}
+
+/// Fill in what a recipe misses: keys `order` lacks are added at the end
+/// in und's order, `lead` falls back to the first, and every function two
+/// features cover gets a `home`.
+fn finish_recipe(
+    arrangement: Arrangement,
+    mut order: Vec<String>,
+    lead: Option<String>,
+    mut home: BTreeMap<String, String>,
+    show: Vec<String>,
+    features: &[(&str, &[String], usize)],
+) -> Recipe {
+    for key in default_order(features) {
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    let lead = lead.unwrap_or_else(|| order.first().cloned().unwrap_or_default());
+    let mut covered_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in &order {
+        if let Some((_, functions, _)) = features.iter().find(|(k, _, _)| k == key) {
+            for function in functions.iter() {
+                covered_by.entry(function).or_default().push(key);
+            }
+        }
+    }
+    for (function, keys) in covered_by {
+        if keys.len() > 1 && !home.contains_key(function) {
+            home.insert(function.to_string(), keys[0].to_string());
+        }
+    }
+    Recipe {
+        arrangement,
+        order,
+        lead,
+        home,
+        show,
+    }
+}
+
+/// Check a recipe against the features (key, functions, number of
+/// requests). Each unknown key or id is dropped by itself; a missing or
+/// broken recipe gives the default. Returns the recipe, what was dropped,
+/// and whether the default was used.
+fn check_recipe(
+    raw: Option<&Value>,
+    features: &[(&str, &[String], usize)],
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> (Recipe, Vec<Dropped>, bool) {
+    let mut dropped = Vec::new();
+    let mut leave_out = |what: String, reason: &str| {
+        dropped.push(Dropped {
+            what: cut(&what, QUOTE_LIMIT),
+            reason: reason.to_string(),
+        })
+    };
+    let fallback = |dropped| {
+        let order = default_order(features);
+        let recipe = finish_recipe(
+            Arrangement::Strips,
+            order,
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+            features,
+        );
+        (recipe, dropped, true)
+    };
+    let raw = match raw {
+        None | Some(Value::Null) => return fallback(dropped),
+        Some(Value::Object(raw)) => raw,
+        Some(_) => {
+            leave_out(
+                "recipe".to_string(),
+                "it is not an object; und's own is used",
+            );
+            return fallback(dropped);
+        }
+    };
+    let is_feature = |key: &str| features.iter().any(|(k, _, _)| *k == key);
+    let covers = |key: &str, id: &str| {
+        features
+            .iter()
+            .any(|(k, functions, _)| *k == key && functions.iter().any(|f| f == id))
+    };
+
+    for field in raw.keys() {
+        if !matches!(
+            field.as_str(),
+            "arrangement" | "order" | "lead" | "home" | "show"
+        ) {
+            leave_out(
+                format!("recipe {field}"),
+                "a recipe has only arrangement, order, lead, home and show",
+            );
+        }
+    }
+
+    let arrangement = match raw.get("arrangement") {
+        None | Some(Value::Null) => Arrangement::Strips,
+        Some(value) => match value.as_str().and_then(Arrangement::from_str) {
+            Some(arrangement) => arrangement,
+            None => {
+                leave_out(
+                    format!("recipe arrangement {value}"),
+                    "it is one of strips, islands or building; strips is used",
+                );
+                Arrangement::Strips
+            }
+        },
+    };
+
+    let mut order: Vec<String> = Vec::new();
+    match raw.get("order") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(keys)) => {
+            for key in keys {
+                match key.as_str().map(str::trim) {
+                    Some(key) if is_feature(key) && !order.iter().any(|k| k == key) => {
+                        order.push(key.to_string())
+                    }
+                    Some(key) if is_feature(key) => {
+                        leave_out(format!("recipe order {key}"), "it is in the order twice")
+                    }
+                    _ => leave_out(format!("recipe order {key}"), "no feature has this key"),
+                }
+            }
+        }
+        Some(_) => leave_out("recipe order".to_string(), "it is not a list of keys"),
+    }
+
+    let lead = match raw.get("lead") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str().map(str::trim) {
+            Some(key) if is_feature(key) => Some(key.to_string()),
+            _ => {
+                leave_out(format!("recipe lead {value}"), "no feature has this key");
+                None
+            }
+        },
+    };
+
+    let mut home = BTreeMap::new();
+    match raw.get("home") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(entries)) => {
+            for (function, key) in entries {
+                let what = format!("recipe home {function}");
+                let Some(id) = resolve(function) else {
+                    leave_out(what, "no function of the project has this id");
+                    continue;
+                };
+                match key.as_str().map(str::trim) {
+                    Some(key) if covers(key, &id) => {
+                        home.insert(id, key.to_string());
+                    }
+                    Some(key) if is_feature(key) => {
+                        leave_out(what, "that feature does not cover this function")
+                    }
+                    _ => leave_out(what, "no feature has this key"),
+                }
+            }
+        }
+        Some(_) => leave_out(
+            "recipe home".to_string(),
+            "it is not a map of function ids to keys",
+        ),
+    }
+
+    let mut show: Vec<String> = Vec::new();
+    match raw.get("show") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) => {
+            for raw_id in ids {
+                let what = format!("recipe show {}", raw_id.as_str().unwrap_or("?"));
+                let Some(id) = raw_id.as_str().and_then(resolve) else {
+                    leave_out(what, "no function of the project has this id");
+                    continue;
+                };
+                if !features.iter().any(|(key, _, _)| covers(key, &id)) {
+                    leave_out(what, "no feature covers this function");
+                } else if show.contains(&id) {
+                    leave_out(what, "it is listed twice");
+                } else if show.len() >= SHOW_LIMIT {
+                    leave_out(what, "at most 6 functions are shown this way");
+                } else {
+                    show.push(id);
+                }
+            }
+        }
+        Some(_) => leave_out("recipe show".to_string(), "it is not a list of ids"),
+    }
+
+    let recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    (recipe, dropped, false)
+}
+
+// ---------------------------------------------------------------------------
+// Finding the JSON in what an agent printed
+// ---------------------------------------------------------------------------
+
+/// The JSON object an agent answered with, the one that has `key`. Agents
+/// print it in many ways: inside their own JSON (`result` for Claude Code,
+/// `response` for Gemini CLI), as JSON lines (Amp, Codex), in a Markdown
+/// code fence, or with sentences around it. `Err` says why none was found.
+fn find_answer(text: &str, key: &str) -> Result<Map<String, Value>, String> {
+    if text.len() > ANSWER_LIMIT {
+        return Err(format!(
+            "it has {} bytes; an answer has at most {ANSWER_LIMIT}",
+            text.len()
+        ));
+    }
+    let text = unwrap_agent_output(text, key);
+    // Inside a code fence first, then the whole text.
+    let fenced = fence_inside(&text);
+    let mut first_error = None;
+    for candidate in fenced.iter().map(String::as_str).chain([text.as_str()]) {
+        match first_object_with(candidate, key) {
+            Ok(object) => return Ok(object),
+            Err(reason) => {
+                first_error.get_or_insert(reason);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "it holds no JSON object".to_string()))
+}
+
+/// The text of the answer inside an agent's own JSON wrapper or its JSON
+/// lines; the text itself when it has neither.
+fn unwrap_agent_output(text: &str, key: &str) -> String {
+    let trimmed = text.trim();
+    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+        if !object.contains_key(key) {
+            for field in ["result", "response"] {
+                if let Some(Value::String(inner)) = object.get(field) {
+                    return inner.clone();
+                }
+            }
+        }
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let json_lines = lines.len() >= 2
+        && lines[0].starts_with('{')
+        && serde_json::from_str::<Value>(lines[0]).is_ok();
+    if json_lines {
+        for line in lines.iter().rev() {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                if let Some(message) = final_message(&value) {
+                    return message.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// The text of a final message among JSON lines, if `value` is one.
+fn final_message(value: &Value) -> Option<&str> {
+    // Amp and Claude Code's stream: {"type":"result","result":"..."}.
+    if value["type"] == "result" {
+        if let Some(text) = value["result"].as_str() {
+            return Some(text);
+        }
+    }
+    // Codex: {"type":"item.completed","item":{"type":"agent_message","text":"..."}}.
+    if value["item"]["type"] == "agent_message" {
+        if let Some(text) = value["item"]["text"].as_str() {
+            return Some(text);
+        }
+    }
+    // Older Codex: {"msg":{"type":"agent_message","message":"..."}}.
+    if value["msg"]["type"] == "agent_message" {
+        return value["msg"]["message"].as_str();
+    }
+    None
+}
+
+/// The text inside the first Markdown code fence, if there is one.
+fn fence_inside(text: &str) -> Option<String> {
+    let start = text.find("```")?;
+    let after = &text[start + 3..];
+    // The rest of the fence's line is its language: ```json.
+    let body = &after[after.find('\n').map_or(after.len(), |at| at + 1)..];
+    let end = body.find("```").unwrap_or(body.len());
+    Some(body[..end].to_string())
+}
+
+/// The first top-level JSON object in `text` that has `key`. Braces inside
+/// strings do not count, so sentences with braces around the answer do
+/// not break it.
+fn first_object_with(text: &str, key: &str) -> Result<Map<String, Value>, String> {
+    let quoted = format!("\"{key}\"");
+    let mut broken: Option<String> = None;
+    let mut at = 0;
+    let mut tried = 0;
+    while let Some(offset) = text[at..].find('{') {
+        let start = at + offset;
+        tried += 1;
+        if tried > STARTS_TRIED {
+            break;
+        }
+        let Some(end) = balanced_end(text.as_bytes(), start) else {
+            if broken.is_none() && text[start..].contains(&quoted) {
+                broken = Some(
+                    "its JSON ends before its last closing brace; the answer may be cut off"
+                        .to_string(),
+                );
+            }
+            at = start + 1;
+            continue;
+        };
+        let piece = &text[start..=end];
+        match serde_json::from_str::<Value>(piece) {
+            Ok(Value::Object(object)) if object.contains_key(key) => return Ok(object),
+            // Another whole object: skip over it, so only top-level ones count.
+            Ok(_) => at = end + 1,
+            Err(error) => {
+                if broken.is_none() && piece.contains(&quoted) {
+                    broken = Some(format!("it is not valid JSON: {error}"));
+                }
+                at = start + 1;
+            }
+        }
+    }
+    Err(broken.unwrap_or_else(|| {
+        if text.contains('{') {
+            format!("it holds no JSON object with \"{key}\"")
+        } else {
+            "it holds no JSON object".to_string()
+        }
+    }))
+}
+
+/// Where the object that starts at `start` (a `{`) ends, counting braces
+/// outside of strings. `None` when it never closes.
+fn balanced_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, &byte) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Cleaning the agent's words
+// ---------------------------------------------------------------------------
+
+/// One plain line from an agent's text: terminal escape codes and other
+/// control signs removed, Markdown marks removed, whitespace collapsed, a
+/// period after a single sentence removed, and the first letter small
+/// unless the first word is a code name (`code_names`, or a word that
+/// looks like code).
+pub(crate) fn clean_text(raw: &str, code_names: &HashSet<&str>) -> String {
+    let text = strip_controls(raw);
+    let text: Vec<String> = text.lines().map(strip_markdown_line).collect();
+    let mut text = text
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let one_sentence = [". ", "! ", "? "].iter().all(|end| !text.contains(end));
+    if one_sentence && text.ends_with('.') && !text.ends_with("..") {
+        text.pop();
+    }
+    let first = text.split(' ').next().unwrap_or("");
+    let bare = first.trim_end_matches([',', ';', ':']);
+    let looks_like_code = code_names.contains(bare)
+        || bare.contains([
+            '_', '(', ')', '.', '#', '/', '<', '>', '[', ']', '{', '}', '=',
+        ])
+        || bare.chars().skip(1).any(char::is_uppercase)
+        || bare.chars().any(|c| c.is_ascii_digit());
+    if !looks_like_code {
+        let mut chars = text.chars();
+        if let Some(c) = chars.next() {
+            text = c.to_lowercase().chain(chars).collect();
+        }
+    }
+    text
+}
+
+/// `text` without terminal escape codes (`ESC [ ... m`, `ESC ] ... BEL`),
+/// without signs that change the direction of text or are invisible, and
+/// with every other control sign but the line break turned into a space.
+fn strip_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // A control sequence ends with a sign from `@` to `~`.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // An operating system command ends with BEL or ESC \.
+                Some(']') | Some('P') | Some('_') | Some('^') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\u{9b}' => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            '\n' => out.push('\n'),
+            '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => {}
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One line without Markdown marks: headings, quotes, list marks, bold,
+/// italics, code marks, strike-through, and links (their text is kept).
+fn strip_markdown_line(line: &str) -> String {
+    let mut line = line.trim_start();
+    line = line.trim_start_matches('#');
+    line = line.trim_start_matches('>');
+    line = line.trim_start();
+    for mark in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(mark) {
+            line = rest;
+            break;
+        }
+    }
+    // [text](address) -> text
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let link = after.find("](").and_then(|close| {
+            let target = &after[close + 2..];
+            target.find(')').map(|end| (close, close + 2 + end + 1))
+        });
+        match link {
+            Some((close, end)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[end..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace(['*', '`'], "")
+}
+
+/// `text` cut to `limit` characters.
+fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names() -> HashSet<&'static str> {
+        HashSet::from(["Store", "createScan"])
+    }
+
+    #[test]
+    fn the_answer_is_found_inside_chatter_with_braces() {
+        let text = "Sure {here} it is: {\"note\": 1} and then\n\
+                    {\"summary\": \"a } and { in a string\", \"features\": []}\n\
+                    Hope that helps {:}";
+        let object = find_answer(text, "features").unwrap();
+        assert_eq!(object["summary"], "a } and { in a string");
+        // An object nested inside another one is not the answer.
+        let nested = "{\"data\": {\"features\": []}}";
+        assert!(find_answer(nested, "features").is_err());
+    }
+
+    #[test]
+    fn the_answer_is_found_in_a_fence_and_in_the_wrappers_of_agents() {
+        let inner = "Here:\n```json\n{\"features\": [1]}\n```\nDone.";
+        assert_eq!(find_answer(inner, "features").unwrap()["features"][0], 1);
+        let claude =
+            serde_json::json!({"type": "result", "result": inner, "usage": {}}).to_string();
+        assert_eq!(find_answer(&claude, "features").unwrap()["features"][0], 1);
+        let gemini = serde_json::json!({"response": inner, "stats": {}}).to_string();
+        assert_eq!(find_answer(&gemini, "features").unwrap()["features"][0], 1);
+        let amp = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type": "system", "subtype": "init"}),
+            serde_json::json!({"type": "assistant", "message": {"content": "{\"features\": [0]}"}}),
+            serde_json::json!({"type": "result", "result": inner}),
+        );
+        assert_eq!(find_answer(&amp, "features").unwrap()["features"][0], 1);
+        let codex = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type": "thread.started"}),
+            serde_json::json!({"type": "item.completed", "item": {"type": "agent_message", "text": inner}}),
+            serde_json::json!({"type": "turn.completed", "usage": {"input_tokens": 10}}),
+        );
+        assert_eq!(find_answer(&codex, "features").unwrap()["features"][0], 1);
+    }
+
+    #[test]
+    fn broken_and_missing_json_say_why() {
+        let cut_off = "{\"summary\": \"x\", \"features\": [{\"name\": \"uploading";
+        assert!(find_answer(cut_off, "features")
+            .unwrap_err()
+            .contains("cut off"));
+        let invalid = "{\"features\": [1,, 2]}";
+        assert!(find_answer(invalid, "features")
+            .unwrap_err()
+            .contains("not valid JSON"));
+        assert_eq!(
+            find_answer("I found no features.", "features").unwrap_err(),
+            "it holds no JSON object"
+        );
+        let huge = "x".repeat(ANSWER_LIMIT + 1);
+        assert!(find_answer(&huge, "features")
+            .unwrap_err()
+            .contains("bytes"));
+        // Thousands of braces before the answer give up quickly.
+        let braces = format!("{}{{\"features\": []}}", "{".repeat(100_000));
+        assert!(find_answer(&braces, "features").is_err());
+    }
+
+    #[test]
+    fn escape_codes_and_invisible_signs_are_removed() {
+        let raw = "\u{1b}[31mUploading\u{1b}[0m a \u{1b}]0;title\u{7}video\u{7}\u{202e} now\u{200b}\t\u{0}ok";
+        assert_eq!(clean_text(raw, &names()), "uploading a video now ok");
+        assert_eq!(clean_text("\u{9b}2Jgone", &names()), "gone");
+    }
+
+    #[test]
+    fn markdown_marks_and_the_last_period_go() {
+        let names = names();
+        assert_eq!(
+            clean_text("**Uploads** a `video` to [the server](http://x).", &names),
+            "uploads a video to the server"
+        );
+        assert_eq!(
+            clean_text("# Looking at\n- past scans", &names),
+            "looking at past scans"
+        );
+        // Two sentences keep their periods.
+        assert_eq!(
+            clean_text("It saves. It loads.", &names),
+            "it saves. It loads."
+        );
+        assert_eq!(clean_text("It waits...", &names), "it waits...");
+        // A code name keeps its capital letter; snake_case keeps its marks.
+        assert_eq!(
+            clean_text("Store keeps items.", &names),
+            "Store keeps items"
+        );
+        assert_eq!(clean_text("FastAPI answers", &names), "FastAPI answers");
+        assert_eq!(
+            clean_text("create_scan makes one", &names),
+            "create_scan makes one"
+        );
+        assert_eq!(clean_text("   ", &names), "");
+    }
+
+    #[test]
+    fn keys_are_made_from_names() {
+        assert_eq!(key_from_name("Uploading a video!"), "uploading-a-video");
+        assert_eq!(
+            key_from_name("  looking   at -- past_scans "),
+            "looking-at-past-scans"
+        );
+        assert_eq!(key_from_name("!!!"), "feature");
+        assert_eq!(key_from_name("ändern der Größe"), "ändern-der-größe");
+    }
+
+    #[test]
+    fn names_are_short_and_not_code() {
+        assert!(check_name("uploading a video").is_ok());
+        assert!(check_name("").is_err());
+        assert!(check_name("one two three four five six").is_err());
+        assert!(check_name(&"x".repeat(NAME_LIMIT + 1)).is_err());
+        for name in ["src/api.ts", "api.ts", "api#start"] {
+            assert!(check_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_normalized() {
+        for raw in [
+            "/scans/{scan_id}/video",
+            "/scans/:id/video/",
+            "http://localhost:8000/scans/${id}/video?x=1",
+            "/scans/12/video",
+            "*/scans/*/video",
+        ] {
+            assert_eq!(normalize_path(raw), "/scans/*/video", "{raw}");
+        }
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path("*"), "/*");
+    }
+
+    #[test]
+    fn a_recipe_is_always_complete() {
+        let a = vec!["f1".to_string(), "shared".to_string()];
+        let b = vec!["f2".to_string(), "shared".to_string()];
+        let features: Vec<(&str, &[String], usize)> = vec![("a", &a, 0), ("b", &b, 2)];
+        let resolve = |id: &str| Some(id.to_string());
+
+        // Missing: the default, with more requests first.
+        let (recipe, dropped, default_used) = check_recipe(None, &features, &resolve);
+        assert!(default_used && dropped.is_empty());
+        assert_eq!(recipe.order, ["b", "a"]);
+        assert_eq!(recipe.lead, "b");
+        assert_eq!(recipe.home["shared"], "b");
+
+        // Wrong values are dropped one by one; the rest is used.
+        let raw = serde_json::json!({
+            "arrangement": "spiral",
+            "order": ["a", "nope", "a", 7],
+            "lead": "nope",
+            "home": {"shared": "a", "f1": "b", "ghost": "a"},
+            "show": ["f1", "f1", "unknown"],
+            "colors": {"a": "red"}
+        });
+        let (recipe, dropped, default_used) = check_recipe(Some(&raw), &features, &resolve);
+        assert!(!default_used);
+        assert_eq!(recipe.arrangement, Arrangement::Strips);
+        assert_eq!(recipe.order, ["a", "b"]);
+        assert_eq!(recipe.lead, "a");
+        assert_eq!(recipe.home.len(), 1);
+        assert_eq!(recipe.home["shared"], "a");
+        assert_eq!(recipe.show, ["f1"]);
+        assert_eq!(dropped.len(), 10, "{dropped:#?}");
+
+        // Not an object at all: the default.
+        let (recipe, dropped, default_used) =
+            check_recipe(Some(&serde_json::json!("strips")), &features, &resolve);
+        assert!(default_used);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(recipe.order, ["b", "a"]);
+    }
+}

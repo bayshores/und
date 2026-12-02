@@ -1,0 +1,25 @@
+{
+  "summary": "scan-videos lets you **upload** a video to get it scanned, then look at your past scans.",
+  "features": [
+    {
+      "name": "Uploading a video",
+      "about": "You pick a video and the web app sends it to the server, which keeps it as a new scan.",
+      "functions": [
+        "src/main.tsx#start",
+        "src/api.ts#createScan",
+        "src/api.ts#uploadVideo",
+        "src/client.ts#postJson"
+      ],
+      "requests": [
+        "POST /scans",
+        "POST /scans/{scan_id}/video"
+      ]
+    },
+    {
+      "name": "looking at past scans",
+      "about": "the web app asks the server for the scans it keeps and shows them",
+      "functions": [
+        "src/api.ts#listScans",
+        "getScan",
+        "src/client.ts#getJson",
+        "backend/app/api/scans.py

@@ -1,0 +1,26 @@
+{
+  "summary": "a shop that sells books",
+  "features": [
+    {
+      "name": "buying a book",
+      "about": "you put a book in the cart and pay",
+      "functions": [
+        "src/cart.ts#addBook",
+        "src/pay.ts#pay",
+        "checkout",
+        "src/main.tsx#start"
+      ],
+      "requests": [
+        "POST /cart"
+      ]
+    },
+    {
+      "name": "searching for books",
+      "about": "you type a title and see matching books",
+      "functions": [
+        "src/search.ts#search",
+        "src/api.ts#listScans"
+      ]
+    }
+  ]
+}
