@@ -263,14 +263,14 @@ if (I.view === "file") { links.length = 0; flags.length = 0; }
 if (I.view === "grid") {
   const headW = 126, x0 = 22 + headW, colW = (pencil.width - x0 - 22) / LANES, rowH = 34, pos = {};
   for (let l = 0; l < LANES; l++)
-    out.push({ type: "text", name: "Steps " + l, x: x0 + l * colW + 12, y: 22, content: l === 0 ? "Start" : l + (l === 1 ? " step" : " steps"), fontFamily: "IBM Plex Sans", fontSize: 12.5, fontWeight: "500", fill: C.t2 });
+    out.push({ type: "text", name: "Steps " + l, x: x0 + l * colW + 12, y: 22, content: l === 0 ? "Start" : l + (l === 1 ? " step" : " steps"), fontFamily: "B612", fontSize: 12.5, fontWeight: "400", fill: C.t2 });
   let y = 50;
   for (let f = 0; f < 4; f++) {
     const inCell = (l) => FILES.filter((r) => r[3] === f && steps[r[0]] === l).sort((a, b) => (users[b[0]] || 0) - (users[a[0]] || 0));
     const h = Math.max(1, ...[...Array(LANES).keys()].map((l) => inCell(l).length)) * rowH + 14;
     out.push({ type: "frame", name: FLOORS[f] + " row", x: x0, y, width: colW * LANES, height: h, cornerRadius: 10, fill: C.rowFill, stroke: C.rowStroke, strokeWidth: 1 });
     out.push({ type: "frame", name: FLOORS[f] + " tint", x: 22, y: y + 15, width: 9, height: 9, cornerRadius: 2.5, fill: FLOOR_HUE[f] });
-    out.push({ type: "text", name: FLOORS[f], x: 38, y: y + 11, content: FLOORS[f], fontFamily: "IBM Plex Sans", fontSize: 12.5, fontWeight: "500", fill: C.t2 });
+    out.push({ type: "text", name: FLOORS[f], x: 38, y: y + 11, content: FLOORS[f], fontFamily: "B612", fontSize: 12.5, fontWeight: "400", fill: C.t2 });
     for (let l = 0; l < LANES; l++) {
       if (l) line(FLOORS[f] + " band line " + l, [[x0 + l * colW, y + 1], [x0 + l * colW, y + h - 1]], C.rowStroke, 1);
       inCell(l).forEach((r, i) => {
@@ -278,15 +278,15 @@ if (I.view === "grid") {
         out.push({
           type: "frame", name: r[1] + " chip", x: cx, y: cy, width: w, height: rowH - 6, cornerRadius: 7, padding: [0, 10], justifyContent: "space_between", alignItems: "center",
           fill: sel ? C.accent + "26" : mix(LIGHT ? "#FFFFFF" : "#15161F", FLOOR_HUE[f], 0.1), stroke: sel ? C.accent : st === "in" ? C.incoming : st === "out" ? C.accent + "99" : C.rowStroke, strokeWidth: sel || st ? 1.5 : 1,
-          children: [{ type: "text", name: r[1], content: r[1], fontFamily: "IBM Plex Sans", fontSize: 12.5, fontWeight: sel ? "600" : "500", fill: C.t1 }]
-            .concat(u ? [{ type: "text", name: r[1] + " users", content: String(u), fontFamily: "IBM Plex Mono", fontSize: 11.5, fill: C.t3 }] : []),
+          children: [{ type: "text", name: r[1], content: r[1], fontFamily: "B612", fontSize: 12.5, fontWeight: sel ? "700" : "400", fill: C.t1 }]
+            .concat(u ? [{ type: "text", name: r[1] + " users", content: String(u), fontFamily: "JetBrains Mono", fontSize: 11.5, fill: C.t3 }] : []),
         });
         pos[r[0]] = { x: cx, y: cy + (rowH - 6) / 2, r: cx + w };
       });
     }
     y += h + 12;
   }
-  out.push({ type: "text", name: "Number note", x: x0 + 2, y: y + 2, content: "The number on a file = how many other files use it", fontFamily: "IBM Plex Sans", fontSize: 11.5, fill: C.t3 });
+  out.push({ type: "text", name: "Number note", x: x0 + 2, y: y + 2, content: "The number on a file = how many other files use it", fontFamily: "B612", fontSize: 11.5, fill: C.t3 });
   links.forEach(([from, to, color], k) => {
     const a = pos[from], b = pos[to], gx = a.r + 4 + (k % 4) * 3;
     glow(from + " to " + to, b.x > a.r ? [[a.r, a.y], [gx, a.y], [gx, b.y], [b.x, b.y]] : [[a.r, a.y], [gx, a.y], [gx, b.y], [b.r, b.y]], color);
@@ -301,7 +301,7 @@ if (I.view === "flat") {
     const x = 28 + ci * (colW + gutter);
     let y = 30;
     for (const f of fl) {
-      out.push({ type: "text", name: FLOORS[f], x: x + 12, y, content: FLOORS[f], fontFamily: "IBM Plex Sans", fontSize: 12.5, fontWeight: "500", fill: C.t3 });
+      out.push({ type: "text", name: FLOORS[f], x: x + 12, y, content: FLOORS[f], fontFamily: "B612", fontSize: 12.5, fontWeight: "400", fill: C.t3 });
       y += 30;
       for (const r of FILES.filter((r) => r[3] === f).sort((a, b) => steps[a[0]] - steps[b[0]])) {
         const st = state[r[0]], sel = st === "sel";
@@ -309,8 +309,8 @@ if (I.view === "flat") {
           type: "frame", name: r[1] + " row", x, y, width: colW, height: rowH - 4, cornerRadius: 8, padding: [0, 12], justifyContent: "space_between", alignItems: "center",
           fill: sel ? C.accent + "26" : C.rowFill, stroke: sel ? C.accent : st === "in" ? C.incoming : st === "out" ? C.accent + "99" : C.rowStroke, strokeWidth: 1,
           children: [
-            { type: "text", name: r[1], content: r[1], fontFamily: "IBM Plex Sans", fontSize: 13, fontWeight: sel ? "600" : "500", fill: C.t1 },
-            { type: "text", name: r[2], content: r[2], fontFamily: "IBM Plex Mono", fontSize: 11.5, fill: C.t3 },
+            { type: "text", name: r[1], content: r[1], fontFamily: "B612", fontSize: 13, fontWeight: sel ? "700" : "400", fill: C.t1 },
+            { type: "text", name: r[2], content: r[2], fontFamily: "JetBrains Mono", fontSize: 11.5, fill: C.t3 },
           ],
         });
         pos[r[0]] = { x, y: y + (rowH - 4) / 2, r: x + colW };
@@ -406,7 +406,7 @@ for (let f = 3; f >= 0; f--) {
           const p = P(px, Y + up + tall, z0, f);
           line(fn + " stem", [[p[0], p[1]], [p[0], p[1] - 22]], C.accent, 1);
           out.push({ type: "frame", name: fn + " label", x: p[0], y: p[1] - 45, height: 23, padding: [0, 8], alignItems: "center", cornerRadius: 6, fill: C.chip, stroke: C.accent, strokeWidth: 1,
-            children: [{ type: "text", name: fn, content: fn + "()", fontFamily: "IBM Plex Mono", fontSize: 12, fontWeight: "600", fill: C.t1 }] });
+            children: [{ type: "text", name: fn, content: fn + "()", fontFamily: "JetBrains Mono", fontSize: 12, fontWeight: "700", fill: C.t1 }] });
         }
       }
       continue;
@@ -508,8 +508,8 @@ for (const [id, label, kind, note] of shown) {
   out.push({
     type: "frame", name: label + " label", x: p[0], y: p[1] - lift - 23, height: 23,
     padding: letter ? [0, 7] : [0, 8], gap: 7, alignItems: "center", justifyContent: "center", cornerRadius: 6, fill, stroke, strokeWidth: 1,
-    children: [{ type: "text", name: label, content: label, fontFamily: letter ? "IBM Plex Mono" : "IBM Plex Sans", fontSize: 12, fontWeight: letter || kind === "sel" || note ? "600" : "500", fill: text }]
-      .concat(note ? [{ type: "text", name: label + " note", content: note, fontFamily: "IBM Plex Sans", fontSize: 12, fontWeight: letter ? "500" : "normal", fill: letter ? (kind === "letter-off" ? C.t3 : text) : C.t3 }] : []),
+    children: [{ type: "text", name: label, content: label, fontFamily: letter ? "JetBrains Mono" : "B612", fontSize: 12, fontWeight: letter || kind === "sel" || note ? "700" : "400", fill: text }]
+      .concat(note ? [{ type: "text", name: label + " note", content: note, fontFamily: "B612", fontSize: 12, fontWeight: "400", fill: letter ? (kind === "letter-off" ? C.t3 : text) : C.t3 }] : []),
   });
 }
 
@@ -518,7 +518,7 @@ if (callouts && build >= 1) {
   const f = I.view === "floor" ? focus : 3, Y = baseY(f) - SLAB;
   for (let l = 0; l < LANES; l++) {
     const p = P((laneX[l] + laneX[l + 1]) / 2, Y, 0, f);
-    out.push({ type: "text", name: "Steps " + l, x: p[0] - 45, y: p[1] + 16, textGrowth: "fixed-width", width: 90, textAlign: "center", content: l === 0 ? "Start" : l + (l === 1 ? " step" : " steps"), fontFamily: "IBM Plex Sans", fontSize: 12, fontWeight: "500", fill: C.t2 });
+    out.push({ type: "text", name: "Steps " + l, x: p[0] - 45, y: p[1] + 16, textGrowth: "fixed-width", width: 90, textAlign: "center", content: l === 0 ? "Start" : l + (l === 1 ? " step" : " steps"), fontFamily: "B612", fontSize: 12, fontWeight: "400", fill: C.t2 });
     if (l) { const a = P(laneX[l], Y, 0, f); line("Steps tick " + l, [a, [a[0], a[1] + 8]], C.lane, 1); }
   }
 }
@@ -530,7 +530,7 @@ if (callouts && build >= 1) {
     const c = P(0, baseY(f), D, f);
     if (c[1] < 20 || c[1] > pencil.height - 20) continue;
     const on = I.view === "floor" && f === focus;
-    out.push({ type: "text", name: FLOORS[f], x: cx, y: c[1] - 9, textGrowth: "fixed-width", width: 118, textAlign: "right", content: FLOORS[f], fontFamily: "IBM Plex Sans", fontSize: 12.5, fontWeight: on ? "600" : "500", fill: on ? C.t1 : C.t2 });
+    out.push({ type: "text", name: FLOORS[f], x: cx, y: c[1] - 9, textGrowth: "fixed-width", width: 118, textAlign: "right", content: FLOORS[f], fontFamily: "B612", fontSize: 12.5, fontWeight: on ? "700" : "400", fill: on ? C.t1 : C.t2 });
     line(FLOORS[f] + " leader", [[cx + 126, c[1]], [c[0] - 6, c[1]]], on ? C.accent : C.rest, 1);
     out.push({ type: "frame", name: FLOORS[f] + " tint", x: c[0] - 11, y: c[1] - 4.5, width: 9, height: 9, cornerRadius: 2.5, fill: FLOOR_HUE[f] });
   }
