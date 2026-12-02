@@ -18,6 +18,7 @@ mod explain;
 mod explain_choices;
 mod explain_edits;
 mod explain_job;
+mod explain_recipe;
 mod explain_tasks;
 mod explain_update;
 mod export;
