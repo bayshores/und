@@ -34,6 +34,8 @@ pub(crate) struct RawCommand {
 pub(crate) enum RawHandler {
     /// The definition around this byte runs the command.
     At(usize),
+    /// Code at these lines, inside the definition around `byte`, runs it.
+    Inline { byte: usize, first: u32, last: u32 },
     /// A function named in the code runs the command.
     Named {
         name: String,
@@ -619,14 +621,18 @@ fn derive_arms<'a>(all: &[Node<'a>], bytes: &[u8]) -> HashMap<(String, String), 
 }
 
 /// The code that runs a command, from the arm (or `if` block) that picks
-/// it: the function it calls when it calls one, or else the definition
-/// the arm sits in.
+/// it: the function it calls when it calls one, or else the arm's own
+/// lines.
 fn arm_handler(arm: Node, bytes: &[u8]) -> RawHandler {
     let value = arm
         .child_by_field_name("value")
         .or_else(|| arm.child_by_field_name("consequence"))
         .unwrap_or(arm);
-    rust_call(value, bytes).unwrap_or(RawHandler::At(arm.start_byte()))
+    rust_call(value, bytes).unwrap_or(RawHandler::Inline {
+        byte: arm.start_byte(),
+        first: line_of(arm.start_position().row),
+        last: line_of(arm.end_position().row),
+    })
 }
 
 /// The one function an expression runs: `run_scan(path)`,

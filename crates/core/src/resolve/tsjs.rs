@@ -266,7 +266,9 @@ fn parse_ts_config(json: &Value) -> TsConfig {
         .and_then(|o| o.get("paths"))
         .and_then(Value::as_object)
     {
-        for (alias, targets) in map {
+        // Sorted on purpose, the same in every build: the first alias
+        // that matches wins. See `json_order`.
+        for (alias, targets) in crate::json_order::entries(map) {
             let targets: Vec<String> = targets
                 .as_array()
                 .map(|list| {

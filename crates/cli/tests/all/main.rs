@@ -16,3 +16,4 @@ mod explain_edits;
 mod foreign_map;
 mod foreign_und_files;
 mod screenshots;
+mod understood_private;

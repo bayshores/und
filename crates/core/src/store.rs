@@ -1409,7 +1409,8 @@ impl Store {
         if let Some(ways) = edits.ways {
             raw.insert("ways".into(), ways.as_str().into());
         }
-        self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
+        let raw = crate::json_order::sorted(serde_json::Value::Object(raw));
+        self.set_meta("recipe_edits", &raw.to_string())?;
         self.mark_changed()
     }
 

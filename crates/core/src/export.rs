@@ -198,11 +198,11 @@ impl GraphIndex {
         let mut lessons = BTreeMap::new();
         for (path, lesson) in store.lessons()? {
             if let Ok(parts) = serde_json::from_str::<Value>(&lesson) {
-                lessons.insert(path, parts);
+                lessons.insert(path, crate::json_order::sorted(parts));
             }
         }
         Ok(Bundle {
-            project: json!({
+            project: crate::json_order::sorted(json!({
                 "name": name,
                 // Left empty on purpose: see the note at the top of this file.
                 "root": "",
@@ -210,7 +210,7 @@ impl GraphIndex {
                 "nodes": self.node_count(),
                 "edges": self.edge_count(),
                 "languages": self.languages(),
-            }),
+            })),
             overview: self.overview(),
             views: self.all_views(),
             nodes,
@@ -334,7 +334,9 @@ impl GraphIndex {
             })
             .collect();
 
-        json!({
+        // Its keys sorted on purpose, so `und export` writes the same text
+        // in every build. See `json_order`.
+        crate::json_order::sorted(json!({
             "version": "1.0.0",
             "kind": "codebase",
             "project": {
@@ -349,7 +351,7 @@ impl GraphIndex {
             "edges": edges,
             "layers": layers,
             "tour": steps,
-        })
+        }))
     }
 
     // -----------------------------------------------------------------------
