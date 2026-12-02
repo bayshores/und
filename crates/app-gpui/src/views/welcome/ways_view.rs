@@ -15,7 +15,7 @@ use crate::canvas::parts_paint::{paint_ops, WindowMeasure};
 use crate::canvas::ways_in::{
     build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WaysInput,
 };
-use und_core::find_words::{find, typed_words, Found};
+use und_core::find_words::{find, words_to_match, Found};
 
 /// What the last painted screen left for the mouse and the next render.
 #[derive(Default)]
@@ -56,7 +56,7 @@ impl WaysIn {
 
     /// Something was typed and nothing in the code matches it.
     pub(in crate::views) fn nothing_found(&self) -> bool {
-        self.found.is_empty() && !typed_words(&self.typed).is_empty()
+        self.found.is_empty() && !words_to_match(&self.typed).is_empty()
     }
 
     /// Seconds since the screen first showed. The first call starts the

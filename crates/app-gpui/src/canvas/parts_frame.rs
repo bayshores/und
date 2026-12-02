@@ -1974,6 +1974,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // The top line.
     let found = mode.found.filter(|_| following.is_none() && !bare);
+    // While a request is followed or places are found, what is not on
+    // them is dim, in one look (`parts_follow::faces_for`).
+    let dims = following.is_some() || found.is_some();
     let line_pieces = match &following {
         _ if bare => Vec::new(),
         None if found.is_some() => {
@@ -2065,6 +2068,25 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut plans: Vec<NotePlan> = Vec::new();
     if let (Some(view), None, false) = (&view, &following, bare) {
         let mut taken = vec![line_bounds, row_bounds];
+        // Over the found places the top line has a second line; the notes
+        // keep below both, across the whole width.
+        if let Some(found) = found {
+            taken.push(Bounds {
+                origin: point(0.0, 0.0),
+                size: size(room.0, line_origin.y + line_h),
+            });
+            // Nor do they cover the numbered flags.
+            for place in &found.places {
+                let area = match place.on {
+                    StopOn::Block(at) => scene.block(at).area,
+                    StopOn::Slab(at) => scene.slab(at).area,
+                    StopOn::Nowhere => continue,
+                };
+                taken.push(crate::canvas::parts_found::flag_bounds(flag_foot(
+                    view, &area,
+                )));
+            }
+        }
         let busy = busy_shapes(scene, view);
         let kinds: Vec<NoteKind> = match found {
             Some(found) => (0..found.places.len().min(crate::canvas::parts_found::NOTED))
@@ -2248,7 +2270,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         following.faces(StopOn::Slab(at), colors.slab, colors, rm).0
                     }
                     (None, Some(found)) => {
-                        crate::canvas::parts_found::faces(found, StopOn::Slab(at), colors.slab)
+                        faces_for(found.look(StopOn::Slab(at)), colors.slab, colors)
                     }
                     (None, None) => colors.slab,
                 };
@@ -2282,9 +2304,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
-                    (None, Some(found)) => {
-                        crate::canvas::parts_found::faces(found, StopOn::Block(at), faces)
-                    }
+                    (None, Some(found)) => faces_for(found.look(StopOn::Block(at)), faces, colors),
                     (None, None) => faces,
                 };
                 let shown = Shown {
@@ -2308,6 +2328,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let lit = lit_bridge(b);
                 let faces = match &following {
                     Some(following) => faces_for(following.bridge_look(b), colors.bridge, colors),
+                    // The places found stand on the boxes; every bridge is dim.
+                    None if found.is_some() => faces_for(Look::Dim, colors.bridge, colors),
                     None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
                 };
                 let shown = Shown {
@@ -2336,6 +2358,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let light = match &following {
             Some(following) if b == following.way.bridge => following.crossing_light(rm),
             Some(_) => None,
+            None if found.is_some() => None,
             None => bridge_light(t, bridge_rank(b), rm),
         };
         let Some(light) = light else {
@@ -2398,7 +2421,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let reach = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max)
                     - roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
                 let pointed_here = chosen(Target::Block(at));
-                let look = following.as_ref().map(|following| following.block_look(at));
+                let look = match (&following, found) {
+                    (Some(following), _) => Some(following.block_look(at)),
+                    (None, Some(found)) => Some(found.look(StopOn::Block(at))),
+                    (None, None) => None,
+                };
                 let on_way = look.is_some_and(|look| look != Look::Dim);
                 if width + 8.0 > reach && !pointed_here && !on_way {
                     continue;
@@ -2454,7 +2481,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 // A step quieter than the names on the blocks, as on
                 // board A1.
                 color: mix(colors.text_quiet, colors.canvas, 0.25)
-                    .opacity(alpha * if following.is_some() { 0.45 } else { 1.0 }),
+                    .opacity(alpha * if dims { 0.45 } else { 1.0 }),
                 weight: FontWeight::NORMAL,
                 mono: true,
                 halo: Some(colors.canvas.opacity(0.9 * alpha)),
@@ -2547,7 +2574,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             area: bounds,
             group: 0,
         });
-        let look = following.as_ref().map(|following| following.bridge_look(b));
+        let look = match (&following, found) {
+            (Some(following), _) => Some(following.bridge_look(b)),
+            (None, Some(_)) => Some(Look::Dim),
+            (None, None) => None,
+        };
         let (fill, border, words_color) = match look {
             Some(Look::Lit) => (colors.bridge_word, None, colors.canvas),
             Some(_) => (

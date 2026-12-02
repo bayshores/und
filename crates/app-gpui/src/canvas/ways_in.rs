@@ -1482,6 +1482,157 @@ mod tests {
         std::fs::write(out.join("found.svg"), svg).unwrap();
     }
 
+    /// A clip of the first screen, as SVG frames at 30 a second in
+    /// `UND_WAYS_OUT/frames`: the question arrives, the right arrow goes
+    /// from way 1 to way 3, "make delete really delete" is typed letter by
+    /// letter while the small picture lights what matches, Enter goes
+    /// down, and the picture with the found places builds and holds.
+    #[test]
+    #[ignore]
+    fn ways_svg_writes_the_clip() {
+        use crate::canvas::parts::{ModeNow, PRESS_DOWN};
+        use crate::canvas::parts_found::{places_of, FoundState};
+        use crate::canvas::parts_frame::{build_frame, FrameInput, FIRST_CAMERA};
+        use und_core::find_words::{find, words_to_match};
+
+        let Ok(out) = std::env::var("UND_WAYS_OUT") else {
+            eprintln!("UND_WAYS_OUT is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out);
+        let frames = out.join("frames");
+        let _ = std::fs::remove_dir_all(&frames);
+        std::fs::create_dir_all(&frames).unwrap();
+        let root = match std::env::var("UND_WAYS_PROJECT") {
+            Ok(project) => PathBuf::from(project),
+            Err(_) => {
+                let root = out.join("sample");
+                sample::write(&root);
+                root
+            }
+        };
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: Some(out.join("graph.db")),
+            force: true,
+        })
+        .expect("the project scans");
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let picture =
+            PartsPicture::from_store(&index, &store, "project", &root).expect("the project fits");
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let stops: usize = picture
+            .ways
+            .iter()
+            .flatten()
+            .map(|way| way.stops.len())
+            .sum();
+        let start: Vec<Lit> = picture
+            .words
+            .start
+            .iter()
+            .map(|spot| Lit::Block(spot.block))
+            .collect();
+        let warning = picture.words.warning.as_ref().map(|w| w.spot.block);
+        let changed: Vec<Changed> = warning
+            .map(|at| {
+                Changed::Slab(SlabRef {
+                    ground: at.ground,
+                    slab: at.slab,
+                })
+            })
+            .into_iter()
+            .collect();
+
+        const FPS: f32 = 30.0;
+        const TYPED: &str = "make delete really delete";
+        let rights = [2.7_f32, 3.3];
+        let typing_from = 3.9_f32;
+        let letter = 0.06_f32;
+        let enter_at = typing_from + letter * TYPED.len() as f32 + 0.7;
+        let found_at = enter_at + PRESS_DOWN.as_secs_f32();
+        // The found picture builds in about 3.5 s, then holds 2 s.
+        let total = ((found_at + 5.5) * FPS) as usize;
+
+        for i in 0..total {
+            let t = i as f32 / FPS;
+            let svg = if t < found_at {
+                let chosen = rights.iter().filter(|&&at| t >= at).count();
+                let was = rights
+                    .iter()
+                    .rposition(|&at| t >= at)
+                    .map(|k| (k, t - rights[k]));
+                let letters = if t < typing_from {
+                    0
+                } else {
+                    (((t - typing_from) / letter) as usize + 1).min(TYPED.len())
+                };
+                let typed = &TYPED[..letters];
+                let found = find(&index, &picture.requests, typed);
+                let nothing_found = found.is_empty() && !words_to_match(typed).is_empty();
+                let lit = if typed.trim().is_empty() {
+                    start.clone()
+                } else {
+                    lit_of(&picture, &index, &found)
+                };
+                let input = WaysInput {
+                    small: Some(Small {
+                        picture: &picture,
+                        changed: &changed,
+                        lit: &lit,
+                    }),
+                    minutes: Some(minutes_for(stops)),
+                    changed: Some(changed.len()),
+                    colors: &colors,
+                    mode: ThemeMode::Dark,
+                    size: ROOM,
+                    t,
+                    reduce_motion: false,
+                    chosen,
+                    was,
+                    press: (t >= enter_at).then_some((WayKey::Go, t - enter_at)),
+                    typed,
+                    nothing_found,
+                };
+                let frame = build_ways_in(&input, &measure);
+                to_svg(&frame.ops, ROOM.0, ROOM.1, colors.canvas, &fonts)
+            } else {
+                let found = find(&index, &picture.requests, TYPED);
+                let state = FoundState {
+                    typed: TYPED.to_string(),
+                    places: places_of(&picture.scene, &index, &found),
+                    chosen: 0,
+                    pinned: false,
+                };
+                let now = ModeNow {
+                    found: Some(std::rc::Rc::new(state)),
+                    ..ModeNow::default()
+                };
+                let frame = build_frame(
+                    &FrameInput {
+                        scene: &picture.scene,
+                        words: &picture.words,
+                        camera: FIRST_CAMERA,
+                        colors: &colors,
+                        size: ROOM,
+                        t: t - found_at,
+                        reduce_motion: false,
+                        pointer: None,
+                        press: None,
+                        follow: [None; 3],
+                        mode: now.with(&picture, ROOM.0, false),
+                    },
+                    &measure,
+                );
+                to_svg(&frame.ops, ROOM.0, ROOM.1, colors.canvas, &fonts)
+            };
+            std::fs::write(frames.join(format!("f{i:04}.svg")), svg).unwrap();
+        }
+    }
+
     #[test]
     fn the_line_of_way_3_shows_the_typing_and_says_when_nothing_matches() {
         let setup = setup();

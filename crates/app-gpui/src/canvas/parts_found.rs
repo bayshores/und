@@ -6,15 +6,14 @@
 //! Like `parts_frame.rs`, everything here is worked out without a window,
 //! as drawing commands. The matching itself is `und_core::find_words`.
 
-use gpui::{point, FontWeight};
+use gpui::{point, size, Bounds, FontWeight};
 use und_core::find_words::Found;
 use und_core::layout_parts::{BlockRef, PartsScene, SlabRef};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
-use crate::canvas::parts_follow::StopOn;
-use crate::canvas::parts_frame::{brighten, faded, DrawOp, Measure, PartsColors, Piece, Thing};
+use crate::canvas::parts_follow::{Look, StopOn};
+use crate::canvas::parts_frame::{DrawOp, Measure, PartsColors, Piece, Thing};
 
 /// The most places shown on the picture, numbered 1 to 9.
 pub const MOST_SHOWN: usize = 9;
@@ -136,13 +135,16 @@ pub fn top_line_pieces(found: &FoundState, colors: &PartsColors, size: f32) -> V
     pieces
 }
 
-/// How a box looks: a matching one lit, the chosen one more, the others
-/// faint.
-pub fn faces(found: &FoundState, on: StopOn, faces: Faces) -> Faces {
-    match found.number_on(on) {
-        Some(n) if n == found.chosen => brighten(faces, 0.45),
-        Some(_) => brighten(faces, 0.2),
-        None => faded(faces, 0.28),
+impl FoundState {
+    /// How the box on `on` looks, in the looks of following a request:
+    /// the chosen place as the stop the reader is at, the other places
+    /// as stops passed, the rest dim.
+    pub fn look(&self, on: StopOn) -> Look {
+        match self.number_on(on) {
+            Some(n) if n == self.chosen => Look::Now,
+            Some(_) => Look::Done,
+            None => Look::Dim,
+        }
     }
 }
 
@@ -182,6 +184,14 @@ pub fn note_pieces(
 const FLAG_POLE: f32 = 20.0;
 const FLAG_RADIUS: f32 = 10.0;
 const FLAG_NUMBER_SIZE: f32 = 12.0;
+
+/// Where the flag standing on `roof` is, pole included.
+pub fn flag_bounds(roof: Pt) -> Bounds<f32> {
+    Bounds {
+        origin: point(roof.x - FLAG_RADIUS, roof.y - FLAG_POLE - 2.0 * FLAG_RADIUS),
+        size: size(2.0 * FLAG_RADIUS, FLAG_POLE + 2.0 * FLAG_RADIUS),
+    }
+}
 
 /// The numbered flag of place `number` on its roof: filled for the
 /// chosen place, a ring for the others.
@@ -378,15 +388,10 @@ mod tests {
     }
 
     #[test]
-    fn the_chosen_place_is_brightest_and_the_rest_fade() {
-        let (_, _, found) = found_in("found-faces", "create or list scans");
-        let base = PartsColors::of(&ThemeTokens::static_noir()).sends;
-        let chosen = faces(&found, found.places[0].on, base);
-        let other = faces(&found, found.places[1].on, base);
-        let none = faces(&found, StopOn::Nowhere, base);
-        assert!(chosen.top.l > other.top.l);
-        assert!(other.top.l > base.top.l);
-        assert!(none.top.a < 0.5);
-        assert!((other.top.a - 1.0).abs() < 1e-3);
+    fn the_found_places_take_the_looks_of_following() {
+        let (_, _, found) = found_in("found-looks", "create or list scans");
+        assert_eq!(found.look(found.places[0].on), Look::Now);
+        assert_eq!(found.look(found.places[1].on), Look::Done);
+        assert_eq!(found.look(StopOn::Nowhere), Look::Dim);
     }
 }

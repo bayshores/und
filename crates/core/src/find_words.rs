@@ -185,6 +185,40 @@ pub fn typed_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The shortest word still being typed that is matched by its start.
+const MIN_PREFIX: usize = 3;
+
+/// The words to look for while `text` is typed: `typed_words`, where the
+/// last word, while it is still being typed (nothing after it yet), is
+/// matched by its start ("dele" finds `deleteScan`), or left out while it
+/// is shorter than three letters. `true` marks that word.
+pub fn words_to_match(text: &str) -> Vec<(String, bool)> {
+    let mut words: Vec<(String, bool)> = typed_words(text)
+        .into_iter()
+        .map(|word| (word, false))
+        .collect();
+    let typing = text.chars().last().is_some_and(char::is_alphanumeric);
+    let last = text
+        .rsplit(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if typing {
+        if let Some(at) = words.iter().rposition(|(word, _)| *word == last) {
+            if last.chars().count() < MIN_PREFIX {
+                words.remove(at);
+            } else {
+                words[at].1 = true;
+            }
+        } else if last.chars().count() >= MIN_PREFIX {
+            // A common word still being typed ("rea" of "really") may be
+            // the start of a name.
+            words.push((last, true));
+        }
+    }
+    words
+}
+
 /// A word without a plural "s": "scans" is "scan".
 fn stem(word: &str) -> &str {
     match word.strip_suffix('s') {
@@ -194,11 +228,15 @@ fn stem(word: &str) -> &str {
 }
 
 /// The typed words that one of `words` matches.
-fn matched(typed: &[String], words: &[String]) -> Vec<String> {
+fn matched(typed: &[(String, bool)], words: &[String]) -> Vec<String> {
     typed
         .iter()
-        .filter(|word| words.iter().any(|name| stem(name) == stem(word)))
-        .cloned()
+        .filter(|(word, prefix)| {
+            words.iter().any(|name| {
+                stem(name) == stem(word) || (*prefix && name.starts_with(word.as_str()))
+            })
+        })
+        .map(|(word, _)| word.clone())
         .collect()
 }
 
@@ -220,7 +258,7 @@ fn request_name(method: Option<&str>, path: &str) -> String {
 /// first. Empty when nothing matches or nothing but common words was
 /// typed.
 pub fn find(index: &GraphIndex, requests: &Requests, text: &str) -> Vec<Found> {
-    let typed = typed_words(text);
+    let typed = words_to_match(text);
     if typed.is_empty() {
         return Vec::new();
     }
@@ -431,7 +469,7 @@ mod tests {
         assert_eq!(found[0].words, ["delete"]);
         // The request is found by its method too, where the function is
         // not named for it.
-        let found = find(&index, &requests, "get");
+        let found = find(&index, &requests, "get ");
         assert!(found.is_empty(), "get is a common word");
     }
 
@@ -468,6 +506,21 @@ mod tests {
         assert!(found
             .iter()
             .any(|f| f.node == route.place.function.unwrap()));
+    }
+
+    #[test]
+    fn the_word_being_typed_matches_by_its_start() {
+        let (index, requests) = sample();
+        assert_eq!(words_to_match("make dele"), [("dele".to_string(), true)]);
+        assert_eq!(words_to_match("make de"), []);
+        assert_eq!(words_to_match("make dele "), [("dele".to_string(), false)]);
+        let found = find(&index, &requests, "make dele");
+        assert_eq!(found[0].name, "deleteScan");
+        assert!(find(&index, &requests, "make dele ").is_empty());
+        assert!(find(&index, &requests, "make de").is_empty());
+        // A common word being typed is looked for by its start too.
+        assert_eq!(words_to_match("lis"), [("lis".to_string(), true)]);
+        assert_eq!(find(&index, &requests, "lis")[0].words, ["lis"]);
     }
 
     #[test]
