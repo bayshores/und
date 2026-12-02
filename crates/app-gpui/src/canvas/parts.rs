@@ -1606,6 +1606,12 @@ pub(crate) mod sample {
     /// files with one feature each (the first with ten functions, so two
     /// are counted, not shown).
     pub fn areas(name: &str) -> (PathBuf, PartsPicture) {
+        areas_with(name, |_| {})
+    }
+
+    /// `areas`, with `change` done to the map once the features are
+    /// stored (say, a feature hidden).
+    pub fn areas_with(name: &str, change: impl FnOnce(&mut Store)) -> (PathBuf, PartsPicture) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1667,6 +1673,7 @@ pub(crate) mod sample {
             und_core::explain::apply_way(&mut store, &stored.stored[0], &way)
                 .expect("the way is stored");
         }
+        change(&mut store);
         let index = GraphIndex::new(store.load_graph().unwrap());
         let project = if name == "eight" { "tidy" } else { name };
         let picture = PartsPicture::by_feature_from_store(&index, &store, project, &root)
