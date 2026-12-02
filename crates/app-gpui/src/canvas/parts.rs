@@ -578,6 +578,12 @@ impl PartsState {
         self.by_feature = self.by_feature.filter(|_| explained);
     }
 
+    /// The folder of the picture's project. For the tests.
+    #[cfg(test)]
+    pub fn root(&self) -> Option<&Path> {
+        self.picture.as_ref().map(|(root, _)| root.as_path())
+    }
+
     /// The picture of `root`, when it has one.
     pub fn picture(&self, root: &Path) -> Option<Rc<PartsPicture>> {
         self.picture

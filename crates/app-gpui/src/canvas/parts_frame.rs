@@ -2194,9 +2194,10 @@ struct KeyPlace {
     words: String,
     words_x: f32,
     words_width: f32,
-    /// Quiet words after the key's own, where they begin.
+    /// Quiet words after the key's own, where they begin: on the row, or
+    /// under the key's words when the row would not fit the window.
     tail: Vec<Piece>,
-    tail_x: f32,
+    tail_at: Pt,
 }
 
 /// Where each block's name lies on the screen when the picture is at
@@ -2693,6 +2694,32 @@ fn key_row(
     tail_of: &dyn Fn(ActionKey) -> Vec<Piece>,
 ) -> (Vec<KeyPlace>, f32) {
     let row_y = room.1 - ROW_FROM_BOTTOM;
+    let tail_width = |key: ActionKey| {
+        let tail = tail_of(key);
+        if tail.is_empty() {
+            0.0
+        } else {
+            14.0 + lay_out(&tail, f32::MAX, KEY_WORDS_HEIGHT, measure).size().0
+        }
+    };
+    // The whole row, with the quiet words on it.
+    let wide: f32 = keys
+        .iter()
+        .map(|&key| {
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            KEY_DEPTH * 0.866
+                + key_width(key.label()) * 0.866
+                + 14.0
+                + measure.width(&words_of(key), KEY_WORDS_SIZE, weight, false)
+                + tail_width(key)
+                + 44.0
+        })
+        .sum();
+    let tails_below = LEFT + wide - 44.0 > room.0 - LEFT;
     let mut x = LEFT;
     let mut places = Vec::new();
     for &key in keys {
@@ -2714,22 +2741,27 @@ fn key_row(
         let words = words_of(key);
         let words_width = measure.width(&words, KEY_WORDS_SIZE, weight, false);
         let tail = tail_of(key);
-        let tail_x = words_x + words_width + 14.0;
-        let tail_width = if tail.is_empty() {
-            0.0
+        let (tail_at, beside) = if tails_below {
+            (
+                point(words_x, row_y + KEY_WORDS_HEIGHT / 2.0 - 2.0),
+                (tail_width(key) - 14.0 - words_width).max(0.0),
+            )
         } else {
-            14.0 + lay_out(&tail, f32::MAX, KEY_WORDS_HEIGHT, measure).size().0
+            (
+                point(words_x + words_width + 14.0, row_y - KEY_WORDS_HEIGHT / 2.0),
+                tail_width(key),
+            )
         };
         places.push(KeyPlace {
             key,
             origin: point(origin_x, origin_y),
             words,
             words_x,
-            words_width: words_width + tail_width,
+            words_width: words_width + beside,
             tail,
-            tail_x,
+            tail_at,
         });
-        x = x + 14.0 + words_width + tail_width + 44.0;
+        x = x + 14.0 + words_width + beside + 44.0;
     }
     (places, row_y)
 }
@@ -4005,7 +4037,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     &mut ops,
                     &laid,
                     &place.tail,
-                    point(place.tail_x, row_y - KEY_WORDS_HEIGHT / 2.0),
+                    place.tail_at,
                     |_| (words_in, 0.0),
                     Thing::KeyTail(place.key),
                 );
