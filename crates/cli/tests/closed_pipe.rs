@@ -4,6 +4,8 @@
 //! size of the pipe's buffer. No test here starts or even finds a real
 //! agent: `UND_AGENT_DIRS` is empty for every run.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -40,7 +42,7 @@ fn work_folder(name: &str) -> PathBuf {
 }
 
 fn und(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_und"));
+    let mut command = common::und_program();
     command
         .args(args)
         .env("UND_AGENT_DIRS", "")

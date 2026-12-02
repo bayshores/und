@@ -27,7 +27,7 @@ use crate::explain::{
 };
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
-use crate::trust::{is_map_id, new_map_id, LinkedMap, NotYours, PersonKey};
+use crate::trust::{is_map_id, key_for_store, new_map_id, LinkedMap, NotYours, PersonKey};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -108,12 +108,19 @@ fn same_file(file: &std::fs::File, path: &Path) -> bool {
     }
 }
 
-/// The key of the person running und, read once per process, so every
-/// `Store::open` of the process judges with the same key.
-fn this_person() -> &'static PersonKey {
-    static KEY: std::sync::OnceLock<PersonKey> = std::sync::OnceLock::new();
-    KEY.get_or_init(PersonKey::of_this_person)
-}
+/// The keys of `meta` whose values an agent or a person wrote (`und
+/// enrich`'s tour among them). In a database someone else made they read
+/// as missing and cannot be written.
+const WORD_KEYS: [&str; 8] = [
+    "explain_summary",
+    "explain_recipe",
+    "explain_agent",
+    "recipe_edits",
+    "shown_by",
+    "explain_words",
+    "tour",
+    "words_dropped",
+];
 
 pub struct Store {
     conn: Connection,
@@ -156,12 +163,15 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        Store::open_as(db_path, this_person())
+        Store::open_as(db_path, &key_for_store()?)
     }
 
     /// Delete the database at `db_path`, someone else's map, and make a
     /// new, empty one of the person's own. A scan fills it.
     pub fn start_fresh(db_path: &Path) -> Result<Store> {
+        // Without the person's key, the new map would be no one's: delete
+        // nothing.
+        let key = key_for_store()?;
         // Through a linked `.und`, the files deleted would be elsewhere.
         refuse_links(db_path)?;
         for suffix in ["", "-wal", "-shm"] {
@@ -177,7 +187,7 @@ impl Store {
                 }
             }
         }
-        Store::open(db_path)
+        Store::open_as(db_path, &key)
     }
 
     /// True when the person running und made this database. When false,
@@ -211,6 +221,8 @@ impl Store {
         // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
         // as macOS's `/var`, so it cannot be used.)
         let file = open_no_link(db_path)?;
+        // A file und made just now holds nothing of unknown origin.
+        let made_now = file.metadata()?.len() == 0;
         let conn = Connection::open(db_path)
             .with_context(|| format!("could not open the database {}", db_path.display()))?;
         if !same_file(&file, db_path) {
@@ -340,7 +352,7 @@ impl Store {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
-        store.mine = store.whose(key)?;
+        store.mine = store.whose(key, made_now)?;
         Ok(store)
     }
 
@@ -348,7 +360,7 @@ impl Store {
     /// database made before seals existed is sealed now when it holds
     /// nothing an agent or a person wrote in the explain tables, as every
     /// database of und 0.1.0; one that holds such words is not.
-    fn whose(&self, key: &PersonKey) -> Result<bool> {
+    fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
         match (self.meta("map_id")?, self.meta("map_seal")?) {
             (Some(id), Some(seal)) => Ok(is_map_id(&id) && key.seal(&id) == seal),
             (None, None) => {
@@ -365,6 +377,9 @@ impl Store {
                 if words > 0 {
                     return Ok(false);
                 }
+                if !made_now {
+                    self.drop_unknown_words()?;
+                }
                 let id = new_map_id();
                 self.set_meta("map_seal", &key.seal(&id))?;
                 self.set_meta("map_id", &id)?;
@@ -372,6 +387,65 @@ impl Store {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Before a database of unknown origin is sealed: keep the exact map,
+    /// and drop what a scan does not check. The file cache is emptied (the
+    /// next scan reads every file again), and the words of `und enrich`
+    /// (summaries, lessons, names, tour) are deleted; when there were any,
+    /// `take_dropped_words` says so once. A trail next to it (`trail.db`)
+    /// is started fresh too. (A trail next to a database und makes new is
+    /// kept: und may have written it a moment before.)
+    fn drop_unknown_words(&mut self) -> Result<()> {
+        let words: i64 = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
+                  + (SELECT COUNT(*) FROM group_names)
+                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')",
+            [],
+            |row| row.get(0),
+        )?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
+             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';",
+        )?;
+        if words > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        if let Some(dir) = self
+            .path
+            .parent()
+            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
+        {
+            for name in ["trail.db", "trail.db-wal", "trail.db-shm"] {
+                // A link is removed itself; what it points at stays.
+                match std::fs::remove_file(dir.join(name)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("could not start {} fresh", dir.join(name).display())
+                        })
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True once after und sealed an older database and deleted the words
+    /// `und enrich` had written into it; then `trust::DROPPED_WORDS` is
+    /// the sentence to show.
+    pub fn take_dropped_words(&self) -> Result<bool> {
+        if !self.mine || self.meta("words_dropped")?.is_none() {
+            return Ok(false);
+        }
+        self.remove_meta("words_dropped")?;
+        Ok(true)
     }
 
     /// An error unless the database is the person's own.
@@ -388,6 +462,9 @@ impl Store {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        if !self.mine && WORD_KEYS.contains(&key) {
+            return Ok(None);
+        }
         let mut statement = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = statement.query(params![key])?;
         Ok(match rows.next()? {
@@ -397,6 +474,9 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -406,6 +486,9 @@ impl Store {
     }
 
     pub fn remove_meta(&self, key: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
         Ok(())
@@ -799,6 +882,9 @@ impl Store {
 
     /// The tokens agents used on this project so far, over all runs.
     pub fn explain_tokens_used(&self) -> Result<u64> {
+        if !self.mine {
+            return Ok(0);
+        }
         let used: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(used), 0) FROM explain_runs",
             [],

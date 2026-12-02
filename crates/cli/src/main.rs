@@ -400,6 +400,8 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
     closed_pipe::end_quietly(command)
 }
 
@@ -562,8 +564,12 @@ fn run_scan(
         println!();
     }
     print_report(&report);
-    if !Store::open(&report.db_path)?.is_mine() {
+    let store = Store::open(&report.db_path)?;
+    if !store.is_mine() {
         println!("\n{}", und_core::trust::NotYours);
+    }
+    if store.take_dropped_words()? {
+        println!("\n{}", und_core::trust::DROPPED_WORDS);
     }
     Ok(())
 }
@@ -697,6 +703,10 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
         );
     }
     let store = Store::open(&db_path)?;
+    // Not scanned here: what a foreign map holds is not shown.
+    if !store.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
     print!("{}", query_text(what, &store, name)?);
     Ok(())
 }

@@ -11,16 +11,27 @@
 //! gets a random id when it is made, and a seal: the id hashed with the
 //! person's key. A database is this person's when its seal fits their key.
 //! A copied database carries its id and seal, but not the key.
+//!
+//! A known limit: the seal binds the id only, so a database the person
+//! made and then published (with its seal) reads as theirs again when it
+//! comes back, also after someone else changed it. This is rare: und
+//! writes `.und/.gitignore` holding `*`, so a `.und` folder is not
+//! committed unless someone forces it.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
 /// The sentence und says about a database that someone else made.
 pub const FOREIGN_MAP: &str =
     "this project came with a map that someone else made, so und shows none of the words in it";
+/// The sentence und says once after it sealed an older map of the person
+/// and deleted the words `und enrich` had written into it.
+pub const DROPPED_WORDS: &str = "und deleted the summaries, lessons and tour that und enrich wrote into this older map, because it cannot tell who wrote them, and `und enrich-plan` writes them again";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
@@ -63,6 +74,76 @@ impl std::fmt::Display for LinkedMap {
 
 impl std::error::Error for LinkedMap {}
 
+/// Set by `use_person_settings`.
+static PERSON_SETTINGS: AtomicBool = AtomicBool::new(false);
+
+/// Called once by a program (the command line, the MCP server, the app)
+/// at its start: from then on maps are judged with the key in the
+/// person's settings folder, which is made on first use. Without this
+/// call (tests, other users of the library) und uses a key for this
+/// process only and writes nothing outside what the caller names.
+/// `UND_SETTINGS_DIR` replaces the folder in both cases.
+pub fn use_person_settings() {
+    PERSON_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+/// The error of a program that cannot use the person's key. Nothing was
+/// shown as someone else's, and nothing was deleted.
+#[derive(Debug)]
+pub struct NoKey {
+    pub folder: PathBuf,
+    pub reason: String,
+}
+
+impl std::fmt::Display for NoKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "und cannot use its key in {} ({}), so it opens no map until that is fixed",
+            self.folder.display(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for NoKey {}
+
+/// The key `Store::open` judges maps with: the person's (see
+/// `use_person_settings`), or one for this process only.
+pub(crate) fn key_for_store() -> Result<PersonKey> {
+    static PROCESS: OnceLock<PersonKey> = OnceLock::new();
+    static PERSON: Mutex<Option<PersonKey>> = Mutex::new(None);
+    let folder = match std::env::var_os(SETTINGS_VARIABLE) {
+        Some(folder) => Some(PathBuf::from(folder)),
+        None if PERSON_SETTINGS.load(Ordering::SeqCst) => match dirs::config_dir() {
+            Some(dir) => Some(dir.join("und")),
+            None => {
+                return Err(NoKey {
+                    folder: PathBuf::from("the settings folder"),
+                    reason: "this computer has no settings folder".to_string(),
+                }
+                .into())
+            }
+        },
+        None => None,
+    };
+    let Some(folder) = folder else {
+        return Ok(PROCESS.get_or_init(PersonKey::random).clone());
+    };
+    let mut person = PERSON
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(key) = person.as_ref() {
+        return Ok(key.clone());
+    }
+    let key = PersonKey::in_folder(&folder).map_err(|error| NoKey {
+        folder: folder.clone(),
+        reason: format!("{error:#}"),
+    })?;
+    *person = Some(key.clone());
+    Ok(key)
+}
+
 /// One person's secret key: 32 random bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersonKey([u8; 32]);
@@ -74,21 +155,11 @@ impl std::fmt::Debug for PersonKey {
 }
 
 impl PersonKey {
-    /// The key of the person running und, from their settings folder,
-    /// made there on first use. Without a settings folder, or with a key
-    /// file und cannot read, a key for this process only: every database
-    /// made before then reads as someone else's, and none is changed.
-    pub fn of_this_person() -> PersonKey {
-        let folder = std::env::var_os(SETTINGS_VARIABLE)
-            .map(PathBuf::from)
-            .or_else(|| dirs::config_dir().map(|dir| dir.join("und")));
-        folder
-            .and_then(|folder| PersonKey::in_folder(&folder).ok())
-            .unwrap_or_else(PersonKey::random)
-    }
-
     /// The key kept in `folder`, made there when there is none. A file
-    /// that holds no key is left as it is, and is an error.
+    /// that holds no key, or a link, is left as it is and is an error. Two
+    /// programs that make it at the same moment end with the same key: the
+    /// key is written to a file of its own first and then linked into
+    /// place without replacing one that is there.
     pub fn in_folder(folder: &Path) -> Result<PersonKey> {
         let path = folder.join(KEY_FILE);
         if let Some(key) = read_key(&path)? {
@@ -97,6 +168,9 @@ impl PersonKey {
         fs::create_dir_all(folder)
             .with_context(|| format!("could not create the folder {}", folder.display()))?;
         let key = PersonKey::random();
+        let mut name = [0u8; 8];
+        getrandom::fill(&mut name).expect("the system gives random bytes");
+        let draft = folder.join(format!(".{KEY_FILE}-{}", hex(&name)));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -104,14 +178,17 @@ impl PersonKey {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        match options.open(&path) {
-            Ok(mut file) => {
-                file.write_all(key.hex().as_bytes())?;
-                Ok(key)
-            }
-            // Another und made it at the same moment: use theirs.
+        let written = options.open(&draft).and_then(|mut file| {
+            file.write_all(key.hex().as_bytes())?;
+            file.sync_all()
+        });
+        let linked = written.and_then(|()| fs::hard_link(&draft, &path));
+        let _ = fs::remove_file(&draft);
+        match linked {
+            Ok(()) => Ok(key),
+            // Another program made it first: use its key.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                read_key(&path)?.context("the key file is being written")
+                read_key(&path)?.context("the key file is gone again")
             }
             Err(error) => {
                 Err(error).with_context(|| format!("could not write the key {}", path.display()))
@@ -139,8 +216,18 @@ impl PersonKey {
 }
 
 /// The key in `path`: `None` when there is no file, an error when the file
-/// holds something else.
+/// is a link or holds something else.
 fn read_key(path: &Path) -> Result<Option<PersonKey>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            anyhow::bail!("{} is a link or a folder, not a key file", path.display())
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+    }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -221,6 +308,50 @@ mod tests {
             "not a key"
         );
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn two_programs_that_make_the_key_at_once_get_the_same_one() {
+        for round in 0..5 {
+            let folder = folder(&format!("race-{round}"));
+            let keys: Vec<PersonKey> = std::thread::scope(|scope| {
+                let makers: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| PersonKey::in_folder(&folder).unwrap()))
+                    .collect();
+                makers
+                    .into_iter()
+                    .map(|maker| maker.join().unwrap())
+                    .collect()
+            });
+            assert!(keys.iter().all(|key| key == &keys[0]), "round {round}");
+            assert_eq!(PersonKey::in_folder(&folder).unwrap(), keys[0]);
+            let names: Vec<_> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [KEY_FILE], "no draft is left");
+            let _ = fs::remove_dir_all(&folder);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_that_is_a_link_is_refused() {
+        let folder = folder("link");
+        fs::create_dir_all(&folder).unwrap();
+        let elsewhere = folder.join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, folder.join(KEY_FILE)).unwrap();
+        assert!(PersonKey::in_folder(&folder).is_err());
+        assert!(!elsewhere.exists(), "nothing written through the link");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn without_a_program_the_key_is_for_this_process_only() {
+        // Tests never call `use_person_settings`.
+        if std::env::var_os(SETTINGS_VARIABLE).is_none() {
+            assert_eq!(key_for_store().unwrap(), key_for_store().unwrap());
+        }
     }
 
     #[test]

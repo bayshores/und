@@ -368,3 +368,58 @@ fn links_in_a_und_folder_are_never_followed() {
         let _ = fs::remove_dir_all(&work);
     }
 }
+
+#[test]
+fn the_tour_of_a_foreign_map_is_not_read_or_written() {
+    let project = Project::new("tour");
+    project
+        .store()
+        .set_meta("tour", "[\"src/api.ts\"]")
+        .unwrap();
+    project.make_foreign();
+    let store = project.store();
+    assert_eq!(store.meta("tour").unwrap(), None);
+    assert!(store.set_meta("tour", "[]").unwrap_err().is::<NotYours>());
+    assert!(store.remove_meta("tour").unwrap_err().is::<NotYours>());
+    assert_eq!(store.explain_tokens_used().unwrap(), 0);
+    // Exact facts in `meta` are still read and written.
+    assert!(store.meta("extractor_version").unwrap().is_some());
+    store.set_meta("scanned_at", "1").unwrap();
+}
+
+#[test]
+fn adopting_an_older_map_keeps_the_exact_map_and_drops_the_rest() {
+    let project = Project::new("adopt");
+    // A map as und 0.1.0 left it: no seal, no explain words, but the words
+    // of `und enrich`, a file cache and a trail.
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute_batch(
+        "DELETE FROM features; DELETE FROM feature_files; DELETE FROM feature_edits;
+         DELETE FROM function_moves; DELETE FROM explain_runs;
+         DELETE FROM meta WHERE key IN ('map_id', 'map_seal', 'explain_summary',
+             'explain_recipe', 'explain_agent', 'recipe_edits', 'shown_by', 'explain_words');
+         INSERT INTO meta (key, value) VALUES ('tour', '[]');
+         INSERT INTO group_names (key, name) VALUES ('src', 'the web app');",
+    )
+    .unwrap();
+    drop(conn);
+    let trail = project.root.join(".und/trail.db");
+    fs::write(&trail, "someone's trail").unwrap();
+    let nodes = project.count("nodes");
+    assert!(project.count("files") > 0 && project.count("summaries") > 0);
+
+    let store = project.store();
+    assert!(store.is_mine());
+    assert_eq!(project.count("nodes"), nodes, "the exact map stays");
+    for table in ["files", "summaries", "lessons", "group_names"] {
+        assert_eq!(project.count(table), 0, "{table}");
+    }
+    assert_eq!(store.meta("tour").unwrap(), None);
+    assert!(!trail.exists(), "the trail starts fresh");
+    assert!(store.take_dropped_words().unwrap(), "said once");
+    assert!(!store.take_dropped_words().unwrap());
+    drop(store);
+    assert!(!project.store().take_dropped_words().unwrap());
+    // The next scan reads every file again.
+    assert!(project.scan().files.iter().all(|file| file.reparsed));
+}
