@@ -159,6 +159,8 @@ pub enum Thing {
     Caret,
     /// The sentence of a refused feature name.
     Refused,
+    /// The shadow a selected or lifted block casts on its ground.
+    Shadow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -249,6 +251,13 @@ pub enum ActionKey {
     Hide,
     /// Next to a typed name, Enter: keeps it.
     KeepName,
+    /// Next to a selected block, Space: lifts it to carry it.
+    Move,
+    /// Next to a carried block, Enter: puts it on the feature it hovers
+    /// over.
+    PutHere,
+    /// Next to a carried block, Esc: puts it back where it stood.
+    PutBack,
 }
 
 impl ActionKey {
@@ -262,7 +271,10 @@ impl ActionKey {
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::WalkThis
-            | ActionKey::KeepName => "Enter",
+            | ActionKey::KeepName
+            | ActionKey::PutHere => "Enter",
+            ActionKey::Move => "Space",
+            ActionKey::PutBack => "Esc",
             ActionKey::Rename => "R",
             ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
@@ -301,6 +313,9 @@ impl ActionKey {
             ActionKey::Rename => "rename it",
             ActionKey::Hide => "hide it",
             ActionKey::KeepName => "keep this name",
+            ActionKey::Move => "move it to another feature",
+            ActionKey::PutHere => "put it here",
+            ActionKey::PutBack => "put it back",
         }
     }
 
@@ -319,6 +334,7 @@ impl ActionKey {
                 | ActionKey::Walk
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
+                | ActionKey::PutHere
         )
     }
 }
@@ -1099,6 +1115,12 @@ pub struct EditView<'a> {
     pub typing: Option<&'a str>,
     /// The sentence of a refused name.
     pub refused: Option<&'a str>,
+    /// The selected block, on `ground`. While it is carried, `ground` is
+    /// the feature it hovers over.
+    pub block: Option<BlockRef>,
+    /// How high the selected block stands, as a share of `LIFT_PX`.
+    pub lift: f32,
+    pub carrying: bool,
 }
 
 /// A painted frame.
@@ -4308,27 +4330,97 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // Next to a selected feature's name: its keys, or while its name is
     // typed, the cursor and what Enter does or why the name was refused.
-    if let (Some(edit), Some((g, name))) = (edit, picked_name) {
+    // A selected block stands up from its ground and casts a shadow on
+    // it; a carried one is lifted high, over everything else.
+    let lifted = edit.and_then(|edit| Some((edit.block?, edit)));
+    let mut beside: Option<(Bounds<f32>, Option<BlockRef>)> = None;
+    if let Some((at, edit)) = lifted {
+        let by = LIFT_PX * edit.lift;
+        let mine = |what: Thing| what == Thing::Block(at) || what == Thing::BlockName(at);
+        let first = ops.iter().position(|op| mine(op.what()));
+        let (block_ops, rest): (Vec<DrawOp>, Vec<DrawOp>) =
+            ops.drain(..).partition(|op| mine(op.what()));
+        ops = rest;
+        let block_ops: Vec<DrawOp> = block_ops
+            .into_iter()
+            .map(|op| shift_op(op, point(0.0, -by)))
+            .collect();
+        if let Some(first) = first {
+            // The block stands on its slab's top.
+            let mut area = scene.block(at).area;
+            let slab = scene
+                .slab(SlabRef {
+                    ground: at.ground,
+                    slab: at.slab,
+                })
+                .area;
+            area.y = slab.y + slab.height;
+            let shadow = shadow_ops(&view, area, edit.lift, colors.accent);
+            let first = first.min(ops.len());
+            ops.splice(first..first, shadow);
+            let bounds = block_ops
+                .iter()
+                .filter(|op| op.what() == Thing::Block(at))
+                .filter_map(|op| op_bounds(op, measure))
+                .reduce(|a, b| union(&a, &b));
+            if edit.carrying {
+                ops.extend(block_ops);
+            } else {
+                ops.splice(first..first, block_ops);
+            }
+            beside = bounds.map(|bounds| (bounds, Some(at)));
+        }
+    }
+    if beside.is_none() {
+        beside = edit.zip(picked_name).map(|(_, (_, name))| (name, None));
+    }
+    if let (Some(edit), Some((name, block))) = (edit, beside) {
+        let g = edit.ground;
         // The keys step past what they would cover: a block, a name, a
         // tag or a note.
         let obstacles: Vec<Bounds<f32>> = ops
             .iter()
             .filter(|op| match op.what() {
-                Thing::Block(_)
-                | Thing::BlockName(_)
-                | Thing::FileName(_)
+                Thing::Block(at) | Thing::BlockName(at) => Some(at) != block,
+                Thing::FileName(_)
                 | Thing::GroundName(_)
                 | Thing::Tag(_)
                 | Thing::Note(_)
                 | Thing::Stub(_) => true,
-                Thing::FeatureName(other) => other != g,
+                Thing::FeatureName(other) => other != g || block.is_some(),
                 _ => false,
             })
             .filter_map(|op| op_bounds(op, measure))
             .collect();
         let room = mode.fit_width.unwrap_or(room.0);
+        let keys: &[ActionKey] = match (block, edit.carrying, edit.typing) {
+            (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
+            (Some(_), false, _) => &[ActionKey::Move],
+            (None, _, Some(_)) => &[ActionKey::KeepName],
+            (None, _, None) => &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide],
+        };
+        // Next to a block there is no typed line.
+        let edit = match block {
+            Some(_) => EditView {
+                typing: None,
+                ..edit
+            },
+            None => edit,
+        };
         let covered = beside_name_ops(
-            &mut ops, &mut hits, edit, name, &obstacles, room, colors, press, t, rm, measure,
+            &mut ops,
+            &mut hits,
+            edit,
+            keys,
+            block.is_some(),
+            name,
+            &obstacles,
+            room,
+            colors,
+            press,
+            t,
+            rm,
+            measure,
         );
         // What the keys still lie over steps back, so they read clearly.
         if !covered.is_empty() {
@@ -4336,8 +4428,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             let mut stepped: Vec<Thing> = Vec::new();
             for op in &ops {
                 if let Thing::Block(at) = op.what() {
-                    if op_bounds(op, measure)
-                        .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
+                    if Some(at) != block
+                        && op_bounds(op, measure)
+                            .is_some_and(|b| covered.iter().any(|c| overlaps(c, &b, 0.0)))
                         && !stepped.contains(&Thing::Block(at))
                     {
                         stepped.extend([Thing::Block(at), Thing::BlockName(at)]);
@@ -4351,7 +4444,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 let under = match op.what() {
                     Thing::FileName(_) | Thing::Tag(_) | Thing::Bridge(_) => true,
-                    Thing::FeatureName(other) => other != g,
+                    Thing::FeatureName(other) => other != g || block.is_some(),
                     _ => false,
                 };
                 if under
@@ -4409,6 +4502,61 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 }
 
+/// How high a lifted block rises, in pixels.
+const LIFT_PX: f32 = 44.0;
+
+/// The shadow of a block standing `lift` (share of `LIFT_PX`) over the
+/// ground at `area`: a soft dark spread, and its footprint, dark with a
+/// thin edge in `accent`, where it stands when it comes down.
+fn shadow_ops(view: &FrameView, area: Box3, lift: f32, accent: Hsla) -> Vec<DrawOp> {
+    let lift = lift.max(0.0);
+    let y = area.y;
+    let footprint = |grow: f32| {
+        let (gx, gz) = (area.width * grow, area.depth * grow);
+        let (x0, x1) = (area.x - gx, area.x + area.width + gx);
+        let (z0, z1) = (area.z - gz, area.z + area.depth + gz);
+        vec![
+            view.at(x0, y, z0),
+            view.at(x1, y, z0),
+            view.at(x1, y, z1),
+            view.at(x0, y, z1),
+        ]
+    };
+    let strength = lift.clamp(0.4, 1.0);
+    let black = |a: f32| Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a,
+    };
+    vec![
+        DrawOp::Polygon {
+            points: footprint(0.08 + 0.18 * lift),
+            fill: black(0.35 * strength),
+            edge: None,
+            what: Thing::Shadow,
+        },
+        DrawOp::Polygon {
+            points: footprint(0.0),
+            fill: black(0.7 * strength),
+            edge: Some(accent.opacity(0.65 * strength)),
+            what: Thing::Shadow,
+        },
+    ]
+}
+
+/// The smallest box around both.
+fn union(a: &Bounds<f32>, b: &Bounds<f32>) -> Bounds<f32> {
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    Bounds {
+        origin: point(x0, y0),
+        size: size(x1 - x0, y1 - y0),
+    }
+}
+
 /// How far a hidden feature sinks, in pixels.
 const SINK_PX: f32 = 28.0;
 /// Between a feature's name and the keys next to it, and between them.
@@ -4416,6 +4564,9 @@ const BESIDE_GAP: f32 = 18.0;
 const BESIDE_KEY_GAP: f32 = 26.0;
 /// The height a key with its words takes on the line.
 const BESIDE_BAND: f32 = 30.0;
+/// Room kept around the keys next to a block or name, when a free spot
+/// is looked for.
+const BESIDE_PAD: f32 = 6.0;
 /// What the keys next to a name lie over is drawn at this share of its
 /// opacity.
 const UNDER_KEYS: f32 = 0.22;
@@ -4682,6 +4833,8 @@ fn beside_name_ops(
     ops: &mut Vec<DrawOp>,
     hits: &mut Vec<Hit>,
     edit: EditView,
+    keys: &[ActionKey],
+    beside_block: bool,
     name: Bounds<f32>,
     obstacles: &[Bounds<f32>],
     room: f32,
@@ -4691,7 +4844,7 @@ fn beside_name_ops(
     rm: bool,
     measure: &dyn Measure,
 ) -> Vec<Bounds<f32>> {
-    let middle = name.origin.y + name.size.height / 2.0;
+    let mut middle = name.origin.y + name.size.height / 2.0;
     let mut x = name.origin.x + name.size.width;
     if edit.typing.is_some() {
         let height = name.size.height * NAME_CARET_SHARE;
@@ -4724,11 +4877,6 @@ fn beside_name_ops(
             return Vec::new();
         }
     }
-    let keys: &[ActionKey] = if edit.typing.is_some() {
-        &[ActionKey::KeepName]
-    } else {
-        &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
-    };
     x += BESIDE_GAP;
     // Each key with its words, as one piece on the line.
     let pieces: Vec<f32> = keys
@@ -4744,19 +4892,45 @@ fn beside_name_ops(
                 + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
         })
         .collect();
-    let band = |x: f32, width: f32| Bounds {
+    let band = |x: f32, width: f32, middle: f32| Bounds {
         origin: point(x, middle - BESIDE_BAND / 2.0),
         size: size(width, BESIDE_BAND),
     };
+    let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len() - 1) as f32;
+    let row = |from: f32| {
+        let mut at = from;
+        pieces
+            .iter()
+            .map(|&width| {
+                let place = at;
+                at += width + BESIDE_KEY_GAP;
+                place
+            })
+            .collect::<Vec<f32>>()
+    };
+    let clear = |places: &[f32], middle: f32| {
+        places.iter().zip(&pieces).all(|(&at, &width)| {
+            !obstacles
+                .iter()
+                .any(|o| overlaps(&band(at, width, middle), o, BESIDE_PAD))
+        })
+    };
+    let fits = |places: &[f32]| {
+        places.first().is_some_and(|&first| first >= 12.0)
+            && places
+                .last()
+                .zip(pieces.last())
+                .is_some_and(|(&last, &width)| last + width <= room - 12.0)
+    };
     // Where every piece goes: past anything it would cover, while the
-    // line still fits in the window; else where it would have gone.
-    let mut places = Vec::new();
+    // line still fits in the window.
+    let mut stepped = Vec::new();
     let mut at = x;
     for &width in &pieces {
         let mut tries = 0;
         while let Some(block) = obstacles
             .iter()
-            .filter(|o| overlaps(&band(at, width), o, 0.0))
+            .filter(|o| overlaps(&band(at, width, middle), o, 0.0))
             .map(|o| o.origin.x + o.size.width)
             .reduce(f32::max)
         {
@@ -4766,28 +4940,63 @@ fn beside_name_ops(
                 break;
             }
         }
-        places.push(at);
+        stepped.push(at);
         at += width + BESIDE_KEY_GAP;
     }
-    // When stepping past does not fit, the keys stand right after the
-    // name and what they lie over steps back (the bands returned).
-    let mut covered = Vec::new();
-    if at - BESIDE_KEY_GAP > room - 12.0 {
-        // Right after the name; on a name near the window's right edge,
-        // ending just before the name instead.
-        let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len() - 1) as f32;
-        let mut at = if x + total > room - 12.0 {
-            (name.origin.x - BESIDE_GAP - total).max(12.0)
-        } else {
-            x
-        };
-        places.clear();
-        for &width in &pieces {
-            places.push(at);
-            covered.push(band(at, width));
-            at += width + BESIDE_KEY_GAP;
+    // Else just before the name, when nothing is there; next to a block
+    // also on the line above or below it.
+    let before = name.origin.x - BESIDE_GAP - total;
+    let mut rows = vec![(stepped, middle), (row(before), middle)];
+    if beside_block {
+        let off = name.size.height / 2.0 + BESIDE_BAND / 2.0 + 4.0;
+        for mid in [middle - off, middle + off] {
+            rows.push((row(x), mid));
+            rows.push((row(before), mid));
         }
     }
+    let free = rows
+        .into_iter()
+        .filter(|(places, mid)| fits(places) && clear(places, *mid));
+    // Next to a name the first free row in that order; next to a block
+    // the free row nearest to it.
+    let found = if beside_block {
+        let away = |(places, mid): &(Vec<f32>, f32)| {
+            let start = places.first().copied().unwrap_or(x);
+            let gap = if start >= x {
+                start - x
+            } else {
+                (name.origin.x - (start + total)).max(0.0)
+            };
+            // The block's own line comes first.
+            gap + 3.0 * (mid - middle).abs()
+        };
+        free.min_by(|a, b| away(a).total_cmp(&away(b)))
+    } else {
+        free.into_iter().next()
+    };
+    // When none is free, the keys stand right after the name and what
+    // they lie over steps back (the bands returned).
+    let mut covered = Vec::new();
+    let places = match found {
+        Some((places, mid)) => {
+            middle = mid;
+            places
+        }
+        None => {
+            // On a name near the window's right edge, ending just before
+            // the name instead.
+            let start = if x + total > room - 12.0 {
+                before.max(12.0)
+            } else {
+                x
+            };
+            let places = row(start);
+            for (&at, &width) in places.iter().zip(&pieces) {
+                covered.push(band(at, width, middle));
+            }
+            places
+        }
+    };
     for (&key, &x) in keys.iter().zip(&places) {
         let width = key_width(key.label());
         let origin_x = x + KEY_DEPTH * 0.866;

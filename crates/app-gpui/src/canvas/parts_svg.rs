@@ -1127,6 +1127,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1295,6 +1296,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1522,6 +1524,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                lift_times: (None, None),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
