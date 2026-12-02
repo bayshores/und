@@ -293,7 +293,9 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         .into_any_element()
 }
 
-/// Renders the top `Question X of N` counter and 5 machined horizontal progress bars.
+/// The bar over a question: one part for each question. The part of the
+/// question you are on is lit, and an answered one has the color of its
+/// result. No "Question 1 of 5" beside it: the bar already shows that.
 fn render_progress_header(
     question_index: usize,
     total_questions: usize,
@@ -318,21 +320,8 @@ fn render_progress_header(
     div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.text_muted))
-                .child(format!(
-                    "Question {} of {}",
-                    question_index + 1,
-                    total_questions
-                )),
-        )
-        .child(div().flex().items_center().gap(px(5.0)).children(bars))
+        .gap(px(5.0))
+        .children(bars)
         .into_any_element()
 }
 
