@@ -112,7 +112,7 @@ impl ThemesPopover {
         let label_weight = if is_active {
             FontWeight::BOLD
         } else {
-            FontWeight::MEDIUM
+            FontWeight::NORMAL
         };
 
         let dots = swatch
@@ -195,7 +195,7 @@ impl ThemesPopover {
                                             .justify_center()
                                             .font_family(FONT_MONO_FAMILY)
                                             .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(swatch.swatch_fg))
                                             .child("~/"),
                                     )
@@ -262,7 +262,7 @@ impl ThemesPopover {
                 .cursor_pointer()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(if selected {
                     rgb(theme.text_primary)
                 } else {
@@ -319,7 +319,7 @@ impl ThemesPopover {
                     .cursor_pointer()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(if selected {
                         rgb(theme.text_primary)
                     } else {
@@ -420,7 +420,7 @@ impl ThemesPopover {
                 div()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
                     .group_hover("import-tile", |s| s.text_color(rgb(theme.text_primary)))
                     .child("Import a theme"),
@@ -498,7 +498,7 @@ impl Render for ThemesPopover {
                     .cursor_pointer()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(if selected {
                         rgb(theme.text_primary)
                     } else {

@@ -297,7 +297,7 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                                 .justify_center()
                                                 .font_family(FONT_UI_FAMILY)
                                                 .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_weight(FontWeight::NORMAL)
                                                 .text_color(rgb(theme.text_secondary))
                                                 .hover(|s| {
                                                     s.bg(rgba(theme.control_hover_bg))
@@ -324,7 +324,7 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                 .pt(px(2.0))
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_secondary))
                                 .child(knows.words())
                         })),
@@ -526,7 +526,7 @@ fn neighbor_list(
                     .truncate()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_primary))
                     .child(neighbor_display_role(index, neighbor)),
             )
@@ -672,7 +672,7 @@ fn render_from_start_trace(
             .font_weight(if is_current {
                 FontWeight::BOLD
             } else {
-                FontWeight::MEDIUM
+                FontWeight::NORMAL
             })
             .text_color(if is_current {
                 rgb(theme.text_primary)
@@ -903,7 +903,7 @@ fn render_code_proof_block(
                                     .cursor_pointer()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::NORMAL)
                                     .text_color(rgb(theme.text_secondary))
                                     .hover(|s| s.text_color(rgb(theme.text_primary)))
                                     .active(|s| s.opacity(0.78))
@@ -926,7 +926,7 @@ fn render_code_proof_block(
                                     .cursor_pointer()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::NORMAL)
                                     .text_color(rgb(theme.text_secondary))
                                     .hover(|s| s.text_color(rgb(theme.text_primary)))
                                     .active(|s| s.opacity(0.78))

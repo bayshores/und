@@ -78,7 +78,7 @@ fn line_with_names(text: &str, theme: &ThemeTokens) -> StyledText {
                 range,
                 HighlightStyle {
                     color: Some(rgb(theme.text_primary).into()),
-                    font_weight: Some(FontWeight::SEMIBOLD),
+                    font_weight: Some(FontWeight::BOLD),
                     ..HighlightStyle::default()
                 },
             )
@@ -284,7 +284,7 @@ pub fn render_catch_up_sheet(
                                 .flex_shrink_0()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_secondary))
                                 .child(words)
                         }))
@@ -345,7 +345,7 @@ pub fn render_catch_up_sheet(
                     div()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
                         .child(CATCH_UP_TITLE),
                 )
@@ -354,7 +354,7 @@ pub fn render_catch_up_sheet(
                         .flex_shrink_0()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.text_muted))
                         .child(place_text(run)),
                 ),

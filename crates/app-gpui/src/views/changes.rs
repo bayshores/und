@@ -184,7 +184,7 @@ fn render_changes_list(
                 .truncate()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.text_primary))
                 .child(comparison_title(&impact.since)),
         )
@@ -435,7 +435,7 @@ fn list_section(
                     div()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.text_muted))
                         .child(name),
                 ),
@@ -478,7 +478,7 @@ fn list_row(
                 .truncate()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_primary))
                 .child(role),
         )
@@ -568,7 +568,7 @@ fn render_commit_picker(
                                 .flex_shrink_0()
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.accent_outgoing))
                                 .child(commit.rev.clone()),
                         )
@@ -674,7 +674,7 @@ fn render_status_card(
                                 .justify_center()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.primary_cta_text))
                                 .on_click(move |_: &ClickEvent, window, cx| cb(window, cx))
                                 .child(label.to_string())
@@ -694,7 +694,7 @@ fn render_status_card(
                                 .justify_center()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_primary))
                                 .hover(|s| s.border_color(rgba(theme.border_strong)))
                                 .on_click(move |_: &ClickEvent, window, cx| cb(window, cx))

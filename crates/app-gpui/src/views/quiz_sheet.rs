@@ -457,7 +457,7 @@ fn render_choices_body_without(
                         .justify_center()
                         .font_family(FONT_MONO_FAMILY)
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
                         .child(letter),
                 )
@@ -481,7 +481,7 @@ fn render_choices_body_without(
                                 .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text_primary))
                                 .child(role),
                         )
@@ -566,7 +566,7 @@ fn render_feedback_body(
                         .flex_1()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
                         .child(feedback_headline),
                 ),
@@ -664,7 +664,7 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.0))
                         .font_weight(if is_proof {
-                            FontWeight::SEMIBOLD
+                            FontWeight::BOLD
                         } else {
                             FontWeight::NORMAL
                         })
@@ -798,7 +798,7 @@ fn render_summary_quiz_sheet(
                                 .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text_primary))
                                 .child(role),
                         )
@@ -843,7 +843,7 @@ fn render_summary_quiz_sheet(
                             div()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_muted))
                                 .child("Round complete"),
                         )
@@ -954,7 +954,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                 .justify_center()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.primary_cta_text))
                 .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
                 .child("Back to Map"),

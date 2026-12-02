@@ -1,7 +1,7 @@
 //! Entry point for the cross-platform `und` GPUI desktop application.
 //!
-//! Boots GPUI with embedded `UndAssets`, registers bundled IBM Plex Sans and
-//! IBM Plex Mono fonts, initializes persisted theme settings synchronized with
+//! Boots GPUI with embedded `UndAssets`, registers bundled B612 and
+//! JetBrains Mono fonts, initializes persisted theme settings synchronized with
 //! the OS appearance, binds cross-platform `secondary-*` shortcuts, and opens
 //! either the Welcome window or a scanned project window.
 
@@ -163,7 +163,7 @@ fn main() {
         .with_assets(UndAssets)
         .run(move |cx: &mut App| {
             if let Err(err) = assets::load_bundled_fonts(cx) {
-                eprintln!("und: could not register bundled IBM Plex fonts: {err}");
+                eprintln!("und: could not register bundled fonts: {err}");
             }
 
             let initial_mode = ThemeMode::from_window_appearance(cx.window_appearance());

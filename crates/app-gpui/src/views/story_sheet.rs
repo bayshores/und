@@ -99,7 +99,7 @@ impl StorySheet {
             .justify_center()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::BOLD)
             .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
                 if let Some(cb) = &on_jump {
                     cb(window, cx);
@@ -203,7 +203,7 @@ impl StorySheet {
                         .justify_center()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
                         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -279,11 +279,7 @@ impl StorySheet {
                                 .truncate()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.0))
-                                .font_weight(if is_active {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::SEMIBOLD
-                                })
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(if is_active {
                                     rgb(theme.text_primary)
                                 } else {
@@ -375,7 +371,7 @@ impl StorySheet {
                             .truncate()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
                             .child(file.plain_role.clone()),
                     )
@@ -395,7 +391,7 @@ impl StorySheet {
                         .flex_shrink_0()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_muted))
                         .child("Key files"),
                 )

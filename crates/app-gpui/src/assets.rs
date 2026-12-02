@@ -1,5 +1,5 @@
 //! Embedded application assets: official app mark, Simple Icons SVGs, and
-//! bundled IBM Plex Sans and IBM Plex Mono TrueType fonts.
+//! bundled B612 and JetBrains Mono TrueType fonts.
 //!
 //! The icons in `assets/icons/` are from Simple Icons 16 (see NOTICE), but
 //! not `go.svg`: the rules for the Go logo do not allow it here, so that one
@@ -26,8 +26,8 @@ pub const ICON_PYTHON: &str = "icons/python.svg";
 pub const ICON_GNUBASH: &str = "icons/gnubash.svg";
 pub const ICON_VITE: &str = "icons/vite.svg";
 
-pub const FONT_UI_FAMILY: &str = "IBM Plex Sans";
-pub const FONT_MONO_FAMILY: &str = "IBM Plex Mono";
+pub const FONT_UI_FAMILY: &str = "B612";
+pub const FONT_MONO_FAMILY: &str = "JetBrains Mono";
 
 const EMBEDDED_FILES: &[(&str, &[u8])] = &[
     (APP_ICON, include_bytes!("../assets/app-icon.svg")),
@@ -53,28 +53,20 @@ const EMBEDDED_FILES: &[(&str, &[u8])] = &[
 
 const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
     (
-        "fonts/IBMPlexSans-Regular.ttf",
-        include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+        "fonts/B612-Regular.ttf",
+        include_bytes!("../assets/fonts/B612-Regular.ttf"),
     ),
     (
-        "fonts/IBMPlexSans-Medium.ttf",
-        include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+        "fonts/B612-Bold.ttf",
+        include_bytes!("../assets/fonts/B612-Bold.ttf"),
     ),
     (
-        "fonts/IBMPlexSans-SemiBold.ttf",
-        include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+        "fonts/JetBrainsMono-Regular.ttf",
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
     ),
     (
-        "fonts/IBMPlexSans-Bold.ttf",
-        include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf"),
-    ),
-    (
-        "fonts/IBMPlexMono-Regular.ttf",
-        include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
-    ),
-    (
-        "fonts/IBMPlexMono-Medium.ttf",
-        include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
+        "fonts/JetBrainsMono-Bold.ttf",
+        include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
     ),
 ];
 
@@ -108,7 +100,7 @@ impl AssetSource for UndAssets {
     }
 }
 
-/// Registers all bundled IBM Plex Sans and IBM Plex Mono font weights with GPUI's text system.
+/// Registers the bundled B612 and JetBrains Mono fonts (Regular and Bold of each) with GPUI's text system.
 pub fn load_bundled_fonts(cx: &App) -> Result<()> {
     let font_buffers: Vec<Cow<'static, [u8]>> = EMBEDDED_FONTS
         .iter()
@@ -180,13 +172,90 @@ mod tests {
         }
     }
 
+    /// Reads a big-endian number of `N` bytes at `at`.
+    fn be<const N: usize>(data: &[u8], at: usize) -> usize {
+        data[at..at + N]
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b))
+    }
+
+    /// Finds a table of a TrueType font by its four-letter tag, as (offset, length).
+    fn font_table(data: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+        (0..be::<2>(data, 4))
+            .map(|i| 12 + i * 16)
+            .find(|at| &data[*at..*at + 4] == tag)
+            .map(|at| (be::<4>(data, at + 8), be::<4>(data, at + 12)))
+            .unwrap_or_else(|| panic!("font has no {} table", String::from_utf8_lossy(tag)))
+    }
+
+    /// The family name (name ID 1) of a TrueType font, read from its `name` table.
+    fn font_family_name(data: &[u8]) -> String {
+        let (table, _) = font_table(data, b"name");
+        let storage = table + be::<2>(data, table + 4);
+        (0..be::<2>(data, table + 2))
+            .map(|i| table + 6 + i * 12)
+            .filter(|rec| be::<2>(data, rec + 6) == 1)
+            .find_map(|rec| {
+                let at = storage + be::<2>(data, rec + 10);
+                let raw = &data[at..at + be::<2>(data, rec + 8)];
+                match be::<2>(data, rec) {
+                    // Windows names are UTF-16, Mac names are plain ASCII for these fonts.
+                    3 => Some(String::from_utf16_lossy(
+                        &raw.chunks(2)
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect::<Vec<_>>(),
+                    )),
+                    1 => Some(String::from_utf8_lossy(raw).into_owned()),
+                    _ => None,
+                }
+            })
+            .expect("font has no family name")
+    }
+
+    /// The weight (400 regular, 700 bold) a font declares in its `OS/2` table.
+    fn font_weight_class(data: &[u8]) -> usize {
+        let (table, _) = font_table(data, b"OS/2");
+        be::<2>(data, table + 4)
+    }
+
+    #[test]
+    fn bundle_has_both_families_in_regular_and_bold() {
+        let assets = UndAssets;
+        for (family, files) in [
+            (
+                FONT_UI_FAMILY,
+                ["fonts/B612-Regular.ttf", "fonts/B612-Bold.ttf"],
+            ),
+            (
+                FONT_MONO_FAMILY,
+                [
+                    "fonts/JetBrainsMono-Regular.ttf",
+                    "fonts/JetBrainsMono-Bold.ttf",
+                ],
+            ),
+        ] {
+            for (path, weight) in files.into_iter().zip([400, 700]) {
+                let data = assets
+                    .load(path)
+                    .expect("font load should succeed")
+                    .unwrap_or_else(|| panic!("missing embedded font: {path}"));
+                assert_eq!(font_family_name(&data), family, "family of {path}");
+                assert_eq!(font_weight_class(&data), weight, "weight of {path}");
+            }
+        }
+        assert_eq!(FONT_UI_FAMILY, "B612");
+        assert_eq!(FONT_MONO_FAMILY, "JetBrains Mono");
+        // Nothing else is bundled, so no weight has to be faked.
+        assert_eq!(EMBEDDED_FONTS.len(), 4);
+    }
+
     #[test]
     fn lists_icons_and_fonts_by_prefix() {
         let assets = UndAssets;
         let icons = assets.list("icons").expect("list icons");
         assert_eq!(icons.len(), 10);
         let fonts = assets.list("fonts").expect("list fonts");
-        assert_eq!(fonts.len(), 6);
+        assert_eq!(fonts.len(), 4);
     }
 
     #[test]

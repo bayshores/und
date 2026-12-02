@@ -146,7 +146,7 @@ pub fn render_outline_sheet(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::NORMAL)
                         .child(floor.title),
                 )
                 // What puts a file on this floor: a fact read from the
@@ -185,7 +185,7 @@ pub fn render_outline_sheet(
                             .truncate()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
                             .child(block.plain_label.clone()),
                     )
@@ -196,7 +196,7 @@ pub fn render_outline_sheet(
                             .flex_shrink_0()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_secondary))
                             .child("Start here")
                     }))
@@ -209,7 +209,7 @@ pub fn render_outline_sheet(
                                     .flex_shrink_0()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::NORMAL)
                                     .text_color(rgb(theme.text_secondary))
                                     .child(knows.words())
                             }),
@@ -271,7 +271,7 @@ pub fn render_outline_sheet(
                         .text_size(px(13.0))
                         // The newest step stands out.
                         .font_weight(if number == 0 {
-                            FontWeight::MEDIUM
+                            FontWeight::BOLD
                         } else {
                             FontWeight::NORMAL
                         })
@@ -312,7 +312,7 @@ pub fn render_outline_sheet(
                     .items_end()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
                     .child("What the agent did last"),
             )
@@ -372,7 +372,7 @@ pub fn render_outline_sheet(
                 div()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.text_primary))
                     .child(CATCH_UP_TITLE),
             )
@@ -417,7 +417,7 @@ pub fn render_outline_sheet(
                             div()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text_primary))
                                 .child(scene.files_title()),
                         )

@@ -274,7 +274,7 @@ fn key_chip(label: &'static str, theme: &ThemeTokens) -> gpui::Div {
         .justify_center()
         .font_family(FONT_UI_FAMILY)
         .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(theme.text_muted))
         .child(label)
 }
@@ -365,7 +365,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                             .truncate()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
                             .child(item.plain_role.clone()),
                     )
@@ -435,7 +435,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             .child(
                 div()
                     .truncate()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_primary))
                     .child(props.query.to_string()),
             )
