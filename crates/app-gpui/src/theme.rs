@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use gpui::{rgb, rgba, Global, Rgba, WindowAppearance};
 use serde::{Deserialize, Serialize};
+use und_core::agents;
 
 /// Light or Dark polarity of a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -565,6 +566,64 @@ pub struct AppSettings {
     /// by itself, also when the computer's own setting is off.
     #[serde(default)]
     pub less_motion: bool,
+    /// Which coding agent explains the projects, or none.
+    #[serde(default)]
+    pub agent: AgentChoice,
+    /// When und may spend that agent's tokens.
+    #[serde(default)]
+    pub spend: SpendRule,
+    /// The id of the agent used last (`"command"` for another command).
+    #[serde(default)]
+    pub last_agent: Option<String>,
+}
+
+/// Which coding agent explains the projects.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentChoice {
+    /// The agent used last when it is still found, else the first found
+    /// in the order of `agents::KNOWN`.
+    #[default]
+    Auto,
+    /// A known agent, by its id (`agents::KnownAgent::id`).
+    Known(String),
+    /// "other command": the program and its arguments, one word each.
+    Command(Vec<String>),
+    /// No agent: und never spends tokens and shows the exact picture.
+    Off,
+}
+
+/// When und may spend the agent's tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendRule {
+    /// Ask once for each project, and again for a different agent.
+    #[default]
+    AskOncePerProject,
+    AskEveryTime,
+    GoAhead,
+}
+
+/// The agent to run for these settings among the agents `found` on this
+/// computer, or `None` when there is none to run.
+pub fn chosen_agent(
+    settings: &AppSettings,
+    found: &[agents::Found],
+) -> Option<agents::AgentCommand> {
+    let found_id = |id: &str| found.iter().find(|agent| agent.agent.id == id);
+    match &settings.agent {
+        AgentChoice::Off => None,
+        AgentChoice::Command(words) if words.is_empty() => None,
+        AgentChoice::Command(words) => Some(agents::AgentCommand::Other(words.clone())),
+        AgentChoice::Known(id) => found_id(id).cloned().map(Into::into),
+        AgentChoice::Auto => settings
+            .last_agent
+            .as_deref()
+            .and_then(found_id)
+            .or_else(|| agents::KNOWN.iter().find_map(|known| found_id(known.id)))
+            .cloned()
+            .map(Into::into),
+    }
 }
 
 /// Reads the imported themes of the settings file. A theme that an older
@@ -592,6 +651,9 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             imported_themes: Vec::new(),
             less_motion: false,
+            agent: AgentChoice::Auto,
+            spend: SpendRule::AskOncePerProject,
+            last_agent: None,
         }
     }
 }
@@ -745,11 +807,102 @@ impl ThemeStore {
         self.settings.record_recent_project(entry);
         let _ = self.settings.save();
     }
+
+    pub fn set_agent(&mut self, agent: AgentChoice) {
+        self.settings.agent = agent;
+        let _ = self.settings.save();
+    }
+
+    pub fn set_spend(&mut self, spend: SpendRule) {
+        self.settings.spend = spend;
+        let _ = self.settings.save();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_without_the_agent_load_with_the_defaults() {
+        let folder = std::env::temp_dir().join(format!("und-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"light_theme":"coastal_linen","dark_theme":"static_noir","editor":"zed"}"#,
+        )
+        .unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.editor, EditorPreference::Zed);
+        assert_eq!(loaded.agent, AgentChoice::Auto);
+        assert_eq!(loaded.spend, SpendRule::AskOncePerProject);
+        assert_eq!(loaded.last_agent, None);
+        // And the new fields come back as saved.
+        let mut saved = loaded;
+        saved.agent = AgentChoice::Command(vec!["/opt/agent".into(), "--json".into()]);
+        saved.spend = SpendRule::GoAhead;
+        saved.last_agent = Some("codex".into());
+        saved.save_to(&path).unwrap();
+        let again = AppSettings::load_from(&path).unwrap();
+        assert_eq!(again.agent, saved.agent);
+        assert_eq!(again.spend, SpendRule::GoAhead);
+        assert_eq!(again.last_agent.as_deref(), Some("codex"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn found(id: &str) -> agents::Found {
+        agents::Found {
+            agent: agents::known(id).unwrap(),
+            path: PathBuf::from(format!("/opt/{id}")),
+            version: None,
+        }
+    }
+
+    fn run_id(command: Option<agents::AgentCommand>) -> Option<String> {
+        command.map(|command| match command {
+            agents::AgentCommand::Known { agent, .. } => agent.id.to_string(),
+            agents::AgentCommand::Other(words) => words.join(" "),
+        })
+    }
+
+    #[test]
+    fn the_chosen_agent_follows_the_settings() {
+        let mut settings = AppSettings::default();
+        let both = [found("codex"), found("claude")];
+        // Auto: the first found in the order of KNOWN.
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("claude")
+        );
+        // Auto: the one used last, while it is found.
+        settings.last_agent = Some("codex".into());
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            run_id(chosen_agent(&settings, &[found("claude")])).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(chosen_agent(&settings, &[]).map(|_| ()), None);
+        // A known agent only when it is found.
+        settings.agent = AgentChoice::Known("codex".into());
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("codex")
+        );
+        assert!(chosen_agent(&settings, &[found("claude")]).is_none());
+        // Off: none.
+        settings.agent = AgentChoice::Off;
+        assert!(chosen_agent(&settings, &both).is_none());
+        // Another command: the command, found or not.
+        settings.agent = AgentChoice::Command(vec!["/opt/mine".into(), "-q".into()]);
+        assert_eq!(
+            run_id(chosen_agent(&settings, &[])).as_deref(),
+            Some("/opt/mine -q")
+        );
+    }
 
     #[test]
     fn all_six_builtin_themes_exist_with_expected_modes() {
