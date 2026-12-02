@@ -360,39 +360,51 @@ pub fn walks_of(
 }
 
 /// "upload a video" from "uploading a video": the feature's name as what
-/// a person does. `None` when the name does not start with an -ing word.
+/// a person does. An -ing word after "and" or "or" turns too: "open and
+/// save a store". `None` when the name does not start with an -ing word.
 pub fn doing(name: &str) -> Option<String> {
     let name = name.trim().to_lowercase();
-    let (first, rest) = name.split_once(' ').unwrap_or((name.as_str(), ""));
-    let stem = first.strip_suffix("ing").filter(|stem| stem.len() >= 2)?;
+    let mut words = name.split(' ');
+    let mut said = vec![verb_of(words.next()?)?];
+    let mut joined = false;
+    for word in words {
+        said.push(match verb_of(word) {
+            Some(verb) if joined => verb,
+            _ => word.to_string(),
+        });
+        joined = word == "and" || word == "or";
+    }
+    Some(said.join(" "))
+}
+
+/// "save" from "saving", or `None` for a word that does not end in -ing.
+fn verb_of(word: &str) -> Option<String> {
+    let stem = word.strip_suffix("ing").filter(|stem| stem.len() >= 2)?;
     let bytes = stem.as_bytes();
     let n = bytes.len();
     let vowel = |c: u8| b"aeiou".contains(&c);
     let last = bytes[n - 1];
-    let verb = if n >= 3 && last == bytes[n - 2] && !b"lsz".contains(&last) {
-        // "running" -> "run", "stopping" -> "stop".
-        stem[..n - 1].to_string()
-    } else if b"vc".contains(&last) || stem.ends_with("us") {
-        // "saving" -> "save", "placing" -> "place", "using" -> "use".
-        format!("{stem}e")
-    } else if n >= 3
-        && !vowel(last)
-        && vowel(bytes[n - 2])
-        && !vowel(bytes[n - 3])
-        && !b"wxyrn".contains(&last)
-        && !stem.ends_with("it")
-    {
-        // "making" -> "make", "deleting" -> "delete"; "upload", "open",
-        // "edit" keep their ending.
-        format!("{stem}e")
-    } else {
-        stem.to_string()
-    };
-    Some(if rest.is_empty() {
-        verb
-    } else {
-        format!("{verb} {rest}")
-    })
+    Some(
+        if n >= 3 && last == bytes[n - 2] && !b"lsz".contains(&last) {
+            // "running" -> "run", "stopping" -> "stop".
+            stem[..n - 1].to_string()
+        } else if b"vc".contains(&last) || stem.ends_with("us") {
+            // "saving" -> "save", "placing" -> "place", "using" -> "use".
+            format!("{stem}e")
+        } else if n >= 3
+            && !vowel(last)
+            && vowel(bytes[n - 2])
+            && !vowel(bytes[n - 3])
+            && !b"wxyrn".contains(&last)
+            && !stem.ends_with("it")
+        {
+            // "making" -> "make", "deleting" -> "delete"; "upload", "open",
+            // "edit" keep their ending.
+            format!("{stem}e")
+        } else {
+            stem.to_string()
+        },
+    )
 }
 
 /// The request being followed, at one moment.
@@ -1170,6 +1182,9 @@ mod tests {
             ("editing a tag", Some("edit a tag")),
             ("opening a file", Some("open a file")),
             ("listing users", Some("list users")),
+            ("opening and saving a store", Some("open and save a store")),
+            ("printing a circle", Some("print a circle")),
+            ("sorting and listing things", Some("sort and list things")),
             ("past scans", None),
         ] {
             assert_eq!(doing(name).as_deref(), said, "{name}");

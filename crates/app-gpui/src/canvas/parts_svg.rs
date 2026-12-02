@@ -767,6 +767,90 @@ mod tests {
         write("exact", &state, window);
     }
 
+    /// The screens of the projects with no server, as SVG into
+    /// `UND_PARTS_OUT/areas`: boards B3 and B4 for `fixtures/typescript`
+    /// and `fixtures/rust`, and B3 for a program of eight features.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_areas_screens() {
+        use crate::canvas::parts::{sample, PartsState};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out).join("areas");
+        std::fs::create_dir_all(&out).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        for project in ["typescript", "rust", "eight"] {
+            let (root, picture) = sample::areas(project);
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture.clone()));
+            assert!(state.show_by_feature());
+            let write = |name: &str, state: &PartsState, window: (f32, f32)| {
+                let mode = state.mode_now();
+                let room = if state.follow.is_some() {
+                    (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
+                } else {
+                    window
+                };
+                let (scene, words) = mode.scene(&picture);
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, room.0, true),
+                };
+                let frame = build_frame(&input, &measure);
+                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+                if let Some(following) = input.mode.following {
+                    let (panel, _) = build_panel(
+                        &PanelInput {
+                            following,
+                            colors: &colors,
+                            size: (PANEL_WIDTH, window.1),
+                            reduce_motion: true,
+                        },
+                        &measure,
+                    );
+                    svg = with_panel(
+                        svg,
+                        &panel,
+                        room.0 + PANEL_GAP,
+                        window.1,
+                        crate::canvas::parts_frame::color(theme.surface_sheet),
+                    );
+                }
+                std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+            };
+            let name = |screen: &str| format!("{project}-{screen}");
+            write(&name("b3"), &state, window);
+            write(&name("b3-1100"), &state, (1100.0, window.1));
+            if !state.run_feature_action(ActionKey::Walk) {
+                continue;
+            }
+            write(&name("b4-first"), &state, window);
+            // Three stops on, or the last one of a shorter way.
+            for _ in 0..3 {
+                state.step(1);
+            }
+            write(&name("b4"), &state, window);
+            write(&name("b4-1100"), &state, (1100.0, window.1));
+            write(&name("b4-1920"), &state, (1920.0, 1080.0));
+        }
+    }
+
     /// Plays the screens of the picture by feature through the app's own
     /// state and frame code at 30 frames a second, one SVG a frame into
     /// `UND_PARTS_OUT/features-frames`: the picture by feature arrives,
@@ -972,6 +1056,163 @@ mod tests {
                 );
                 let end = svg.rfind("</svg>").unwrap();
                 svg.insert_str(end, &arrow);
+            }
+            std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
+        }
+    }
+
+    /// The clip of a project with no server (`fixtures/typescript`), one
+    /// SVG a frame into `UND_PARTS_OUT/areas-frames`: the picture by
+    /// feature arrives as areas, Enter walks the lead feature with the
+    /// call lines drawing stop by stop, and Esc comes back.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_areas_clip() {
+        use crate::anim::{ease_out_cubic, CAMERA_GLIDE_MS};
+        use crate::canvas::parts::WayAt;
+        use crate::canvas::parts::{sample, ModeNow, PartsState};
+        use gpui::point;
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let frames_dir = PathBuf::from(out).join("areas-frames");
+        let _ = std::fs::remove_dir_all(&frames_dir);
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let (root, picture) = sample::areas("typescript");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        assert!(state.show_by_feature());
+
+        const FPS: f32 = 30.0;
+        let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
+        let enter_at = 4.2_f32;
+        let steps_at = [5.6_f32, 7.0, 8.4, 9.8, 11.2];
+        let esc_at = 13.0_f32;
+        let total = (15.0 * FPS) as usize;
+        let once = |t: f32, at: f32| t >= at && t < at + 0.5 / FPS;
+        let mut press: Option<(ActionKey, f32)> = None;
+        let mut step: Option<(f32, Option<usize>)> = None;
+        let mut reframe: Option<(f32, f32)> = None;
+        // The walked feature's view: when it began to glide in, and when
+        // back out.
+        let mut walked: Option<(WayAt, f32)> = None;
+        let mut left: Option<(WayAt, usize, f32)> = None;
+
+        for i in 0..total {
+            let t = i as f32 / FPS;
+            let mut key = |at: f32, action: ActionKey, state: &mut PartsState| {
+                if once(t, at) {
+                    state.key_down(action);
+                    press = Some((action, at));
+                }
+            };
+            key(enter_at, ActionKey::Walk, &mut state);
+            if once(t, enter_at + 0.09) {
+                assert!(state.run_feature_action(ActionKey::Walk));
+                step = Some((t, None));
+                reframe = Some((window.0, t));
+                walked = state.follow.map(|follow| (follow.way, t));
+            }
+            for &at in &steps_at {
+                if once(t, at) {
+                    let before = state.follow.map(|follow| follow.stop);
+                    assert!(state.step(1), "a stop at {at}");
+                    press = Some((ActionKey::Next, at));
+                    step = Some((t, before));
+                }
+            }
+            if once(t, esc_at) {
+                let last_stop = state.follow.map(|f| f.stop);
+                state.leave(false);
+                step = None;
+                reframe = Some((narrow.0, t));
+                left = walked
+                    .take()
+                    .zip(last_stop)
+                    .map(|((at, _), stop)| (at, stop, t));
+            }
+            let following = state.follow.is_some();
+            let room = if following { narrow } else { window };
+            let mode = ModeNow {
+                selected: None,
+                by_feature: state.by_feature,
+                follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
+                    (follow.way, follow.stop, t - since, came_from)
+                }),
+                reframe: reframe
+                    .map(|(from, since)| (from, (t - since) / glide))
+                    .filter(|(_, share)| *share < 1.0),
+                next_request: false,
+                found: None,
+                walk_view: match (walked, left) {
+                    (Some((at, since)), _) => Some((
+                        at,
+                        state.follow.map_or(0, |follow| follow.stop),
+                        ease_out_cubic((t - since) / glide),
+                    )),
+                    (None, Some((at, stop, since))) => {
+                        Some((at, stop, ease_out_cubic(1.0 - (t - since) / glide)))
+                    }
+                    _ => None,
+                },
+            };
+            let key_press = press
+                .map(|(key, since)| (key, t - since))
+                .filter(|(_, since)| *since < 1.0);
+            let (scene, words) = mode.scene(&picture);
+            let follow = state.memo.borrow().follow();
+            let input = FrameInput {
+                scene,
+                words,
+                camera: state.camera_now(),
+                colors: &colors,
+                size: room,
+                t,
+                reduce_motion: false,
+                pointer: state
+                    .pointer_for_frame()
+                    .map(|p| point(f32::from(p.x), f32::from(p.y))),
+                press: key_press,
+                follow,
+                mode: mode.with(&picture, room.0, false),
+            };
+            let frame = build_frame(&input, &measure);
+            let dt = if i == 0 { 0.0 } else { 1.0 / FPS };
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                point(0.0, 0.0),
+                false,
+                room,
+                dt,
+            );
+            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            if let Some(following) = input.mode.following {
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (PANEL_WIDTH, window.1),
+                        reduce_motion: false,
+                    },
+                    &measure,
+                );
+                svg = with_panel(
+                    svg,
+                    &panel,
+                    room.0 + PANEL_GAP,
+                    window.1,
+                    crate::canvas::parts_frame::color(theme.surface_sheet),
+                );
             }
             std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
         }

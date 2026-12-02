@@ -191,6 +191,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und rehearse my-project` | Asks 5 questions in the terminal |
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
 | `und tour my-project` | Prints the tour |
+| `und explain my-project` | Shows what your coding agent would explain and what that would cost; `--run` lets it explain the project |
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
@@ -249,8 +250,6 @@ In the desktop app: select a file on the Map and click "Pin: start here", or pre
 
 `und` must be on your `PATH` for these commands, or use the full path of the program you built.
 
-**Let the agent explain the project.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the ways through them, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
-
 An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
 
 ### Claude Code plugin
@@ -272,6 +271,45 @@ To install it, type these two lines in Claude Code, one after the other:
 ```
 
 The first time a skill needs the `und` program, the plugin downloads it from the release for your computer, checks it against its checksum and keeps it. To use a program you built yourself, set the environment variable `UND_BIN` to its path.
+
+## Explained by your agent
+
+The map shows how the files link, but not what the project is for. Your own coding agent can work that out. `und explain` asks it to find the features of the project, the things a person can do with it, and then to walk through the code of each feature. und checks every function, request and line in the answers against the code, keeps what is right, and drops the rest with the reason. The links between files stay the exact map, read from the code.
+
+```sh
+und explain my-project            # what is stored, which agent would run, and the cost
+und explain my-project --run      # shows the cost, asks, then runs the agent
+und explain my-project --agents   # the agents und found on this computer
+```
+
+**No API key.** und holds no API key and no password. It starts the agent program you already installed, and the agent uses its own sign-in.
+
+**Agents und knows.** und runs each of them in its own read-only mode, as the agent's documentation describes, with this exact command. It starts the agent in an empty folder of its own, never inside your project, and gives it the task on standard input.
+
+| Agent | The command und runs |
+|---|---|
+| Claude Code | `claude -p --output-format json --permission-mode dontAsk --tools "" --strict-mcp-config --disable-slash-commands --setting-sources user --no-session-persistence --max-turns 4` |
+| Codex | `codex exec --sandbox read-only --ignore-user-config --ephemeral --skip-git-repo-check --output-last-message {answer_file} -` |
+
+`{answer_file}` is a file in that empty folder, where Codex writes its last message. Any other agent runs with `--command`, described below.
+
+**Any other agent.** `--command` runs another program as the agent:
+
+```sh
+und explain my-project --run --command "/full/path/to/my-agent --print"
+```
+
+The line is split into words the way a shell splits it, but no shell runs it, so `|`, `;` and `$(...)` are plain text. The program needs its full path, or a name that is on your `PATH`. A relative path like `./my-agent` is refused. The program starts in an empty folder of its own, gets the task on standard input, and prints its answer. In its arguments, `{task_file}` becomes a file that holds the task, and `{answer_file}` a file where it may write its answer instead of printing it. und cannot make another program read only, so pick its read-only settings yourself. und still starts it in the empty folder, and checks afterwards that no file of the last scan changed.
+
+**und checks that no file changed.** After each answer, und reads every file of the last scan again. If one changed, went away or could not be read, und throws that answer away, stores nothing from it, says so, and ends with an error. This is a second check after the read-only mode. It does not see new files or files that git ignores.
+
+**Stopping.** Ctrl-C stops the agent and every program it started. What und stored before that stays. A task that takes too long is stopped too: after 5 minutes for the list of features, and after 3 minutes for each feature.
+
+**The copy-and-paste way.** Without an agent on this computer, `und explain my-project --task` prints the task. Paste it into any AI, save its answer in a file, and hand it in with `und explain my-project --answer --file answer.json`, or pipe it in. und prints what it stored, what it dropped and why, and the command for the next feature.
+
+**From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the ways through them, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
+
+Without any of this, und shows the exact map, read from the code.
 
 ## See what your agent did
 

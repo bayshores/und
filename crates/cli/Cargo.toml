@@ -23,6 +23,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+# Ctrl-C during `und explain --run` stops the agent instead of und.
+ctrlc = "3.4"
 serde_json = "1"
 und-core.workspace = true
 und-server.workspace = true

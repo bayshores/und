@@ -379,6 +379,79 @@ fn a_feature_with_functions_only_is_stored_for_a_project_without_a_server() {
     );
 }
 
+/// The canned answers for the two projects with no server: each one is
+/// checked (one function and one stop that point at nothing are dropped,
+/// the rest is stored), and the picture by feature lays them out as one
+/// area per feature with no bridge, the same every time.
+#[test]
+fn canned_answers_for_projects_without_a_server_are_checked_and_laid_out_as_areas() {
+    let cases = [
+        (
+            "typescript",
+            "src/lib/shapes.ts#Square",
+            "src/lib/shapes.ts#Square.area",
+            [
+                "printing-a-circle",
+                "keeping-shapes-in-a-list",
+                "working-out-an-area",
+            ],
+        ),
+        (
+            "rust",
+            "src/store.rs#Store.load",
+            "src/store.rs#Store.load",
+            [
+                "opening-and-saving-a-store",
+                "describing-items",
+                "testing-the-store",
+            ],
+        ),
+    ];
+    for (fixture, missing, missing_stop, keys) in cases {
+        let project = Project::new(fixture, &format!("areas-{fixture}"));
+        let mut store = project.store();
+        let report = apply_features(
+            &mut store,
+            &answer(&format!("{fixture}-areas.json")),
+            "Claude Code",
+        )
+        .unwrap();
+        assert_eq!(report.stored, keys, "{fixture}: {:#?}", report.dropped);
+        let dropped: Vec<&str> = report.dropped.iter().map(|d| d.what.as_str()).collect();
+        assert_eq!(dropped, [missing], "{fixture}: {:#?}", report.dropped);
+        assert!(!report.default_recipe, "{fixture}");
+        let way = und_core::explain::apply_way(
+            &mut store,
+            keys[0],
+            &answer(&format!("{fixture}-way.json")),
+        )
+        .unwrap();
+        let dropped: Vec<&str> = way.dropped.iter().map(|d| d.what.as_str()).collect();
+        assert_eq!(dropped.len(), 1, "{fixture}: {:#?}", way.dropped);
+        // The seventh stop, at `missing_stop`, points at nothing.
+        assert_eq!(dropped[0], "stop 7", "{fixture}: {missing_stop}");
+
+        let explained = store.explained().unwrap().unwrap();
+        let lead = &explained.features[0];
+        assert_eq!(lead.body.way.len(), 6, "{fixture}");
+        assert_eq!(lead.body.notes.len(), 1, "{fixture}");
+        let index = und_core::view::GraphIndex::new(store.load_graph().unwrap());
+        let scene = und_core::layout_features::build_feature_areas(&index, &explained, &|_| {
+            und_core::layout_features::NAME_DEPTH
+        });
+        assert_eq!(scene.grounds.len(), 3, "{fixture}: one area per feature");
+        assert!(scene.bridges.is_empty(), "{fixture}");
+        for (g, ground) in scene.grounds.iter().enumerate() {
+            assert_eq!(ground.feature, Some(g), "{fixture}");
+            assert!(!ground.slabs.is_empty(), "{fixture}: area {g} has blocks");
+        }
+        let again = und_core::layout_features::build_feature_areas(&index, &explained, &|_| {
+            und_core::layout_features::NAME_DEPTH
+        });
+        assert_eq!(scene, again, "{fixture}");
+    }
+}
+
 #[test]
 fn a_changed_file_marks_only_the_features_that_use_it() {
     let project = Project::new("webapp", "stale");
@@ -616,7 +689,13 @@ fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
     assert!(store.explained().unwrap().is_none());
     assert_eq!(store.explain_tokens_used().unwrap(), 0);
     drop(store);
-    for table in ["explain_runs", "feature_edits", "feature_files", "features"] {
+    for table in [
+        "explain_runs",
+        "feature_edits",
+        "feature_files",
+        "features",
+        "function_moves",
+    ] {
         assert!(tables(&db).contains(&table.to_string()), "{table}");
     }
     let _ = fs::remove_dir_all(&work);
