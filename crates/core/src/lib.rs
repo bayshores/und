@@ -29,6 +29,7 @@ pub mod export;
 pub mod extract;
 pub mod find_words;
 pub mod impact;
+pub mod json_order;
 pub mod lang;
 pub mod layout;
 pub mod layout_building;
