@@ -358,6 +358,7 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
             blue: raw.ansi[4],
             yellow: raw.ansi[3],
             cyan: raw.ansi[6],
+            red: raw.ansi[1],
         },
     );
 
@@ -415,6 +416,7 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
         accent_server: parts.server,
         accent_bridge: parts.bridge,
         accent_warning: parts.warning,
+        accent_claim: parts.claim,
         primary_cta_bg: text_primary,
         primary_cta_text: surface_primary,
         syntax_keyword,
@@ -438,14 +440,17 @@ pub struct PartSources {
     pub blue: Option<u32>,
     pub yellow: Option<u32>,
     pub cyan: Option<u32>,
+    pub red: Option<u32>,
 }
 
-/// The four colors for a web app, a server, a bridge and a warning.
+/// The colors for a web app, a server, a bridge, a warning, and what an
+/// agent claims is wrong.
 pub struct PartColors {
     pub web_app: u32,
     pub server: u32,
     pub bridge: u32,
     pub warning: u32,
+    pub claim: u32,
 }
 
 /// Two part colors closer than this (distance in RGB, out of about 441)
@@ -495,6 +500,15 @@ pub fn derive_part_colors(
         sources.yellow.unwrap_or(base.accent_warning),
         base.accent_warning,
     );
+    // What an agent claims is wrong: the theme's red, softened toward the
+    // text so it reads as a remark, not an alarm.
+    let claim = (
+        sources
+            .red
+            .map(|red| mix(red, text_primary, 0.15))
+            .unwrap_or(base.accent_claim),
+        base.accent_claim,
+    );
     let server = (
         sources
             .yellow
@@ -538,11 +552,13 @@ pub fn derive_part_colors(
     let bridge = pick(bridge);
     let warning = pick(warning);
     let server = pick(server);
+    let claim = pick(claim);
     PartColors {
         web_app,
         server,
         bridge,
         warning,
+        claim,
     }
 }
 
@@ -815,6 +831,7 @@ palette = 7=#a9b1d6
             theme.accent_server,
             theme.accent_bridge,
             theme.accent_warning,
+            theme.accent_claim,
         ];
         for (i, a) in parts.iter().enumerate() {
             assert!(

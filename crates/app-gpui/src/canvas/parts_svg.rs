@@ -606,9 +606,9 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0, 838.0);
-        let plain = sample::webapp("svg-plain", false);
-        let warned = sample::webapp("svg-warned", true);
-        let eight = sample::many(8);
+        let plain = sample::webapp("svg-plain", false, &measure);
+        let warned = sample::webapp("svg-warned", true, &measure);
+        let eight = sample::many(8, &measure);
         let done = vec!["uploading-a-video".to_string()];
         let both = vec![
             "uploading-a-video".to_string(),

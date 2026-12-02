@@ -151,6 +151,10 @@ pub struct ThemeTokens {
     /// Words and things that warn about a part, such as a missing check.
     #[serde(default)]
     pub accent_warning: u32,
+    /// What an agent claims is wrong in the code, such as a bug: red, apart
+    /// from the warning color of facts read from the code.
+    #[serde(default)]
+    pub accent_claim: u32,
     pub primary_cta_bg: u32,
     pub primary_cta_text: u32,
 
@@ -216,6 +220,7 @@ impl ThemeTokens {
             accent_server: 0x86663C,
             accent_bridge: 0x0B6F87,
             accent_warning: 0x9A5F06,
+            accent_claim: 0xB4432F,
             primary_cta_bg: 0x181B22,
             primary_cta_text: 0xFFFFFF,
             syntax_keyword: 0x805AD5,
@@ -267,6 +272,7 @@ impl ThemeTokens {
             accent_server: 0x7A5F3C,
             accent_bridge: 0x0B6F87,
             accent_warning: 0x8F5C00,
+            accent_claim: 0xA8322A,
             primary_cta_bg: 0x2A2116,
             primary_cta_text: 0xFFFBF0,
             syntax_keyword: 0x8B5E83,
@@ -318,6 +324,7 @@ impl ThemeTokens {
             accent_server: 0x86663C,
             accent_bridge: 0x0B6F87,
             accent_warning: 0x9A5F06,
+            accent_claim: 0xB4432F,
             primary_cta_bg: 0x14171F,
             primary_cta_text: 0xFFFFFF,
             syntax_keyword: 0x7C3AED,
@@ -369,6 +376,7 @@ impl ThemeTokens {
             accent_server: 0xD9BA92,
             accent_bridge: 0x7DCFE8,
             accent_warning: 0xE8CC4E,
+            accent_claim: 0xE2705C,
             primary_cta_bg: 0xF4EFE8,
             primary_cta_text: 0x181512,
             syntax_keyword: 0xC48DB8,
@@ -420,6 +428,7 @@ impl ThemeTokens {
             accent_server: 0xD9BA92,
             accent_bridge: 0x7DCFE8,
             accent_warning: 0xD9A04A,
+            accent_claim: 0xE2705C,
             primary_cta_bg: 0xF2F4F8,
             primary_cta_text: 0x0C0D12,
             syntax_keyword: 0xCC9BF0,
@@ -471,6 +480,7 @@ impl ThemeTokens {
             accent_server: 0xD9BA92,
             accent_bridge: 0x7DCFE8,
             accent_warning: 0xD9A04A,
+            accent_claim: 0xE2705C,
             primary_cta_bg: 0xF2EEFA,
             primary_cta_text: 0x161322,
             syntax_keyword: 0xA78BFA,
@@ -497,6 +507,7 @@ impl ThemeTokens {
             self.accent_server,
             self.accent_bridge,
             self.accent_warning,
+            self.accent_claim,
         ];
         if parts.iter().all(|&color| color != 0) {
             return;
@@ -509,12 +520,14 @@ impl ThemeTokens {
                 blue: Some(self.accent_outgoing),
                 yellow: Some(self.accent_incoming),
                 cyan: Some(self.syntax_type),
+                red: Some(self.accent_danger),
             },
         );
         self.accent_web_app = derived.web_app;
         self.accent_server = derived.server;
         self.accent_bridge = derived.bridge;
         self.accent_warning = derived.warning;
+        self.accent_claim = derived.claim;
     }
 
     pub fn active_ring_color(&self) -> Rgba {
@@ -786,12 +799,13 @@ mod tests {
         assert_eq!(loaded, theme);
     }
 
-    fn part_colors(theme: &ThemeTokens) -> [u32; 4] {
+    fn part_colors(theme: &ThemeTokens) -> [u32; 5] {
         [
             theme.accent_web_app,
             theme.accent_server,
             theme.accent_bridge,
             theme.accent_warning,
+            theme.accent_claim,
         ]
     }
 
@@ -812,7 +826,14 @@ mod tests {
                     "{}: {color:06X} is hard to read on the canvas",
                     theme.name
                 );
-                for other in [theme.accent_primary, theme.accent_danger] {
+                // The claim is red on purpose, like an error: only the
+                // accent must stay apart from it.
+                let others = if color == theme.accent_claim {
+                    vec![theme.accent_primary]
+                } else {
+                    vec![theme.accent_primary, theme.accent_danger]
+                };
+                for other in others {
                     assert!(
                         color_distance(color, other) >= PART_COLOR_MIN_DISTANCE,
                         "{}: {color:06X} is too close to {other:06X}",
@@ -839,6 +860,7 @@ mod tests {
         assert_eq!(noir.accent_server, 0xD9BA92);
         assert_eq!(noir.accent_bridge, 0x7DCFE8);
         assert_eq!(noir.accent_warning, 0xD9A04A);
+        assert_eq!(noir.accent_claim, 0xE2705C);
     }
 
     #[test]
@@ -853,6 +875,7 @@ mod tests {
             "accent_server",
             "accent_bridge",
             "accent_warning",
+            "accent_claim",
         ] {
             saved.as_object_mut().unwrap().remove(key).unwrap();
         }
@@ -878,6 +901,7 @@ mod tests {
         expected.accent_server = loaded.accent_server;
         expected.accent_bridge = loaded.accent_bridge;
         expected.accent_warning = loaded.accent_warning;
+        expected.accent_claim = loaded.accent_claim;
         assert_eq!(loaded, &expected);
     }
 
