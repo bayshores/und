@@ -1,0 +1,762 @@
+summary: It holds code in , code in internal/ and code in store/.
+
+{
+  "source": "generated",
+  "steps": [
+    {
+      "title": "What this project is",
+      "text": "A tiny Go project. The tests scan it and check how much of it gets linked. It holds code in , code in internal/ and code in store/.",
+      "node": null,
+      "view": "root",
+      "page": "about"
+    },
+    {
+      "title": "Its parts",
+      "text": "Top-level code: code files in the project's own folder. internal/, in `internal/`: code in internal/. store/, in `store/`: code in store/. Beside them: Tests (1 file) and Docs (1 file). An arrow from one box to another means the first uses the second.",
+      "node": null,
+      "view": "root",
+      "page": "parts"
+    },
+    {
+      "title": "Where it starts",
+      "text": "The top-level code starts in `main.go`. A start is a good first file to read: the rest of the program is reached from there.",
+      "node": null,
+      "view": "root",
+      "page": "starts"
+    },
+    {
+      "title": "How it is checked",
+      "text": "1 test file checks the code. A test is code that runs other code and checks the result. `store_test.go` is the one that reaches the most files. It is in `store/`.",
+      "node": "store/store_test.go",
+      "view": "layer:test"
+    }
+  ],
+  "explain": "A tiny Go project. It holds code in , code in internal/ and code in store/. The top-level code starts in main.go. 1 test file checks it."
+}
+
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Card.Charge",
+        "id": "internal/pay/card.go#Card.Charge",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` calls `Card.Charge` on line 14 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Logger.Write`?",
+    "choices": [
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Logger.Write` is written in store/flush.go, lines 7 to 7.",
+    "node": "store/flush.go#Logger.Write",
+    "view": "store/flush.go#Logger"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Card` (from internal/pay/card.go)?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` calls `Card` on line 13 of main.go.",
+    "node": "internal/pay/card.go#Card",
+    "view": "internal/pay/card.go"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `New` in store/store.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` in main.go calls `New` (line 11), so a change to it can break that file.",
+    "node": "store/store.go#New",
+    "view": "store/store.go"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` calls `helper` on line 15 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Base.Touch`?",
+    "choices": [
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Base.Touch` is written in store/store.go, lines 6 to 6.",
+    "node": "store/store.go#Base.Touch",
+    "view": "store/store.go#Base"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Store.Save` (from store/store.go)?",
+    "choices": [
+      {
+        "label": "New",
+        "id": "store/store.go#New",
+        "file": "store/store.go"
+      },
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`main` calls `Store.Save` on line 12 of main.go.",
+    "node": "store/store.go#Store.Save",
+    "view": "store/store.go#Store"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.Save` in store/store.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` in main.go calls `Store.Save` (line 12), so a change to it can break that file.",
+    "node": "store/store.go#Store.Save",
+    "view": "store/store.go#Store"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Card.Charge",
+        "id": "internal/pay/card.go#Card.Charge",
+        "file": "internal/pay/card.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` calls `Card.Charge` on line 14 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Logger.Write`?",
+    "choices": [
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`Logger.Write` is written in store/flush.go, lines 7 to 7.",
+    "node": "store/flush.go#Logger.Write",
+    "view": "store/flush.go#Logger"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `New` (from store/store.go)?",
+    "choices": [
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` calls `New` on line 11 of main.go.",
+    "node": "store/store.go#New",
+    "view": "store/store.go"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `New` in store/store.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` in main.go calls `New` (line 11), so a change to it can break that file.",
+    "node": "store/store.go#New",
+    "view": "store/store.go"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Store.Save",
+        "id": "store/store.go#Store.Save",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` calls `Store.Save` on line 12 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Base.Touch`?",
+    "choices": [
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`Base.Touch` is written in store/store.go, lines 6 to 6.",
+    "node": "store/store.go#Base.Touch",
+    "view": "store/store.go#Base"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Card` (from internal/pay/card.go)?",
+    "choices": [
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
+      },
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` calls `Card` on line 13 of main.go.",
+    "node": "internal/pay/card.go#Card",
+    "view": "internal/pay/card.go"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Card.Charge` in internal/pay/card.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` in main.go calls `Card.Charge` (line 14), so a change to it can break that file.",
+    "node": "internal/pay/card.go#Card.Charge",
+    "view": "internal/pay/card.go#Card"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Card",
+        "id": "internal/pay/card.go#Card",
+        "file": "internal/pay/card.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` calls `Card` on line 13 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Base.Touch`?",
+    "choices": [
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Base.Touch` is written in store/store.go, lines 6 to 6.",
+    "node": "store/store.go#Base.Touch",
+    "view": "store/store.go#Base"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Store.Save` (from store/store.go)?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Card.Charge",
+        "id": "internal/pay/card.go#Card.Charge",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` calls `Store.Save` on line 12 of main.go.",
+    "node": "store/store.go#Store.Save",
+    "view": "store/store.go#Store"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.Save` in store/store.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` in main.go calls `Store.Save` (line 12), so a change to it can break that file.",
+    "node": "store/store.go#Store.Save",
+    "view": "store/store.go#Store"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in main.go) call?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      },
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`main` calls `helper` on line 15 of main.go.",
+    "node": "main.go#main",
+    "view": "main.go"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `helper`?",
+    "choices": [
+      {
+        "label": "internal/pay/card.go",
+        "id": "internal/pay/card.go",
+        "file": "internal/pay/card.go"
+      },
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`helper` is written in util.go, lines 3 to 3.",
+    "node": "util.go#helper",
+    "view": "util.go"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `New` (from store/store.go)?",
+    "choices": [
+      {
+        "label": "Logger.Write",
+        "id": "store/flush.go#Logger.Write",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "Store.Save",
+        "id": "store/store.go#Store.Save",
+        "file": "store/store.go"
+      },
+      {
+        "label": "main",
+        "id": "main.go#main",
+        "file": "main.go"
+      },
+      {
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` calls `New` on line 11 of main.go.",
+    "node": "store/store.go#New",
+    "view": "store/store.go"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Card` in internal/pay/card.go. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "store/flush.go",
+        "id": "store/flush.go",
+        "file": "store/flush.go"
+      },
+      {
+        "label": "store/store.go",
+        "id": "store/store.go",
+        "file": "store/store.go"
+      },
+      {
+        "label": "util.go",
+        "id": "util.go",
+        "file": "util.go"
+      },
+      {
+        "label": "main.go",
+        "id": "main.go",
+        "file": "main.go"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`main` in main.go calls `Card` (line 13), so a change to it can break that file.",
+    "node": "internal/pay/card.go#Card",
+    "view": "internal/pay/card.go"
+  }
+]

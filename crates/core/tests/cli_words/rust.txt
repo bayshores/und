@@ -1,0 +1,739 @@
+summary: It holds a library.
+
+{
+  "source": "generated",
+  "steps": [
+    {
+      "title": "What this project is",
+      "text": "A tiny Rust project. The tests scan it and check how much of it gets linked. It holds a library.",
+      "node": null,
+      "view": "root",
+      "page": "about"
+    },
+    {
+      "title": "Its parts",
+      "text": "Library, in `src/`: code that other programs use. Beside it: Tests (1 file), Settings (1 file) and Docs (1 file). An arrow from one box to another means the first uses the second.",
+      "node": null,
+      "view": "root",
+      "page": "parts"
+    },
+    {
+      "title": "Where it starts",
+      "text": "The library starts in `src/lib.rs`. A start is a good first file to read: the rest of the program is reached from there.",
+      "node": null,
+      "view": "root",
+      "page": "starts"
+    },
+    {
+      "title": "What most of the code relies on: model.rs",
+      "text": "The files the most code uses: `model.rs` (used by 2) and `util.rs` (used by 2). A change in one of them reaches every file that uses it.",
+      "why": "The files the most code uses: `model.rs` (used by 2) and `util.rs` (used by 2). A change in one of them reaches every file that uses it.",
+      "node": "src/model.rs",
+      "view": "layer:library"
+    },
+    {
+      "title": "How it is checked",
+      "text": "1 test file checks the code. A test is code that runs other code and checks the result. `it.rs` is the one that reaches the most files. It is in `tests/`.",
+      "node": "tests/it.rs",
+      "view": "layer:test"
+    }
+  ],
+  "explain": "A tiny Rust project. It holds a library. The library starts in src/lib.rs. Much of the code relies on model.rs and util.rs. 1 test file checks it."
+}
+
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `Store.open` (in src/store.rs) call?",
+    "choices": [
+      {
+        "label": "Item.new",
+        "id": "src/model.rs#Item.new",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Describe.name",
+        "id": "src/model.rs#Describe.name",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Store.open` calls `Item.new` on line 11 of src/store.rs.",
+    "node": "src/store.rs#Store.open",
+    "view": "src/store.rs#Store"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Item.new`?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Item.new` is written in src/model.rs, lines 13 to 15.",
+    "node": "src/model.rs#Item.new",
+    "view": "src/model.rs#Item"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Kind.from_name` (from src/model.rs)?",
+    "choices": [
+      {
+        "label": "Store.open",
+        "id": "src/store.rs#Store.open",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "Store.save",
+        "id": "src/store.rs#Store.save",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` calls `Kind.from_name` on line 11 of src/lib.rs.",
+    "node": "src/model.rs#Kind.from_name",
+    "view": "src/model.rs#Kind"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.save` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` in src/lib.rs calls `Store.save` (line 10), so a change to it can break that file.",
+    "node": "src/store.rs#Store.save",
+    "view": "src/store.rs#Store"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in src/lib.rs) call?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Item.new",
+        "id": "src/model.rs#Item.new",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.open",
+        "id": "src/store.rs#Store.open",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`run` calls `Store.open` on line 9 of src/lib.rs.",
+    "node": "src/lib.rs#run",
+    "view": "src/lib.rs"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Describe.describe`?",
+    "choices": [
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`Describe.describe` is written in src/model.rs, lines 4 to 6.",
+    "node": "src/model.rs#Describe.describe",
+    "view": "src/model.rs#Describe"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `helper` (from src/util.rs)?",
+    "choices": [
+      {
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Kind.from_name",
+        "id": "src/model.rs#Kind.from_name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` calls `helper` on line 12 of src/lib.rs.",
+    "node": "src/util.rs#helper",
+    "view": "src/util.rs"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.open` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` in src/lib.rs calls `Store.open` (line 9), so a change to it can break that file.",
+    "node": "src/store.rs#Store.open",
+    "view": "src/store.rs#Store"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in src/lib.rs) call?",
+    "choices": [
+      {
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.open",
+        "id": "src/store.rs#Store.open",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Item.new",
+        "id": "src/model.rs#Item.new",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` calls `Store.open` on line 9 of src/lib.rs.",
+    "node": "src/lib.rs#run",
+    "view": "src/lib.rs"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `run`?",
+    "choices": [
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` is written in src/lib.rs, lines 8 to 14.",
+    "node": "src/lib.rs#run",
+    "view": "src/lib.rs"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Store.save` (from src/store.rs)?",
+    "choices": [
+      {
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` calls `Store.save` on line 10 of src/lib.rs.",
+    "node": "src/store.rs#Store.save",
+    "view": "src/store.rs#Store"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.save` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` in src/lib.rs calls `Store.save` (line 10), so a change to it can break that file.",
+    "node": "src/store.rs#Store.save",
+    "view": "src/store.rs#Store"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in src/lib.rs) call?",
+    "choices": [
+      {
+        "label": "Describe.name",
+        "id": "src/model.rs#Describe.name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` calls `helper` on line 12 of src/lib.rs.",
+    "node": "src/lib.rs#run",
+    "view": "src/lib.rs"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Describe.describe`?",
+    "choices": [
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`Describe.describe` is written in src/model.rs, lines 4 to 6.",
+    "node": "src/model.rs#Describe.describe",
+    "view": "src/model.rs#Describe"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Describe.describe` (from src/model.rs)?",
+    "choices": [
+      {
+        "label": "Store.save",
+        "id": "src/store.rs#Store.save",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "Kind.from_name",
+        "id": "src/model.rs#Kind.from_name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Store.save` calls `Describe.describe` on line 17 of src/store.rs.",
+    "node": "src/model.rs#Describe.describe",
+    "view": "src/model.rs#Describe"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.open` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` in src/lib.rs calls `Store.open` (line 9), so a change to it can break that file.",
+    "node": "src/store.rs#Store.open",
+    "view": "src/store.rs#Store"
+  }
+]
+[
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in src/lib.rs) call?",
+    "choices": [
+      {
+        "label": "Kind.from_name",
+        "id": "src/model.rs#Kind.from_name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Item.new",
+        "id": "src/model.rs#Item.new",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` calls `Kind.from_name` on line 11 of src/lib.rs.",
+    "node": "src/lib.rs#run",
+    "view": "src/lib.rs"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Kind.from_name`?",
+    "choices": [
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`Kind.from_name` is written in src/model.rs, lines 29 to 31.",
+    "node": "src/model.rs#Kind.from_name",
+    "view": "src/model.rs#Kind"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Item.new` (from src/model.rs)?",
+    "choices": [
+      {
+        "label": "Store.save",
+        "id": "src/store.rs#Store.save",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Kind.from_name",
+        "id": "src/model.rs#Kind.from_name",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "Store.open",
+        "id": "src/store.rs#Store.open",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`Store.open` calls `Item.new` on line 11 of src/store.rs.",
+    "node": "src/model.rs#Item.new",
+    "view": "src/model.rs#Item"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.open` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` in src/lib.rs calls `Store.open` (line 9), so a change to it can break that file.",
+    "node": "src/store.rs#Store.open",
+    "view": "src/store.rs#Store"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `Describe.describe` (in src/model.rs) call?",
+    "choices": [
+      {
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "Store.save",
+        "id": "src/store.rs#Store.save",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Describe.name",
+        "id": "src/model.rs#Describe.name",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`Describe.describe` calls `Describe.name` on line 5 of src/model.rs.",
+    "node": "src/model.rs#Describe.describe",
+    "view": "src/model.rs#Describe"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Describe.describe`?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      },
+      {
+        "label": "src/store.rs",
+        "id": "src/store.rs",
+        "file": "src/store.rs"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Describe.describe` is written in src/model.rs, lines 4 to 6.",
+    "node": "src/model.rs#Describe.describe",
+    "view": "src/model.rs#Describe"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `helper` (from src/util.rs)?",
+    "choices": [
+      {
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "Store.open",
+        "id": "src/store.rs#Store.open",
+        "file": "src/store.rs"
+      },
+      {
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`run` calls `helper` on line 12 of src/lib.rs.",
+    "node": "src/util.rs#helper",
+    "view": "src/util.rs"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.save` in src/store.rs. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/model.rs",
+        "id": "src/model.rs",
+        "file": "src/model.rs"
+      },
+      {
+        "label": "src/lib.rs",
+        "id": "src/lib.rs",
+        "file": "src/lib.rs"
+      },
+      {
+        "label": "src/util.rs",
+        "id": "src/util.rs",
+        "file": "src/util.rs"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` in src/lib.rs calls `Store.save` (line 10), so a change to it can break that file.",
+    "node": "src/store.rs#Store.save",
+    "view": "src/store.rs#Store"
+  }
+]
