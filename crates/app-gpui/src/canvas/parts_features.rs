@@ -1,0 +1,1256 @@
+//! The picture by feature (boards B2 and B3): the strips of the features
+//! an agent found, how their boxes look while the agent works, the
+//! feature names lying on their strips, the mark line that says which
+//! agent wrote the words, and the agent's warnings as a stub with a note.
+//!
+//! Like `parts_frame.rs`, everything here is worked out without a window,
+//! as drawing commands. The strips themselves are placed by
+//! `und_core::layout_features`; the frame draws them like any ground.
+//! The screens that show this picture come with #204 and #205; until
+//! then only the tests and the check pictures draw it.
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "shown by the screens of #204 and #205")
+)]
+
+use std::collections::BTreeSet;
+
+use gpui::{point, FontWeight};
+use und_core::explain::{Explained, NoteKind as SaidKind};
+use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
+use und_core::view::GraphIndex;
+
+use crate::canvas::draw::key::Faces;
+use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_follow::{faces_for, Look, StopOn};
+use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
+
+/// The size of a feature's name on its strip, and of the mark line.
+pub const FEATURE_NAME_SIZE: f32 = 20.0;
+pub const MARK_SIZE: f32 = 16.0;
+
+/// How far along the strip, toward the gap, a warning's stub reaches from
+/// its block, in scene units.
+const STUB_LENGTH: f32 = 70.0;
+const STUB_HEIGHT: f32 = 3.0;
+
+/// One warning the agent wrote, found on the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaidWarning {
+    /// The feature's place in `Explained::features`.
+    pub feature: usize,
+    /// The block the warning is about.
+    pub block: BlockRef,
+    /// The agent's words.
+    pub text: String,
+    /// The file's path in the project, and the line.
+    pub path: String,
+    pub line: u32,
+}
+
+impl SaidWarning {
+    /// "src/api.ts:24".
+    pub fn said(&self) -> String {
+        format!("{}:{}", self.path, self.line)
+    }
+}
+
+/// What an agent wrote about a project, with what of it the picture
+/// needs: made once from the map, then drawn in every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeatureWords {
+    pub explained: Explained,
+    /// The warnings that stand on a block of the picture, in the order of
+    /// the recipe.
+    pub warnings: Vec<SaidWarning>,
+    /// The names of the functions on the picture: in the agent's words
+    /// they are code, drawn in the code font.
+    pub code_names: BTreeSet<String>,
+    /// The nodes of each feature's functions, by feature: on a picture
+    /// with no strips (the exact one), a block looks like its features.
+    pub members: Vec<BTreeSet<usize>>,
+    /// The same nodes in the agent's order.
+    pub order: Vec<Vec<usize>>,
+}
+
+impl FeatureWords {
+    pub fn of(index: &GraphIndex, scene: &PartsScene, explained: &Explained) -> Self {
+        let nodes = index.nodes();
+        let blocks: Vec<(BlockRef, usize)> = blocks_of(scene).collect();
+        let code_names = blocks
+            .iter()
+            .filter(|(at, node)| scene.grounds[at.ground].slabs[at.slab].file != *node)
+            .map(|(_, node)| nodes[*node].name.clone())
+            .collect();
+        let mut warnings = Vec::new();
+        for key in &explained.recipe.order {
+            let Some(feature) = explained.features.iter().position(|f| &f.key == key) else {
+                continue;
+            };
+            for note in &explained.features[feature].body.notes {
+                if note.kind != SaidKind::Warning {
+                    continue;
+                }
+                let Some(node) = index.node_index(&note.at) else {
+                    continue;
+                };
+                // The block on the feature's own strip first, else any.
+                let on_strip = |at: &BlockRef| scene.grounds[at.ground].feature == Some(feature);
+                let found = blocks
+                    .iter()
+                    .filter(|(_, n)| *n == node)
+                    .map(|(at, _)| *at)
+                    .min_by_key(|at| !on_strip(at));
+                let Some(block) = found else {
+                    continue;
+                };
+                let path = note.at.split('#').next().unwrap_or(&note.at).to_string();
+                warnings.push(SaidWarning {
+                    feature,
+                    block,
+                    text: note.text.clone(),
+                    path,
+                    line: note.line,
+                });
+            }
+        }
+        let order: Vec<Vec<usize>> = explained
+            .features
+            .iter()
+            .map(|feature| {
+                feature
+                    .body
+                    .functions
+                    .iter()
+                    .filter_map(|id| index.node_index(id))
+                    .collect()
+            })
+            .collect();
+        let members = order
+            .iter()
+            .map(|nodes| nodes.iter().copied().collect())
+            .collect();
+        Self {
+            explained: explained.clone(),
+            warnings,
+            code_names,
+            members,
+            order,
+        }
+    }
+
+    /// The agent's name, for the mark line.
+    pub fn agent(&self) -> &str {
+        &self.explained.agent
+    }
+}
+
+/// Every block of `scene` with its node.
+fn blocks_of(scene: &PartsScene) -> impl Iterator<Item = (BlockRef, usize)> + '_ {
+    scene.grounds.iter().enumerate().flat_map(|(g, ground)| {
+        ground.slabs.iter().enumerate().flat_map(move |(s, slab)| {
+            slab.blocks.iter().enumerate().map(move |(b, block)| {
+                (
+                    BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    },
+                    block.node,
+                )
+            })
+        })
+    })
+}
+
+/// How far an agent's run has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<'a> {
+    /// No run is going on: the features are shown (board B3).
+    Shown,
+    /// The agent looks for the features; none is known yet. The exact
+    /// picture is drawn, every box dim.
+    Waiting,
+    /// The agent reads the way through feature `key`; the ways of `done`
+    /// are stored (board B2).
+    Reading { key: &'a str, done: &'a [String] },
+    /// The ways of `done` are stored, and no other is being read.
+    Done(&'a [String]),
+}
+
+/// The picture by feature, for the frame (`PartsMode::explained`).
+#[derive(Clone, Copy, Debug)]
+pub struct ExplainedMode<'a> {
+    /// The name of the agent that runs, known before its words.
+    pub agent: &'a str,
+    /// The features, once they are known.
+    pub words: Option<&'a FeatureWords>,
+    pub progress: Progress<'a>,
+}
+
+impl<'a> ExplainedMode<'a> {
+    /// The key of the feature of ground `g`, on a feature ground.
+    fn key_of(&self, scene: &PartsScene, g: usize) -> Option<&'a str> {
+        let feature = scene.grounds.get(g)?.feature?;
+        let words = self.words?;
+        Some(words.explained.features.get(feature)?.key.as_str())
+    }
+
+    /// The look of the boxes of feature `key` (`None` on a ground that is
+    /// no feature's); `None` when they keep their own look.
+    fn feature_look(&self, key: Option<&str>) -> Option<Look> {
+        match self.progress {
+            Progress::Shown => None,
+            Progress::Waiting => Some(Look::Dim),
+            Progress::Reading { key: reading, done } => Some(match key {
+                Some(key) if key == reading => Look::Now,
+                Some(key) if done.iter().any(|d| d == key) => Look::Done,
+                _ => Look::Dim,
+            }),
+            Progress::Done(done) => Some(match key {
+                Some(key) if done.iter().any(|d| d == key) => Look::Done,
+                _ => Look::Dim,
+            }),
+        }
+    }
+
+    /// The look of a bridge: that of the feature that sends it.
+    pub fn bridge_look(&self, scene: &PartsScene, b: usize) -> Option<Look> {
+        let bridge = scene.bridges.get(b)?;
+        if let Some(key) = self.key_of(scene, bridge.from_slab.ground) {
+            return self.feature_look(Some(key));
+        }
+        // On a picture with no strips: the features of its ends.
+        let ends = bridge
+            .from_block
+            .into_iter()
+            .chain([bridge.to_block])
+            .filter_map(|at| self.member_look(scene.block(at).node));
+        ends.max_by_key(|look| rank(*look))
+            .or_else(|| self.feature_look(None))
+    }
+
+    /// The look a node takes from the features it belongs to, the one
+    /// furthest along; `None` when it belongs to none.
+    fn member_look(&self, node: usize) -> Option<Look> {
+        let words = self.words?;
+        words
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, nodes)| nodes.contains(&node))
+            .filter_map(|(f, _)| self.feature_look(Some(&words.explained.features[f].key)))
+            .max_by_key(|look| rank(*look))
+    }
+
+    /// The blocks of feature `key`, in the order of the picture: its strip,
+    /// or else the blocks of its functions.
+    fn feature_blocks(&self, scene: &PartsScene, key: &str) -> Vec<BlockRef> {
+        if let Some(g) = (0..scene.grounds.len()).find(|&g| self.key_of(scene, g) == Some(key)) {
+            let mut blocks: Vec<BlockRef> = blocks_on(scene, g).collect();
+            // From the far end to the gap.
+            blocks.sort_by(|a, b| scene.block(*b).area.z.total_cmp(&scene.block(*a).area.z));
+            return blocks;
+        }
+        let Some(words) = self.words else {
+            return Vec::new();
+        };
+        let Some(f) = words.explained.features.iter().position(|f| f.key == key) else {
+            return Vec::new();
+        };
+        // In the agent's order of the functions.
+        let mut blocks: Vec<(usize, BlockRef)> = blocks_of(scene)
+            .filter_map(|(at, node)| Some((words.order[f].iter().position(|n| *n == node)?, at)))
+            .collect();
+        blocks.sort_by_key(|(place, _)| *place);
+        blocks.into_iter().map(|(_, at)| at).collect()
+    }
+
+    /// The look of a box on `on`. A block of an answering ground looks
+    /// like the feature that sends to it that is furthest along.
+    pub fn look(&self, scene: &PartsScene, on: StopOn) -> Option<Look> {
+        let ground = match on {
+            StopOn::Block(at) => at.ground,
+            StopOn::Slab(at) => at.ground,
+            StopOn::Nowhere => return None,
+        };
+        if let Some(key) = self.key_of(scene, ground) {
+            return self.feature_look(Some(key));
+        }
+        let StopOn::Block(at) = on else {
+            return self.feature_look(None);
+        };
+        if let Some(look) = self.member_look(scene.block(at).node) {
+            return Some(look);
+        }
+        scene
+            .bridges
+            .iter()
+            .enumerate()
+            .filter(|(_, bridge)| bridge.to_block == at)
+            .filter_map(|(b, _)| self.bridge_look(scene, b))
+            .max_by_key(|look| rank(*look))
+            .or_else(|| self.feature_look(None))
+    }
+
+    /// The first block of each done feature, for its check flag.
+    pub fn checked(&self, scene: &PartsScene) -> Vec<BlockRef> {
+        let done = match self.progress {
+            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Shown | Progress::Waiting => return Vec::new(),
+        };
+        done.iter()
+            .filter_map(|key| self.feature_blocks(scene, key).first().copied())
+            .collect()
+    }
+
+    /// The block the "reading this now" note stands on.
+    pub fn reading_block(&self, scene: &PartsScene) -> Option<BlockRef> {
+        let Progress::Reading { key, .. } = self.progress else {
+            return None;
+        };
+        self.feature_blocks(scene, key).first().copied()
+    }
+
+    /// The last feature done and the block its note stands on: the block
+    /// of its strip nearest the gap.
+    pub fn last_done(&self, scene: &PartsScene) -> Option<(String, BlockRef)> {
+        let done = match self.progress {
+            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Shown | Progress::Waiting => return None,
+        };
+        let key = done.last()?;
+        let words = self.words?;
+        let feature = words.explained.features.iter().find(|f| &f.key == key)?;
+        let last = self.feature_blocks(scene, key).last().copied()?;
+        Some((feature.name.clone(), last))
+    }
+
+    /// The warning shown on the picture: the first in the recipe's order,
+    /// once the run is over.
+    pub fn warning(&self) -> Option<&'a SaidWarning> {
+        match self.progress {
+            Progress::Shown => self.words?.warnings.first(),
+            _ => None,
+        }
+    }
+}
+
+/// How far along a look is, to pick the one furthest along.
+fn rank(look: Look) -> u8 {
+    match look {
+        Look::Now => 3,
+        Look::Done => 2,
+        Look::Lit | Look::Later => 1,
+        Look::Dim => 0,
+    }
+}
+
+/// The first block of ground `g`: the one farthest from the gap.
+#[cfg(test)]
+fn first_block(scene: &PartsScene, g: usize) -> Option<BlockRef> {
+    blocks_on(scene, g).max_by(|a, b| {
+        let z = |at: &BlockRef| scene.block(*at).area.z;
+        z(a).total_cmp(&z(b))
+    })
+}
+
+fn blocks_on(scene: &PartsScene, g: usize) -> impl Iterator<Item = BlockRef> + '_ {
+    scene.grounds[g]
+        .slabs
+        .iter()
+        .enumerate()
+        .flat_map(move |(s, slab)| {
+            (0..slab.blocks.len()).map(move |b| BlockRef {
+                ground: g,
+                slab: s,
+                block: b,
+            })
+        })
+}
+
+/// The faces of a box in look `look`, its own faces `base`. A feature
+/// being read takes the accent look (the lit bridge's), a done one the
+/// light look of the stop the reader is at.
+pub fn faces(look: Look, base: Faces, colors: &PartsColors) -> Faces {
+    use crate::canvas::parts_frame::mix;
+    match look {
+        Look::Now => Faces {
+            top: colors.accent,
+            left: mix(colors.canvas, colors.accent, 0.78),
+            right: mix(colors.canvas, colors.accent, 0.6),
+            edge: colors.accent,
+        },
+        Look::Done => faces_for(Look::Now, base, colors),
+        other => faces_for(other, base, colors),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+/// The top line of the picture by feature: the agent's sentence about the
+/// project, its name in the accent color when the sentence starts with
+/// it; while the agent works, what it does.
+pub fn top_line_pieces(
+    mode: &ExplainedMode,
+    project: &str,
+    colors: &PartsColors,
+    size: f32,
+) -> Vec<Piece> {
+    let agent = mode.agent;
+    match (mode.progress, mode.words) {
+        (Progress::Shown, Some(words)) => {
+            let summary = words.explained.summary.trim_end_matches('.');
+            match summary.strip_prefix(project) {
+                Some(rest) if !project.is_empty() => vec![
+                    Piece::plain(project, colors.accent, size).bold(),
+                    Piece::plain(rest.trim_start(), colors.text, size).bold(),
+                ],
+                _ => vec![Piece::plain(summary, colors.text, size).bold()],
+            }
+        }
+        _ => vec![
+            Piece::plain(agent, colors.accent, size).bold(),
+            Piece::plain(
+                "is reading your code to see what this project does",
+                colors.text,
+                size,
+            )
+            .bold(),
+        ],
+    }
+}
+
+/// The mark line under the agent's words: "Claude Code wrote this". `None`
+/// while no words of the agent are on screen.
+pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
+    let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
+    Some(vec![Piece::plain(
+        &format!("{} wrote this", words.agent()),
+        colors.accent,
+        MARK_SIZE,
+    )])
+}
+
+/// The note of a warning: the agent's words in the warning color, names
+/// of code in the code font and bold, and the place under it in the
+/// accent color.
+pub fn warning_pieces(
+    warning: &SaidWarning,
+    code_names: &BTreeSet<String>,
+    colors: &PartsColors,
+    size: f32,
+    place_size: f32,
+) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut plain = String::new();
+    let flush = |plain: &mut String, pieces: &mut Vec<Piece>| {
+        if !plain.is_empty() {
+            pieces.push(Piece::plain(plain.trim(), colors.warning, size));
+            plain.clear();
+        }
+    };
+    for word in warning.text.split_whitespace() {
+        let bare = word.trim_end_matches([',', '.', ';', ':', '!', '?']);
+        if code_names.contains(bare) {
+            flush(&mut plain, &mut pieces);
+            pieces.push(Piece::plain(bare, colors.warning, size).mono().bold());
+            let rest = &word[bare.len()..];
+            if !rest.is_empty() {
+                pieces.push(Piece::plain(rest, colors.warning, size));
+            }
+        } else {
+            plain.push_str(word);
+            plain.push(' ');
+        }
+    }
+    flush(&mut plain, &mut pieces);
+    pieces.push(
+        Piece::plain(&warning.said(), colors.accent, place_size)
+            .mono()
+            .on_new_row(),
+    );
+    pieces
+}
+
+/// The notes of the agent at work: "reading this now" in the accent
+/// color, and "uploading a video, done. click it to look".
+pub fn reading_pieces(colors: &PartsColors, size: f32) -> Vec<Piece> {
+    vec![Piece::plain("reading this now", colors.accent, size)]
+}
+
+pub fn done_pieces(name: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
+    vec![Piece::plain(
+        &format!("{}, done. click it to look", name.to_lowercase()),
+        colors.text,
+        size,
+    )]
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+/// Each feature's name, lying on its strip at the far end, in white bold.
+pub fn feature_name_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &FeatureWords,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+    alpha: impl Fn(usize) -> f32,
+) {
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        let Some(feature) = ground.feature.and_then(|f| words.explained.features.get(f)) else {
+            continue;
+        };
+        let opacity = alpha(g);
+        if opacity <= 0.0 {
+            continue;
+        }
+        let a = ground.area;
+        let top = a.y + a.height;
+        let far = a.z + a.depth;
+        let near = far - und_core::layout_features::NAME_DEPTH;
+        let band = [
+            view.at(a.x, top, far),
+            view.at(a.x + a.width, top, far),
+            view.at(a.x + a.width, top, near),
+            view.at(a.x, top, near),
+        ];
+        // The name runs along the widest line across the band, its
+        // height kept inside it.
+        let name = feature.name.to_lowercase();
+        let _ = measure.width(&name, FEATURE_NAME_SIZE, FontWeight::BOLD, false);
+        let (left, middle_y) = widest_row(&band, 22.0);
+        ops.push(DrawOp::Text {
+            text: name,
+            at: point(left + 12.0, middle_y - 14.0),
+            size: FEATURE_NAME_SIZE,
+            line_height: 28.0,
+            color: colors.text.opacity(opacity),
+            weight: FontWeight::BOLD,
+            mono: false,
+            halo: None,
+            what: Thing::FeatureName(g),
+        });
+    }
+}
+
+/// The row of `height` across the convex shape `points` that is widest
+/// over its whole height: its left end and its middle.
+fn widest_row(points: &[Pt], height: f32) -> (f32, f32) {
+    let span = |y: f32| {
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for k in 0..points.len() {
+            let (a, b) = (points[k], points[(k + 1) % points.len()]);
+            if (a.y - y) * (b.y - y) > 0.0 || a.y == b.y {
+                continue;
+            }
+            let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+            low = low.min(x);
+            high = high.max(x);
+        }
+        (low, high)
+    };
+    let top = points.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    let bottom = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+    let mut best = (f32::MIN, points[0].x, (top + bottom) / 2.0);
+    let steps = 24;
+    for k in 0..=steps {
+        let middle =
+            top + height / 2.0 + (bottom - top - height).max(0.0) * k as f32 / steps as f32;
+        let (a, b) = (span(middle - height / 2.0), span(middle + height / 2.0));
+        let (low, high) = (a.0.max(b.0), a.1.min(b.1));
+        if high - low > best.0 {
+            best = (high - low, low, middle);
+        }
+    }
+    (best.1, best.2)
+}
+
+/// The stub of a warning: a short bar in the warning color lying on the
+/// strip beside its block, toward the gap, with a dot at its free end.
+/// Returns the dot, where the note's line starts.
+pub fn stub_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    warning: &SaidWarning,
+    number: usize,
+    colors: &PartsColors,
+) -> Pt {
+    let area = stub_area(scene, warning);
+    let what = Thing::Stub(number);
+    let corners = |y: f32| {
+        [
+            view.at(area.x, y, area.z),
+            view.at(area.x + area.width, y, area.z),
+            view.at(area.x + area.width, y, area.z + area.depth),
+            view.at(area.x, y, area.z + area.depth),
+        ]
+    };
+    let low = corners(area.y);
+    let high = corners(area.y + area.height);
+    let warm = colors.warning;
+    // Its two faces toward the viewer, then its top.
+    for (k, shade) in [(0usize, 0.55), (1usize, 0.7)] {
+        let (a, b) = (k, (k + 1) % 4);
+        ops.push(DrawOp::Polygon {
+            points: vec![low[a], low[b], high[b], high[a]],
+            fill: crate::canvas::parts_frame::mix(colors.canvas, warm, shade),
+            edge: None,
+            what,
+        });
+    }
+    ops.push(DrawOp::Polygon {
+        points: high.to_vec(),
+        fill: warm,
+        edge: None,
+        what,
+    });
+    let dot = stub_dot(scene, view, warning);
+    ops.push(DrawOp::Ellipse {
+        center: dot,
+        rx: 3.5,
+        ry: 3.5,
+        color: colors.white,
+        what,
+    });
+    dot
+}
+
+/// The free end of a warning's stub on the screen, where its note's line
+/// starts.
+pub fn stub_dot(scene: &PartsScene, view: &FrameView, warning: &SaidWarning) -> Pt {
+    let area = stub_area(scene, warning);
+    view.at(area.x + area.width / 2.0, area.y + area.height, area.z)
+}
+
+/// Where a warning's stub lies in the scene.
+fn stub_area(scene: &PartsScene, warning: &SaidWarning) -> Box3 {
+    let block = scene.block(warning.block).area;
+    let ground = scene.grounds[warning.block.ground].area;
+    // Beside the block on its low-x side, where the strip has its lanes,
+    // from the block's near end toward the gap, kept on the strip.
+    let x = (block.x - BRIDGE_WIDTH * 1.5).max(ground.x + 2.0);
+    let end = (block.z - STUB_LENGTH).max(ground.z + 4.0);
+    Box3 {
+        x,
+        y: ground.y + ground.height,
+        z: end,
+        width: BRIDGE_WIDTH,
+        height: STUB_HEIGHT,
+        depth: block.z + block.depth * 0.5 - end,
+    }
+}
+
+/// Which ground of each side draws the side's name, on a picture by
+/// feature: the first of the side. `None` for grounds that do not.
+pub fn names_side(scene: &PartsScene, g: usize) -> Option<Box3> {
+    let side: GroundSide = scene.grounds[g].side;
+    let first = scene
+        .grounds
+        .iter()
+        .position(|ground| ground.side == side)?;
+    if first != g {
+        return None;
+    }
+    let mut low = [f32::MAX; 3];
+    let mut high = [f32::MIN; 3];
+    for ground in scene.grounds.iter().filter(|ground| ground.side == side) {
+        let a = ground.area;
+        for (k, (from, length)) in [(a.x, a.width), (a.y, a.height), (a.z, a.depth)]
+            .into_iter()
+            .enumerate()
+        {
+            low[k] = low[k].min(from);
+            high[k] = high[k].max(from + length);
+        }
+    }
+    Some(Box3 {
+        x: low[0],
+        y: low[1],
+        z: low[2],
+        width: high[0] - low[0],
+        height: high[1] - low[1],
+        depth: high[2] - low[2],
+    })
+}
+
+/// `true` when the scene is a picture by feature.
+pub fn by_feature(scene: &PartsScene) -> bool {
+    scene.grounds.iter().any(|ground| ground.feature.is_some())
+}
+
+/// Projects by feature for the tests and the check pictures: a project
+/// scanned in a folder of its own, with a canned answer of an agent
+/// stored.
+#[cfg(test)]
+pub(crate) mod sample {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use und_core::explain::{apply_features, Explained, Note, NoteKind};
+    use und_core::layout_features::build_feature_strips;
+    use und_core::layout_parts::{build_parts, PartsScene};
+    use und_core::requests::requests_in_store;
+    use und_core::store::Store;
+    use und_core::view::GraphIndex;
+    use und_core::{scan, ScanOptions};
+
+    use super::FeatureWords;
+    use crate::canvas::parts_frame::PartsWords;
+
+    /// A picture by feature, and the exact picture of the same project.
+    pub struct FeaturePicture {
+        pub scene: PartsScene,
+        pub words: PartsWords,
+        pub said: FeatureWords,
+        pub exact: PartsScene,
+        pub exact_words: PartsWords,
+        /// The same answer, found on the exact picture.
+        pub exact_said: FeatureWords,
+    }
+
+    fn copy_folder(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// The folder of the repository's own files.
+    fn repository() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// Scans `root` and stores `answer`; `change` may change what was
+    /// stored before the picture is made.
+    fn picture_of(
+        root: &Path,
+        answer: &str,
+        project: &str,
+        change: impl FnOnce(&mut Explained),
+    ) -> FeaturePicture {
+        let db = root.with_extension("db");
+        let _ = fs::remove_file(&db);
+        scan(&ScanOptions {
+            root: root.to_path_buf(),
+            db_path: Some(db.clone()),
+            force: true,
+        })
+        .expect("the project scans");
+        let mut store = Store::open(&db).unwrap();
+        apply_features(&mut store, answer, "Claude Code").expect("the answer is stored");
+        let mut explained = store.explained().unwrap().expect("features are stored");
+        change(&mut explained);
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let requests = requests_in_store(&index, &store).unwrap();
+        drop(store);
+        let _ = fs::remove_file(&db);
+        let scene = build_feature_strips(&index, &requests, &explained).expect("strips");
+        let exact = build_parts(&index, &requests).expect("the exact picture");
+        FeaturePicture {
+            words: PartsWords::of(&index, &scene, project),
+            said: FeatureWords::of(&index, &scene, &explained),
+            exact_words: PartsWords::of(&index, &exact, project),
+            exact_said: FeatureWords::of(&index, &exact, &explained),
+            scene,
+            exact,
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "und-features-{name}-{}-{number}",
+            std::process::id()
+        ))
+    }
+
+    /// `fixtures/webapp` with the canned answer `good.json`; with
+    /// `warning`, the agent also warns about `listScans`.
+    pub fn webapp(name: &str, warning: bool) -> FeaturePicture {
+        let root = folder(name);
+        let _ = fs::remove_dir_all(&root);
+        copy_folder(&repository().join("fixtures/webapp"), &root);
+        let answer =
+            fs::read_to_string(repository().join("crates/core/tests/explain/good.json")).unwrap();
+        let picture = picture_of(&root, &answer, "scan-videos", |explained| {
+            if warning {
+                let past = explained
+                    .features
+                    .iter_mut()
+                    .find(|feature| feature.key == "looking-at-past-scans")
+                    .expect("the feature of past scans");
+                past.body.notes.push(Note {
+                    at: "src/api.ts#listScans".to_string(),
+                    line: 21,
+                    kind: NoteKind::Warning,
+                    text: "older scans never show, listScans asks for ten at most".to_string(),
+                });
+            }
+        });
+        let _ = fs::remove_dir_all(&root);
+        picture
+    }
+
+    /// A web app of `count` files with two senders each and a server that
+    /// answers them, and one feature for each file.
+    pub fn many(count: usize) -> FeaturePicture {
+        let root = folder("many");
+        let _ = fs::remove_dir_all(&root);
+        let mut server = String::from("from fastapi import FastAPI\n\napp = FastAPI()\n\n");
+        let mut features = Vec::new();
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "web/package.json",
+            "{ \"name\": \"web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+        );
+        write(
+            "server/pyproject.toml",
+            "[project]\nname = \"server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+        );
+        for file in 0..count {
+            let mut web = String::new();
+            for function in 0..2 {
+                web.push_str(&format!(
+                    "export async function f{file}_{function}() {{\n  await fetch('/r{file}/{function}');\n}}\n"
+                ));
+                server.push_str(&format!(
+                    "@app.get(\"/r{file}/{function}\")\ndef h{file}_{function}():\n    pass\n\n"
+                ));
+            }
+            write(&format!("web/src/f{file:02}.ts"), &web);
+            features.push(format!(
+                "{{ \"name\": \"doing thing {file}\", \"about\": \"thing {file}\", \"functions\": [\"web/src/f{file:02}.ts#f{file}_0\", \"web/src/f{file:02}.ts#f{file}_1\"], \"requests\": [\"GET /r{file}/0\", \"GET /r{file}/1\"] }}"
+            ));
+        }
+        write("server/app.py", &server);
+        let answer = format!(
+            "{{ \"summary\": \"web keeps {count} things\", \"features\": [{}] }}",
+            features.join(", ")
+        );
+        let picture = picture_of(&root, &answer, "web", |_| {});
+        let _ = fs::remove_dir_all(&root);
+        picture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::FontWeight;
+
+    use super::sample::{self, FeaturePicture};
+    use super::*;
+    use crate::canvas::parts_frame::{
+        build_frame, Frame, FrameInput, Measure, NoteKind, PartsMode, FIRST_CAMERA,
+    };
+    use crate::theme::ThemeTokens;
+    use und_core::layout_parts::SlabRef;
+
+    struct CharMeasure;
+
+    impl Measure for CharMeasure {
+        fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+            let per = if mono {
+                0.6
+            } else if weight == FontWeight::BOLD {
+                0.58
+            } else {
+                0.54
+            };
+            text.chars().count() as f32 * size * per
+        }
+    }
+
+    fn webapp() -> &'static FeaturePicture {
+        static PICTURE: std::sync::OnceLock<FeaturePicture> = std::sync::OnceLock::new();
+        PICTURE.get_or_init(|| sample::webapp("frame", true))
+    }
+
+    fn frame(
+        scene: &PartsScene,
+        words: &crate::canvas::parts_frame::PartsWords,
+        mode: ExplainedMode,
+        t: f32,
+        reduce_motion: bool,
+    ) -> Frame {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        build_frame(
+            &FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(mode),
+                    ..PartsMode::default()
+                },
+            },
+            &CharMeasure,
+        )
+    }
+
+    fn shown(picture: &FeaturePicture) -> Frame {
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Shown,
+        };
+        frame(&picture.scene, &picture.words, mode, 30.0, true)
+    }
+
+    fn texts(frame: &Frame, what: impl Fn(Thing) -> bool) -> Vec<String> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drawn(frame: &Frame, what: Thing) -> bool {
+        frame.ops.iter().any(|op| op.what() == what)
+    }
+
+    /// The top face of a box: its lightest polygon.
+    fn top_of(frame: &Frame, what: Thing) -> Option<gpui::Hsla> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Polygon { fill, what: w, .. } if *w == what => Some(*fill),
+                _ => None,
+            })
+            .max_by(|a, b| a.l.total_cmp(&b.l))
+    }
+
+    fn ground_of(picture: &FeaturePicture, key: &str) -> usize {
+        let feature = picture
+            .said
+            .explained
+            .features
+            .iter()
+            .position(|f| f.key == key)
+            .unwrap();
+        picture
+            .scene
+            .grounds
+            .iter()
+            .position(|ground| ground.feature == Some(feature))
+            .unwrap()
+    }
+
+    fn blocks_of_ground(picture: &FeaturePicture, g: usize) -> Vec<BlockRef> {
+        blocks_on(&picture.scene, g).collect()
+    }
+
+    #[test]
+    fn each_feature_lies_on_its_strip_with_its_name_and_no_slab() {
+        let picture = webapp();
+        let frame = shown(picture);
+        let strips: Vec<usize> = (0..picture.scene.grounds.len())
+            .filter(|&g| picture.scene.grounds[g].feature.is_some())
+            .collect();
+        assert_eq!(strips.len(), 3);
+        for &g in &strips {
+            assert!(drawn(&frame, Thing::Ground(g)));
+            let feature = picture.scene.grounds[g].feature.unwrap();
+            assert_eq!(
+                texts(&frame, |what| what == Thing::FeatureName(g)),
+                [picture.said.explained.features[feature].name.to_lowercase()]
+            );
+            for (s, slab) in picture.scene.grounds[g].slabs.iter().enumerate() {
+                assert!(!slab.drawn);
+                let at = SlabRef { ground: g, slab: s };
+                assert!(!drawn(&frame, Thing::Slab(at)), "no slab on a strip");
+                assert!(
+                    !drawn(&frame, Thing::FileName(at)),
+                    "no file name on a strip"
+                );
+            }
+        }
+        // The part names, once each.
+        let names = texts(&frame, |what| matches!(what, Thing::GroundName(_)));
+        assert_eq!(names, ["web app", "server"]);
+        // The headline is the agent's, and the mark says who wrote it.
+        let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
+        assert!(line.starts_with("scan-videos lets you"), "{line}");
+        assert_eq!(
+            texts(&frame, |what| what == Thing::Mark).join(" "),
+            "Claude Code wrote this"
+        );
+        // No keys yet: they come with the screens.
+        assert!(texts(&frame, |what| matches!(what, Thing::KeyWords(_))).is_empty());
+    }
+
+    #[test]
+    fn a_warning_draws_its_stub_its_words_and_its_place() {
+        let picture = webapp();
+        let frame = shown(picture);
+        assert!(drawn(&frame, Thing::Stub(0)));
+        let note = texts(&frame, |what| what == Thing::Note(NoteKind::Said(0)));
+        assert_eq!(note.last().map(String::as_str), Some("src/api.ts:21"));
+        assert!(note.contains(&"listScans".to_string()), "{note:?}");
+        // The code name is in the code font.
+        let mono = frame.ops.iter().any(|op| {
+            matches!(op, DrawOp::Text { text, mono: true, what: Thing::Note(NoteKind::Said(0)), .. } if text == "listScans")
+        });
+        assert!(mono);
+        // The stub stands beside its block, on that block's strip.
+        let warning = &picture.said.warnings[0];
+        assert_eq!(
+            picture.scene.grounds[warning.block.ground].feature,
+            Some(warning.feature)
+        );
+
+        let plain = sample::webapp("plain", false);
+        let frame = shown(&plain);
+        assert!(!frame
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Stub(_))));
+        assert!(!frame
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Note(NoteKind::Said(_)))));
+    }
+
+    #[test]
+    fn while_the_agent_looks_for_features_every_box_is_dim() {
+        let picture = webapp();
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: None,
+            progress: Progress::Waiting,
+        };
+        let waiting = frame(&picture.exact, &picture.exact_words, mode, 30.0, false);
+        let normal = {
+            let colors = PartsColors::of(&ThemeTokens::static_noir());
+            build_frame(
+                &FrameInput {
+                    scene: &picture.exact,
+                    words: &picture.exact_words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: false,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode::default(),
+                },
+                &CharMeasure,
+            )
+        };
+        for (at, _) in blocks_of(&picture.exact) {
+            let what = Thing::Block(at);
+            assert!(top_of(&waiting, what).unwrap().l < top_of(&normal, what).unwrap().l);
+        }
+        let line = texts(&waiting, |what| what == Thing::TopLine).join(" ");
+        assert_eq!(
+            line,
+            "Claude Code is reading your code to see what this project does"
+        );
+        assert!(!drawn(&waiting, Thing::Mark), "no words of the agent yet");
+        // The light still travels on the bridges.
+        assert!(waiting
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Light(_))));
+    }
+
+    #[test]
+    fn the_feature_being_read_is_lit_and_a_done_one_has_its_check() {
+        let picture = webapp();
+        let done = vec!["uploading-a-video".to_string()];
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Reading {
+                key: "looking-at-past-scans",
+                done: &done,
+            },
+        };
+        let frame = frame(&picture.scene, &picture.words, mode, 30.0, true);
+        let normal = shown(picture);
+        let reading = ground_of(picture, "looking-at-past-scans");
+        let finished = ground_of(picture, "uploading-a-video");
+        let waiting = ground_of(picture, "keeping-scans-on-the-server");
+        let light = |frame: &Frame, at: BlockRef| top_of(frame, Thing::Block(at)).unwrap().l;
+        for at in blocks_of_ground(picture, reading) {
+            assert!(light(&frame, at) > light(&normal, at), "being read is lit");
+        }
+        for at in blocks_of_ground(picture, finished) {
+            assert!(light(&frame, at) > light(&normal, at), "done is light");
+        }
+        for at in blocks_of_ground(picture, waiting) {
+            assert!(
+                light(&frame, at) < light(&normal, at),
+                "not read yet is dim"
+            );
+        }
+        // Being read takes the accent look, done the light one.
+        let reading_top =
+            top_of(&frame, Thing::Block(blocks_of_ground(picture, reading)[0])).unwrap();
+        let done_top =
+            top_of(&frame, Thing::Block(blocks_of_ground(picture, finished)[0])).unwrap();
+        assert!(reading_top.s > done_top.s);
+        assert_eq!(
+            texts(&frame, |what| what == Thing::Note(NoteKind::Reading)).join(" "),
+            "reading this now"
+        );
+        assert_eq!(
+            texts(&frame, |what| what == Thing::Note(NoteKind::Finished)).join(" "),
+            "uploading a video, done. click it to look"
+        );
+        assert!(drawn(&frame, Thing::Check(finished)));
+        assert!(!drawn(&frame, Thing::Check(reading)));
+        // The check stands on the strip's first block.
+        let first = first_block(&picture.scene, finished).unwrap();
+        let view = frame.view.unwrap();
+        let foot = crate::canvas::parts_frame::flag_foot(&view, &picture.scene.block(first).area);
+        assert!(frame.ops.iter().any(|op| matches!(op, DrawOp::Line { from, what: Thing::Check(_), .. } if (from.x - foot.x).abs() < 0.5 && (from.y - foot.y).abs() < 0.5)));
+        // The agent's warning waits for the end of the run.
+        assert!(!frame
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Stub(_))));
+    }
+
+    #[test]
+    fn with_less_motion_the_final_state_is_drawn_at_once() {
+        let picture = webapp();
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Shown,
+        };
+        let early = frame(&picture.scene, &picture.words, mode, 0.0, true);
+        let late = frame(&picture.scene, &picture.words, mode, 30.0, true);
+        assert_eq!(early.ops.len(), late.ops.len());
+        assert!(!early
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Light(_))));
+        let note = texts(&early, |what| what == Thing::Note(NoteKind::Said(0)));
+        assert!(!note.is_empty(), "the note is there at once");
+    }
+
+    #[test]
+    fn features_without_a_server_draw_without_panics() {
+        use und_core::layout_features::{place_feature_areas, AreaBlock, FeatureArea};
+        use und_core::layout_parts::{BlockRole, BlockSize, PartsBlock};
+        use und_core::parts::PartKind;
+        let picture = webapp();
+        // Two areas of the web app's blocks, and no server.
+        let blocks: Vec<(usize, PartsBlock)> = picture
+            .scene
+            .grounds
+            .iter()
+            .filter(|ground| ground.feature.is_some())
+            .flat_map(|ground| ground.slabs.iter())
+            .flat_map(|slab| {
+                slab.blocks
+                    .iter()
+                    .map(move |block| (slab.file, block.clone()))
+            })
+            .collect();
+        let areas: Vec<FeatureArea> = (0..2)
+            .map(|feature| FeatureArea {
+                feature,
+                part: picture.scene.grounds[0].part,
+                kind: PartKind::WebApp,
+                name: "Web app".to_string(),
+                blocks: blocks
+                    .iter()
+                    .skip(feature)
+                    .step_by(2)
+                    .map(|(file, block)| AreaBlock {
+                        file: *file,
+                        block: PartsBlock {
+                            role: BlockRole::Used,
+                            size: BlockSize::Short,
+                            ..block.clone()
+                        },
+                    })
+                    .collect(),
+                left_out_functions: 0,
+                aside: 0.0,
+            })
+            .collect();
+        let scene = place_feature_areas(&areas);
+        assert!(scene.bridges.is_empty());
+        let words = crate::canvas::parts_frame::PartsWords {
+            grounds: vec!["web app".to_string(); scene.grounds.len()],
+            kinds: vec![PartKind::WebApp; scene.grounds.len()],
+            files: scene
+                .grounds
+                .iter()
+                .map(|g| vec![String::new(); g.slabs.len()])
+                .collect(),
+            file_ids: scene
+                .grounds
+                .iter()
+                .map(|g| vec![String::new(); g.slabs.len()])
+                .collect(),
+            blocks: scene
+                .grounds
+                .iter()
+                .map(|g| {
+                    g.slabs
+                        .iter()
+                        .map(|s| vec!["f".to_string(); s.blocks.len()])
+                        .collect()
+                })
+                .collect(),
+            tags: Vec::new(),
+            ..picture.words.clone()
+        };
+        let mut said = picture.said.clone();
+        said.warnings.clear();
+        for progress in [Progress::Shown, Progress::Waiting, Progress::Done(&[])] {
+            let mode = ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&said),
+                progress,
+            };
+            let frame = frame(&scene, &words, mode, 30.0, false);
+            assert!(frame.view.is_some());
+        }
+    }
+
+    #[test]
+    fn eight_features_each_get_a_named_strip() {
+        let picture = sample::many(8);
+        let frame = shown(&picture);
+        let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
+        assert_eq!(names.len(), 8);
+    }
+}

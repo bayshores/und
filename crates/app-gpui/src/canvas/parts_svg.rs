@@ -502,6 +502,7 @@ mod tests {
                 bare: false,
                 next_request: false,
                 found: None,
+                explained: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -582,6 +583,101 @@ mod tests {
                 );
             }
             std::fs::write(out.join(format!("{}.svg", moment.name)), svg).unwrap();
+        }
+    }
+
+    /// Writes the pictures by feature of `fixtures/webapp` with the canned
+    /// answer of the core tests into `UND_PARTS_OUT/features` (boards B3
+    /// and B2): shown, with a warning, while the agent looks for the
+    /// features, while it reads one with another done, and eight features.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_feature_pictures() {
+        use crate::canvas::parts_features::{sample, ExplainedMode, Progress};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out).join("features");
+        std::fs::create_dir_all(&out).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0, 838.0);
+        let plain = sample::webapp("svg-plain", false);
+        let warned = sample::webapp("svg-warned", true);
+        let eight = sample::many(8);
+        let done = vec!["uploading-a-video".to_string()];
+        let both = vec![
+            "uploading-a-video".to_string(),
+            "looking-at-past-scans".to_string(),
+        ];
+        let cases: Vec<(&str, &sample::FeaturePicture, bool, Progress, f32)> = vec![
+            ("shown", &plain, false, Progress::Shown, 5.0),
+            ("warning", &warned, false, Progress::Shown, 5.0),
+            ("waiting", &plain, true, Progress::Waiting, 5.0),
+            (
+                "reading-exact",
+                &plain,
+                true,
+                Progress::Reading {
+                    key: "looking-at-past-scans",
+                    done: &done,
+                },
+                5.0,
+            ),
+            (
+                "reading",
+                &plain,
+                false,
+                Progress::Reading {
+                    key: "looking-at-past-scans",
+                    done: &done,
+                },
+                5.0,
+            ),
+            ("done", &plain, false, Progress::Done(&both), 5.0),
+            ("eight", &eight, false, Progress::Shown, 5.0),
+            ("building", &warned, false, Progress::Shown, 1.0),
+        ];
+        for (name, picture, exact, progress, t) in cases {
+            let (scene, words) = if exact {
+                (&picture.exact, &picture.exact_words)
+            } else {
+                (&picture.scene, &picture.words)
+            };
+            let mode = ExplainedMode {
+                agent: "Claude Code",
+                words: match (exact, progress) {
+                    (true, Progress::Waiting) => None,
+                    (true, _) => Some(&picture.exact_said),
+                    (false, _) => Some(&picture.said),
+                },
+                progress,
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: window,
+                    t,
+                    reduce_motion: false,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(mode),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
         }
     }
 

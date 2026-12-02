@@ -128,6 +128,7 @@ impl ModeNow {
             bare: false,
             next_request: self.next_request,
             found: self.found.as_deref(),
+            explained: None,
         }
     }
 }
