@@ -20,7 +20,7 @@ struct Project {
 
 impl Project {
     fn new(test: &str) -> Project {
-        let work = std::env::temp_dir().join(format!("und-files-{test}-{}", std::process::id()));
+        let work = crate::own_file::own_path(&format!("files-{test}"));
         let _ = fs::remove_dir_all(&work);
         let root = work.join("project");
         fs::create_dir_all(root.join("src")).unwrap();

@@ -62,7 +62,7 @@ impl Project {
     }
 
     fn empty(test: &str) -> Project {
-        let work = std::env::temp_dir().join(format!("und-tasks-{test}-{}", std::process::id()));
+        let work = crate::own_file::own_path(&format!("tasks-{test}"));
         let _ = fs::remove_dir_all(&work);
         let root = work.join("project");
         fs::create_dir_all(&root).unwrap();

@@ -28,6 +28,7 @@ mod export;
 mod fixtures;
 mod impact;
 mod lights;
+mod own_file;
 mod rehearse;
 mod screens;
 mod trust;
