@@ -158,10 +158,8 @@ jobs:
             # The kept packages can include newer versions of packages the
             # image already has (apt upgraded them for a library). apt, not
             # dpkg, installs them in the order their dependencies need.
-            # Measuring aid: what apt would still download.
-            sudo apt-get install -s --no-install-recommends ~/gpui-debs/*.deb | grep -E '^(Inst|Conf)' | head -80 || true
-            sudo apt-get install --print-uris -qq --no-install-recommends ~/gpui-debs/*.deb || true
-            if sudo apt-get install -y --no-install-recommends --no-download ~/gpui-debs/*.deb; then
+            # (Not --no-download: apt counts copying a local file as one.)
+            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
               installed=yes
             else
               echo "::warning::The kept packages did not install; downloading them instead."
