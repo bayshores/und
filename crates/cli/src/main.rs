@@ -13,6 +13,7 @@ use und_core::{scan, ScanOptions, ScanReport};
 
 mod agents_note;
 mod answers;
+mod closed_pipe;
 mod explain;
 mod mcp;
 mod pins;
@@ -399,6 +400,10 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    closed_pipe::end_quietly(command)
+}
+
+fn command() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Scan {
