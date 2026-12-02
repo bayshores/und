@@ -2120,7 +2120,18 @@ fn tag_shares_at_rest(
     words: &PartsWords,
     measure: &dyn Measure,
 ) -> Vec<(f32, Bounds<f32>)> {
-    let names = rest_block_names(scene, view, words, measure);
+    let mut names = rest_block_names(scene, view, words, measure);
+    // Nor where a numbered flag stands, when a block is a stop.
+    for ground in &scene.grounds {
+        for slab in &ground.slabs {
+            for block in &slab.blocks {
+                names.push(crate::canvas::parts_found::flag_bounds(flag_foot(
+                    view,
+                    &block.area,
+                )));
+            }
+        }
+    }
     let mut placed: Vec<(f32, Bounds<f32>)> = Vec::new();
     for (b, bridge) in scene.bridges.iter().enumerate() {
         let width = measure.width(&words.tags[b], TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
