@@ -43,9 +43,21 @@ fn frame_now(
     reduce_motion: bool,
     measure: &dyn Measure,
 ) -> Frame {
+    frame_in(state, root, WINDOW, t, reduce_motion, measure)
+}
+
+/// `frame_now` in a window of `window`.
+fn frame_in(
+    state: &PartsState,
+    root: &Path,
+    window: (f32, f32),
+    t: f32,
+    reduce_motion: bool,
+    measure: &dyn Measure,
+) -> Frame {
     let picture = state.picture(root).unwrap();
     let colors = colors();
-    let room = room_of(state);
+    let room = room_in(state, window);
     build_frame(
         &FrameInput {
             scene: &picture.scene,
@@ -65,10 +77,15 @@ fn frame_now(
 }
 
 fn room_of(state: &PartsState) -> (f32, f32) {
+    room_in(state, WINDOW)
+}
+
+/// The picture's room in `window`: beside the panel while following.
+fn room_in(state: &PartsState, window: (f32, f32)) -> (f32, f32) {
     if state.follow.is_some() {
-        (WINDOW.0 - PANEL_WIDTH - PANEL_GAP, WINDOW.1)
+        (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
     } else {
-        WINDOW
+        window
     }
 }
 
@@ -442,4 +459,173 @@ fn follow_command_writes_the_clip() {
         i += 1;
     }
     eprintln!("wrote {i} frames");
+}
+
+/// The boxes of the grounds' names in `frame`.
+fn ground_names(frame: &Frame, measure: &dyn Measure) -> Vec<(String, gpui::Bounds<f32>)> {
+    frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                weight,
+                mono,
+                what: Thing::GroundName(_),
+                ..
+            } => Some((
+                text.clone(),
+                gpui::Bounds {
+                    origin: *at,
+                    size: gpui::size(measure.width(text, *size, *weight, *mono), *line_height),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_ground_names_keep_their_room_from_the_edges_and_the_panel() {
+    use crate::canvas::parts_frame::NAME_EDGE;
+    let measure = FontMeasure::new(&fonts_folder());
+    for name in ["und", "cli-rust"] {
+        let root = folder(name);
+        let picture = picture_of(&root, name);
+        let bridge = picture.first_way().unwrap();
+        let count = picture.ways[bridge].as_ref().unwrap().stops.len();
+        for window in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let mut state = opened(picture.clone(), &root);
+            for stop in 0..=count {
+                if stop == 1 {
+                    assert!(state.start_following(bridge));
+                } else if stop > 1 {
+                    state.step(1);
+                }
+                let frame = frame_in(&state, &root, window, 30.0, true, &measure);
+                let room = room_in(&state, window);
+                let names = ground_names(&frame, &measure);
+                assert_eq!(names.len(), 2, "{name} {window:?}");
+                for (text, b) in names {
+                    let place = format!("{text} of {name} in {window:?}, {stop}: {b:?}");
+                    assert!(b.origin.x >= NAME_EDGE - 0.5, "{place}");
+                    assert!(b.origin.y >= NAME_EDGE - 0.5, "{place}");
+                    assert!(
+                        b.origin.x + b.size.width <= room.0 - NAME_EDGE + 0.5,
+                        "{place}"
+                    );
+                    assert!(
+                        b.origin.y + b.size.height <= room.1 - NAME_EDGE + 0.5,
+                        "{place}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The boxes of the command signs in `frame`.
+fn signs(frame: &Frame) -> Vec<gpui::Bounds<f32>> {
+    frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Rect {
+                bounds,
+                what: Thing::Sign(_),
+                ..
+            } => Some(*bounds),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The boxes of the names of blocks, files and grounds in `frame`.
+fn names(frame: &Frame, measure: &dyn Measure) -> Vec<(String, gpui::Bounds<f32>)> {
+    frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                weight,
+                mono,
+                what: Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_),
+                ..
+            } if !text.trim().is_empty() => Some((
+                text.clone(),
+                gpui::Bounds {
+                    origin: *at,
+                    size: gpui::size(measure.width(text, *size, *weight, *mono), *line_height),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The discs of the numbered flags in `frame`.
+fn flags(frame: &Frame) -> Vec<gpui::Bounds<f32>> {
+    frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Ellipse {
+                center,
+                rx,
+                ry,
+                what: Thing::Flag(_),
+                ..
+            } => Some(gpui::Bounds {
+                origin: gpui::point(center.x - rx, center.y - ry),
+                size: gpui::size(2.0 * rx, 2.0 * ry),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn meet(a: &gpui::Bounds<f32>, b: &gpui::Bounds<f32>) -> bool {
+    a.origin.x < b.origin.x + b.size.width - 0.5
+        && b.origin.x < a.origin.x + a.size.width - 0.5
+        && a.origin.y < b.origin.y + b.size.height - 0.5
+        && b.origin.y < a.origin.y + a.size.height - 0.5
+}
+
+#[test]
+fn while_a_command_is_followed_no_sign_covers_a_sign_or_a_name() {
+    let measure = FontMeasure::new(&fonts_folder());
+    let root = folder("und");
+    let picture = picture_of(&root, "und");
+    let bridge = picture.first_way().unwrap();
+    let count = picture.ways[bridge].as_ref().unwrap().stops.len();
+    for window in [(1280.0, 800.0), (1424.0, 838.0)] {
+        let mut state = opened(picture.clone(), &root);
+        assert!(state.start_following(bridge));
+        for stop in 0..count {
+            if stop > 0 {
+                state.step(1);
+            }
+            let frame = frame_in(&state, &root, window, 30.0, true, &measure);
+            let signs = signs(&frame);
+            assert!(signs.len() > 2, "the signs are drawn while following");
+            for (i, a) in signs.iter().enumerate() {
+                for b in &signs[i + 1..] {
+                    assert!(!meet(a, b), "{window:?} stop {stop}: {a:?} and {b:?}");
+                }
+                for (text, name) in names(&frame, &measure) {
+                    assert!(!meet(a, &name), "{window:?} stop {stop}: a sign on {text}");
+                }
+                for flag in flags(&frame) {
+                    assert!(!meet(a, &flag), "{window:?} stop {stop}: a flag on a sign");
+                }
+            }
+        }
+    }
 }
