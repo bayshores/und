@@ -116,7 +116,15 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                         lines.push(format!(":done{label}"));
                     }
                     Step::Append(file, word) => {
-                        lines.push(format!("echo {word}>>\"{}\"", text(file)))
+                        // Two agents appending at the same moment: on
+                        // Windows the second cannot open the file and
+                        // its line is lost, so it tries again.
+                        label += 1;
+                        lines.push(format!(":append{label}"));
+                        lines.push(format!(
+                            "(echo {word}>>\"{}\") 2>nul || (ping -n 1 127.0.0.1 >nul & goto append{label})",
+                            text(file)
+                        ));
                     }
                     #[cfg(unix)]
                     Step::RecordPid(_) => unreachable!(),
