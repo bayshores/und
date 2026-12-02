@@ -25,9 +25,13 @@ use crate::requests::{requests_in_store, Requests};
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
+mod job;
 mod task;
 mod way;
 
+pub use job::{
+    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, WAYS_AT_ONCE, WAY_TIMEOUT,
+};
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
     FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
@@ -359,6 +363,16 @@ pub fn hand_in(
     result
 }
 
+/// Who handed in an answer, for the words of the next step in
+/// `hand_in_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// An agent through `und mcp`: the next step names its tools.
+    Mcp,
+    /// A person at the command line: the next step names `und explain`.
+    CommandLine,
+}
+
 /// The most dropped items `hand_in_text` lists one by one.
 const DROPPED_LISTED: usize = 20;
 
@@ -369,6 +383,7 @@ pub fn hand_in_text(
     store: &Store,
     report: &ExplainReport,
     feature: Option<&str>,
+    asker: Asker,
 ) -> Result<String> {
     let features = store.features()?;
     let mut text = String::new();
@@ -416,12 +431,17 @@ pub fn hand_in_text(
     let next = features.iter().find(|f| {
         f.body.way.is_empty() && !f.is_stale() && after.is_none_or(|place| f.place > place)
     });
-    match next {
-        Some(next) => text.push_str(&format!(
+    match (next, asker) {
+        (Some(next), Asker::Mcp) => text.push_str(&format!(
             "Next: call explain_task with feature \"{}\", answer it, and hand the answer to explain_answer with the same feature.\n",
             next.key
         )),
-        None => text.push_str("Done: every feature that could get a way has one. Tell the person the project is explained in und.\n"),
+        (Some(next), Asker::CommandLine) => text.push_str(&format!(
+            "Next: run und explain --task --feature {key}, answer it, and hand the answer in with und explain --answer --feature {key}.\n",
+            key = next.key
+        )),
+        (None, Asker::Mcp) => text.push_str("Done: every feature that could get a way has one. Tell the person the project is explained in und.\n"),
+        (None, Asker::CommandLine) => text.push_str("Done: every feature that could get a way has one.\n"),
     }
     Ok(text)
 }

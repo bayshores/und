@@ -1,0 +1,4 @@
+{ "key": "looking-at-past-scans", "way": [
+  { "at": "src/api.ts#listScans", "line": 21, "text": "it asks for the past scans" },
+  { "at": "src/client.ts#getJson", "line": 5, "text": "it gets the JSON" },
+  { "at": "backend/app/api/scans.py#list_scans", "line": 29, "text": "the server lists them" } ] }
