@@ -33,8 +33,8 @@ use crate::layout_parts::{
 };
 use crate::view::GraphIndex;
 
-/// The most commands in the picture. More are counted in the tool
-/// ground's `left_out_functions`.
+/// The most commands in the picture at once: a page. The commands of the
+/// other pages are counted in the tool ground's `left_out_functions`.
 pub const MAX_COMMANDS: usize = 20;
 /// The fewest commands that make a project a command-line tool for this
 /// picture.
@@ -52,17 +52,34 @@ pub const LIBRARY_DEPTH: f32 = 56.0;
 /// other stand half a step apart, in the two rows.
 pub const STEP: f32 = BLOCK_WIDTH + COMMAND_GAP;
 
-/// Lays out the commands of a command-line tool (`find_commands` with the
-/// same index). The same input gives the same scene every time.
-///
-/// The tool's ground comes first, then the library's. Slab `k` of the
-/// tool's ground is command `drawn_commands(commands)[k]`. A command whose
-/// code leads to no library file has a block and no bridge. A library
-/// function that many commands reach (`Commands::shared`) has the block
-/// of its file in the picture even when no command leads there first.
+/// Lays out the first page of the commands of a command-line tool
+/// (`find_commands` with the same index): `build_commands_page` with page
+/// 0.
 pub fn build_commands_scene(
     index: &GraphIndex,
     commands: &Commands,
+) -> Result<PartsScene, DoesNotFit> {
+    build_commands_page(index, commands, 0)
+}
+
+/// The number of pages of `MAX_COMMANDS` commands.
+pub fn pages(commands: &Commands) -> usize {
+    commands.commands.len().div_ceil(MAX_COMMANDS).max(1)
+}
+
+/// Lays out page `page` of the commands of a command-line tool: the
+/// commands `page * MAX_COMMANDS` and on, by name, at most `MAX_COMMANDS`.
+/// The same input gives the same scene every time.
+///
+/// The tool's ground comes first, then the library's. Slab `k` of the
+/// tool's ground is command `drawn_commands(commands, page)[k]`. A command whose
+/// code leads to no library file has a block and no bridge. A library
+/// function that many commands reach (`Commands::shared`) has the block
+/// of its file in the picture even when no command leads there first.
+pub fn build_commands_page(
+    index: &GraphIndex,
+    commands: &Commands,
+    page: usize,
 ) -> Result<PartsScene, DoesNotFit> {
     if commands.commands.len() < LEAST_COMMANDS {
         return Err(DoesNotFit {
@@ -70,7 +87,13 @@ pub fn build_commands_scene(
             message: "The scan found fewer than two commands in this project.".to_string(),
         });
     }
-    let drawn = drawn_commands(commands);
+    let drawn = drawn_commands(commands, page);
+    if drawn.is_empty() {
+        return Err(DoesNotFit {
+            reason: NoFitReason::NoCommands,
+            message: format!("The commands have no page {page}."),
+        });
+    }
     let left_out = commands.commands.len() - drawn.len();
     let tool_part = commands.commands[drawn[0]].handler.part;
     let file_of = |k: usize| commands.commands[drawn[k]].first_library_file;
@@ -276,9 +299,11 @@ pub fn build_commands_scene(
 /// order along `x` (slab `k` of the tool's ground is the `k`th): the
 /// commands that lead to one library file together, those files in the
 /// order of their first command by name, and the commands that lead to no
-/// library file last. At most `MAX_COMMANDS`, the first ones by name.
-pub fn drawn_commands(commands: &Commands) -> Vec<usize> {
-    let kept: Vec<usize> = (0..commands.commands.len().min(MAX_COMMANDS)).collect();
+/// library file last. The commands of page `page`: at most `MAX_COMMANDS`,
+/// from command `page * MAX_COMMANDS` on, by name.
+pub fn drawn_commands(commands: &Commands, page: usize) -> Vec<usize> {
+    let first = (page * MAX_COMMANDS).min(commands.commands.len());
+    let kept: Vec<usize> = (first..commands.commands.len().min(first + MAX_COMMANDS)).collect();
     let mut first_of_file: BTreeMap<usize, usize> = BTreeMap::new();
     for &number in &kept {
         if let Some(file) = commands.commands[number].first_library_file {

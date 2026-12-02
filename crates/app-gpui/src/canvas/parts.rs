@@ -20,8 +20,11 @@ use und_core::view::GraphIndex;
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
-use crate::canvas::parts_follow::{glide_width, walks_of, ways_of, Following, StopOn, Way};
+use crate::canvas::parts_follow::{
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way,
+};
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
     frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsMode, PartsWords, Target, FIRST_CAMERA,
@@ -47,6 +50,61 @@ pub struct PartsPicture {
     pub requests: Requests,
     /// The picture by feature, when an agent explained the project.
     pub features: Option<FeaturePicture>,
+    /// A command-line tool's picture: every page of its commands. The
+    /// scene, words and ways above are those of the page shown.
+    pub commands: Option<CommandsPicture>,
+}
+
+/// The pages of a command-line tool's picture (board A3), and the one
+/// shown.
+#[derive(Debug, Clone)]
+pub struct CommandsPicture {
+    pub pages: Vec<CommandPage>,
+    pub page: usize,
+}
+
+/// One page of a command-line tool's commands.
+#[derive(Debug, Clone)]
+pub struct CommandPage {
+    pub scene: PartsScene,
+    pub words: PartsWords,
+    pub said: CommandWords,
+    pub ways: Vec<Option<Way>>,
+}
+
+impl CommandsPicture {
+    /// The pages of the commands of the project in `index`, when the scan
+    /// found at least two commands of a command-line tool. The program's
+    /// name on the signs is the one its manifest gives, else its part's
+    /// folder name, else the project's.
+    pub fn of(index: &GraphIndex, store: &Store, project: &str, root: &Path) -> Option<Self> {
+        let commands = und_core::commands::find_commands(index, store).ok()?;
+        let first = commands.commands.first()?;
+        let part = &index.parts()[first.handler.part];
+        let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
+        let program = part
+            .manifest
+            .as_deref()
+            .and_then(|manifest| program_name(root, manifest))
+            .or_else(|| folder.map(str::to_string))
+            .unwrap_or_else(|| project.to_string());
+        let pages = (0..und_core::layout_commands::pages(&commands))
+            .map(|page| {
+                let scene =
+                    und_core::layout_commands::build_commands_page(index, &commands, page).ok()?;
+                let words = parts_words(index, &scene, project);
+                let said = CommandWords::of(index, &scene, &commands, &program, page);
+                let ways = command_ways(index, &scene, &commands, page, &said.signs, Some(root));
+                Some(CommandPage {
+                    scene,
+                    words,
+                    said,
+                    ways,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { pages, page: 0 })
+    }
 }
 
 /// The picture of a project by what it does (board B3), from the
@@ -145,6 +203,43 @@ impl PartsPicture {
             ways,
             requests: requests.clone(),
             features: None,
+            commands: None,
+        })
+    }
+
+    /// The picture of a command-line tool, at its first page.
+    pub fn of_commands(
+        index: &GraphIndex,
+        store: &Store,
+        requests: &Requests,
+        project: &str,
+        root: &Path,
+    ) -> Option<Self> {
+        let commands = CommandsPicture::of(index, store, project, root)?;
+        let page = commands.pages[0].clone();
+        Some(Self {
+            scene: page.scene,
+            words: page.words,
+            ways: page.ways,
+            requests: requests.clone(),
+            features: None,
+            commands: Some(commands),
+        })
+    }
+
+    /// The same picture at page `page` of its commands. `None` when it is
+    /// not a command-line tool's picture or has no such page.
+    pub fn at_commands_page(&self, page: usize) -> Option<Self> {
+        let mut commands = self.commands.clone()?;
+        let shown = commands.pages.get(page)?.clone();
+        commands.page = page;
+        Some(Self {
+            scene: shown.scene,
+            words: shown.words,
+            ways: shown.ways,
+            requests: self.requests.clone(),
+            features: self.features.clone(),
+            commands: Some(commands),
         })
     }
 
@@ -157,7 +252,9 @@ impl PartsPicture {
         root: &Path,
     ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
-        let mut picture = Self::of(index, &requests, project, Some(root))?;
+        // A project with no web app and server may be a command-line tool.
+        let mut picture = Self::of(index, &requests, project, Some(root))
+            .or_else(|| Self::of_commands(index, store, &requests, project, root))?;
         if let Ok(Some(explained)) = store.explained() {
             picture.features =
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
@@ -186,6 +283,7 @@ impl PartsPicture {
             ways: Vec::new(),
             requests,
             features: Some(features),
+            commands: None,
         })
     }
 
@@ -334,7 +432,11 @@ impl ModeNow {
                     let old = old.features.as_ref()?;
                     Some((&old.scene, &old.said.explained, *share))
                 }),
-            commands: None,
+            commands: picture
+                .commands
+                .as_ref()
+                .filter(|_| features.is_none())
+                .map(|commands| &commands.pages[commands.page].said),
         }
     }
 
@@ -684,6 +786,27 @@ impl PartsState {
     /// `true` when the map of `root` shows this picture, not the building.
     pub fn shows(&self, root: &Path) -> bool {
         self.picture(root).is_some() && !self.building.contains(root)
+    }
+
+    /// `→` on a command-line tool's picture: the next page of its
+    /// commands, the first after the last. `false` when there is no other
+    /// page.
+    pub fn next_commands(&mut self, root: &Path) -> bool {
+        let Some(picture) = self.picture(root) else {
+            return false;
+        };
+        let Some(commands) = picture.commands.as_ref().filter(|c| c.pages.len() > 1) else {
+            return false;
+        };
+        let next = (commands.page + 1) % commands.pages.len();
+        let Some(paged) = picture.at_commands_page(next) else {
+            return false;
+        };
+        self.picture = Some((root.to_path_buf(), Rc::new(paged)));
+        self.follow = None;
+        self.selected = None;
+        self.pointed = None;
+        true
     }
 
     /// `B`: from the picture to the building and back. `false` when the

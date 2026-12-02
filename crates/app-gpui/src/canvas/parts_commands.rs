@@ -42,8 +42,14 @@ pub struct CommandWords {
     pub program: String,
     /// The sign of each command, by slab of the tool's ground: `und scan`.
     pub signs: Vec<String>,
-    /// Commands not drawn, because there were too many.
+    /// Commands not drawn, because there were too many: those of the
+    /// other pages.
     pub left_out: usize,
+    /// The page drawn, and how many there are (`layout_commands::pages`).
+    pub page: usize,
+    pub pages: usize,
+    /// How many commands the next page draws.
+    pub next_count: usize,
     pub shared: Option<SharedNote>,
     pub odd: Option<OddNote>,
 }
@@ -73,7 +79,13 @@ pub struct OddNote {
 impl CommandWords {
     /// The words of `scene` (`build_commands_scene` with the same
     /// `index` and `commands`).
-    pub fn of(index: &GraphIndex, scene: &PartsScene, commands: &Commands, program: &str) -> Self {
+    pub fn of(
+        index: &GraphIndex,
+        scene: &PartsScene,
+        commands: &Commands,
+        program: &str,
+        page: usize,
+    ) -> Self {
         let nodes = index.nodes();
         let path_of = |node: usize| {
             let node = &nodes[node];
@@ -85,7 +97,7 @@ impl CommandWords {
         };
         let tool = &scene.grounds[0];
         let library = scene.grounds.get(1);
-        debug_assert_eq!(tool.slabs.len(), drawn_commands(commands).len());
+        debug_assert_eq!(tool.slabs.len(), drawn_commands(commands, page).len());
         let library_block = |file: usize| {
             library?
                 .slabs
@@ -98,7 +110,7 @@ impl CommandWords {
                 })
         };
         // Slab `k` of the tool's ground is the `k`th command drawn.
-        let names: Vec<&str> = drawn_commands(commands)
+        let names: Vec<&str> = drawn_commands(commands, page)
             .into_iter()
             .map(|number| commands.commands[number].name.as_str())
             .collect();
@@ -136,6 +148,13 @@ impl CommandWords {
             program: program.to_string(),
             signs,
             left_out: tool.left_out_functions,
+            page,
+            pages: und_core::layout_commands::pages(commands),
+            next_count: drawn_commands(
+                commands,
+                (page + 1) % und_core::layout_commands::pages(commands),
+            )
+            .len(),
             shared,
             odd,
         }
@@ -182,12 +201,23 @@ impl CommandWords {
     }
 
     /// Under the headline when commands were left out: "3 more commands
-    /// are not drawn".
-    pub fn left_out_words(&self) -> Option<String> {
-        match self.left_out {
-            0 => None,
-            1 => Some("1 more command is not drawn".to_string()),
-            n => Some(format!("{n} more commands are not drawn")),
+    /// aren't drawn here". The key `→` shows them (`next_words`).
+    pub fn left_out_pieces(&self, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
+        let text = match self.left_out {
+            0 => return None,
+            1 => "1 more command isn't drawn here".to_string(),
+            n => format!("{n} more commands aren't drawn here"),
+        };
+        Some(vec![Piece::plain(&text, colors.text, size)])
+    }
+
+    /// The words of the key `→`: "show the next 3", or "show the first
+    /// 20" on the last page.
+    pub fn next_words(&self) -> String {
+        if self.page + 1 < self.pages {
+            format!("show the next {}", self.next_count)
+        } else {
+            format!("show the first {}", self.next_count)
         }
     }
 }
@@ -218,6 +248,8 @@ pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> Par
 }
 
 /// The white signs of the commands, each above the far end of its block.
+/// `shown` says how far the sign of each slab has come in (0 to 1): it
+/// comes in with its block.
 pub fn sign_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -225,15 +257,21 @@ pub fn sign_ops(
     words: &CommandWords,
     measure: &dyn Measure,
     colors: &PartsColors,
+    shown: &dyn Fn(usize) -> f32,
 ) {
     for (slab, text) in words.signs.iter().enumerate() {
-        let Some(bounds) = sign_bounds(scene, view, words, slab, measure) else {
+        let alpha = shown(slab);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let Some(mut bounds) = sign_bounds(scene, view, words, slab, measure) else {
             continue;
         };
+        bounds.origin.y += (1.0 - alpha) * 4.0;
         ops.push(DrawOp::Rect {
             bounds,
             radius: SIGN_RADIUS,
-            fill: colors.white,
+            fill: colors.white.opacity(alpha),
             border: None,
             what: Thing::Sign(slab),
         });
@@ -242,7 +280,7 @@ pub fn sign_ops(
             at: point(bounds.origin.x + SIGN_PAD, bounds.origin.y),
             size: SIGN_SIZE,
             line_height: SIGN_HEIGHT,
-            color: colors.canvas,
+            color: colors.canvas.opacity(alpha),
             weight: FontWeight::NORMAL,
             mono: true,
             halo: None,
@@ -262,9 +300,9 @@ fn code_name(index: &GraphIndex, node: usize) -> String {
 }
 
 /// Where the sign of the command on slab `slab` of the tool's ground
-/// stands: its right end at the far end of the block's roof, a little
-/// above it, as on board A3. Signs of one picture stand on one line with
-/// equal gaps, since their blocks do.
+/// stands: its right end above the far end of the block's roof, as on
+/// board A3, at the height of the tallest command. The signs of one row
+/// stand on one line with equal gaps, since their blocks do.
 pub fn sign_bounds(
     scene: &PartsScene,
     view: &FrameView,
@@ -279,8 +317,16 @@ pub fn sign_bounds(
     let a = ground.slabs.get(slab)?.blocks.first()?.area;
     let text = words.signs.get(slab)?;
     let width = measure.width(text, SIGN_SIZE, FontWeight::NORMAL, true) + 2.0 * SIGN_PAD;
-    // The middle of the roof's far edge.
-    let far = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth);
+    // All signs stand at the height of the tallest command, so they stand
+    // on lines with equal gaps whatever the size of each block.
+    let top = ground
+        .slabs
+        .iter()
+        .filter_map(|slab| slab.blocks.first())
+        .map(|block| block.area.y + block.area.height)
+        .fold(0.0, f32::max);
+    // Above the middle of the roof's far edge.
+    let far = view.at(a.x + a.width / 2.0, top, a.z + a.depth);
     Some(Bounds {
         origin: point(far.x - width + SIGN_PAD, far.y - SIGN_HEIGHT - 2.0),
         size: size(width, SIGN_HEIGHT),
@@ -340,25 +386,20 @@ fn toml_first_key(text: &str, header: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use und_core::commands::find_commands;
-    use und_core::layout_commands::build_commands_scene;
     use und_core::store::Store;
     use und_core::{scan, ScanOptions};
 
     use super::*;
-    use crate::canvas::parts_frame::{build_frame, FrameInput, PartsMode, FIRST_CAMERA};
+    use gpui::Hsla;
+
+    use crate::canvas::parts::{PartsPicture, PartsState};
+    use crate::canvas::parts_frame::{
+        build_frame, ActionKey, Frame, FrameInput, NoteKind, PartsMode, FIRST_CAMERA,
+    };
     use crate::canvas::parts_svg::{fonts_folder, to_svg, FontMeasure};
     use crate::theme::ThemeTokens;
-
-    /// A scanned command-line tool: its index, commands, scene and words.
-    pub(crate) struct Tool {
-        pub index: GraphIndex,
-        pub scene: PartsScene,
-        pub words: PartsWords,
-        pub said: CommandWords,
-    }
 
     /// The repo's own folders: `fixtures/<name>`, or `crates` for und.
     fn folder(name: &str) -> PathBuf {
@@ -369,40 +410,115 @@ mod tests {
         }
     }
 
-    pub(crate) fn tool(name: &str) -> Tool {
-        let root = folder(name);
-        let db = std::env::temp_dir().join(format!(
-            "und-commands-picture-{name}-{}.db",
-            std::process::id()
-        ));
+    /// A click tool named `und` with four commands, three of which open
+    /// the map and one whose code is in a file not named like it: both
+    /// notes hold. Written into `root`.
+    pub(crate) fn write_odd_tool(root: &Path) {
+        let files = [
+            (
+                "tool/main.py",
+                "import click\nfrom lib import impact, pack, scan, store, tour\n\n\
+                 @click.group()\ndef cli():\n    pass\n\n\
+                 @cli.command(\"scan\")\ndef run_scan():\n    scan.work()\n    store.open_map()\n\n\
+                 @cli.command(\"pack\")\ndef run_pack():\n    pack.work()\n    store.open_map()\n\n\
+                 @cli.command(\"tour\")\ndef run_tour():\n    tour.work()\n    store.open_map()\n\n\
+                 @cli.command(\"diff\")\ndef run_diff():\n    impact.work()\n    store.open_map()\n",
+            ),
+            ("lib/__init__.py", ""),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"und\"\n\n[project.scripts]\nund = \"tool.main:cli\"\n",
+            ),
+            ("lib/store.py", "def open_map():\n    return {}\n"),
+            ("lib/scan.py", "def work():\n    return 1\n"),
+            ("lib/pack.py", "def work():\n    return 1\n"),
+            ("lib/tour.py", "def work():\n    return 1\n"),
+            ("lib/impact.py", "def work():\n    return 1\n"),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// A folder name in the temp folder that no other test of this run
+    /// uses.
+    fn unique(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("und-commands-{label}-{}-{n}", std::process::id()))
+    }
+
+    /// The picture of the tool in `root`, scanned, by the app's own way.
+    pub(crate) fn picture_of(root: &Path, name: &str) -> PartsPicture {
+        let db = unique(name).with_extension("db");
         scan(&ScanOptions {
-            root: root.clone(),
+            root: root.to_path_buf(),
             db_path: Some(db.clone()),
             force: true,
         })
         .unwrap();
         let store = Store::open(&db).unwrap();
         let index = GraphIndex::new(store.load_graph().unwrap());
-        let commands = find_commands(&index, &store).unwrap();
+        let picture = PartsPicture::from_store(&index, &store, name, root)
+            .unwrap_or_else(|| panic!("{name} has a picture"));
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
-        let scene = build_commands_scene(&index, &commands).unwrap();
-        let part = &index.parts()[scene.grounds[0].part];
-        let program = part
-            .manifest
-            .as_deref()
-            .and_then(|manifest| program_name(&root, manifest))
-            .unwrap_or_else(|| name.to_string());
-        let words = parts_words(&index, &scene, name);
-        let said = CommandWords::of(&index, &scene, &commands, &program);
-        Tool {
-            index,
-            scene,
-            words,
-            said,
-        }
+        picture
+    }
+
+    /// The pictures of the stills: und itself, the two samples, and the
+    /// tool with both notes.
+    pub(crate) fn pictures() -> Vec<(&'static str, PartsPicture)> {
+        let odd = unique("odd-tool");
+        let _ = std::fs::remove_dir_all(&odd);
+        write_odd_tool(&odd);
+        let pictures = vec![
+            ("und", picture_of(&folder("und"), "und")),
+            ("cli-rust", picture_of(&folder("cli-rust"), "cli-rust")),
+            (
+                "cli-python",
+                picture_of(&folder("cli-python"), "cli-python"),
+            ),
+            ("odd", picture_of(&odd, "und")),
+        ];
+        let _ = std::fs::remove_dir_all(&odd);
+        pictures
+    }
+
+    /// The frame of `picture` at rest in a window of `room`.
+    pub(crate) fn frame_of(
+        picture: &PartsPicture,
+        room: (f32, f32),
+        t: f32,
+        reduce_motion: bool,
+        colors: &PartsColors,
+        measure: &dyn Measure,
+    ) -> crate::canvas::parts_frame::Frame {
+        let commands = picture.commands.as_ref().expect("a command-line tool");
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors,
+                size: room,
+                t,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.first_way().is_some(),
+                    commands: Some(&commands.pages[commands.page].said),
+                    ..PartsMode::default()
+                },
+            },
+            measure,
+        )
     }
 
     /// Writes the stills of und itself and the two samples into the
@@ -420,33 +536,311 @@ mod tests {
         let colors = PartsColors::of(&theme);
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
-        for name in ["und", "cli-rust", "cli-python"] {
-            let tool = tool(name);
-            let _ = &tool.index;
+        for (name, picture) in pictures() {
             for room in [(1280.0, 800.0), (1424.0, 838.0)] {
-                let frame = build_frame(
-                    &FrameInput {
-                        scene: &tool.scene,
-                        words: &tool.words,
-                        camera: FIRST_CAMERA,
-                        colors: &colors,
-                        size: room,
-                        t: 12.0,
-                        reduce_motion: true,
-                        pointer: None,
-                        press: None,
-                        follow: [None; 3],
-                        mode: PartsMode {
-                            commands: Some(&tool.said),
-                            ..PartsMode::default()
-                        },
-                    },
-                    &measure,
-                );
+                let frame = frame_of(&picture, room, 12.0, true, &colors, &measure);
                 let svg = to_svg(&frame.ops, room.0, room.1, colors.canvas, &fonts);
                 let file = out.join(format!("{name}-{}.svg", room.0 as u32));
                 std::fs::write(&file, svg).unwrap();
             }
         }
+    }
+
+    /// Writes the frames of the clip of und itself into the folder
+    /// `UND_COMMANDS_CLIP` names: 7 seconds at 30 frames a second, from
+    /// the moment the picture appears, at 1424 by 838.
+    #[test]
+    #[ignore]
+    fn commands_svg_writes_the_clip() {
+        let Ok(out) = std::env::var("UND_COMMANDS_CLIP") else {
+            eprintln!("UND_COMMANDS_CLIP is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let picture = picture_of(&folder("und"), "und");
+        let room = (1424.0, 838.0);
+        for n in 0..210 {
+            let frame = frame_of(&picture, room, n as f32 / 30.0, false, &colors, &measure);
+            let svg = to_svg(&frame.ops, room.0, room.1, colors.canvas, &fonts);
+            std::fs::write(out.join(format!("f{n:04}.svg")), svg).unwrap();
+        }
+    }
+
+    fn texts(frame: &Frame, what: impl Fn(Thing) -> bool) -> Vec<(String, bool, Hsla)> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text, mono, color, ..
+                } => Some((text.clone(), *mono, *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn said(frame: &Frame, what: Thing) -> String {
+        texts(frame, |thing| thing == what)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sign_rects(frame: &Frame) -> Vec<Bounds<f32>> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Rect {
+                    bounds,
+                    what: Thing::Sign(_),
+                    ..
+                } => Some(*bounds),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn overlap(a: &Bounds<f32>, b: &Bounds<f32>) -> bool {
+        a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    }
+
+    /// A place said as `path:line`, in the mono face.
+    fn is_place(text: &str, mono: bool) -> bool {
+        mono && text
+            .rsplit_once(':')
+            .is_some_and(|(path, line)| path.contains('.') && line.parse::<u32>().is_ok())
+    }
+
+    #[test]
+    fn the_picture_says_what_board_a3_says() {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        for (name, picture) in pictures() {
+            let commands = picture.commands.as_ref().unwrap();
+            let words = &commands.pages[0].said;
+            for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let frame = frame_of(&picture, room, 12.0, false, &colors, &measure);
+                // The headline, the project's name in the accent color.
+                let line = texts(&frame, |thing| thing == Thing::TopLine);
+                assert_eq!(
+                    said(&frame, Thing::TopLine),
+                    format!("{} {HEADLINE}", picture.words.project),
+                    "{name}"
+                );
+                assert!(line
+                    .iter()
+                    .any(|(text, _, color)| *text == picture.words.project
+                        && *color == colors.accent));
+                // One sign per command, in the mono face, none over another
+                // and all inside the window.
+                let signs = texts(&frame, |thing| matches!(thing, Thing::Sign(_)));
+                assert_eq!(signs.len(), picture.scene.grounds[0].slabs.len(), "{name}");
+                assert!(signs.iter().all(
+                    |(text, mono, _)| *mono && text.starts_with(&format!("{} ", words.program))
+                ));
+                let rects = sign_rects(&frame);
+                for (i, a) in rects.iter().enumerate() {
+                    assert!(
+                        a.origin.x >= 0.0
+                            && a.origin.y >= 0.0
+                            && a.origin.x + a.size.width <= room.0
+                            && a.origin.y + a.size.height <= room.1,
+                        "{name}: a sign off the window"
+                    );
+                    for b in &rects[i + 1..] {
+                        assert!(
+                            !overlap(a, b),
+                            "{name}: two signs overlap at {room:?}: {a:?} {b:?}"
+                        );
+                    }
+                }
+                // The grounds' names.
+                assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
+                assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
+                // One key: Enter, "follow one command".
+                let keys: Vec<Thing> = frame
+                    .ops
+                    .iter()
+                    .map(DrawOp::what)
+                    .filter(|thing| matches!(thing, Thing::Key(_)))
+                    .collect();
+                assert_eq!(keys, [Thing::Key(ActionKey::FollowCommand)], "{name}");
+                assert_eq!(
+                    said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),
+                    "follow one command"
+                );
+                assert_eq!(ActionKey::FollowCommand.label(), "Enter");
+                // The notes, each with its place in the mono face.
+                for (kind, there) in [
+                    (NoteKind::Shared, words.shared.is_some()),
+                    (NoteKind::Odd, words.odd.is_some()),
+                ] {
+                    let note = texts(&frame, |thing| thing == Thing::Note(kind));
+                    assert_eq!(!note.is_empty(), there, "{name}: {kind:?}");
+                    if there {
+                        assert!(
+                            note.iter().any(|(text, mono, _)| is_place(text, *mono)),
+                            "{name}: {kind:?} has no place: {note:?}"
+                        );
+                    }
+                }
+                // No tag on a bridge, and no line under the headline.
+                assert!(texts(&frame, |thing| matches!(thing, Thing::Tag(_))).is_empty());
+                assert!(texts(&frame, |thing| thing == Thing::Mark).is_empty());
+            }
+            match name {
+                "und" => {
+                    let shared = words.shared.as_ref().unwrap();
+                    assert_eq!((shared.count, shared.function.as_str()), (13, "Store.open"));
+                    assert!(shared.spot.path.ends_with("core/src/store.rs"));
+                    assert!(words.odd.is_none());
+                    assert_eq!(words.signs.len(), 20);
+                }
+                "cli-rust" => {
+                    // By library file, then by name.
+                    let mut signs = words.signs.clone();
+                    signs.sort();
+                    assert_eq!(
+                        signs,
+                        [
+                            "notes add",
+                            "notes list",
+                            "notes reindex",
+                            "notes tag remove"
+                        ]
+                    );
+                }
+                "odd" => {
+                    let odd = words.odd.as_ref().unwrap();
+                    assert_eq!(
+                        (odd.sign.as_str(), odd.file.as_str()),
+                        ("und diff", "impact.py")
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn with_motion_less_the_first_frame_is_the_settled_one() {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let (_, picture) = pictures().swap_remove(0);
+        let room = (1280.0, 800.0);
+        let first = frame_of(&picture, room, 0.0, true, &colors, &measure);
+        let settled = frame_of(&picture, room, 12.0, true, &colors, &measure);
+        let ops = |frame: &Frame| -> Vec<String> {
+            frame.ops.iter().map(|op| format!("{op:?}")).collect()
+        };
+        // The idle light on the bridges moves even then; all else stands.
+        let still = |frame: &Frame| -> Vec<String> {
+            frame
+                .ops
+                .iter()
+                .filter(|op| !matches!(op.what(), Thing::Light(_)))
+                .map(|op| format!("{op:?}"))
+                .collect()
+        };
+        assert_eq!(still(&first), still(&settled));
+        assert!(!ops(&first).is_empty());
+    }
+
+    #[test]
+    fn b_shows_the_building_and_back() {
+        let (_, picture) = pictures().swap_remove(1);
+        let root = folder("cli-rust");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.shows(&root), "the command picture shows first");
+        assert!(state.switch(&root));
+        assert!(!state.shows(&root), "B shows the building");
+        assert!(state.switch(&root));
+        assert!(state.shows(&root));
+    }
+
+    #[test]
+    fn more_than_twenty_commands_page_with_the_right_arrow() {
+        let root = unique("many");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut main = String::from(
+            "import click\nfrom lib import store\n\n@click.group()\ndef cli():\n    pass\n",
+        );
+        for n in 0..23 {
+            main.push_str(&format!(
+                "\n@cli.command(\"c{n:02}\")\ndef run_c{n:02}():\n    store.open_map()\n"
+            ));
+        }
+        for (path, text) in [
+            ("tool/main.py", main.as_str()),
+            ("lib/__init__.py", ""),
+            ("lib/store.py", "def open_map():\n    return {}\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let picture = picture_of(&root, "many");
+        let _ = std::fs::remove_dir_all(&root);
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let room = (1280.0, 800.0);
+        let frame = frame_of(&picture, room, 12.0, true, &colors, &measure);
+        assert_eq!(
+            texts(&frame, |thing| matches!(thing, Thing::Sign(_))).len(),
+            20
+        );
+        assert_eq!(
+            said(&frame, Thing::Mark),
+            "3 more commands aren't drawn here"
+        );
+        assert_eq!(
+            said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
+            "show the next 3"
+        );
+        assert_eq!(ActionKey::OtherCommands.label(), "→");
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.next_commands(&root));
+        let second = state.picture(&root).unwrap();
+        let frame = frame_of(&second, room, 12.0, true, &colors, &measure);
+        let signs = texts(&frame, |thing| matches!(thing, Thing::Sign(_)));
+        assert_eq!(
+            signs
+                .iter()
+                .map(|(text, _, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["tool c20", "tool c21", "tool c22"]
+        );
+        assert_eq!(
+            said(&frame, Thing::Mark),
+            "20 more commands aren't drawn here"
+        );
+        assert_eq!(
+            said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
+            "show the first 20"
+        );
+        assert!(state.next_commands(&root));
+        assert_eq!(
+            state
+                .picture(&root)
+                .unwrap()
+                .commands
+                .as_ref()
+                .unwrap()
+                .page,
+            0
+        );
     }
 }
