@@ -45,15 +45,14 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
-      # The packages come from the restored pnpm store, so the install
-      # first tries without the network: one run waited 103 seconds for a
-      # registry answer it did not need. If the store lacks a package (a
-      # changed lockfile), it installs again with the network.
+      # One run waited 103 seconds for a single registry answer. A request
+      # now gives up after 15 seconds, and a failed install is tried once
+      # more with the default settings.
       - name: Build the web UI
         working-directory: ui
         shell: bash
         run: |
-          pnpm install --frozen-lockfile --offline || pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --fetch-timeout 15000 || pnpm install --frozen-lockfile
           pnpm build
       # The Windows runner's Rust also holds the 32-bit and the GNU targets,
       # which this job never builds for. Updating Rust would download them
@@ -62,10 +61,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          rustup target list --installed | grep -vx x86_64-pc-windows-msvc | xargs -r rustup target remove
-      - name: Probe Defender (measuring aid)
-        if: runner.os == 'Windows'
-        run: Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, BehaviorMonitorEnabled
+          extra=$(rustup target list --installed | grep -vx x86_64-pc-windows-msvc || true)
+          if [ -n "$extra" ]; then rustup target remove $extra; fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -77,6 +74,13 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
+      - name: Time cargo metadata (measuring aid)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "src: $(ls ~/.cargo/registry/src/*/ | wc -l) crates: $(ls ~/.cargo/registry/cache/*/ | wc -l)"
+          time cargo metadata --all-features --format-version 1 > /dev/null
+          echo "src: $(ls ~/.cargo/registry/src/*/ | wc -l) crates: $(ls ~/.cargo/registry/cache/*/ | wc -l)"
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
