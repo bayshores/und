@@ -65,11 +65,23 @@ pub fn run(options: Options) -> Result<()> {
     show(&root, &db_path, agent.as_ref(), options.json)
 }
 
-/// The folders where agents are looked for. `UND_AGENT_DIRS` replaces
-/// them, a list like `PATH`: for a person whose agent lives elsewhere,
-/// and for tests, which must never find and start a real agent.
+/// The environment variable that replaces the folders where agents are
+/// looked for, a list like `PATH`. Not documented for users: tests set it
+/// empty, so no test can find and start a real agent. Read only in
+/// `agent_dirs`.
+const AGENT_DIRS_VARIABLE: &str = "UND_AGENT_DIRS";
+
+/// The folders where agents are looked for.
 fn agent_dirs() -> Vec<PathBuf> {
-    match std::env::var_os("UND_AGENT_DIRS") {
+    dirs_from(std::env::var_os(AGENT_DIRS_VARIABLE))
+}
+
+/// The folders for a value of `AGENT_DIRS_VARIABLE`: unset means the
+/// usual folders, an empty value means none at all, and a folder that is
+/// not absolute is dropped, as the runner drops it.
+fn dirs_from(value: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    match value {
+        Some(dirs) if dirs.is_empty() => Vec::new(),
         Some(dirs) => std::env::split_paths(&dirs)
             .filter(|dir| dir.is_absolute())
             .collect(),
@@ -450,6 +462,77 @@ fn spoken_list(keys: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_split_into_words_without_a_shell() {
+        use agents::{split_command, SplitError};
+        assert_eq!(
+            split_command("/usr/bin/my-agent --mode 'read only' -p \"a b\"").unwrap(),
+            ["/usr/bin/my-agent", "--mode", "read only", "-p", "a b"]
+        );
+        assert_eq!(split_command("  a   b ").unwrap(), ["a", "b"]);
+        assert_eq!(split_command("a '' b").unwrap(), ["a", "", "b"]);
+        // Shell signs are only letters: nothing is piped or chained.
+        assert_eq!(
+            split_command("agent ; rm -rf x | y $(z)").unwrap(),
+            ["agent", ";", "rm", "-rf", "x", "|", "y", "$(z)"]
+        );
+        assert_eq!(split_command("agent 'open"), Err(SplitError::OpenQuote));
+        assert_eq!(split_command("   "), Err(SplitError::Empty));
+    }
+
+    #[test]
+    fn backslashes_follow_the_system() {
+        let words = agents::split_command(r#"C:\Tools\agent.exe "C:\My Files\x""#).unwrap();
+        if cfg!(windows) {
+            assert_eq!(words, [r"C:\Tools\agent.exe", r"C:\My Files\x"]);
+        } else {
+            assert_eq!(words, [r"C:Toolsagent.exe", r"C:\My Files\x"]);
+            assert_eq!(agents::split_command(r"a\ b").unwrap(), ["a b"]);
+        }
+    }
+
+    #[test]
+    fn agent_dirs_keep_only_absolute_folders_and_empty_means_none() {
+        assert!(dirs_from(Some("".into())).is_empty());
+        let here = std::env::current_dir().unwrap();
+        let joined = std::env::join_paths([
+            here.clone(),
+            PathBuf::from("relative/bin"),
+            PathBuf::from("."),
+        ])
+        .unwrap();
+        assert_eq!(dirs_from(Some(joined)), [here]);
+        assert_eq!(dirs_from(None), agents::search_dirs());
+    }
+
+    #[test]
+    fn the_agent_dirs_variable_is_read_in_one_place() {
+        // Every source file of the command line and of und_core: the
+        // variable's name appears once, in `AGENT_DIRS_VARIABLE`, and
+        // that constant is read once, in `agent_dirs`.
+        let name = concat!("\"UND_AGENT", "_DIRS\"");
+        let constant = concat!("AGENT_DIRS", "_VARIABLE)");
+        let mut names = 0;
+        let mut reads = 0;
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for folder in ["cli/src", "core/src", "server/src", "app-gpui/src"] {
+            let mut stack = vec![crates.join(folder)];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        names += text.matches(name).count();
+                        reads += text.matches(constant).count();
+                    }
+                }
+            }
+        }
+        assert_eq!((names, reads), (1, 1));
+    }
 
     #[test]
     fn the_known_list_names_every_known_agent() {
