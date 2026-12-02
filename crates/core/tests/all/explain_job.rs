@@ -80,7 +80,8 @@ enum Step {
     Append(PathBuf, &'static str),
     /// Prints this file.
     Print(PathBuf),
-    /// Appends its own process id to the file (Unix only).
+    /// Appends a line with its key and its own process id to the file
+    /// (Unix only).
     #[cfg(unix)]
     RecordPid(PathBuf),
 }
@@ -165,7 +166,11 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                     }
                     Step::Append(file, word) => format!("echo {word} >> '{}'", text(file)),
                     #[cfg(unix)]
-                    Step::RecordPid(file) => format!("echo $$ >> '{}'", text(file)),
+                    Step::RecordPid(file) => format!(
+                        "echo \"{} $$\" >> '{}'",
+                        key.unwrap_or("task-a"),
+                        text(file)
+                    ),
                 });
             }
             lines.push(":".to_string());
@@ -540,16 +545,8 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
     );
     let job = Job::new(&project, None, agent, 0);
     let cancel = AtomicBool::new(false);
-    let alive = |pid: &str| {
-        std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    };
     let mut readings = 0;
-    let mut both_gone = false;
+    let mut left = Vec::new();
     job.run(&cancel, |event| {
         if !matches!(event, JobEvent::Reading(_)) {
             return;
@@ -559,21 +556,63 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
             return;
         }
         let deadline = Instant::now() + SAFETY_NET;
-        let read = || fs::read_to_string(&pids).unwrap_or_default();
-        while read().lines().count() < 2 && Instant::now() < deadline {
+        while recorded(&pids).len() < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         cancel.store(true, Ordering::Relaxed);
         // This thread does not return until both are gone.
-        let text = read();
-        let ids: Vec<&str> = text.lines().collect();
-        while ids.iter().any(|pid| alive(pid)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        both_gone = ids.len() == 2 && !ids.iter().any(|pid| alive(pid));
+        left = agents_left(&pids, 2, deadline);
     })
     .unwrap();
-    assert!(both_gone);
+    assert!(left.is_empty(), "{}", left.join("; "));
+}
+
+/// The agents that wrote their key and process id to `pids`.
+#[cfg(unix)]
+fn recorded(pids: &Path) -> Vec<(String, String)> {
+    fs::read_to_string(pids)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(key, pid)| (key.to_string(), pid.to_string()))
+        .collect()
+}
+
+/// Whether a process runs. A process that was killed but not yet
+/// collected by its parent (a zombie) does not: it will never run again.
+#[cfg(unix)]
+fn still_runs(pid: &str) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Waits until `expected` agents wrote their ids and none of them runs,
+/// up to `deadline`. Returns what is wrong, naming the agents.
+#[cfg(unix)]
+fn agents_left(pids: &Path, expected: usize, deadline: Instant) -> Vec<String> {
+    loop {
+        let agents = recorded(pids);
+        let mut left: Vec<String> = agents
+            .iter()
+            .filter(|(_, pid)| still_runs(pid))
+            .map(|(key, pid)| format!("the agent for {key} (process {pid}) still runs"))
+            .collect();
+        if agents.len() < expected {
+            left.push(format!(
+                "only {} of {expected} agents started: {agents:?}",
+                agents.len()
+            ));
+        }
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -831,14 +870,10 @@ fn a_stop_after_the_first_update_keeps_it_and_ends_the_agents() {
     left.sort();
     assert_eq!(left, [KEYS[2], KEYS[1]], "the first update stays stored");
     #[cfg(unix)]
-    for pid in fs::read_to_string(&pids).unwrap_or_default().lines() {
-        let alive = std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "agent {pid} still runs");
+    {
+        let started = recorded(&pids).len();
+        let left = agents_left(&pids, started, Instant::now() + SAFETY_NET);
+        assert!(left.is_empty(), "{}", left.join("; "));
     }
 }
 
