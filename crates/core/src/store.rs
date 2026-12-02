@@ -731,8 +731,12 @@ impl Store {
             if !feature.body.functions.contains(&function) {
                 feature.body.functions.push(function);
             }
+            // A file the target was itself checked with as it is now (an
+            // update of the target saw the moved function) is not out of
+            // date because the move is older.
+            let checked_now = feature.files.contains(&path) && !feature.stale_files.contains(&path);
             insert_sorted(&mut feature.files, &path);
-            if now.as_deref() != Some(hash.as_str()) {
+            if now.as_deref() != Some(hash.as_str()) && !checked_now {
                 insert_sorted(&mut feature.stale_files, &path);
             }
         }
@@ -1053,6 +1057,57 @@ impl Store {
             for (path, hash) in files {
                 insert.execute(params![key, path, hash])?;
             }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
+    /// Store a checked update of one feature, in one transaction: its
+    /// body, the agent's sentence when the answer had a good one, the run
+    /// and the time, and its files with the hashes they have now (the
+    /// old ones are dropped, so the feature is no longer out of date).
+    /// Its key, name and place stay as they are, and so do the user's
+    /// edits.
+    pub(crate) fn save_update(
+        &mut self,
+        key: &str,
+        about: Option<&str>,
+        body: &str,
+        files: &[(String, String)],
+        run: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE features SET body = ?2, about = COALESCE(?3, about), run = ?4, made_at = ?5
+             WHERE key = ?1",
+            params![key, body, about, run, now_ms()],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("no feature has the key {key}");
+        }
+        tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)")?;
+            for (path, hash) in files {
+                insert.execute(params![key, path, hash])?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
+    /// Remove features that are gone from the code (`explain::gone_features`),
+    /// with their files. The user's edits of them stay, as for any
+    /// feature an answer no longer has.
+    pub fn remove_gone(&mut self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for key in keys {
+            tx.execute("DELETE FROM features WHERE key = ?1", params![key])?;
+            tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         }
         tx.commit()?;
         self.mark_changed()
