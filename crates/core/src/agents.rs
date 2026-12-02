@@ -30,12 +30,11 @@
 //!   command" only when it names `{task_file}`), and the agent may write
 //!   its answer to `{answer_file}`. Both live in the task folder, which is
 //!   under und's own cache folder for this user (made readable by this
-//!   user only on Unix), and is removed after the run, or at a later run
-//!   when und was stopped first. The agent's output otherwise stays in
+//!   user only on Unix), and is removed after the run, or by a run more
+//!   than a day later when und was stopped first. The agent's output otherwise stays in
 //!   memory. Claude Code runs with `--no-session-persistence` and Codex
 //!   with `--ephemeral`, so they keep no session files with the task in
-//!   them. Qwen Code documents no such flag for a run: it may keep its own
-//!   session records in the user's home folder, as its settings say.
+//!   them.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -127,6 +126,11 @@ const COMMON_PATHS: &[&str] = &[
 /// - Aider: its documentation does not say that no question waits for an
 ///   answer in a run without a person, and the only documented way around
 ///   its questions, `--yes-always`, says yes to every one of them.
+/// - Qwen Code: its headless page writes the names for `--exclude-tools`
+///   as `shell,write,edit`, its tools pages as `run_shell_command,
+///   write_file`, and nothing says which spelling the flag matches or that
+///   it works with plan mode in a `-p` run. If the names do not match, its
+///   `exit_plan_mode` tool stays, the same risk as Gemini CLI.
 /// - GitHub Copilot CLI: no documented flag turns every MCP server off
 ///   (`--disable-builtin-mcps` "does not disable every plugin-provided
 ///   server"), the documentation does not say that `--available-tools`
@@ -180,7 +184,7 @@ pub const KNOWN: &[KnownAgent] = &[
     // repository", as the task folder is), and `--output-last-message`
     // ("Write the assistant's final message to a file"); `-` reads the
     // prompt from standard input. `--ephemeral`: "Run without persisting
-    // session rollout files to disk". The list has no
+    // session files to disk" (`codex exec --help`). The list has no
     // `--ask-for-approval`.
     // What is left: in the read-only sandbox the model can still run
     // commands that read any file the user can read (with no network), so
@@ -206,45 +210,6 @@ pub const KNOWN: &[KnownAgent] = &[
         stdin: true,
         output: OutputKind::Plain,
         overhead_tokens: 6_000,
-    },
-    // https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/
-    // https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/
-    // `--approval-mode` "Set approval mode (plan, ...)"; plan mode is
-    // "Read-only analysis only" and shell commands are "Not executed".
-    // `--safe-mode`: "Disable all customizations — context files, hooks,
-    // extensions, skills, MCP servers, ...". "With safe mode enabled, use
-    // --exclude-tools <name,...> to remove unneeded built-in tools ...
-    // Exclusions disable those tools". The task needs no tool, so every
-    // built-in tool the documentation names is excluded, among them
-    // `exit_plan_mode`, `run_shell_command`, `monitor`, `write_file`,
-    // `edit`, `notebook_edit`, `web_fetch`, `web_search` and `agent`
-    // (https://qwenlm.github.io/qwen-code-docs/en/developers/tools/introduction/
-    // and the file-system page's "Tool name:" lines). The documentation
-    // warns that "the built-in set can change between releases"; plan mode
-    // stays on for a tool added later. `-p` with piped input is
-    // documented (`cat README.md | qwen --prompt ...`). The JSON output "is
-    // an array of message objects"; the last, `"type":"result"`, holds
-    // `result` and `usage`.
-    KnownAgent {
-        id: "qwen",
-        name: "Qwen Code",
-        binary: "qwen",
-        extra_paths: &[],
-        template: &[
-            "--approval-mode",
-            "plan",
-            "--safe-mode",
-            "--exclude-tools",
-            "exit_plan_mode,run_shell_command,monitor,write_file,edit,notebook_edit,\
-             web_fetch,web_search,agent,todo_write,read_file,list_directory,glob,grep_search",
-            "--output-format",
-            "json",
-            "-p",
-            "answer the task on standard input",
-        ],
-        stdin: true,
-        output: OutputKind::JsonField("result"),
-        overhead_tokens: 8_000,
     },
 ];
 
@@ -445,7 +410,8 @@ impl From<Found> for AgentCommand {
 /// How long a run may take and how much it may print.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// After this long und stops the agent.
+    /// After this long und stops the agent. `run` uses at most
+    /// `MAX_TIMEOUT`.
     pub timeout: Duration,
     /// The most bytes of output und reads as an answer.
     pub max_output: usize,
@@ -455,10 +421,16 @@ pub struct Limits {
 /// tasks, small enough to keep in memory.
 pub const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
+/// The longest a run may take: 12 hours. A longer timeout is cut to this,
+/// so a run always ends well before another und process would take its
+/// task folder for a leftover (see `STALE_TASK_FOLDER`).
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+
 impl Limits {
+    /// These limits with `timeout`, cut to `MAX_TIMEOUT`.
     pub fn with_timeout(timeout: Duration) -> Self {
         Limits {
-            timeout,
+            timeout: timeout.min(MAX_TIMEOUT),
             max_output: MAX_OUTPUT,
         }
     }
@@ -626,6 +598,11 @@ pub fn run(
     mut progress: impl FnMut(RunEvent),
 ) -> Result<RunOutput, RunError> {
     let agent = cmd.name();
+    // The fields are public, so the cut of `with_timeout` is made here too.
+    let limits = Limits {
+        timeout: limits.timeout.min(MAX_TIMEOUT),
+        ..limits
+    };
     // The program, its arguments before filling in, whether the task goes
     // on standard input, and how to read the answer.
     let (program, words, use_stdin, kind) = match cmd {
@@ -884,8 +861,9 @@ fn task_root() -> std::io::Result<PathBuf> {
 }
 
 /// How old a task folder must be before a later run removes it: one left
-/// behind when und itself was stopped during a run.
-const STALE_TASK_FOLDER: Duration = Duration::from_secs(60 * 60);
+/// behind when und itself was stopped during a run. Twice `MAX_TIMEOUT`,
+/// so the folder of a run that is still going is never taken.
+const STALE_TASK_FOLDER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Removes task folders older than `STALE_TASK_FOLDER`.
 fn remove_stale_task_folders(root: &Path) {
@@ -1360,7 +1338,7 @@ mod tests {
     #[test]
     fn known_agents_come_in_the_order_they_are_offered() {
         let ids: Vec<&str> = KNOWN.iter().map(|agent| agent.id).collect();
-        assert_eq!(ids, ["claude", "codex", "qwen"]);
+        assert_eq!(ids, ["claude", "codex"]);
     }
 
     #[test]
@@ -1518,27 +1496,12 @@ mod tests {
     }
 
     #[test]
-    fn qwen_gets_no_tool_that_leaves_plan_mode_runs_or_sends() {
-        let qwen = known("qwen").unwrap();
-        let at = qwen
-            .template
-            .iter()
-            .position(|word| *word == "--exclude-tools")
-            .unwrap();
-        let excluded: Vec<&str> = qwen.template[at + 1].split(',').collect();
-        for tool in [
-            "exit_plan_mode",
-            "run_shell_command",
-            "monitor",
-            "write_file",
-            "edit",
-            "notebook_edit",
-            "web_fetch",
-            "web_search",
-            "agent",
-        ] {
-            assert!(excluded.contains(&tool), "{tool} is not excluded");
-        }
+    fn a_timeout_over_twelve_hours_is_cut() {
+        let long = Limits::with_timeout(Duration::from_secs(100 * 60 * 60));
+        assert_eq!(long.timeout, MAX_TIMEOUT);
+        let short = Limits::with_timeout(Duration::from_secs(60));
+        assert_eq!(short.timeout, Duration::from_secs(60));
+        assert!(STALE_TASK_FOLDER > MAX_TIMEOUT);
     }
 
     #[test]
@@ -1560,20 +1523,23 @@ mod tests {
     fn task_folders_left_from_a_crash_are_removed_later() {
         let root = std::env::temp_dir().join(format!("und-stale-test-{}", unguessable()));
         let old = root.join("und-task-old");
+        let running = root.join("und-task-running");
         let new = root.join("und-task-new");
         let other = root.join("not-a-task");
-        for dir in [&old, &new, &other] {
+        for dir in [&old, &running, &new, &other] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
-        for dir in [&old, &other] {
+        let hours_ago = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+        for (dir, hours) in [(&old, 25), (&other, 25), (&running, 13)] {
             std::fs::File::open(dir)
                 .unwrap()
-                .set_modified(two_hours_ago)
+                .set_modified(hours_ago(hours))
                 .unwrap();
         }
         remove_stale_task_folders(&root);
         assert!(!old.exists());
+        // Older than the longest run, but under a day: kept.
+        assert!(running.exists());
         assert!(new.exists());
         assert!(other.exists());
         std::fs::remove_dir_all(&root).unwrap();
