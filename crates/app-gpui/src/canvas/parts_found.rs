@@ -312,6 +312,17 @@ mod tests {
     }
 
     #[test]
+    fn no_note_dot_covers_a_name() {
+        let (picture, _, found) = found_in("found-dots", TYPED);
+        let frame = frame(&picture, &found);
+        let measure = FontMeasure::new(&fonts_folder());
+        assert_eq!(
+            crate::canvas::parts_frame::dots_on_names(&frame, &measure),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn delete_lights_the_function_that_deletes_first() {
         let (picture, _, found) = found_in("found-delete", TYPED);
         let best = &found.places[0];

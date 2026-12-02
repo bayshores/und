@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{point, FontWeight};
+use gpui::FontWeight;
 use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
@@ -493,7 +493,57 @@ pub fn done_pieces(name: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
 // Drawing
 // ---------------------------------------------------------------------------
 
-/// Each feature's name, lying on its strip at the far end, in white bold.
+/// A feature's name lies on the ground, so its letters grow and shrink
+/// with the picture: their size in scene units. At the first view of the
+/// usual window this is about 20 pixels.
+pub const NAME_SIZE: f32 = 24.0;
+/// The name's line, for its size.
+const NAME_LINE: f32 = 1.3;
+/// Between the strip's far edge and the top of the name, and between the
+/// name and the first block, in scene units.
+const NAME_TOP_GAP: f32 = 6.0;
+const NAME_BLOCK_GAP: f32 = 16.0;
+/// Between the strip's side and the name's left end.
+const NAME_SIDE_GAP: f32 = 6.0;
+
+/// Where a name runs at the first view, in scene units on the ground: one
+/// step to the right on the screen, and one step up.
+fn name_steps() -> ((f32, f32), (f32, f32)) {
+    let camera = crate::canvas::parts_frame::FIRST_CAMERA;
+    let (sin_turn, cos_turn) = camera.turn.to_radians().sin_cos();
+    let sin_tilt = camera.tilt.to_radians().sin();
+    (
+        (cos_turn, -sin_turn),
+        (sin_turn / sin_tilt, cos_turn / sin_tilt),
+    )
+}
+
+/// The width and height of a feature's name, in scene units.
+fn name_size(name: &str, measure: &dyn Measure) -> (f32, f32) {
+    let width = measure.width(name, FEATURE_NAME_SIZE, FontWeight::BOLD, false) / FEATURE_NAME_SIZE
+        * NAME_SIZE;
+    (width, NAME_SIZE * NAME_LINE)
+}
+
+/// The room, along `z`, that `feature`'s name needs at the far end of its
+/// strip, for `layout_features::build_feature_strips`: the name runs to
+/// the right on the screen, which on the ground is toward the gap.
+pub fn name_depth(feature: &und_core::explain::Feature, measure: &dyn Measure) -> f32 {
+    let (width, height) = name_size(&feature.name.to_lowercase(), measure);
+    let (right, up) = name_steps();
+    let reach = NAME_TOP_GAP + height * up.1 - width * right.1;
+    // A block's roof stands above its foot: on the screen it reaches as
+    // far up as a foot that far along `z` on the ground.
+    let camera = crate::canvas::parts_frame::FIRST_CAMERA;
+    let tallest =
+        und_core::layout_parts::BlockSize::Long.height() * camera.tilt.to_radians().cos() * up.1;
+    reach + tallest + NAME_BLOCK_GAP - und_core::layout_parts::GROUND_MARGIN
+}
+
+/// Each feature's name, lying on its strip at the far end, in white bold:
+/// its left end on the strip, its top at the far edge. The strip leaves it
+/// room (`name_depth`); a long name reaches over the far ends of the
+/// strips behind, where no block stands.
 pub fn feature_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -503,6 +553,7 @@ pub fn feature_name_ops(
     measure: &dyn Measure,
     alpha: impl Fn(usize) -> f32,
 ) {
+    let (_, up) = name_steps();
     for (g, ground) in scene.grounds.iter().enumerate() {
         let Some(feature) = ground.feature.and_then(|f| words.explained.features.get(f)) else {
             continue;
@@ -512,25 +563,19 @@ pub fn feature_name_ops(
             continue;
         }
         let a = ground.area;
-        let top = a.y + a.height;
-        let far = a.z + a.depth;
-        let near = far - und_core::layout_features::NAME_DEPTH;
-        let band = [
-            view.at(a.x, top, far),
-            view.at(a.x + a.width, top, far),
-            view.at(a.x + a.width, top, near),
-            view.at(a.x, top, near),
-        ];
-        // The name runs along the widest line across the band, its
-        // height kept inside it.
         let name = feature.name.to_lowercase();
-        let _ = measure.width(&name, FEATURE_NAME_SIZE, FontWeight::BOLD, false);
-        let (left, middle_y) = widest_row(&band, 22.0);
+        let (_, height) = name_size(&name, measure);
+        let corner = view.at(
+            a.x + NAME_SIDE_GAP + height * up.0,
+            a.y + a.height,
+            a.z + a.depth - NAME_TOP_GAP,
+        );
+        let size = NAME_SIZE * view.scale;
         ops.push(DrawOp::Text {
             text: name,
-            at: point(left + 12.0, middle_y - 14.0),
-            size: FEATURE_NAME_SIZE,
-            line_height: 28.0,
+            at: corner,
+            size,
+            line_height: size * NAME_LINE,
             color: colors.text.opacity(opacity),
             weight: FontWeight::BOLD,
             mono: false,
@@ -538,38 +583,6 @@ pub fn feature_name_ops(
             what: Thing::FeatureName(g),
         });
     }
-}
-
-/// The row of `height` across the convex shape `points` that is widest
-/// over its whole height: its left end and its middle.
-fn widest_row(points: &[Pt], height: f32) -> (f32, f32) {
-    let span = |y: f32| {
-        let (mut low, mut high) = (f32::MAX, f32::MIN);
-        for k in 0..points.len() {
-            let (a, b) = (points[k], points[(k + 1) % points.len()]);
-            if (a.y - y) * (b.y - y) > 0.0 || a.y == b.y {
-                continue;
-            }
-            let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
-            low = low.min(x);
-            high = high.max(x);
-        }
-        (low, high)
-    };
-    let top = points.iter().map(|p| p.y).fold(f32::MAX, f32::min);
-    let bottom = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
-    let mut best = (f32::MIN, points[0].x, (top + bottom) / 2.0);
-    let steps = 24;
-    for k in 0..=steps {
-        let middle =
-            top + height / 2.0 + (bottom - top - height).max(0.0) * k as f32 / steps as f32;
-        let (a, b) = (span(middle - height / 2.0), span(middle + height / 2.0));
-        let (low, high) = (a.0.max(b.0), a.1.min(b.1));
-        if high - low > best.0 {
-            best = (high - low, low, middle);
-        }
-    }
-    (best.1, best.2)
 }
 
 /// The stub of a warning: a short bar in the warning color lying on the
@@ -703,7 +716,7 @@ pub(crate) mod sample {
     use und_core::{scan, ScanOptions};
 
     use super::FeatureWords;
-    use crate::canvas::parts_frame::PartsWords;
+    use crate::canvas::parts_frame::{Measure, PartsWords};
 
     /// A picture by feature, and the exact picture of the same project.
     pub struct FeaturePicture {
@@ -740,6 +753,7 @@ pub(crate) mod sample {
         root: &Path,
         answer: &str,
         project: &str,
+        measure: &dyn Measure,
         change: impl FnOnce(&mut Explained),
     ) -> FeaturePicture {
         let db = root.with_extension("db");
@@ -758,7 +772,8 @@ pub(crate) mod sample {
         let requests = requests_in_store(&index, &store).unwrap();
         drop(store);
         let _ = fs::remove_file(&db);
-        let scene = build_feature_strips(&index, &requests, &explained).expect("strips");
+        let depth = |feature: &und_core::explain::Feature| super::name_depth(feature, measure);
+        let scene = build_feature_strips(&index, &requests, &explained, &depth).expect("strips");
         let exact = build_parts(&index, &requests).expect("the exact picture");
         FeaturePicture {
             words: PartsWords::of(&index, &scene, project),
@@ -781,13 +796,13 @@ pub(crate) mod sample {
 
     /// `fixtures/webapp` with the canned answer `good.json`; with
     /// `warning`, the agent also warns about `listScans`.
-    pub fn webapp(name: &str, warning: bool) -> FeaturePicture {
+    pub fn webapp(name: &str, warning: bool, measure: &dyn Measure) -> FeaturePicture {
         let root = folder(name);
         let _ = fs::remove_dir_all(&root);
         copy_folder(&repository().join("fixtures/webapp"), &root);
         let answer =
             fs::read_to_string(repository().join("crates/core/tests/explain/good.json")).unwrap();
-        let picture = picture_of(&root, &answer, "scan-videos", |explained| {
+        let picture = picture_of(&root, &answer, "scan-videos", measure, |explained| {
             if warning {
                 let past = explained
                     .features
@@ -808,7 +823,14 @@ pub(crate) mod sample {
 
     /// A web app of `count` files with two senders each and a server that
     /// answers them, and one feature for each file.
-    pub fn many(count: usize) -> FeaturePicture {
+    pub fn many(count: usize, measure: &dyn Measure) -> FeaturePicture {
+        let names: Vec<String> = (0..count).map(|k| format!("doing thing {k}")).collect();
+        named(&names, measure)
+    }
+
+    /// `many`, with the features named `names`.
+    pub fn named(names: &[String], measure: &dyn Measure) -> FeaturePicture {
+        let count = names.len();
         let root = folder("many");
         let _ = fs::remove_dir_all(&root);
         let mut server = String::from("from fastapi import FastAPI\n\napp = FastAPI()\n\n");
@@ -826,7 +848,7 @@ pub(crate) mod sample {
             "server/pyproject.toml",
             "[project]\nname = \"server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
         );
-        for file in 0..count {
+        for (file, name) in names.iter().enumerate() {
             let mut web = String::new();
             for function in 0..2 {
                 web.push_str(&format!(
@@ -838,7 +860,7 @@ pub(crate) mod sample {
             }
             write(&format!("web/src/f{file:02}.ts"), &web);
             features.push(format!(
-                "{{ \"name\": \"doing thing {file}\", \"about\": \"thing {file}\", \"functions\": [\"web/src/f{file:02}.ts#f{file}_0\", \"web/src/f{file:02}.ts#f{file}_1\"], \"requests\": [\"GET /r{file}/0\", \"GET /r{file}/1\"] }}"
+                "{{ \"name\": \"{name}\", \"about\": \"thing {file}\", \"functions\": [\"web/src/f{file:02}.ts#f{file}_0\", \"web/src/f{file:02}.ts#f{file}_1\"], \"requests\": [\"GET /r{file}/0\", \"GET /r{file}/1\"] }}"
             ));
         }
         write("server/app.py", &server);
@@ -846,7 +868,7 @@ pub(crate) mod sample {
             "{{ \"summary\": \"web keeps {count} things\", \"features\": [{}] }}",
             features.join(", ")
         );
-        let picture = picture_of(&root, &answer, "web", |_| {});
+        let picture = picture_of(&root, &answer, "web", measure, |_| {});
         let _ = fs::remove_dir_all(&root);
         picture
     }
@@ -881,7 +903,7 @@ mod tests {
 
     fn webapp() -> &'static FeaturePicture {
         static PICTURE: std::sync::OnceLock<FeaturePicture> = std::sync::OnceLock::new();
-        PICTURE.get_or_init(|| sample::webapp("frame", true))
+        PICTURE.get_or_init(|| sample::webapp("frame", true, &CharMeasure))
     }
 
     fn frame(
@@ -1029,7 +1051,7 @@ mod tests {
             Some(warning.feature)
         );
 
-        let plain = sample::webapp("plain", false);
+        let plain = sample::webapp("plain", false, &CharMeasure);
         let frame = shown(&plain);
         assert!(!frame
             .ops
@@ -1203,6 +1225,7 @@ mod tests {
                     .collect(),
                 left_out_functions: 0,
                 aside: 0.0,
+                name_depth: und_core::layout_features::NAME_DEPTH,
             })
             .collect();
         let scene = place_feature_areas(&areas);
@@ -1246,9 +1269,187 @@ mod tests {
         }
     }
 
+    /// `true` when the rectangle `r` and the polygon `p` meet.
+    fn meets(r: gpui::Bounds<f32>, p: &[Pt]) -> bool {
+        let (left, top) = (r.origin.x, r.origin.y);
+        let (right, bottom) = (left + r.size.width, top + r.size.height);
+        let inside_r = |q: &Pt| q.x > left && q.x < right && q.y > top && q.y < bottom;
+        if p.iter().any(inside_r) {
+            return true;
+        }
+        let corners = [
+            gpui::point(left, top),
+            gpui::point(right, top),
+            gpui::point(right, bottom),
+            gpui::point(left, bottom),
+        ];
+        if corners
+            .iter()
+            .any(|c| crate::canvas::draw::shape::ring_contains(p, *c))
+        {
+            return true;
+        }
+        let side = |p: Pt, q: Pt, r: Pt| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        let cross = |a: Pt, b: Pt, c: Pt, d: Pt| {
+            side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+        };
+        (0..p.len()).any(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            (0..4).any(|k| cross(a, b, corners[k], corners[(k + 1) % 4]))
+        })
+    }
+
+    /// The box of the letters of a text op.
+    fn letters_of(op: &DrawOp) -> Option<gpui::Bounds<f32>> {
+        match op {
+            DrawOp::Text {
+                text,
+                at,
+                size,
+                weight,
+                mono,
+                ..
+            } => Some(gpui::Bounds {
+                origin: gpui::point(at.x, at.y + 0.1 * size),
+                size: gpui::size(CharMeasure.width(text, *size, *weight, *mono), 1.1 * size),
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_feature_name_meets_nothing_else() {
+        for count in [1usize, 3, 8] {
+            for length in [2usize, 9, 17, 30] {
+                let names: Vec<String> = (0..count)
+                    .map(|k| {
+                        // At most five words, as the answer allows.
+                        let name: String = format!("{k}x uploading videos fromyesterdayandtoday")
+                            .chars()
+                            .take(length)
+                            .collect();
+                        name.trim().to_string()
+                    })
+                    .collect();
+                let picture = sample::named(&names, &CharMeasure);
+                let frame = shown(&picture);
+                let label = format!("{count} features, names of {length}");
+                let names: Vec<(usize, gpui::Bounds<f32>)> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op.what() {
+                        Thing::FeatureName(g) => Some((g, letters_of(op)?)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(names.len(), count, "{label}");
+                for (g, name) in &names {
+                    for op in &frame.ops {
+                        let other = match op.what() {
+                            Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_) => true,
+                            Thing::FeatureName(h) => h != *g,
+                            _ => false,
+                        };
+                        if !other {
+                            continue;
+                        }
+                        let hit = match op {
+                            DrawOp::Polygon { points, .. } => meets(*name, points),
+                            DrawOp::Rect { bounds, .. } => name.intersects(bounds),
+                            DrawOp::Text { .. } => {
+                                letters_of(op).is_some_and(|b| name.intersects(&b))
+                            }
+                            _ => false,
+                        };
+                        assert!(
+                            !hit,
+                            "{label}: the name of ground {g} meets {:?}",
+                            op.what()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_picture_by_feature_fills_its_room() {
+        for count in [1usize, 3, 8] {
+            let picture = sample::many(count, &CharMeasure);
+            let frame = shown(&picture);
+            let (mut low_x, mut high_x) = (f32::MAX, f32::MIN);
+            let (mut low_y, mut high_y) = (f32::MAX, f32::MIN);
+            for op in &frame.ops {
+                if let DrawOp::Polygon {
+                    points,
+                    what: Thing::Ground(_),
+                    ..
+                } = op
+                {
+                    for p in points {
+                        low_x = low_x.min(p.x);
+                        high_x = high_x.max(p.x);
+                        low_y = low_y.min(p.y);
+                        high_y = high_y.max(p.y);
+                    }
+                }
+            }
+            let (width, height) = (1424.0, 838.0);
+            let mark_bottom = frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::Mark)
+                .filter_map(letters_of)
+                .map(|b| b.origin.y + b.size.height)
+                .fold(0.0, f32::max);
+            let room_w = width - 2.0 * 48.0;
+            let room_h = height - 95.0 - (mark_bottom + 28.0);
+            let fills_w = (high_x - low_x) / room_w;
+            let fills_h = (high_y - low_y) / room_h;
+            eprintln!("{count}: fills {fills_w:.2} of the width and {fills_h:.2} of the height");
+            assert!(
+                fills_w > 0.97 || fills_h > 0.95,
+                "{count}: fills {fills_w:.2} of the width and {fills_h:.2} of the height"
+            );
+            assert!(fills_w <= 1.01 && fills_h <= 1.03, "{count}: stays inside");
+            let (free_left, free_right) = (low_x, width - high_x);
+            assert!(
+                (free_left - free_right).abs() < 12.0,
+                "{count}: {free_left} left, {free_right} right"
+            );
+        }
+    }
+
+    #[test]
+    fn no_note_dot_covers_a_name() {
+        use crate::canvas::parts_frame::dots_on_names;
+        let picture = webapp();
+        let done = vec!["uploading-a-video".to_string()];
+        let reading = Progress::Reading {
+            key: "looking-at-past-scans",
+            done: &done,
+        };
+        let on_strips = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: reading,
+        };
+        let on_exact = ExplainedMode {
+            words: Some(&picture.exact_said),
+            ..on_strips
+        };
+        for frame in [
+            shown(picture),
+            frame(&picture.scene, &picture.words, on_strips, 30.0, true),
+            frame(&picture.exact, &picture.exact_words, on_exact, 30.0, true),
+        ] {
+            assert_eq!(dots_on_names(&frame, &CharMeasure), Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn eight_features_each_get_a_named_strip() {
-        let picture = sample::many(8);
+        let picture = sample::many(8, &CharMeasure);
         let frame = shown(&picture);
         let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(names.len(), 8);

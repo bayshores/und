@@ -466,6 +466,91 @@ impl FrameView {
     }
 }
 
+/// Where the dot of a note sits on a box `a`: on its top face, below the
+/// middle where the box's name is written, toward the corner nearest the
+/// viewer; on a roof too small for that, at that corner, its near top
+/// edge. One rule for every note on a box, in every view.
+pub(crate) fn note_dot(view: &FrameView, a: &Box3) -> Pt {
+    let top = a.y + a.height;
+    let roof = [
+        view.at(a.x, top, a.z),
+        view.at(a.x + a.width, top, a.z),
+        view.at(a.x + a.width, top, a.z + a.depth),
+        view.at(a.x, top, a.z + a.depth),
+    ];
+    let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+    let near = roof
+        .into_iter()
+        .max_by(|p, q| p.y.total_cmp(&q.y))
+        .unwrap_or(middle);
+    // The name's line reaches `NAME_CLEAR` below the middle.
+    let below = (near.y - middle.y).max(0.01);
+    let share = (NAME_CLEAR / below).clamp(0.55, 0.9);
+    point(
+        middle.x + (near.x - middle.x) * share,
+        middle.y + (near.y - middle.y) * share,
+    )
+}
+
+/// For the tests of every view: the names that a note's dot covers, as
+/// "dot of Start covers postJson". Empty when every dot is clear.
+#[cfg(test)]
+pub(crate) fn dots_on_names(frame: &Frame, measure: &dyn Measure) -> Vec<String> {
+    let mut found = Vec::new();
+    for op in &frame.ops {
+        let DrawOp::Ellipse {
+            center,
+            rx,
+            what: Thing::Note(kind),
+            ..
+        } = op
+        else {
+            continue;
+        };
+        for name in &frame.ops {
+            let DrawOp::Text {
+                text,
+                at,
+                size,
+                weight,
+                mono,
+                line_height,
+                what,
+                ..
+            } = name
+            else {
+                continue;
+            };
+            if !matches!(
+                what,
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::FeatureName(_)
+                    | Thing::GroundName(_)
+            ) {
+                continue;
+            }
+            // The letters sit in the middle of the line box, about as tall
+            // as the size.
+            let width = measure.width(text, *size, *weight, *mono);
+            let (left, right) = (at.x, at.x + width);
+            let middle = at.y + line_height / 2.0;
+            let (top, bottom) = (middle - 0.55 * size, middle + 0.45 * size);
+            let clear = center.x + rx < left
+                || center.x - rx > right
+                || center.y + rx < top
+                || center.y - rx > bottom;
+            if !clear {
+                found.push(format!("dot of {kind:?} covers {text}"));
+            }
+        }
+    }
+    found
+}
+
+/// Below the middle of a roof, how far its name and a dot's radius reach.
+const NAME_CLEAR: f32 = 9.0 + 5.0;
+
 /// Measures text. The app measures with the window's text system; a test
 /// estimates from the number of characters.
 pub trait Measure {
@@ -2165,24 +2250,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             (None, None) => NoteKind::ALL.to_vec(),
         };
-        let on_block = |at: BlockRef| {
-            let a = scene.block(at).area;
-            view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.5)
-        };
+        let on_block = |at: BlockRef| note_dot(view, &scene.block(at).area);
         for kind in kinds {
             let anchor = match kind {
-                NoteKind::Start => words.start.as_ref().map(|spot| {
-                    let a = scene.block(spot.block).area;
-                    view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.75)
-                }),
+                NoteKind::Start => words.start.as_ref().map(|spot| on_block(spot.block)),
                 NoteKind::Bridge => scene.bridges.len().checked_sub(1).map(|last| {
                     let a = scene.bridges[last].area;
                     view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth * 0.2)
                 }),
-                NoteKind::Warning => words.warning.as_ref().map(|warning| {
-                    let a = scene.block(warning.spot.block).area;
-                    view.at(a.x + a.width * 0.2, a.y + a.height, a.z + a.depth * 0.5)
-                }),
+                NoteKind::Warning => words
+                    .warning
+                    .as_ref()
+                    .map(|warning| on_block(warning.spot.block)),
                 NoteKind::Match(n) => found
                     .and_then(|found| found.places.get(usize::from(n)))
                     .and_then(|place| match place.on {
@@ -2190,7 +2269,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         StopOn::Slab(at) => Some(scene.slab(at).area),
                         StopOn::Nowhere => None,
                     })
-                    .map(|a| view.at(a.x + a.width * 0.5, a.y + a.height, a.z + a.depth * 0.75)),
+                    .map(|a| note_dot(view, &a)),
                 NoteKind::Reading => explained
                     .and_then(|ex| ex.reading_block(scene))
                     .map(on_block),
@@ -2605,8 +2684,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // Each ground's name, below its front left edge, in the part's color.
-    // On a picture by feature, each part's name once, beside all its
-    // strips; the features' names lie on the strips.
+    // On a picture by feature, each part's name once, below the front
+    // left edge of all its strips (board B2); the features' names lie on
+    // the strips.
     let by_feature = features::by_feature(scene);
     for (g, ground) in scene.grounds.iter().enumerate() {
         let area = if by_feature {
@@ -2653,33 +2733,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         } else {
             tint
         };
-        // On a picture by feature, the part's name stands behind its
-        // strips, over the back edge that runs right from the top corner
-        // (board B3): the front edges carry the strips' ends.
-        let at = if by_feature {
-            let top = a.y + a.height;
-            let roof = [
-                view.at(a.x, top, a.z),
-                view.at(a.x + a.width, top, a.z),
-                view.at(a.x + a.width, top, a.z + a.depth),
-                view.at(a.x, top, a.z + a.depth),
-            ];
-            let highest = (0..4)
-                .min_by(|&p, &q| roof[p].y.total_cmp(&roof[q].y))
-                .unwrap_or(0);
-            let right = [(highest + 1) % 4, (highest + 3) % 4]
-                .into_iter()
-                .max_by(|&p, &q| roof[p].x.total_cmp(&roof[q].x))
-                .unwrap_or(0);
-            let (from, to) = (roof[highest], roof[right]);
-            let along = point(
-                from.x + (to.x - from.x) * 0.5,
-                from.y + (to.y - from.y) * 0.5,
-            );
-            point(along.x + 8.0, along.y - 34.0)
-        } else {
-            point(middle.x - 150.0, middle.y + 25.0 - 13.0)
-        };
+        let at = point(middle.x - 150.0, middle.y + 25.0 - 13.0);
         ops.push(DrawOp::Text {
             text: words.grounds[g].clone(),
             at,
@@ -3753,6 +3807,36 @@ mod tests {
                     std::cmp::Ordering::Greater => assert!(ring, "flag {n} is later"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn no_note_dot_covers_a_name() {
+        let picture = picture();
+        for turn in [
+            FIRST_CAMERA.turn - 30.0,
+            FIRST_CAMERA.turn,
+            FIRST_CAMERA.turn + 30.0,
+        ] {
+            let camera = StackCamera {
+                turn,
+                ..FIRST_CAMERA
+            };
+            let frame = frame_of(&picture, camera, (1424.0, 838.0), 30.0, true, None);
+            assert_eq!(
+                dots_on_names(&frame, &CharMeasure),
+                Vec::<String>::new(),
+                "{turn}"
+            );
+        }
+        let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+        for stop in 0..way.stops.len() {
+            let frame = following_frame(&picture, stop, (1000.0, 838.0));
+            assert_eq!(
+                dots_on_names(&frame, &CharMeasure),
+                Vec::<String>::new(),
+                "stop {stop}"
+            );
         }
     }
 

@@ -43,8 +43,9 @@ pub const MAX_STRIPS: usize = 8;
 /// The most blocks on one strip. More are counted in
 /// `PartsGround::left_out_functions`.
 pub const MAX_BLOCKS_PER_STRIP: usize = 8;
-/// The room at the far end of a strip for the feature's name, which the
-/// frame lays on the ground there.
+/// The least room at the far end of a strip for the feature's name, which
+/// the frame lays on the ground there. A longer name asks for more
+/// (`FeatureArea::name_depth`).
 pub const NAME_DEPTH: f32 = BLOCK_DEPTH;
 /// Between two strips side by side.
 pub const STRIP_GAP: f32 = 30.0;
@@ -74,6 +75,10 @@ pub struct FeatureArea {
     /// Room to keep free beside the blocks, along `x`, at the strip's
     /// smaller `x`. It starts at the strip's margin. 0 for none.
     pub aside: f32,
+    /// The room its name needs at the far end, along `z`. Every strip
+    /// gets the most any strip needs, at least `NAME_DEPTH`, so that they
+    /// still share both ends.
+    pub name_depth: f32,
 }
 
 /// Places one strip per area, side by side along `x`, the first area at
@@ -91,7 +96,8 @@ pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
         .map(|area| area.blocks.len())
         .max()
         .unwrap_or(0);
-    let length = strip_length(most);
+    let name_depth = name_room(areas);
+    let length = strip_length(most, name_depth);
     let mut grounds: Vec<PartsGround> = Vec::with_capacity(areas.len());
     let mut x = 0.0;
     // From the front, so that the first area ends up at the back.
@@ -110,7 +116,7 @@ pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
             .map(|(number, placed)| {
                 let z = length
                     - GROUND_MARGIN
-                    - NAME_DEPTH
+                    - name_depth
                     - (number + 1) as f32 * BLOCK_DEPTH
                     - number as f32 * BLOCK_GAP;
                 let mut block = placed.block.clone();
@@ -171,10 +177,20 @@ pub fn place_feature_areas(areas: &[FeatureArea]) -> PartsScene {
     }
 }
 
-/// The length of a strip with `blocks` blocks, along `z`.
-fn strip_length(blocks: usize) -> f32 {
+/// The room for the names at the far end of every strip: the most any
+/// area asks for, at least `NAME_DEPTH`.
+pub fn name_room(areas: &[FeatureArea]) -> f32 {
+    areas
+        .iter()
+        .map(|area| area.name_depth)
+        .fold(NAME_DEPTH, f32::max)
+}
+
+/// The length of a strip with `blocks` blocks and `name_depth` of room
+/// for its name, along `z`.
+fn strip_length(blocks: usize, name_depth: f32) -> f32 {
     let blocks = blocks.max(1) as f32;
-    2.0 * GROUND_MARGIN + NAME_DEPTH + blocks * BLOCK_DEPTH + (blocks - 1.0) * BLOCK_GAP
+    2.0 * GROUND_MARGIN + name_depth + blocks * BLOCK_DEPTH + (blocks - 1.0) * BLOCK_GAP
 }
 
 /// One feature that gets a strip, with the functions that stand on it.
@@ -425,6 +441,10 @@ struct Start {
 /// - Left out bridges are counted in `left_out_bridges`, left out
 ///   features in `left_out_features`.
 ///
+/// `name_depth` says how much room, along `z`, a feature's name needs at
+/// the far end of its strip; core cannot measure text, so the caller
+/// does. `|_| NAME_DEPTH` keeps the least room.
+///
 /// All three arrangements of the recipe are laid out as strips for now:
 /// islands and building come with step 4. The same input gives the same
 /// scene every time.
@@ -432,6 +452,7 @@ pub fn build_feature_strips(
     index: &GraphIndex,
     requests: &Requests,
     explained: &Explained,
+    name_depth: &dyn Fn(&Feature) -> f32,
 ) -> Result<PartsScene, DoesNotFit> {
     match explained.recipe.arrangement {
         Arrangement::Strips | Arrangement::Islands | Arrangement::Building => {}
@@ -501,6 +522,7 @@ pub fn build_feature_strips(
                 .collect(),
             left_out_functions: strip.left_out_functions,
             aside: 0.0,
+            name_depth: name_depth(&explained.features[strip.feature]),
         })
         .collect();
 
@@ -1136,6 +1158,7 @@ mod tests {
             );
             assert_eq!((back.z, back.depth), (front.z, front.depth), "{label}");
         }
+        let mut name_room: Option<f32> = None;
         for (g, strip) in strips.iter().enumerate() {
             let a = strip.area;
             let blocks: Vec<Box3> = strip
@@ -1153,12 +1176,13 @@ mod tests {
                     "{label}"
                 );
             }
+            // Every strip keeps the same room for its name, at least
+            // `NAME_DEPTH`.
             if let Some(first) = blocks.first() {
-                assert!(
-                    (a.z + a.depth - (first.z + first.depth) - GROUND_MARGIN - NAME_DEPTH).abs()
-                        < 0.01,
-                    "{label}: strip {g} far margin"
-                );
+                let room = a.z + a.depth - (first.z + first.depth) - GROUND_MARGIN;
+                assert!(room >= NAME_DEPTH - 0.01, "{label}: strip {g} far margin");
+                let shared = *name_room.get_or_insert(room);
+                assert!((room - shared).abs() < 0.01, "{label}: strip {g} name room");
             }
             for slab in &strip.slabs {
                 assert!(!slab.drawn && slab.area.height == 0.0 && slab.blocks.len() == 1);
@@ -1297,7 +1321,7 @@ mod tests {
     #[test]
     fn the_sample_project_is_three_strips_the_server_and_its_bridges() {
         let (index, requests, explained) = webapp("b3");
-        let scene = build_feature_strips(&index, &requests, &explained).unwrap();
+        let scene = build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
         let exact = build_parts(&index, &requests).unwrap();
 
         // Three strips in the recipe's order, from the back, then the
@@ -1401,7 +1425,7 @@ mod tests {
 
         // The same input gives the same scene.
         assert_eq!(
-            build_feature_strips(&index, &requests, &explained).unwrap(),
+            build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap(),
             scene
         );
     }
@@ -1409,11 +1433,11 @@ mod tests {
     #[test]
     fn every_arrangement_is_laid_out_as_strips_for_now() {
         let (index, requests, mut explained) = webapp("arrangements");
-        let strips = build_feature_strips(&index, &requests, &explained).unwrap();
+        let strips = build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
         for arrangement in [Arrangement::Islands, Arrangement::Building] {
             explained.recipe.arrangement = arrangement;
             assert_eq!(
-                build_feature_strips(&index, &requests, &explained).unwrap(),
+                build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap(),
                 strips
             );
         }
@@ -1422,11 +1446,11 @@ mod tests {
     #[test]
     fn a_feature_with_out_of_date_files_is_still_placed() {
         let (index, requests, mut explained) = webapp("stale");
-        let fresh = build_feature_strips(&index, &requests, &explained).unwrap();
+        let fresh = build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
         explained.features[0].stale_files = vec!["src/main.tsx".to_string()];
         assert!(explained.features[0].is_stale());
         assert_eq!(
-            build_feature_strips(&index, &requests, &explained).unwrap(),
+            build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap(),
             fresh
         );
     }
@@ -1442,7 +1466,7 @@ mod tests {
             &[],
             &[],
         );
-        let answer = build_feature_strips(&index, &requests, &none).unwrap_err();
+        let answer = build_feature_strips(&index, &requests, &none, &|_| NAME_DEPTH).unwrap_err();
         assert_eq!(answer, build_parts(&index, &requests).unwrap_err());
     }
 
@@ -1462,7 +1486,10 @@ mod tests {
         ));
         let (index, requests) = project(&sources);
         let scene =
-            build_feature_strips(&index, &requests, &explained(features, home, show)).unwrap();
+            build_feature_strips(&index, &requests, &explained(features, home, show), &|_| {
+                NAME_DEPTH
+            })
+            .unwrap();
         (index, scene)
     }
 
@@ -1620,7 +1647,7 @@ mod tests {
             &[],
             &[],
         );
-        let scene = build_feature_strips(&index, &requests, &both).unwrap();
+        let scene = build_feature_strips(&index, &requests, &both, &|_| NAME_DEPTH).unwrap();
         let exact = build_parts(&index, &requests).unwrap();
         let to_create: Vec<usize> = scene
             .bridges
@@ -1684,7 +1711,8 @@ mod tests {
     fn one_eight_and_sixteen_features_stay_tidy() {
         for count in [1, 8, 16] {
             let (index, requests, explained) = many(count);
-            let scene = build_feature_strips(&index, &requests, &explained).unwrap();
+            let scene =
+                build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
             let exact = build_parts(&index, &requests).unwrap();
             let shown = count.min(MAX_STRIPS);
             assert_eq!(strips(&scene).len(), shown, "{count} features");
@@ -1698,10 +1726,45 @@ mod tests {
             );
             assert_tidy(&scene, &format!("{count} features"));
             assert_eq!(
-                build_feature_strips(&index, &requests, &explained).unwrap(),
+                build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap(),
                 scene
             );
         }
+    }
+
+    #[test]
+    fn a_long_name_gets_room_on_every_strip() {
+        let (index, requests, explained) = many(3);
+        let short = build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
+        // The second feature's name needs 300 along `z`; the others less
+        // than the least room.
+        let long = |feature: &Feature| {
+            if feature.key == "feature-01" {
+                300.0
+            } else {
+                10.0
+            }
+        };
+        let scene = build_feature_strips(&index, &requests, &explained, &long).unwrap();
+        assert_tidy(&scene, "a long name");
+        for (g, strip) in strips(&scene).iter().enumerate() {
+            let a = strip.area;
+            let far = strip
+                .slabs
+                .iter()
+                .flat_map(|slab| &slab.blocks)
+                .map(|block| block.area.z + block.area.depth)
+                .fold(f32::MIN, f32::max);
+            assert!(
+                (a.z + a.depth - far - GROUND_MARGIN - 300.0).abs() < 0.01,
+                "strip {g}"
+            );
+            // Only the far end grows: the near end stays where it was.
+            assert_eq!(a.z, strips(&short)[g].area.z);
+            assert!((a.depth - strips(&short)[g].area.depth - (300.0 - NAME_DEPTH)).abs() < 0.01);
+        }
+        // Every bridge is still the exact picture's.
+        assert_eq!(scene.bridges.len(), short.bridges.len());
     }
 
     #[test]
@@ -1735,7 +1798,7 @@ mod tests {
             .collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let all = explained(vec![feature("everything", &ids, &[])], &[], &[]);
-        let scene = build_feature_strips(&index, &requests, &all).unwrap();
+        let scene = build_feature_strips(&index, &requests, &all, &|_| NAME_DEPTH).unwrap();
         let exact = build_parts(&index, &requests).unwrap();
         let on_exact: usize = exact.grounds[0].slabs.iter().map(|s| s.blocks.len()).sum();
         assert_eq!(on_exact, 16, "eight on each file's slab");
@@ -1794,6 +1857,7 @@ mod tests {
                         .collect(),
                     left_out_functions: strip.left_out_functions,
                     aside: 0.0,
+                    name_depth: NAME_DEPTH,
                 }
             })
             .collect();
@@ -1882,7 +1946,7 @@ mod tests {
         let folder = PathBuf::from(folder);
         fs::create_dir_all(&folder).unwrap();
         let (index, requests, explained) = webapp("pictures");
-        let scene = build_feature_strips(&index, &requests, &explained).unwrap();
+        let scene = build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
         let names: Vec<String> = explained.features.iter().map(|f| f.name.clone()).collect();
         fs::write(
             folder.join("webapp-b3.svg"),
@@ -1898,7 +1962,8 @@ mod tests {
         .unwrap();
         for count in [1, 8, 16] {
             let (index, requests, explained) = many(count);
-            let scene = build_feature_strips(&index, &requests, &explained).unwrap();
+            let scene =
+                build_feature_strips(&index, &requests, &explained, &|_| NAME_DEPTH).unwrap();
             let names: Vec<String> = explained.features.iter().map(|f| f.name.clone()).collect();
             fs::write(
                 folder.join(format!("many-{count}.svg")),
