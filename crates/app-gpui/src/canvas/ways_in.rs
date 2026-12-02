@@ -43,28 +43,28 @@ pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
 
 /// Where the question and the bottom row start from the left edge, and
 /// the margin on the right: as on the picture (`parts_frame`).
-const LEFT: f32 = 36.0;
-const TITLE_TOP: f32 = 32.0;
-const TITLE_SIZE: f32 = 26.0;
-const TITLE_HEIGHT: f32 = 32.5;
+pub(crate) const LEFT: f32 = 36.0;
+pub(crate) const TITLE_TOP: f32 = 32.0;
+pub(crate) const TITLE_SIZE: f32 = 26.0;
+pub(crate) const TITLE_HEIGHT: f32 = 32.5;
 /// The gap between two columns.
 const COLUMN_GAP: f32 = 44.0;
-const WORDS_SIZE: f32 = 20.0;
-const WORDS_HEIGHT: f32 = 28.0;
-const LINE_SIZE: f32 = 16.0;
-const LINE_HEIGHT: f32 = 23.0;
+pub(crate) const WORDS_SIZE: f32 = 20.0;
+pub(crate) const WORDS_HEIGHT: f32 = 28.0;
+pub(crate) const LINE_SIZE: f32 = 16.0;
+pub(crate) const LINE_HEIGHT: f32 = 23.0;
 /// From the bottom of a small picture to the middle of its key, and from
 /// there to the middle of the line under the words.
 const PICTURE_TO_KEY: f32 = 94.0;
 const KEY_TO_LINE: f32 = 58.0;
 /// The words start this far right of their key.
-const WORDS_AFTER_KEY: f32 = 14.0;
+pub(crate) const WORDS_AFTER_KEY: f32 = 14.0;
 /// The middle of the bottom row, up from the bottom edge, and its words.
-const ROW_FROM_BOTTOM: f32 = 48.0;
-const ROW_WORDS_SIZE: f32 = 18.0;
-const ROW_WORDS_HEIGHT: f32 = 26.0;
+pub(crate) const ROW_FROM_BOTTOM: f32 = 48.0;
+pub(crate) const ROW_WORDS_SIZE: f32 = 18.0;
+pub(crate) const ROW_WORDS_HEIGHT: f32 = 26.0;
 /// The gap after the words of a key of the bottom row.
-const ROW_GAP: f32 = 44.0;
+pub(crate) const ROW_GAP: f32 = 44.0;
 /// How much of the window's height a small picture takes, and its limits.
 const PICTURE_SHARE: f32 = 0.26;
 const PICTURE_LOW: f32 = 90.0;
@@ -80,7 +80,7 @@ const CARET_BLINKS: f32 = 1.1;
 const CHOOSE_LEN: f32 = 0.2;
 
 /// The question arrives first, word by word.
-const QUESTION_WORDS: WordTiming = WordTiming {
+pub(crate) const QUESTION_WORDS: WordTiming = WordTiming {
     start: 0.05,
     end: 0.6,
     span: 0.32,
@@ -92,11 +92,11 @@ const PICTURE_SPEED: f32 = 1.6;
 const PICTURE_STAGGER: f32 = 0.12;
 /// The keys drop from this time on (the third key of the columns, then
 /// the bottom row), and their words come right after each key.
-const KEYS_START: f32 = 1.1;
+pub(crate) const KEYS_START: f32 = 1.1;
 /// When `motion::key_drop` drops its first key: the keys here are moved
 /// to `KEYS_START`.
-const PRESET_KEYS_START: f32 = 4.1;
-const KEY_STEP: f32 = 0.12;
+pub(crate) const PRESET_KEYS_START: f32 = 4.1;
+pub(crate) const KEY_STEP: f32 = 0.12;
 /// The outlines of what changed come when the blocks stand.
 const OUTLINE_START: f32 = 1.6;
 /// The main key breathes from this time on.
@@ -628,12 +628,36 @@ fn key_op(
     arrival: (f32, f32),
     breath: (f32, f32),
 ) -> DrawOp {
-    let (opacity, drop_px) = arrival;
     let pressed = match input.press {
         Some((down, since)) if down == key => keycap_press(since, 0.0, input.reduce_motion),
         _ => 0.0,
     };
-    let mut palette = input.colors.keys;
+    angled_key(
+        key.label(),
+        origin,
+        main,
+        pressed,
+        input.colors,
+        arrival,
+        breath,
+    )
+}
+
+/// An angled key of a first screen (this one and the agent screen): the
+/// main palette when `main`, `pressed` down (0 to 1), faded in and
+/// dropped by `arrival` (opacity, pixels), and lifted and brightened by
+/// `breath` while it is the main key and up.
+pub(crate) fn angled_key(
+    label: &'static str,
+    origin: Pt,
+    main: bool,
+    pressed: f32,
+    colors: &PartsColors,
+    arrival: (f32, f32),
+    breath: (f32, f32),
+) -> DrawOp {
+    let (opacity, drop_px) = arrival;
+    let mut palette = colors.keys;
     if main {
         palette.main.cap = brighten(palette.main.cap, breath.1 + 0.06 * pressed);
     }
@@ -647,7 +671,7 @@ fn key_op(
     DrawOp::Key {
         axes: KEY_AXES,
         origin: point(origin.x, origin.y - drop_px),
-        label: key.label(),
+        label,
         state: KeyState {
             main,
             pressed,
@@ -665,7 +689,13 @@ fn key_op(
 /// A key's origin (`canvas::draw::key`) when its left corner is at `x`
 /// and its middle at `y`, and the right end of the key.
 fn key_place(key: WayKey, x: f32, y: f32) -> (Pt, f32) {
-    let width = key_width(key.label());
+    key_at(key.label(), x, y)
+}
+
+/// The origin of the key labeled `label` whose left corner is at `x` and
+/// middle at `y`, and the right end of the key.
+pub(crate) fn key_at(label: &str, x: f32, y: f32) -> (Pt, f32) {
+    let width = key_width(label);
     let origin_x = x + KEY_DEPTH * 0.866;
     let origin_y = y - ((width + KEY_DEPTH) / 2.0 - BASE_HEIGHT - CAP_BOX_HEIGHT) / 2.0;
     (point(origin_x, origin_y), origin_x + width * 0.866)
@@ -688,48 +718,25 @@ fn typed_line(
     if input.typed.is_empty() && !typing {
         return;
     }
-    let mut shown = input.typed;
-    let width = |text: &str| measure.width(text, LINE_SIZE, FontWeight::NORMAL, false);
-    while !shown.is_empty() && width(shown) > room - CARET_GAP * 2.0 {
-        let mut chars = shown.chars();
-        chars.next();
-        shown = chars.as_str();
+    let on = caret_on(input.t, input.reduce_motion);
+    let (text, caret) = typing_ops(
+        ops,
+        input.typed,
+        typing && on,
+        at,
+        room,
+        colors.text.opacity(alpha),
+        colors.accent.opacity(alpha),
+        measure,
+    );
+    if text {
+        let last = ops.len() - usize::from(caret);
+        parts.resize(last, Part::Line(2));
     }
-    let top = at.y - LINE_HEIGHT / 2.0;
-    if !shown.is_empty() {
-        ops.push(DrawOp::Text {
-            text: shown.to_string(),
-            at: point(at.x, top),
-            size: LINE_SIZE,
-            line_height: LINE_HEIGHT,
-            color: colors.text.opacity(alpha),
-            weight: FontWeight::NORMAL,
-            mono: false,
-            halo: None,
-            what: Thing::TopLine,
-        });
-        parts.resize(ops.len(), Part::Line(2));
-    }
-    // The caret blinks while the line takes the typing.
-    let on = input.reduce_motion || (input.t * CARET_BLINKS).fract() < 0.6;
-    if typing && on {
-        let x = if shown.is_empty() {
-            at.x
-        } else {
-            at.x + width(shown) + CARET_GAP
-        };
-        ops.push(DrawOp::Rect {
-            bounds: Bounds {
-                origin: point(x, at.y - CARET_HEIGHT / 2.0),
-                size: size(2.0, CARET_HEIGHT),
-            },
-            radius: 0.0,
-            fill: colors.accent.opacity(alpha),
-            border: None,
-            what: Thing::TopLine,
-        });
+    if caret {
         parts.resize(ops.len(), Part::Caret);
     }
+    let top = at.y - LINE_HEIGHT / 2.0;
     if input.nothing_found {
         ops.push(DrawOp::Text {
             text: NOTHING_FOUND.to_string(),
@@ -744,6 +751,67 @@ fn typed_line(
         });
         parts.resize(ops.len(), Part::NothingFound);
     }
+}
+
+/// A line that takes typing, at `at` (its left end and middle): the
+/// typed text, only its end when it is longer than `room`, as in a field
+/// that scrolls, and the caret after it when `caret`. No box around it.
+/// Returns whether the text and the caret were drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn typing_ops(
+    ops: &mut Vec<DrawOp>,
+    typed: &str,
+    caret: bool,
+    at: Pt,
+    room: f32,
+    color: Hsla,
+    caret_color: Hsla,
+    measure: &dyn Measure,
+) -> (bool, bool) {
+    let mut shown = typed;
+    let width = |text: &str| measure.width(text, LINE_SIZE, FontWeight::NORMAL, false);
+    while !shown.is_empty() && width(shown) > room - CARET_GAP * 2.0 {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    let top = at.y - LINE_HEIGHT / 2.0;
+    if !shown.is_empty() {
+        ops.push(DrawOp::Text {
+            text: shown.to_string(),
+            at: point(at.x, top),
+            size: LINE_SIZE,
+            line_height: LINE_HEIGHT,
+            color,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+    }
+    if caret {
+        let x = if shown.is_empty() {
+            at.x
+        } else {
+            at.x + width(shown) + CARET_GAP
+        };
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(x, at.y - CARET_HEIGHT / 2.0),
+                size: size(2.0, CARET_HEIGHT),
+            },
+            radius: 0.0,
+            fill: caret_color,
+            border: None,
+            what: Thing::TopLine,
+        });
+    }
+    (!shown.is_empty(), caret)
+}
+
+/// Whether a caret that blinks is showing `t` seconds in.
+pub(crate) fn caret_on(t: f32, reduce_motion: bool) -> bool {
+    reduce_motion || (t * CARET_BLINKS).fract() < 0.6
 }
 
 /// Builds the whole screen.
