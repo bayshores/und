@@ -546,3 +546,39 @@ fn the_estimate_counts_the_real_texts_within_a_margin_of_a_rough_count() {
     }
     assert_eq!(ESTIMATE_LEAVES_OUT.len(), 4);
 }
+
+#[test]
+fn the_estimate_leaves_hidden_features_out() {
+    let project = Project::fixture("webapp", "estimate-hidden");
+    let mut store = project.store();
+    apply_features(&mut store, &answer("good.json"), "Claude Code").unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    let keys: Vec<String> = store
+        .features()
+        .unwrap()
+        .into_iter()
+        .map(|f| f.key)
+        .collect();
+    assert!(keys.len() >= 3, "the sample answer has at least three");
+
+    let all = estimate(&index, &store, &project.root, 1_000).unwrap();
+    assert_eq!(all.features, keys.len());
+
+    store.hide_feature(&keys[0], true).unwrap();
+    let fewer = estimate(&index, &store, &project.root, 1_000).unwrap();
+    assert!(!fewer.assumed);
+    assert_eq!(fewer.features, keys.len() - 1);
+    assert_eq!(fewer.calls, keys.len());
+    assert_eq!(
+        fewer.tasks_b,
+        keys[1..]
+            .iter()
+            .map(|key| project.task_b(key).input_tokens)
+            .sum::<usize>()
+    );
+    assert!(fewer.total < all.total);
+
+    // Showing it again brings the first number back.
+    store.hide_feature(&keys[0], false).unwrap();
+    assert_eq!(estimate(&index, &store, &project.root, 1_000).unwrap(), all);
+}
