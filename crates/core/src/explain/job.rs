@@ -2,8 +2,15 @@
 //! job: task A (find the features), then task B for each feature (the way
 //! through its code), each answer checked and stored as soon as it comes.
 //! The command line runs it (`und explain --run`), and the app will.
+//!
+//! What a stop means: after it, no new agent starts and the running ones
+//! are killed. An answer that was already received in full is still
+//! checked and stored, because its tokens are spent. Whatever ends the
+//! job (a stop, an agent that changed files, an error of und itself or a
+//! panic), every agent is stopped and the run row is finished.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -26,6 +33,14 @@ pub const WAYS_AT_ONCE: usize = 2;
 
 /// The sentence shown when the agent changed a file of the project.
 pub const CHANGED_FILES: &str = "the agent changed files, und threw its answer away";
+/// Why a task B that was running when the agent changed files has no way.
+pub const STOPPED_FOR_CHANGED_FILES: &str = "und stopped it, because the agent changed files";
+/// Why a task B that never started has no way.
+const NOT_STARTED_FOR_CHANGED_FILES: &str = "und did not start it, because the agent changed files";
+const NOT_STARTED_FOR_STOP: &str = "the run was stopped before it";
+
+/// How often the stop flag is copied to the running agents.
+const WATCH_TICK: Duration = Duration::from_millis(50);
 
 /// What happens during a job, in order, for a progress line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,12 +73,17 @@ pub struct JobReport {
     pub ways: Vec<String>,
     /// The features whose task B failed, each with the reason.
     pub failed: Vec<(String, String)>,
+    /// How many calls of the agent gave an answer.
+    pub calls: usize,
     /// Tokens used, the agent's own count where it reported one.
     pub used: usize,
-    /// Every call reported its own count.
+    /// At least one call answered, and every one reported its own count.
     pub used_exact: bool,
     /// The person stopped the job.
     pub stopped: bool,
+    /// An answer showed that the agent changed a file of the project.
+    /// The ways stored before that stay.
+    pub files_changed: bool,
     /// Why the job ended without features, when it did.
     pub error: Option<String>,
 }
@@ -74,15 +94,42 @@ pub struct Job {
     db: Option<PathBuf>,
     agent: AgentCommand,
     estimate: usize,
-    /// How long task A and each task B may take. Tests make them short.
+    /// How long task A may take.
     pub features_timeout: Duration,
+    /// How long each task B may take.
     pub way_timeout: Duration,
+    /// A timeout for one feature's task B instead of `way_timeout`, by
+    /// key. Tests use it to let one task time out quickly.
+    pub way_timeouts: HashMap<String, Duration>,
 }
 
 /// A worker's message to the job.
 enum Message {
     Started(String),
     Answered(String, Result<RunOutput, RunError>),
+}
+
+/// Sets its flags when dropped, so every way out of the receive loop (an
+/// error, a panic, the end) stops the running agents and the watcher.
+struct StopOnExit<'a>(&'a [&'a AtomicBool]);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        for flag in self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Sets `halt` when a worker panics, so the other worker stops too.
+struct HaltOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Job {
@@ -97,13 +144,15 @@ impl Job {
             estimate,
             features_timeout: FEATURES_TIMEOUT,
             way_timeout: WAY_TIMEOUT,
+            way_timeouts: HashMap::new(),
         }
     }
 
-    /// Runs the job. `cancel` stops it: the agent is killed and what was
-    /// stored so far stays. `on_event` is called on this thread. An `Err`
-    /// is a problem of und itself (its map could not be read or written);
-    /// everything the agent does wrong ends in the report.
+    /// Runs the job. `cancel` stops it (see the module comment). Events
+    /// go to `on_event` on this thread. An `Err` is a problem of und
+    /// itself, like a map that cannot be written; the run row is then
+    /// finished as failed, with the tokens used so far. Everything the
+    /// agent does wrong ends in the report.
     pub fn run(
         &self,
         cancel: &AtomicBool,
@@ -117,31 +166,54 @@ impl Job {
             force: false,
         })?;
         let mut store = Store::open(&scanned.db_path)?;
-        let name = self.agent.name();
-        let run = store.start_explain_run(&name, None, self.estimate as u64)?;
+        let run = store.start_explain_run(&self.agent.name(), None, self.estimate as u64)?;
         let mut report = JobReport {
             run,
-            used_exact: true,
             ..JobReport::default()
         };
-        let outcome = self.find_features(&mut store, cancel, &mut report, &mut on_event)?;
-        let outcome = match outcome {
-            Some(outcome) => outcome,
-            None => {
-                self.find_ways(&mut store, cancel, &mut report, &mut on_event)?;
-                if report.stopped {
-                    RunOutcome::Stopped
-                } else {
-                    RunOutcome::Stored
-                }
-            }
+        let worked = catch_unwind(AssertUnwindSafe(|| {
+            self.work(&mut store, cancel, &mut report, &mut on_event)
+        }));
+        let outcome = match &worked {
+            Ok(Ok(outcome)) => *outcome,
+            _ => RunOutcome::Failed,
         };
-        store.finish_explain_run(run, outcome, Some(report.used as u64), report.used_exact)?;
+        let finished =
+            store.finish_explain_run(run, outcome, Some(report.used as u64), report.used_exact);
+        match worked {
+            Err(panic) => resume_unwind(panic),
+            Ok(Err(error)) => {
+                on_event(JobEvent::Failed(error.to_string()));
+                return Err(error);
+            }
+            Ok(Ok(_)) => finished?,
+        }
         match &report.error {
             Some(error) => on_event(JobEvent::Failed(error.clone())),
             None => on_event(JobEvent::Done(report.clone())),
         }
         Ok(report)
+    }
+
+    /// Both phases; the outcome for the run row.
+    fn work(
+        &self,
+        store: &mut Store,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<RunOutcome> {
+        if let Some(outcome) = self.find_features(store, cancel, report, on_event)? {
+            return Ok(outcome);
+        }
+        self.find_ways(store, cancel, report, on_event)?;
+        Ok(if report.files_changed {
+            RunOutcome::Refused
+        } else if report.stopped {
+            RunOutcome::Stopped
+        } else {
+            RunOutcome::Stored
+        })
     }
 
     /// Task A. `Some(outcome)` when the job ends here.
@@ -176,6 +248,7 @@ impl Job {
         };
         self.count(report, &output, on_event);
         if let Some(reason) = self.files_changed(store)? {
+            report.files_changed = true;
             report.error = Some(reason);
             return Ok(Some(RunOutcome::Refused));
         }
@@ -186,13 +259,10 @@ impl Job {
                 on_event(JobEvent::FeaturesStored(report.features.clone()));
                 Ok(None)
             }
-            Err(error) => match error.downcast::<Refused>() {
-                Ok(refused) => {
-                    report.error = Some(refused.to_string());
-                    Ok(Some(RunOutcome::Refused))
-                }
-                Err(error) => Err(error),
-            },
+            Err(error) => {
+                report.error = Some(error.downcast::<Refused>()?.to_string());
+                Ok(Some(RunOutcome::Refused))
+            }
         }
     }
 
@@ -206,42 +276,66 @@ impl Job {
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
     ) -> Result<()> {
+        // A stop that came while task A's answer was being stored: no
+        // agent starts at all.
+        if cancel.load(Ordering::Relaxed) {
+            report.stopped = true;
+            for key in report.features.clone() {
+                Self::fail(report, on_event, key, NOT_STARTED_FOR_STOP.to_string());
+            }
+            return Ok(());
+        }
         let index = GraphIndex::new(store.load_graph()?);
         let mut tasks = VecDeque::new();
         for key in &report.features {
             tasks.push_back((key.clone(), way_task(&index, store, &self.root, key)?));
         }
         let queue = Mutex::new(tasks);
-        // Set when the person stops the job, or when an answer shows the
-        // agent changed files: every running agent is then killed.
+        // `halt` kills every running agent and keeps new ones from
+        // starting: set on a stop, when an answer shows changed files, and
+        // on every way out of the loop. `finished` ends the watcher.
         let halt = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
         let (sender, receiver) = mpsc::channel::<Message>();
-        let limits = Limits::with_timeout(self.way_timeout);
         std::thread::scope(|scope| -> Result<()> {
+            // Copies a stop to the agents also while this thread is busy
+            // storing an answer or waiting for the database.
+            scope.spawn(|| {
+                while !finished.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(WATCH_TICK);
+                }
+            });
             for _ in 0..WAYS_AT_ONCE {
                 let sender = sender.clone();
                 let (queue, halt, agent) = (&queue, &halt, &self.agent);
-                scope.spawn(move || loop {
-                    if halt.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Some((key, task)) = queue.lock().ok().and_then(|mut q| q.pop_front())
-                    else {
-                        break;
-                    };
-                    let _ = sender.send(Message::Started(key.clone()));
-                    let answer = agents::run(agent, &task.text, limits, halt, |_| {});
-                    if sender.send(Message::Answered(key, answer)).is_err() {
-                        break;
+                scope.spawn(move || {
+                    let _guard = HaltOnPanic(halt);
+                    loop {
+                        if halt.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some((key, task)) =
+                            queue.lock().ok().and_then(|mut queue| queue.pop_front())
+                        else {
+                            break;
+                        };
+                        let timeout = self.way_timeouts.get(&key).copied();
+                        let limits = Limits::with_timeout(timeout.unwrap_or(self.way_timeout));
+                        let _ = sender.send(Message::Started(key.clone()));
+                        let answer = agents::run(agent, &task.text, limits, halt, |_| {});
+                        if sender.send(Message::Answered(key, answer)).is_err() {
+                            break;
+                        }
                     }
                 });
             }
             drop(sender);
+            let flags = [&halt, &finished];
+            let _stop = StopOnExit(&flags);
             loop {
-                if cancel.load(Ordering::Relaxed) && !halt.load(Ordering::Relaxed) {
-                    halt.store(true, Ordering::Relaxed);
-                    report.stopped = true;
-                }
                 let message = match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(message) => message,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -250,20 +344,25 @@ impl Job {
                 match message {
                     Message::Started(key) => on_event(JobEvent::Reading(key)),
                     Message::Answered(key, Err(error)) => {
-                        if matches!(error, RunError::Cancelled { .. }) {
-                            report.stopped |= cancel.load(Ordering::Relaxed);
-                        }
-                        let reason = error.to_string();
-                        report.failed.push((key.clone(), reason.clone()));
-                        on_event(JobEvent::WayFailed(key, reason));
+                        let reason = match error {
+                            RunError::Cancelled { .. } if report.files_changed => {
+                                STOPPED_FOR_CHANGED_FILES.to_string()
+                            }
+                            error => error.to_string(),
+                        };
+                        Self::fail(report, on_event, key, reason);
                     }
                     Message::Answered(key, Ok(output)) => {
                         self.count(report, &output, on_event);
-                        if let Some(reason) = self.files_changed(store)? {
+                        if report.files_changed {
                             // Nothing more from this agent is trusted.
+                            Self::fail(report, on_event, key, CHANGED_FILES.to_string());
+                            continue;
+                        }
+                        if let Some(reason) = self.files_changed(store)? {
+                            report.files_changed = true;
                             halt.store(true, Ordering::Relaxed);
-                            report.failed.push((key.clone(), reason.clone()));
-                            on_event(JobEvent::WayFailed(key, reason));
+                            Self::fail(report, on_event, key, reason);
                             continue;
                         }
                         match apply_way_in_run(store, &key, &output.text, report.run) {
@@ -277,14 +376,12 @@ impl Job {
                                     on_event(JobEvent::WayStored(key));
                                 } else {
                                     let reason = "its way had fewer than 2 good stops".to_string();
-                                    report.failed.push((key.clone(), reason.clone()));
-                                    on_event(JobEvent::WayFailed(key, reason));
+                                    Self::fail(report, on_event, key, reason);
                                 }
                             }
                             Err(error) => {
                                 let reason = error.downcast::<Refused>()?.to_string();
-                                report.failed.push((key.clone(), reason.clone()));
-                                on_event(JobEvent::WayFailed(key, reason));
+                                Self::fail(report, on_event, key, reason);
                             }
                         }
                     }
@@ -292,19 +389,28 @@ impl Job {
             }
             Ok(())
         })?;
+        report.stopped |= cancel.load(Ordering::Relaxed);
         // Features never started because the job was halted.
-        let left: Vec<String> = queue
-            .into_inner()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        for key in left {
-            let reason = "the run was stopped before it".to_string();
-            report.failed.push((key.clone(), reason.clone()));
-            on_event(JobEvent::WayFailed(key, reason));
+        let left = queue.into_inner().unwrap_or_default();
+        for (key, _) in left {
+            let reason = if report.files_changed {
+                NOT_STARTED_FOR_CHANGED_FILES
+            } else {
+                NOT_STARTED_FOR_STOP
+            };
+            Self::fail(report, on_event, key, reason.to_string());
         }
         Ok(())
+    }
+
+    fn fail(
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+        key: String,
+        reason: String,
+    ) {
+        report.failed.push((key.clone(), reason.clone()));
+        on_event(JobEvent::WayFailed(key, reason));
     }
 
     /// Adds an answer's tokens to the report.
@@ -314,8 +420,9 @@ impl Job {
         output: &RunOutput,
         on_event: &mut impl FnMut(JobEvent),
     ) {
+        report.used_exact = output.used_exact && (report.calls == 0 || report.used_exact);
+        report.calls += 1;
         report.used += output.used_tokens;
-        report.used_exact &= output.used_exact;
         on_event(JobEvent::Tokens {
             used: report.used,
             estimate: self.estimate,
@@ -323,7 +430,8 @@ impl Job {
     }
 
     /// The sentence to show when a file of the last scan changed, went
-    /// away or could not be read since the job began.
+    /// away or could not be read since the job began. File names are the
+    /// project's; the caller cleans them before it prints them.
     fn files_changed(&self, store: &Store) -> Result<Option<String>> {
         let check = agents::changed_files(store, &self.root)?;
         if check.is_clean() {

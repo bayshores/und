@@ -30,7 +30,8 @@ mod task;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, WAYS_AT_ONCE, WAY_TIMEOUT,
+    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
+    WAYS_AT_ONCE, WAY_TIMEOUT,
 };
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
@@ -40,7 +41,7 @@ pub use way::{apply_way, apply_way_in_run};
 
 /// The longest answer that is read, in bytes. A real answer is a few
 /// thousand; anything far past that is not an answer.
-const ANSWER_LIMIT: usize = 1 << 20;
+pub const ANSWER_LIMIT: usize = 1 << 20;
 /// How many `{` are tried as the start of the answer before giving up, so
 /// chatter full of braces cannot make the search slow.
 const STARTS_TRIED: usize = 64;
@@ -1473,7 +1474,7 @@ pub(crate) fn clean_text(raw: &str, code_names: &HashSet<&str>) -> String {
 /// `text` without terminal escape codes (`ESC [ ... m`, `ESC ] ... BEL`),
 /// without signs that change the direction of text or are invisible, and
 /// with every other control sign but the line break turned into a space.
-pub(crate) fn strip_controls(raw: &str) -> String {
+pub fn strip_controls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {

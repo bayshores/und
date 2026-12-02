@@ -109,7 +109,10 @@ fn und(args: &[&str], input: &str) -> Output {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input.as_bytes()).unwrap();
+    // und may stop reading early, as it does past the answer limit.
+    if let Err(error) = stdin.write_all(input.as_bytes()) {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
     drop(stdin);
     child.wait_with_output().unwrap()
 }
@@ -341,4 +344,147 @@ fn a_command_with_a_relative_program_is_refused_before_anything_runs() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn the_question_stops_on_an_empty_input() {
+    let folder = work_folder("eof");
+    let project = folder.join("project");
+    let ran = folder.join("ran.txt");
+    let command = fake_agent(&folder, Some(&ran));
+    let project = project.to_str().unwrap();
+    // No line at all: the input ends at once.
+    let said = ok(und(&[project, "--run", "--command", &command], ""));
+    assert!(said.contains("Stopped. Nothing was spent."), "{said}");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn an_answer_is_read_only_up_to_the_limit() {
+    let folder = work_folder("limit");
+    let project = folder.join("project");
+    let big = folder.join("big.txt");
+    let limit = und_core::explain::ANSWER_LIMIT;
+    fs::write(&big, "x".repeat(limit * 2)).unwrap();
+    let project = project.to_str().unwrap();
+    let output = und(&[project, "--answer", "--file", big.to_str().unwrap()], "");
+    assert!(!output.status.success());
+    // One byte more than the limit was read, not the whole file.
+    let said = stderr(&output);
+    assert!(said.contains(&format!("{} bytes", limit + 1)), "{said}");
+    let output = und(&[project, "--answer"], &"x".repeat(limit * 2));
+    assert!(stderr(&output).contains(&format!("{} bytes", limit + 1)));
+}
+
+/// Text from an agent, a project or a stored map never brings terminal
+/// escape codes to the screen.
+#[test]
+fn escape_codes_from_answers_and_the_map_are_not_printed() {
+    let folder = work_folder("escapes");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+
+    // A key with an escape code in the agent's answer.
+    // The escape code is written as JSON writes it, so it reaches und's
+    // check as a real control sign.
+    let way = r#"{"key": "\u001b[2Jevil", "way": []}"#;
+    let output = und(&[path, "--answer", "--feature", KEYS[0]], way);
+    assert!(!output.status.success());
+    let said = stderr(&output);
+    assert!(
+        said.contains("evil") && !said.contains('\u{1b}'),
+        "{said:?}"
+    );
+
+    // A stored name and agent with escape codes, as a cloned `.und`
+    // folder could bring. The agent names repeat, not side by side.
+    let db = rusqlite::Connection::open(project.join(".und/graph.db")).unwrap();
+    db.execute(
+        "UPDATE features SET name = 'bad \u{1b}]0;title\u{7}name', agent = 'A\u{1b}[31m' WHERE place = 0",
+        [],
+    )
+    .unwrap();
+    db.execute("UPDATE features SET agent = 'B' WHERE place = 1", [])
+        .unwrap();
+    db.execute(
+        "UPDATE features SET agent = 'A\u{1b}[31m' WHERE place = 2",
+        [],
+    )
+    .unwrap();
+    let said = ok(und(&[path], ""));
+    assert!(
+        !said.contains('\u{1b}') && !said.contains('\u{7}'),
+        "{said:?}"
+    );
+    assert!(said.contains("bad name"), "{said}");
+    assert!(said.contains("written by A and B."), "{said}");
+}
+
+/// A file name with an escape code, in the reason for a changed file.
+/// Unix only: Windows allows no control signs in file names.
+#[cfg(unix)]
+#[test]
+fn escape_codes_in_file_names_are_not_printed() {
+    let folder = work_folder("escape-file");
+    let project = folder.join("project");
+    let evil = project.join("src/e\u{1b}[31mvil.ts");
+    fs::write(&evil, "export function evil() {}\n").unwrap();
+    let path = project.to_str().unwrap();
+    ok(und(&[path, "--task"], ""));
+    let command = fake_agent(&folder, Some(&evil));
+    let output = und(&[path, "--run", "--command", &command, "--yes"], "");
+    assert!(!output.status.success());
+    let said = stderr(&output);
+    assert!(said.contains("evil.ts"), "{said:?}");
+    assert!(!said.contains('\u{1b}'), "{said:?}");
+}
+
+/// Ctrl-C during a run: once stops the agent and und ends with an
+/// error; twice ends und at once with code 130. Unix only, where a test
+/// can send the signal to one process.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_run_and_twice_ends_und() {
+    use std::io::{BufRead, BufReader};
+
+    for presses in [1, 2] {
+        let folder = work_folder("ctrl-c");
+        let project = folder.join("project");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_und"))
+            .args(["explain", project.to_str().unwrap(), "--run", "--yes"])
+            .args(["--command", "sh -c 'sleep 30'"])
+            .env("UND_AGENT_DIRS", "")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let started = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| line.contains("Ctrl-C stops it"));
+        assert!(started);
+        for _ in 0..presses {
+            let sent = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+        }
+        let output = child.wait_with_output().unwrap();
+        let said = stderr(&output);
+        if presses == 1 {
+            assert_eq!(output.status.code(), Some(1), "{said}");
+            assert!(said.contains("What und stored so far stays."), "{said}");
+            assert!(said.contains("you stopped sh"), "{said}");
+        } else {
+            assert_eq!(output.status.code(), Some(130), "{said}");
+        }
+    }
 }

@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use und_core::agents::{self, AgentCommand, Found, KNOWN};
 use und_core::explain::{
-    estimate, features_task, hand_in, hand_in_text, way_task, Asker, Estimate, Feature, Job,
-    JobEvent, Refused, CHANGED_FILES, ESTIMATE_LEAVES_OUT,
+    estimate, features_task, hand_in, hand_in_text, strip_controls, way_task, Asker, Estimate,
+    Feature, Job, JobEvent, Refused, ANSWER_LIMIT, ESTIMATE_LEAVES_OUT,
 };
 use und_core::requests::requests_in_store;
 use und_core::store::Store;
@@ -147,7 +147,11 @@ fn print_agents() -> Result<()> {
     let found = agents::detect_in(&agent_dirs());
     for agent in KNOWN {
         match found.iter().find(|f| f.agent.id == agent.id) {
-            Some(f) => println!("{} is installed at {}.", described(f), f.path.display()),
+            Some(f) => println!(
+                "{} is installed at {}.",
+                described(f),
+                shown(&f.path.display().to_string())
+            ),
             None => println!("{} was not found on this computer.", agent.name),
         }
     }
@@ -160,7 +164,7 @@ fn print_agents() -> Result<()> {
 /// "Claude Code 2.1.3", or the name alone when it printed no version.
 fn described(found: &Found) -> String {
     match &found.version {
-        Some(version) => format!("{} ({version})", found.agent.name),
+        Some(version) => format!("{} ({})", found.agent.name, shown(version)),
         None => found.agent.name.to_string(),
     }
 }
@@ -182,18 +186,25 @@ fn print_task(root: &Path, db_path: &Path, feature: Option<&str>) -> Result<()> 
     Ok(())
 }
 
+/// At most one byte more than an answer may have: enough for the check
+/// to refuse a longer one, without reading a huge file into memory.
+fn read_answer(from: impl Read) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    from.take(ANSWER_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// `und explain --answer [--file <path>] [--feature <key>]`.
 fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
     let answer = match &options.file {
-        Some(file) => std::fs::read_to_string(file)
+        Some(file) => std::fs::File::open(file)
+            .and_then(read_answer)
             .with_context(|| format!("could not read {}", file.display()))?,
         None => {
             if std::io::stdin().is_terminal() {
                 bail!("nothing to read. Pipe the AI's answer in (`... | und explain --answer`) or name a file with --file");
             }
-            let mut text = String::new();
-            std::io::stdin().read_to_string(&mut text)?;
-            text
+            read_answer(std::io::stdin())?
         }
     };
     let agent = options
@@ -205,14 +216,15 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
     let feature = options.feature.as_deref();
     match hand_in(&mut store, root, &answer, feature, agent) {
         Ok(report) => {
-            print!(
-                "{}",
-                hand_in_text(&store, &report, feature, Asker::CommandLine)?
-            );
+            let text = hand_in_text(&store, &report, feature, Asker::CommandLine)?;
+            print!("{}", shown_lines(&text));
             Ok(())
         }
         Err(error) => match error.downcast::<Refused>() {
-            Ok(refused) => bail!("the answer was refused, and nothing was stored: {refused}"),
+            Ok(refused) => bail!(
+                "the answer was refused, and nothing was stored: {}",
+                shown(&refused.to_string())
+            ),
             Err(error) => Err(error),
         },
     }
@@ -266,7 +278,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
     print_features(&features);
     println!();
     match agent {
-        Some(agent) => println!("A run would use {}.", agent.name()),
+        Some(agent) => println!("A run would use {}.", shown(&agent.name())),
         None => println!(
             "No agent that und knows ({}) was found on this computer. Name another one with --command, or use the copy-and-paste way: `und explain --task`.",
             KNOWN.iter().map(|agent| agent.name).collect::<Vec<_>>().join(", ")
@@ -285,11 +297,14 @@ fn print_features(features: &[Feature]) {
         println!("Nothing is explained yet.");
         return;
     }
-    let agents: Vec<&str> = {
-        let mut names: Vec<&str> = features.iter().map(|f| f.agent.as_str()).collect();
-        names.dedup();
-        names
-    };
+    // Every name once, in the order of the features.
+    let mut agents: Vec<String> = Vec::new();
+    for feature in features {
+        let name = shown(&feature.agent);
+        if !agents.contains(&name) {
+            agents.push(name);
+        }
+    }
     println!(
         "{} {} stored, written by {}.",
         features.len(),
@@ -301,15 +316,15 @@ fn print_features(features: &[Feature]) {
         agents.join(" and ")
     );
     for feature in features {
-        println!("\n  {}", feature.name);
-        println!("    {}", feature.about);
+        println!("\n  {}", shown(&feature.name));
+        println!("    {}", shown(&feature.about));
         if feature.body.way.is_empty() {
             println!("    It has no way through its code yet.");
         }
         if feature.is_stale() {
             println!(
                 "    It is out of date, because {} changed since.",
-                feature.stale_files.join(", ")
+                shown(&feature.stale_files.join(", "))
             );
         }
     }
@@ -364,7 +379,7 @@ fn run_job(
         );
     };
     let estimate = estimate_for(root, db_path, Some(&agent))?;
-    let name = agent.name();
+    let name = shown(&agent.name());
     if !options.yes {
         print_estimate(&estimate, Some(&agent));
         print!(
@@ -384,27 +399,36 @@ fn run_job(
     let flag = Arc::clone(&cancel);
     let stopping = name.clone();
     // Ctrl-C stops the agent; the job then ends and keeps what it stored.
-    // A second Ctrl-C while the agent is stopping does nothing more.
-    let _ = ctrlc::set_handler(move || {
-        if !flag.swap(true, Ordering::Relaxed) {
-            eprintln!("\nStopping {stopping}. What und stored so far stays.");
+    // A second Ctrl-C ends und at once, with the code a shell gives a
+    // program stopped by Ctrl-C.
+    let handler = ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
         }
+        eprintln!("\nStopping {stopping}. What und stored so far stays.");
     });
+    if handler.is_err() {
+        eprintln!("und could not take over Ctrl-C, so Ctrl-C ends und at once and the agent may keep running.");
+    }
 
     println!("Running {name}. Ctrl-C stops it.");
     let job = Job::new(root, options.db.as_deref(), agent, estimate.total);
-    let report = job.run(&cancel, |event| match event {
-        JobEvent::FeaturesStored(keys) => {
-            println!("found {} features: {}", keys.len(), spoken_list(&keys));
-        }
-        JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
-        JobEvent::WayStored(key) => println!("{}, done", spoken(&key)),
-        JobEvent::WayFailed(key, reason) => println!("{}, failed: {reason}", spoken(&key)),
-        JobEvent::Tokens { .. } | JobEvent::Done(_) | JobEvent::Failed(_) => {}
-    })?;
+    let report = job
+        .run(&cancel, |event| match event {
+            JobEvent::FeaturesStored(keys) => {
+                println!("found {} features: {}", keys.len(), spoken_list(&keys));
+            }
+            JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
+            JobEvent::WayStored(key) => println!("{}, done", spoken(&key)),
+            JobEvent::WayFailed(key, reason) => {
+                println!("{}, failed: {}", spoken(&key), shown(&reason))
+            }
+            JobEvent::Tokens { .. } | JobEvent::Done(_) | JobEvent::Failed(_) => {}
+        })
+        .map_err(|error| anyhow!("{}", shown(&format!("{error:#}"))))?;
 
     if let Some(error) = &report.error {
-        bail!("{error}. Nothing was stored");
+        bail!("{}. Nothing was stored", shown(error));
     }
     println!(
         "Stored {} features, {} with their way. {} used about {} tokens{}.",
@@ -425,12 +449,8 @@ fn run_job(
             spoken_list(&keys)
         );
     }
-    if report
-        .failed
-        .iter()
-        .any(|(_, reason)| reason.starts_with(CHANGED_FILES))
-    {
-        bail!("{CHANGED_FILES}. The ways stored before that stay");
+    if report.files_changed {
+        bail!("the agent changed files, so und threw that answer away and stopped the run. The ways stored before that stay");
     }
     if report.stopped {
         bail!("you stopped the run. What was stored before that stays");
@@ -447,9 +467,22 @@ fn or_list(items: &[&str]) -> String {
     }
 }
 
+/// Text from the agent, the project or the map, made safe to print on
+/// one line: no terminal escape codes or other control signs. A `.und`
+/// folder can come with a cloned project, so stored text is not trusted
+/// either. Every print of such text in this file goes through here.
+fn shown(text: &str) -> String {
+    strip_controls(text).replace('\n', " ")
+}
+
+/// The same for a text of several lines, which keeps its line breaks.
+fn shown_lines(text: &str) -> String {
+    strip_controls(text)
+}
+
 /// A feature's key as words: "uploading-a-video" to "uploading a video".
 fn spoken(key: &str) -> String {
-    key.replace('-', " ")
+    shown(key).replace('-', " ")
 }
 
 fn spoken_list(keys: &[String]) -> String {
