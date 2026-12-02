@@ -7,6 +7,12 @@ use gpui::{ease_out_quint, Animation};
 
 use crate::state::ActiveTab;
 
+// The motion of the picture: springs, a timeline and presets, all as plain
+// functions of time. Nothing calls them yet; the picture view of issue #172
+// is their user, so dead code is allowed here until it lands.
+#[allow(dead_code)]
+pub mod motion;
+
 /// Fixed width of each tab button inside the centered toolbar capsule so
 /// switching active tabs never shifts surrounding chrome by even 1 pixel.
 pub const TOOLBAR_TAB_WIDTH: f32 = 76.0;
