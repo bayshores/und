@@ -18,7 +18,8 @@ pub const LOCK_FILE: &str = "explain.lock";
 /// not the file being there, so it also ends when the process that held
 /// it ends in any way (a crash, a kill): a lock left by a process that is
 /// gone is simply taken. The file holds the process id of its last
-/// holder, for a person who looks.
+/// holder, for a person who looks (on Windows only once it is released,
+/// since a lock there also keeps others from reading the file).
 #[derive(Debug)]
 pub struct RunLock {
     file: File,
@@ -84,9 +85,10 @@ mod tests {
         let root = folder("one");
         let first = RunLock::take(&root).unwrap().unwrap();
         assert!(RunLock::take(&root).unwrap().is_none());
-        let id = std::fs::read_to_string(first.path()).unwrap();
-        assert_eq!(id, std::process::id().to_string());
+        let path = first.path().to_path_buf();
         drop(first);
+        let id = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(id, std::process::id().to_string());
         assert!(RunLock::take(&root).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -98,7 +100,9 @@ mod tests {
         // A file with a long-gone process id and no system lock on it.
         std::fs::write(root.join(DATA_DIR).join(LOCK_FILE), "4194303").unwrap();
         let lock = RunLock::take(&root).unwrap().unwrap();
-        let id = std::fs::read_to_string(lock.path()).unwrap();
+        let path = lock.path().to_path_buf();
+        drop(lock);
+        let id = std::fs::read_to_string(&path).unwrap();
         assert_eq!(id, std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&root);
     }
