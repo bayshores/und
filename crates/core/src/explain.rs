@@ -26,11 +26,15 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod task;
+mod update;
 mod way;
 
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
     FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+};
+pub use update::{
+    apply_update, apply_update_in_run, gone_features, update_estimate, update_task, UPDATE_TASK,
 };
 pub use way::{apply_way, apply_way_in_run};
 

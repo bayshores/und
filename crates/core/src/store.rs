@@ -1058,6 +1058,57 @@ impl Store {
         self.mark_changed()
     }
 
+    /// Store a checked update of one feature, in one transaction: its
+    /// body, the agent's sentence when the answer had a good one, the run
+    /// and the time, and its files with the hashes they have now (the
+    /// old ones are dropped, so the feature is no longer out of date).
+    /// Its key, name and place stay as they are, and so do the user's
+    /// edits.
+    pub(crate) fn save_update(
+        &mut self,
+        key: &str,
+        about: Option<&str>,
+        body: &str,
+        files: &[(String, String)],
+        run: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE features SET body = ?2, about = COALESCE(?3, about), run = ?4, made_at = ?5
+             WHERE key = ?1",
+            params![key, body, about, run, now_ms()],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("no feature has the key {key}");
+        }
+        tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)")?;
+            for (path, hash) in files {
+                insert.execute(params![key, path, hash])?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
+    /// Remove features that are gone from the code (`explain::gone_features`),
+    /// with their files. The user's edits of them stay, as for any
+    /// feature an answer no longer has.
+    pub fn remove_gone(&mut self, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for key in keys {
+            tx.execute("DELETE FROM features WHERE key = ?1", params![key])?;
+            tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
     /// Tell an open map that there is something new to show.
     pub fn mark_changed(&self) -> Result<()> {
         self.set_meta("scanned_at", &now_ms().to_string())
