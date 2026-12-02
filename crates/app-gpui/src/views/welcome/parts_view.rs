@@ -4,7 +4,8 @@
 //! the two when both exist.
 
 use super::*;
-use crate::canvas::parts::{FeatureKey, PartsClick, PRESS_DOWN};
+use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS_DOWN};
+use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{
@@ -174,6 +175,11 @@ impl ShellWindow {
             cx.notify();
             return true;
         }
+        // Out of a typed name, else out of the selected feature.
+        if self.parts.edit_key(EditKey::Esc) != Answer::Pass {
+            cx.notify();
+            return true;
+        }
         if self.parts.selected.take().is_some() {
             cx.notify();
             return true;
@@ -200,6 +206,32 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // On the picture by feature, `Tab` selects a feature; its keys
+        // stand next to its name.
+        let edit_key = match key {
+            "tab" if back => Some(EditKey::ShiftTab),
+            "tab" => Some(EditKey::Tab),
+            "enter" => Some(EditKey::Enter),
+            "r" => Some(EditKey::Char('r')),
+            "h" => Some(EditKey::Char('h')),
+            _ => None,
+        };
+        if let Some(edit_key) = edit_key {
+            match self.parts.edit_key(edit_key) {
+                Answer::Pass => {}
+                Answer::Took => {
+                    if matches!(edit_key, EditKey::Char('r')) {
+                        self.parts.key_down(ActionKey::Rename);
+                    }
+                    cx.notify();
+                    return true;
+                }
+                Answer::Change(change) => {
+                    self.edit_change(change, cx);
+                    return true;
+                }
+            }
+        }
         // The picture by feature, a feature walked, and the exact picture
         // shown in its place have keys of their own.
         if let Some(action) = self.parts.feature_key(key) {
@@ -318,6 +350,117 @@ impl ShellWindow {
         true
     }
 
+    /// A key while a feature's name is typed: the letters go to the
+    /// name. `false` when no name is typed.
+    pub(super) fn parts_typing(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if !self.parts.edit.typing() || !self.shows_parts() {
+            return false;
+        }
+        let key = match event.keystroke.key.as_str() {
+            "backspace" => EditKey::Backspace,
+            "enter" => EditKey::Enter,
+            // Escape is the app's "close" action: `parts_escape` takes it.
+            "escape" => return false,
+            "space" => EditKey::Space,
+            "tab" => EditKey::Tab,
+            _ => {
+                let Some(ch) = event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                else {
+                    return false;
+                };
+                EditKey::Char(ch)
+            }
+        };
+        if let Answer::Change(change) = self.parts.edit_key(key) {
+            self.edit_change(change, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Does what the person asked for on a selected feature: walks it,
+    /// or renames or hides it in the store and shows the picture again.
+    fn edit_change(&mut self, change: EditChange, cx: &mut Context<Self>) {
+        let rm = platform::reduce_motion_enabled();
+        match change {
+            EditChange::Walk(key) => {
+                self.parts.key_down(ActionKey::WalkThis);
+                if let Some(feature) = self.parts.feature_place(&key) {
+                    self.parts.start_walk(feature);
+                }
+            }
+            EditChange::Rename { key, name } => {
+                self.parts.key_down(ActionKey::KeepName);
+                match self.write_feature(|store| store.rename_feature(&key, name.as_deref())) {
+                    Ok(()) => {
+                        self.parts.edit.renamed();
+                        self.show_features_again(false);
+                    }
+                    Err(sentence) => self.parts.edit.refuse(&sentence),
+                }
+            }
+            EditChange::Hide(key) => {
+                self.parts.key_down(ActionKey::Hide);
+                if rm {
+                    if self
+                        .write_feature(|store| store.hide_feature(&key, true))
+                        .is_ok()
+                    {
+                        self.show_features_again(false);
+                    }
+                } else {
+                    // It sinks first; once it is down the others close up.
+                    self.parts.begin_hiding(&key);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(HIDE_LEN).await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view
+                                .write_feature(|store| store.hide_feature(&key, true))
+                                .is_ok()
+                            {
+                                view.show_features_again(true);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Writes a change of the person to the open project's map. The
+    /// store's sentence when it refused.
+    fn write_feature(
+        &self,
+        write: impl FnOnce(&und_core::store::Store) -> anyhow::Result<()>,
+    ) -> Result<(), String> {
+        let proj = self.project.as_ref().ok_or_else(String::new)?;
+        let store = und_core::store::Store::open(&und_core::store::Store::default_path(&proj.root))
+            .map_err(|error| error.to_string())?;
+        write(&store).map_err(|error| error.to_string())
+    }
+
+    /// The picture by feature as the map now says, at once.
+    fn show_features_again(&mut self, closes: bool) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let root = proj.root.clone();
+        let picture = und_core::store::Store::open(&und_core::store::Store::default_path(&root))
+            .ok()
+            .and_then(|store| {
+                PartsPicture::from_store(&proj.index, &store, &folder_display_name(&root), &root)
+            });
+        self.parts.features_changed(&root, picture, closes);
+    }
+
     /// A key of the action row goes down: its cap goes down at once, and
     /// its action runs when the cap is down.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
@@ -351,6 +494,18 @@ impl ShellWindow {
             // Board B6 is drawn, but not shown yet: its keys come with the
             // update itself (#242).
             ActionKey::Update | ActionKey::Later => {}
+            // The keys next to a selected feature's name.
+            ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide | ActionKey::KeepName => {
+                let key = match key {
+                    ActionKey::Rename => EditKey::Char('r'),
+                    ActionKey::Hide => EditKey::Char('h'),
+                    _ => EditKey::Enter,
+                };
+                match self.parts.edit_key(key) {
+                    Answer::Change(change) => self.edit_change(change, cx),
+                    _ => cx.notify(),
+                }
+            }
             ActionKey::Main => {
                 let first = self
                     .parts
