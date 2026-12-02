@@ -60,21 +60,21 @@ pub const SHORT_LINES: u32 = 15;
 /// medium length. A longer one is long.
 pub const MEDIUM_LINES: u32 = 60;
 
-const BLOCK_GAP: f32 = 18.0;
-const SLAB_PAD: f32 = 10.0;
+pub(crate) const BLOCK_GAP: f32 = 18.0;
+pub(crate) const SLAB_PAD: f32 = 10.0;
 /// Between two slabs in a row: room for the second one's file name,
 /// which stands at its corner beside the first.
-const SLAB_GAP: f32 = 48.0;
-const ROW_GAP: f32 = 26.0;
+pub(crate) const SLAB_GAP: f32 = 48.0;
+pub(crate) const ROW_GAP: f32 = 26.0;
 /// The margin of a ground around what stands on it: the same on all four
 /// sides, measured from its outermost slabs, and on the sending ground
 /// also from the ends of its bridges.
 pub const GROUND_MARGIN: f32 = 24.0;
 /// Between two answering grounds that lie side by side.
-const GROUND_GAP_X: f32 = 60.0;
+pub(crate) const GROUND_GAP_X: f32 = 60.0;
 /// Between two bridges that end on the same block.
-const LANE_GAP: f32 = 4.0;
-const SLAB_DEPTH: f32 = BLOCK_DEPTH + 2.0 * SLAB_PAD;
+pub(crate) const LANE_GAP: f32 = 4.0;
+pub(crate) const SLAB_DEPTH: f32 = BLOCK_DEPTH + 2.0 * SLAB_PAD;
 
 /// A box with its sides along the axes: the corner with the smallest
 /// `x`, `y` and `z`, and its size along each.
@@ -249,6 +249,10 @@ pub struct PartsSlab {
     pub blocks: Vec<PartsBlock>,
     /// Functions of this file that matter but did not fit.
     pub left_out_functions: usize,
+    /// `false` for a slab that only holds its block on a feature ground
+    /// (`layout_features`): it has no height and is not painted, and no
+    /// place of the picture finds it.
+    pub drawn: bool,
     pub area: Box3,
 }
 
@@ -266,6 +270,9 @@ pub struct PartsGround {
     pub quiet_files: usize,
     /// Functions that matter but did not fit: "and 31 more functions".
     pub left_out_functions: usize,
+    /// On a feature ground (`layout_features`), the feature's place in
+    /// `Explained::features`. `None` on the grounds of the exact picture.
+    pub feature: Option<usize>,
     pub area: Box3,
 }
 
@@ -294,7 +301,9 @@ pub struct PartsBridge {
     pub from: CodePlace,
     /// Where the route is answered.
     pub to: CodePlace,
-    /// The slab of the sending file. The bridge starts at its edge.
+    /// The slab of the sending file. The bridge starts at its edge. On a
+    /// feature ground where the sending function has no block, the first
+    /// slab of the feature's ground.
     pub from_slab: SlabRef,
     /// The block of the sending function. `None` when that block did not
     /// fit on its slab.
@@ -318,6 +327,9 @@ pub struct PartsScene {
     /// Linked requests that other parts send. The picture shows the part
     /// that sends the most.
     pub other_requests: usize,
+    /// Features that got no ground of their own, because there were too
+    /// many. Always 0 in the exact picture.
+    pub left_out_features: usize,
 }
 
 /// One box of the picture.
@@ -646,6 +658,7 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
         bridges,
         left_out_bridges,
         other_requests,
+        left_out_features: 0,
     };
     // Like the Stack, the picture starts at `x = 0`.
     let left = scene
@@ -799,6 +812,7 @@ fn place_ground(
                 row,
                 blocks,
                 left_out_functions: draft.left_out.get(&slab.file).copied().unwrap_or(0),
+                drawn: true,
                 area: Box3 {
                     x,
                     y: 0.0,
@@ -825,6 +839,7 @@ fn place_ground(
             .filter(|file| !mattering.contains(file))
             .count(),
         left_out_functions: draft.left_out.values().sum(),
+        feature: None,
         area: Box3 {
             x: x0,
             y: -GROUND_THICKNESS,
@@ -837,7 +852,7 @@ fn place_ground(
 }
 
 /// The length of a function, or of a file, in lines.
-fn lines_of(index: &GraphIndex, node: usize) -> u32 {
+pub(crate) fn lines_of(index: &GraphIndex, node: usize) -> u32 {
     let node = &index.nodes()[node];
     match (node.start_line, node.end_line) {
         (Some(start), Some(end)) if end >= start => end - start + 1,
@@ -846,7 +861,7 @@ fn lines_of(index: &GraphIndex, node: usize) -> u32 {
 }
 
 /// The place of a node in its file's source order. A file comes first.
-fn source_order(index: &GraphIndex, node: usize) -> usize {
+pub(crate) fn source_order(index: &GraphIndex, node: usize) -> usize {
     match index.file_of(node) {
         Some(file) if file != node => index
             .symbols_of_file(file)
@@ -1178,6 +1193,32 @@ fn apply_caps(index: &GraphIndex, draft: &mut Draft) {
     }
 }
 
+/// What `build_parts` knows about each function of the sending `part`
+/// that matters, before any cap: its role, the linked requests it sends,
+/// answers or leads to, and its marks. The same code as the exact picture,
+/// so a block placed elsewhere (`layout_features`) shows the same facts.
+pub(crate) fn sending_facts(
+    index: &GraphIndex,
+    requests: &Requests,
+    part: usize,
+) -> BTreeMap<usize, (BlockRole, usize, Vec<BlockMark>)> {
+    let answer_parts: BTreeSet<usize> = requests
+        .requests
+        .iter()
+        .filter(|request| request.status == RequestStatus::Linked && request.from.part == part)
+        .filter_map(|request| request.route.as_ref())
+        .map(|route| route.place.part)
+        .filter(|&answers| answers != part)
+        .collect();
+    let mut draft = sending_draft(index, part, requests, &answer_parts);
+    add_used_files(index, part, &mut draft);
+    draft
+        .candidates
+        .into_iter()
+        .map(|(node, c)| (node, (c.role, c.linked, c.marks)))
+        .collect()
+}
+
 /// The camera of a `StackProjection` as three directions in the scene, each
 /// one unit long and at right angles to the others: one unit to the right
 /// in the picture, one unit down in the picture, and away from the viewer.
@@ -1260,6 +1301,44 @@ impl View {
         answer
     }
 
+    /// The outline of a box in the picture: the corners of its shadow on
+    /// the picture, around, as `(right, down)`.
+    fn shape(&self, area: &Box3) -> Vec<(f32, f32)> {
+        let mut points: Vec<(f32, f32)> = area
+            .corners()
+            .iter()
+            .map(|&(x, y, z)| {
+                (
+                    x * self.right[0] + y * self.right[1] + z * self.right[2],
+                    x * self.down[0] + y * self.down[1] + z * self.down[2],
+                )
+            })
+            .collect();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let turn = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+            (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+        };
+        let mut hull: Vec<(f32, f32)> = Vec::with_capacity(8);
+        for pass in 0..2 {
+            let start = hull.len();
+            let ordered: Vec<(f32, f32)> = if pass == 0 {
+                points.clone()
+            } else {
+                points.iter().rev().copied().collect()
+            };
+            for point in ordered {
+                while hull.len() >= start + 2
+                    && turn(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 1e-6
+                {
+                    hull.pop();
+                }
+                hull.push(point);
+            }
+            hull.pop();
+        }
+        hull
+    }
+
     /// The smallest rectangle around a box in the picture: left, top,
     /// right, bottom.
     fn outline(&self, area: &Box3) -> [f32; 4] {
@@ -1283,19 +1362,57 @@ impl View {
     }
 }
 
+/// True when two outlines (`View::shape`) share more than an edge: no
+/// side of either one has the other wholly on its outer side.
+fn shapes_meet(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return true;
+    }
+    for shape in [a, b] {
+        for (number, &p) in shape.iter().enumerate() {
+            let q = shape[(number + 1) % shape.len()];
+            let normal = (q.1 - p.1, p.0 - q.0);
+            let along = |points: &[(f32, f32)]| {
+                points
+                    .iter()
+                    .map(|&(x, y)| normal.0 * x + normal.1 * y)
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| {
+                        (low.min(v), high.max(v))
+                    })
+            };
+            let (a_low, a_high) = along(a);
+            let (b_low, b_high) = along(b);
+            let slack = 1e-3 * normal.0.hypot(normal.1);
+            if a_high <= b_low + slack || b_high <= a_low + slack {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl PartsScene {
     fn shift_x(&mut self, by: f32) {
+        self.shift(by, 0.0);
+    }
+
+    /// Moves every box by `x` and `z`.
+    pub(crate) fn shift(&mut self, x: f32, z: f32) {
+        let move_box = |area: &mut Box3| {
+            area.x += x;
+            area.z += z;
+        };
         for ground in &mut self.grounds {
-            ground.area.x += by;
+            move_box(&mut ground.area);
             for slab in &mut ground.slabs {
-                slab.area.x += by;
+                move_box(&mut slab.area);
                 for block in &mut slab.blocks {
-                    block.area.x += by;
+                    move_box(&mut block.area);
                 }
             }
         }
         for bridge in &mut self.bridges {
-            bridge.area.x += by;
+            move_box(&mut bridge.area);
         }
     }
 
@@ -1390,6 +1507,7 @@ impl PartsScene {
         let items = self.items();
         let areas: Vec<Box3> = items.iter().map(|&item| self.area(item)).collect();
         let outlines: Vec<[f32; 4]> = areas.iter().map(|area| view.outline(area)).collect();
+        let shapes: Vec<Vec<(f32, f32)>> = areas.iter().map(|area| view.shape(area)).collect();
         let count = items.len();
         let mut later: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut waiting = vec![0usize; count];
@@ -1397,6 +1515,12 @@ impl PartsScene {
             for b in a + 1..count {
                 let (p, q) = (outlines[a], outlines[b]);
                 if p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1] {
+                    continue;
+                }
+                // Two rectangles around long boxes may meet where the boxes
+                // do not. Such a pair needs no order, and ordering it anyway
+                // can close a loop.
+                if !shapes_meet(&shapes[a], &shapes[b]) {
                     continue;
                 }
                 let (first, then) = match view.behind(&areas[a], &areas[b]) {
@@ -1453,6 +1577,11 @@ impl PartsScene {
         let (middle_x, middle_z) = self.middle();
         let mut best: Option<(f32, PartsItem)> = None;
         for item in self.items() {
+            if let PartsItem::Slab(at) = item {
+                if !self.slab(at).drawn {
+                    continue;
+                }
+            }
             let mut area = self.area(item);
             area.x -= middle_x;
             area.z -= middle_z;
@@ -1469,7 +1598,7 @@ impl PartsScene {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use super::*;
@@ -1483,7 +1612,7 @@ mod tests {
     /// Like board A1: a web app whose `main.tsx` calls into `api.ts`, where
     /// five functions use `client.ts` to send four requests, and a FastAPI
     /// server with four handlers in `scans.py` and its `app` in `main.py`.
-    const SAMPLE: &[(&str, &str)] = &[
+    pub(crate) const SAMPLE: &[(&str, &str)] = &[
         (
             "web/src/main.tsx",
             "import { listScans } from './api';\nexport function start() {\n  listScans();\n}\nstart();\n",
@@ -1515,7 +1644,7 @@ mod tests {
 
     /// The graph and the requests of `sources`. Files under `web/` are a
     /// React web app, files under `server/` a FastAPI server.
-    fn project(sources: &[(String, String)]) -> (GraphIndex, Requests) {
+    pub(crate) fn project(sources: &[(String, String)]) -> (GraphIndex, Requests) {
         let mut files: Vec<ProjectFile> = sources
             .iter()
             .map(|(path, source)| {
@@ -1564,7 +1693,7 @@ mod tests {
         (index, requests)
     }
 
-    fn owned(sources: &[(&str, &str)]) -> Vec<(String, String)> {
+    pub(crate) fn owned(sources: &[(&str, &str)]) -> Vec<(String, String)> {
         sources
             .iter()
             .map(|(path, source)| (path.to_string(), source.to_string()))
@@ -1596,12 +1725,12 @@ mod tests {
             .collect()
     }
 
-    fn overlap(a: &Box3, b: &Box3) -> bool {
+    pub(crate) fn overlap(a: &Box3, b: &Box3) -> bool {
         let (a_low, a_high, b_low, b_high) = (a.low(), a.high(), b.low(), b.high());
         (0..3).all(|axis| a_low[axis] < b_high[axis] - 1e-3 && b_low[axis] < a_high[axis] - 1e-3)
     }
 
-    fn assert_no_box_overlaps(scene: &PartsScene) {
+    pub(crate) fn assert_no_box_overlaps(scene: &PartsScene) {
         let items = scene.items();
         for (number, &a) in items.iter().enumerate() {
             for &b in &items[number + 1..] {
@@ -1907,7 +2036,11 @@ mod tests {
 
     /// Checks `paint_order` by looking: at many places where two boxes
     /// overlap in the picture, the one painted first must not be nearer.
-    fn assert_paints_back_to_front(scene: &PartsScene, projection: &StackProjection, label: &str) {
+    pub(crate) fn assert_paints_back_to_front(
+        scene: &PartsScene,
+        projection: &StackProjection,
+        label: &str,
+    ) {
         let order = scene.paint_order(projection);
         let mut all = scene.items();
         all.sort();
@@ -2060,6 +2193,7 @@ mod tests {
             ],
             left_out_bridges: 0,
             other_requests: 0,
+            left_out_features: 0,
         };
         for turn in [-150.0, -100.0, -45.0, 10.0, 32.0, 80.0, 120.0, 200.0] {
             let projection = StackProjection::new(turn, 27.0);

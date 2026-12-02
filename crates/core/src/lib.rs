@@ -27,6 +27,7 @@ pub mod find_words;
 pub mod impact;
 pub mod lang;
 pub mod layout;
+pub mod layout_features;
 pub mod layout_parts;
 pub mod layout_stack;
 pub mod layout_territory;
