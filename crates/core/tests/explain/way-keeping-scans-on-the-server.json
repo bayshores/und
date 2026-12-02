@@ -1,0 +1,3 @@
+{ "key": "keeping-scans-on-the-server", "way": [
+  { "at": "src/api.ts#createScan", "line": 6, "text": "the app asks for a scan" },
+  { "at": "backend/app/api/scans.py#create_scan", "line": 11, "text": "the server makes it" } ] }

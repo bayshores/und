@@ -1,0 +1,4 @@
+{ "key": "uploading-a-video", "way": [
+  { "at": "src/main.tsx#start", "line": 4, "text": "the app starts" },
+  { "at": "src/api.ts#createScan", "line": 6, "text": "it asks for a new scan" },
+  { "at": "src/client.ts#postJson", "line": 10, "text": "it posts the JSON" } ] }

@@ -340,8 +340,17 @@ pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> 
                 .filter(|id| index.node_index(id).is_some_and(|at| listable(index, at)))
                 .map(String::as_str)
                 .collect();
+            // The person's changes win over any answer, but only while the
+            // agent gives the key back.
+            let renamed = feature.edited.iter().any(|field| field == "name");
+            let mark = match (renamed, feature.hidden) {
+                (true, true) => " (named and hidden by the person, give its key back)",
+                (true, false) => " (named by the person, give its key back)",
+                (false, true) => " (hidden by the person, give its key back)",
+                (false, false) => "",
+            };
             text.push_str(&format!(
-                "{}  {}  {}\n",
+                "{}  {}{mark}  {}\n",
                 data_line(&feature.key, 60),
                 data_line(&feature.name, 60),
                 data_line(&ids.join(" "), 4000)
