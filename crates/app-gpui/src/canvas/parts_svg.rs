@@ -499,6 +499,8 @@ mod tests {
                 selected: None,
                 following: following(moment),
                 fit_width: None,
+                bare: false,
+                next_request: false,
             },
         };
         let at_rest = |name, t| Moment {
@@ -747,6 +749,7 @@ mod tests {
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
+                next_request: false,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))

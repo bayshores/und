@@ -1840,6 +1840,11 @@ fn paint_stack(
         );
         paint_band_names(scene, &at, side_z, colors, window, cx);
     }
+    // A building drawn as a picture names nothing, also not a marked
+    // block (the small pictures of the first screen of a project).
+    if !labels {
+        return (shapes, faces);
+    }
 
     // Name tags, the most wanted first: the selected file, the file under
     // the mouse, then the connected files. A tag that would cover another

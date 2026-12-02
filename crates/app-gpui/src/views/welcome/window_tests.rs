@@ -14,6 +14,7 @@ use std::time::Duration;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
 use super::*;
+use crate::canvas::ways_in::WayKey;
 use crate::config::TestConfigFolder;
 use crate::state::QuizSecondTry;
 use crate::theme::AppSettings;
@@ -523,6 +524,11 @@ fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppC
     }
 }
 
+/// The question "what did you come for?" shows.
+fn asks(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
+    window.read_with(cx, |window, _| window.ways_in.is_some())
+}
+
 fn shows_parts(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
     window.read_with(cx, |window, _| window.shows_parts())
 }
@@ -539,7 +545,14 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
     let (window, cx) = open_window(&project, less_motion, cx);
     step(cx);
     assert_eq!(tab(&window, cx), ActiveTab::Map);
-    assert!(shows_parts(&window, cx), "the map opens on the picture");
+    // First the question what the person came for; Esc is "just show
+    // me the map".
+    assert!(asks(&window, cx), "the map opens on the question");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(shows_parts(&window, cx), "the map shows the picture");
 
     // B: the building, and back. With motion the action runs when the
     // key is down.
@@ -661,9 +674,14 @@ fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     let project = SampleProject::new("no-server");
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
-    // A first visit opens on the Story, as before.
+    // The map opens on the question; way 1 leads to the Story.
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert!(asks(&window, cx));
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
     assert_eq!(tab(&window, cx), ActiveTab::Story);
     cx.simulate_keystrokes("secondary-1");
+    assert!(!asks(&window, cx), "the question is asked once");
     assert!(!shows_parts(&window, cx));
     // B does nothing here.
     cx.simulate_keystrokes("b");
@@ -672,4 +690,144 @@ fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     // The arrow keys still walk the building.
     cx.simulate_keystrokes("right");
     assert!(selected(&window, cx).is_some());
+}
+
+/// Opens the project again in the same window, as from the list of
+/// recent projects, and waits for the question.
+fn open_again(project: &SampleProject, window: &Entity<ShellWindow>, cx: &mut VisualTestContext) {
+    let path = project.path().to_path_buf();
+    window.update(cx, |window, cx| {
+        window.return_to_welcome(cx);
+        window.start_scan(path, cx);
+    });
+    wait_for(window, cx, "the project opens again", |window| {
+        window.project.is_some() && window.ways_in.is_some()
+    });
+}
+
+/// "what did you come for?": the keys choose and go, each way leads where
+/// it says, Esc shows the map, and a switch of tabs does not ask again.
+fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server(if less_motion { "ways-less" } else { "ways" });
+    let (window, cx) = open_window(&project, less_motion, cx);
+    step(cx);
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert!(asks(&window, cx));
+    let chosen = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.ways_in.as_ref().map(|ways| ways.chosen)
+        })
+    };
+    assert_eq!(chosen(&window, cx), Some(0));
+    // The arrow keys move between the ways and stop at the ends.
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("right");
+    assert_eq!(chosen(&window, cx), Some(2));
+    cx.simulate_keystrokes("left");
+    assert_eq!(chosen(&window, cx), Some(1));
+    // Other keys of the map do nothing while the question shows.
+    cx.simulate_keystrokes("b");
+    step(cx);
+    assert!(asks(&window, cx));
+    assert!(shows_parts(&window, cx));
+    // Enter goes the chosen way: what changed, on the Changes tab.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "way 2 opens the changes", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+    assert!(!asks(&window, cx));
+    // Back on the map the question is not asked again.
+    cx.simulate_keystrokes("secondary-1");
+    step(cx);
+    assert!(!asks(&window, cx));
+    assert!(shows_parts(&window, cx));
+
+    // `1`: the picture follows the requests one after the other. Enter
+    // walks the stops; on the last stop of a request it goes on to the
+    // next request, and after the last one it is done.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 follows a request", |window| {
+        window.ways_in.is_none() && window.parts.follow.is_some()
+    });
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    let following = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window
+                .parts
+                .follow
+                .map(|follow| (follow.bridge, follow.stop))
+        })
+    };
+    let mut bridges = vec![following(&window, cx).unwrap().0];
+    for _ in 0..60 {
+        let Some(before) = following(&window, cx) else {
+            break;
+        };
+        cx.simulate_keystrokes("enter");
+        wait_for(&window, cx, "Enter goes on", |window| {
+            window
+                .parts
+                .follow
+                .map(|follow| (follow.bridge, follow.stop))
+                != Some(before)
+        });
+        if let Some((bridge, stop)) = following(&window, cx) {
+            if bridge != before.0 {
+                assert_eq!(stop, 0, "the next request from its start");
+                bridges.push(bridge);
+            }
+        }
+    }
+    assert!(following(&window, cx).is_none(), "done after the last");
+    let ways = window.read_with(cx, |window, _| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        let picture = window.parts.picture(&root).unwrap();
+        (0..picture.ways.len())
+            .filter(|&b| picture.ways[b].is_some())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(bridges, ways, "every request, in order");
+
+    // `3`: for now the normal picture, as Esc.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3");
+    wait_for(&window, cx, "way 3 shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(window.read_with(cx, |window, _| window.parts.follow.is_none()));
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+
+    // A click on a way goes it too.
+    open_again(&project, &window, cx);
+    let place = window.read_with(cx, |window, _| {
+        let memo = window.ways_in.as_ref().unwrap().memo.borrow();
+        let origin = memo.origin?;
+        let hit = memo.hits.iter().find(|hit| hit.key == WayKey::Choice(1))?;
+        Some(gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        ))
+    });
+    let place = place.expect("the screen was painted");
+    cx.simulate_click(place, Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "a click on way 2 opens the changes",
+        |window| window.project.as_ref().unwrap().active_tab == ActiveTab::Changes,
+    );
+}
+
+#[gpui::test]
+fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
+    use_the_three_ways_in(false, cx);
+}
+
+#[gpui::test]
+fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
+    use_the_three_ways_in(true, cx);
 }

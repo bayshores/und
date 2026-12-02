@@ -199,7 +199,14 @@ impl ShellWindow {
             .map(|(way, follow)| follow.stop + 1 >= way.stops.len())
         {
             match key {
-                "enter" if at_last => self.press_action(ActionKey::Done, cx),
+                "enter" if at_last => {
+                    let enter = if self.parts.next_request().is_some() {
+                        ActionKey::NextRequest
+                    } else {
+                        ActionKey::Done
+                    };
+                    self.press_action(enter, cx);
+                }
                 "enter" => self.press_action(ActionKey::Next, cx),
                 "right" if !at_last => self.press_action(ActionKey::Next, cx),
                 "left" => self.press_action(ActionKey::Back, cx),
@@ -317,6 +324,11 @@ impl ShellWindow {
             }
             ActionKey::Next | ActionKey::Back => {
                 if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                    cx.notify();
+                }
+            }
+            ActionKey::NextRequest => {
+                if self.parts.go_to_next_request() {
                     cx.notify();
                 }
             }

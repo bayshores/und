@@ -86,6 +86,9 @@ pub struct ModeNow {
     pub follow: Option<(usize, usize, f32, Option<usize>)>,
     /// The width the picture glides from, and how far it is.
     pub reframe: Option<(f32, f32)>,
+    /// The requests are followed one after the other, and one more comes
+    /// after this one.
+    pub next_request: bool,
 }
 
 impl ModeNow {
@@ -112,6 +115,8 @@ impl ModeNow {
                 .reframe
                 .filter(|_| !reduce_motion)
                 .map(|(from, share)| glide_width(from, width, share)),
+            bare: false,
+            next_request: self.next_request,
         }
     }
 }
@@ -251,6 +256,9 @@ pub struct PartsState {
     pub follow: Option<FollowState>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
+    /// The requests are followed one after the other (way 1 of the first
+    /// screen): the last stop of one leads to the next.
+    tour: bool,
     /// The picture's width before the reading panel came or went, and
     /// when: the picture glides to its new width.
     reframe: Option<(f32, Instant)>,
@@ -279,6 +287,7 @@ impl PartsState {
             activation: None,
             follow: None,
             selected: None,
+            tour: false,
             reframe: None,
         }
     }
@@ -301,6 +310,7 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.follow = None;
+        self.tour = false;
         self.selected = None;
         self.reframe = None;
         self.memo.borrow_mut().reset();
@@ -317,6 +327,7 @@ impl PartsState {
         self.pointed = None;
         // The ways may have changed with the code.
         self.follow = None;
+        self.tour = false;
         self.selected = None;
     }
 
@@ -346,6 +357,7 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.follow = None;
+        self.tour = false;
         self.selected = None;
         self.reframe = None;
         true
@@ -459,8 +471,36 @@ impl PartsState {
         true
     }
 
+    /// Follows every request, one after the other, from the first.
+    /// `false` when no request can be followed.
+    pub fn start_tour(&mut self) -> bool {
+        let Some(first) = self.picture.as_ref().and_then(|(_, p)| p.first_way()) else {
+            return false;
+        };
+        self.tour = self.start_following(first);
+        self.tour
+    }
+
+    /// The bridge of the request after the followed one, while the
+    /// requests are followed one after the other.
+    pub fn next_request(&self) -> Option<usize> {
+        let follow = self.follow.filter(|_| self.tour)?;
+        let (_, picture) = self.picture.as_ref()?;
+        (follow.bridge + 1..picture.ways.len()).find(|&b| picture.ways[b].is_some())
+    }
+
+    /// On to the next request, from its first stop. `false` when there is
+    /// none.
+    pub fn go_to_next_request(&mut self) -> bool {
+        match self.next_request() {
+            Some(bridge) => self.start_following(bridge),
+            None => false,
+        }
+    }
+
     /// Stops following: the picture is as it was before.
     pub fn leave(&mut self, glides: bool) -> bool {
+        self.tour = false;
         let Some(follow) = self.follow.take() else {
             return false;
         };
@@ -584,6 +624,7 @@ impl PartsState {
                 )
             }),
             reframe: self.reframe_share(),
+            next_request: self.next_request().is_some(),
         }
     }
 
@@ -995,6 +1036,89 @@ mod tests {
             state.pointer_for_frame(),
             Some(far),
             "pointing lights again"
+        );
+    }
+
+    #[test]
+    fn a_tour_follows_the_requests_one_after_the_other() {
+        let (root, picture) = sample::picture("tour");
+        let ways: Vec<usize> = (0..picture.ways.len())
+            .filter(|&b| picture.ways[b].is_some())
+            .collect();
+        assert!(ways.len() > 1, "the sample has more than one request");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        // Following one request alone does not lead on.
+        assert!(state.start_following(ways[0]));
+        assert_eq!(state.next_request(), None);
+        assert!(!state.mode_now().next_request);
+        assert!(state.leave(false));
+
+        assert!(state.start_tour());
+        for (k, &bridge) in ways.iter().enumerate() {
+            assert_eq!(state.follow.unwrap().bridge, bridge);
+            assert_eq!(state.follow.unwrap().stop, 0, "each request from its start");
+            let more = k + 1 < ways.len();
+            assert_eq!(state.mode_now().next_request, more);
+            assert_eq!(state.go_to_next_request(), more);
+        }
+        assert!(state.leave(false));
+        assert_eq!(state.next_request(), None, "leaving ends the tour");
+    }
+
+    /// The keys of the frame on the last stop of the followed request.
+    fn keys_at_last_stop(state: &mut PartsState, root: &Path) -> Vec<ActionKey> {
+        use crate::canvas::parts_frame::{build_frame, DrawOp, FrameInput, PartsColors, Thing};
+        let count = state.way().unwrap().stops.len();
+        while state.follow.unwrap().stop + 1 < count {
+            state.step(1);
+        }
+        let picture = state.picture(root).unwrap();
+        let colors = PartsColors::of(&crate::theme::ThemeTokens::static_noir());
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: state.mode_now().with(&picture, 1424.0, true),
+            },
+            &crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder()),
+        );
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Key {
+                    what: Thing::Key(key),
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn on_a_tour_the_last_stop_says_next_request_and_the_last_one_done() {
+        let (root, picture) = sample::picture("tour-keys");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.start_tour());
+        assert_eq!(
+            keys_at_last_stop(&mut state, &root),
+            [ActionKey::NextRequest, ActionKey::Back]
+        );
+        assert_eq!(ActionKey::NextRequest.words(), "next request");
+        while state.go_to_next_request() {}
+        assert_eq!(
+            keys_at_last_stop(&mut state, &root),
+            [ActionKey::Done, ActionKey::Back]
         );
     }
 

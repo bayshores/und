@@ -10,6 +10,7 @@ pub mod parts_paint;
 mod parts_svg;
 pub mod stack;
 pub mod territory;
+pub mod ways_in;
 
 #[allow(unused_imports)]
 pub use overview::{
