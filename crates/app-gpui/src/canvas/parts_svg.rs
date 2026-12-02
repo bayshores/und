@@ -1607,4 +1607,263 @@ mod tests {
         }
         eprintln!("wrote {total} frames");
     }
+
+    /// One action of a row, as the frame draws it today.
+    struct RowAction {
+        key: ActionKey,
+        words: String,
+        main: bool,
+        /// Where the old keycap began, and the middle of the row.
+        left: f32,
+        middle: f32,
+    }
+
+    /// The actions of the frame, with the keycap and words ops taken out
+    /// of `ops`.
+    fn take_actions(ops: &mut Vec<DrawOp>) -> Vec<RowAction> {
+        use crate::canvas::parts_frame::Thing;
+        let mut found: Vec<RowAction> = Vec::new();
+        let mut lefts: HashMap<ActionKey, f32> = HashMap::new();
+        for op in ops.iter() {
+            if let (DrawOp::Key { origin, .. }, Thing::Key(key)) = (op, op.what()) {
+                lefts.insert(key, origin.x - 46.0 * 0.866);
+            }
+        }
+        for op in ops.iter() {
+            if let (
+                DrawOp::Text {
+                    text,
+                    at,
+                    line_height,
+                    weight,
+                    ..
+                },
+                Thing::KeyWords(key),
+            ) = (op, op.what())
+            {
+                found.push(RowAction {
+                    key,
+                    words: text.clone(),
+                    main: *weight == FontWeight::BOLD,
+                    left: lefts.get(&key).copied().unwrap_or(at.x),
+                    middle: at.y + line_height / 2.0,
+                });
+            }
+        }
+        ops.retain(|op| !matches!(op.what(), Thing::Key(_) | Thing::KeyWords(_)));
+        found
+    }
+
+    /// Where a row's actions stand in a variant, as SVG, and how wide
+    /// each is.
+    fn variant_svg(
+        variant: char,
+        actions: &[RowAction],
+        pointed: Option<ActionKey>,
+        colors: &PartsColors,
+        measure: &dyn Measure,
+    ) -> String {
+        use crate::canvas::parts_frame::mix;
+        const KEY_SIZE: f32 = 16.0;
+        const WORDS_SIZE: f32 = 18.0;
+        let mut svg = String::new();
+        let text = |svg: &mut String,
+                    x: f32,
+                    base: f32,
+                    mono: bool,
+                    size: f32,
+                    bold: bool,
+                    color: Hsla,
+                    text: &str| {
+            let family = if mono { "'JetBrains Mono'" } else { "B612" };
+            let _ = writeln!(
+                svg,
+                "<text x=\"{x:.2}\" y=\"{base:.2}\" font-family=\"{family}\" font-size=\"{size}\" font-weight=\"{}\" fill=\"{}\" xml:space=\"preserve\">{}</text>",
+                if bold { 700 } else { 400 },
+                css(color),
+                escape(text)
+            );
+        };
+        let mut rows: Vec<f32> = Vec::new();
+        for action in actions {
+            if !rows.iter().any(|m| (m - action.middle).abs() < 1.0) {
+                rows.push(action.middle);
+            }
+        }
+        for middle in rows {
+            let row: Vec<&RowAction> = actions
+                .iter()
+                .filter(|a| (a.middle - middle).abs() < 1.0)
+                .collect();
+            let gap = if row.len() == 3 { 32.0 } else { 44.0 };
+            let mut x = row[0].left;
+            let base = middle + 6.0;
+            for action in row {
+                let lit = pointed == Some(action.key);
+                let key = action.key.label();
+                let key_w = measure.width(key, KEY_SIZE, FontWeight::NORMAL, true);
+                let words_w = measure.width(
+                    &action.words,
+                    WORDS_SIZE,
+                    if action.main {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    },
+                    false,
+                );
+                let words_color = if lit { colors.accent } else { colors.text };
+                let (key_x, words_x, end) = match variant {
+                    'A' => (x, x + key_w + 10.0, x + key_w + 10.0 + words_w),
+                    'B' => (x + words_w + 12.0, x, x + words_w + 12.0 + key_w),
+                    _ => (
+                        x + 8.0,
+                        x + key_w + 16.0 + 10.0,
+                        x + key_w + 16.0 + 10.0 + words_w,
+                    ),
+                };
+                let key_color = match (variant, lit) {
+                    ('B', false) => colors.text_quiet,
+                    ('B', true) => colors.text,
+                    (_, false) => colors.accent,
+                    (_, true) => colors.white,
+                };
+                if variant == 'C' {
+                    let edge = if lit {
+                        colors.accent
+                    } else {
+                        mix(colors.accent, colors.canvas, 0.5)
+                    };
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"26\" rx=\"3\" fill=\"none\" stroke=\"{}\" stroke-width=\"1\"/>",
+                        x + 0.5,
+                        middle - 13.0,
+                        key_w + 15.0,
+                        css(edge)
+                    );
+                }
+                text(&mut svg, key_x, base, true, KEY_SIZE, false, key_color, key);
+                text(
+                    &mut svg,
+                    words_x,
+                    base,
+                    false,
+                    WORDS_SIZE,
+                    action.main,
+                    words_color,
+                    &action.words,
+                );
+                if lit {
+                    let _ = writeln!(
+                        svg,
+                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"1.5\"/>",
+                        words_x,
+                        base + 5.0,
+                        words_x + words_w,
+                        base + 5.0,
+                        css(colors.accent)
+                    );
+                }
+                x = end + gap;
+            }
+        }
+        svg
+    }
+
+    /// The picture by feature in the three ways to draw an action, into
+    /// `UND_PARTS_OUT/variants`: screen `b3` (nothing selected) and
+    /// `sel` (the first feature selected), each idle and pointed at,
+    /// for the look now (`now`) and the variants `A`, `B` and `C`.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_action_variants() {
+        use crate::canvas::parts::{sample, PartsState};
+        use crate::canvas::parts_edit::EditKey;
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out).join("variants");
+        std::fs::create_dir_all(&out).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let (root, picture) = sample::explained("svg-variants", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        assert!(state.show_by_feature());
+        let ratio = crate::theme_import::contrast_ratio(theme.text_secondary, theme.canvas_bg);
+        eprintln!("quiet text on the canvas: {ratio:.2}");
+        let mut geometry = String::new();
+        for screen in ["b3", "sel"] {
+            if screen == "sel" {
+                use crate::canvas::parts_edit::Answer;
+                assert!(matches!(state.edit_key(EditKey::Tab), Answer::Took));
+            }
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: window,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, window.0, true),
+            };
+            let frame = build_frame(&input, &measure);
+            let point_at = if screen == "b3" {
+                ActionKey::Walk
+            } else {
+                ActionKey::Rename
+            };
+            for variant in ['N', 'A', 'B', 'C'] {
+                for pointed in [false, true] {
+                    let mut ops = frame.ops.clone();
+                    let actions = take_actions(&mut ops);
+                    if variant == 'N' && pointed {
+                        continue;
+                    }
+                    let extra = if variant == 'N' {
+                        // The look now: put the keycaps back.
+                        ops = frame.ops.clone();
+                        String::new()
+                    } else {
+                        variant_svg(
+                            variant,
+                            &actions,
+                            pointed.then_some(point_at),
+                            &colors,
+                            &measure,
+                        )
+                    };
+                    if variant == 'A' && !pointed {
+                        for action in &actions {
+                            let _ = writeln!(
+                                geometry,
+                                "{screen} {:?} left={:.1} middle={:.1}",
+                                action.key, action.left, action.middle
+                            );
+                        }
+                    }
+                    let svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts)
+                        .replace("</svg>\n", &format!("{extra}</svg>\n"));
+                    let name = format!(
+                        "{screen}-{variant}-{}",
+                        if pointed { "pointed" } else { "idle" }
+                    );
+                    std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+                }
+            }
+        }
+        std::fs::write(out.join("geometry.txt"), geometry).unwrap();
+    }
 }
