@@ -329,4 +329,4 @@ Copyright (C) 2026 bayshores.
 
 und is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
 
-Some logic is ported from Understand-Anything, which is MIT licensed. The text is set in IBM Plex Sans, under the SIL Open Font License. The small icons for the language of a file in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).
+Some logic is ported from Understand-Anything, which is MIT licensed. The desktop app sets its text in B612 and its code in JetBrains Mono, and the web page of the map uses IBM Plex Sans, all under the SIL Open Font License. The small icons for the language of a file in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).

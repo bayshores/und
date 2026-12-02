@@ -1293,7 +1293,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     .bg(rgb(theme.primary_cta_bg))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.primary_cta_text))
                     .cursor_pointer()
                     // A press here is not a press on the building.
@@ -1331,7 +1331,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     })
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
                             .child("Back"),
                     )
@@ -1398,7 +1398,7 @@ fn render_legend(
                 })
                 .child(
                     div()
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.text_secondary))
                         .child("Colors and marks"),
                 )
@@ -1468,7 +1468,7 @@ pub fn render_view_switch(flat: bool, theme: &ThemeTokens, on_pick: PickAction) 
             .rounded_full()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .text_color(rgb(if active {
                 theme.text_primary
             } else {
@@ -2114,7 +2114,7 @@ fn paint_floor_names(
             floor.title,
             12.0,
             if lit { colors.text } else { colors.text_quiet },
-            FontWeight::MEDIUM,
+            FontWeight::NORMAL,
             false,
             window,
         );
@@ -2210,7 +2210,7 @@ impl Tag {
         colors: &StackColors,
         window: &mut Window,
     ) -> Self {
-        let name = shape(plain, 12.0, colors.text, FontWeight::MEDIUM, false, window);
+        let name = shape(plain, 12.0, colors.text, FontWeight::NORMAL, false, window);
         let detail = shape(
             file,
             11.0,

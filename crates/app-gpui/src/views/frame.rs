@@ -72,7 +72,7 @@ pub fn main_pill(id: &'static str, label: &'static str, theme: &ThemeTokens) -> 
     pill(id, label)
         .px(px(14.0))
         .bg(rgb(theme.primary_cta_bg))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .text_color(rgb(theme.primary_cta_text))
         .cursor_pointer()
         .active(|s| s.opacity(0.78))
@@ -85,7 +85,7 @@ pub fn quiet_pill(id: &'static str, label: &'static str, theme: &ThemeTokens) ->
         .bg(rgba(theme.control_bg))
         .border_1()
         .border_color(rgba(theme.border_subtle))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
@@ -99,7 +99,7 @@ pub fn idle_pill(id: &'static str, label: &'static str, theme: &ThemeTokens) -> 
         .bg(rgba(theme.control_bg))
         .border_1()
         .border_color(rgba(theme.border_subtle))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(theme.text_muted))
 }
 

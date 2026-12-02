@@ -1881,7 +1881,7 @@ impl ShellWindow {
             )
         };
 
-        // The und wordmark: "und" in IBM Plex Mono plus a block cursor in
+        // The und wordmark: "und" in JetBrains Mono plus a block cursor in
         // the theme's accent. An SVG draws in one color, so the cursor is a
         // div. Sizes come from the outlines in und-wordmark.svg at 48 px tall.
         let wordmark = div()
@@ -1948,7 +1948,7 @@ impl ShellWindow {
                 div()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme.primary_cta_text))
                     .child(open_label),
             )
@@ -2060,7 +2060,7 @@ impl ShellWindow {
                                             .flex_shrink_0()
                                             .font_family(FONT_UI_FAMILY)
                                             .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::NORMAL)
                                             .text_color(rgb(theme.text_primary))
                                             .child(proj.name.clone()),
                                     )
@@ -3484,7 +3484,7 @@ impl Render for ShellWindow {
                                     .truncate()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme.text_primary))
                                     .child(item.name.clone()),
                             )
@@ -3493,7 +3493,7 @@ impl Render for ShellWindow {
                                     .flex_shrink_0()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(FontWeight::NORMAL)
                                     .text_color(rgb(theme.accent_outgoing))
                                     .child("Open")
                             })),
@@ -3565,7 +3565,7 @@ impl Render for ShellWindow {
                                             .cursor_pointer()
                                             .font_family(FONT_UI_FAMILY)
                                             .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::NORMAL)
                                             .text_color(rgb(theme.text_secondary))
                                             .hover(|s| {
                                                 s.bg(rgba(theme.control_hover_bg))
@@ -3595,7 +3595,7 @@ impl Render for ShellWindow {
                                     .justify_center()
                                     .font_family(FONT_UI_FAMILY)
                                     .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme.primary_cta_text))
                                     .active(|s| s.opacity(0.84))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

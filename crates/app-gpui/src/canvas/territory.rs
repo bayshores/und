@@ -577,7 +577,7 @@ fn render_spatial_territory(
                 .top(px((shelf.y + 6.0) * zoom))
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px((12.0 * zoom).clamp(10.5, 16.0)))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_muted))
                 .child(shelf.title)
                 .into_any_element(),
@@ -874,9 +874,9 @@ fn render_spatial_card(
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(font_size))
                                 .font_weight(if bold_label {
-                                    FontWeight::SEMIBOLD
+                                    FontWeight::BOLD
                                 } else {
-                                    FontWeight::MEDIUM
+                                    FontWeight::NORMAL
                                 })
                                 .text_color(text_col)
                                 .child(primary_text),
@@ -1010,9 +1010,9 @@ fn render_stacked_territory(
                                         .font_family(FONT_UI_FAMILY)
                                         .text_size(px(13.0))
                                         .font_weight(if elevated {
-                                            FontWeight::SEMIBOLD
+                                            FontWeight::BOLD
                                         } else {
-                                            FontWeight::MEDIUM
+                                            FontWeight::NORMAL
                                         })
                                         .text_color(if dimmed {
                                             rgb(theme.text_muted)
@@ -1042,7 +1042,7 @@ fn render_stacked_territory(
                         .px(px(6.0))
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(theme.text_muted))
                         .child(shelf.title),
                 )
@@ -1110,7 +1110,7 @@ fn render_district_header(
             .justify_center()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .text_color(rgb(theme.text_secondary))
             .hover(|s| {
                 s.bg(rgba(theme.control_hover_bg))
@@ -1235,9 +1235,9 @@ fn render_mode_pill(
         .font_family(FONT_UI_FAMILY)
         .text_size(px(12.5))
         .font_weight(if active {
-            FontWeight::SEMIBOLD
+            FontWeight::BOLD
         } else {
-            FontWeight::MEDIUM
+            FontWeight::NORMAL
         })
         .text_color(if active {
             rgb(theme.text_primary)
@@ -1341,7 +1341,7 @@ pub(crate) fn legend_entry(
             div()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_secondary))
                 .child(label),
         )
@@ -1444,7 +1444,7 @@ fn render_zoom_capsule(
                 .justify_center()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.text_secondary))
                 .hover(|s| {
                     s.bg(rgba(theme.control_hover_bg))
@@ -1465,7 +1465,7 @@ fn render_zoom_capsule(
                 .justify_center()
                 .font_family(FONT_MONO_FAMILY)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_primary))
                 .child(format!("{}%", camera.zoom_percent())),
         )
@@ -1481,7 +1481,7 @@ fn render_zoom_capsule(
                 .justify_center()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.text_secondary))
                 .hover(|s| {
                     s.bg(rgba(theme.control_hover_bg))
@@ -1506,7 +1506,7 @@ fn render_zoom_capsule(
                 .justify_center()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_secondary))
                 .hover(|s| {
                     s.bg(rgba(theme.control_hover_bg))

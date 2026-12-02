@@ -217,9 +217,9 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
                     .font_weight(if selected {
-                        FontWeight::SEMIBOLD
+                        FontWeight::BOLD
                     } else {
-                        FontWeight::MEDIUM
+                        FontWeight::NORMAL
                     })
                     .text_color(if selected {
                         rgb(theme.text_primary)
@@ -298,7 +298,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .gap(px(10.0))
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .text_color(rgb(theme.text_secondary))
             .hover(|s| {
                 s.bg(rgba(theme.control_hover_bg))
@@ -336,7 +336,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .justify_center()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::NORMAL)
             .text_color(rgb(theme.text_secondary))
             .hover(|s| {
                 s.bg(rgba(theme.control_hover_bg))
@@ -358,7 +358,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         .justify_center()
         .font_family(FONT_UI_FAMILY)
         .text_size(px(12.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .text_color(rgb(theme.text_primary))
         .border_1()
         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
@@ -532,7 +532,7 @@ fn render_chevron(pointing_left: bool, color: u32) -> AnyElement {
     .into_any_element()
 }
 
-/// The small und mark: a "u" in IBM Plex Mono and a block cursor in the
+/// The small und mark: a "u" in JetBrains Mono and a block cursor in the
 /// theme's accent, 18 px tall. An SVG draws in one color, so the cursor is a
 /// div. Sizes come from the outline in und-mark.svg.
 fn und_mark(theme: &ThemeTokens) -> gpui::Div {
