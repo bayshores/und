@@ -781,6 +781,103 @@ fn resolve_other(program: &str) -> Option<PathBuf> {
     find_program(program, &path_dirs())
 }
 
+/// Why a typed command line could not be split into words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitError {
+    /// Nothing but spaces.
+    Empty,
+    /// A quote that is opened and never closed.
+    OpenQuote,
+}
+
+impl fmt::Display for SplitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitError::Empty => write!(f, "type the program and its arguments"),
+            SplitError::OpenQuote => write!(f, "a quote is not closed"),
+        }
+    }
+}
+
+impl std::error::Error for SplitError {}
+
+/// Splits a typed command line ("other command") into the program and its
+/// arguments, without a shell: words are parted by spaces, a word in
+/// single quotes is kept as it is, a word in double quotes keeps its
+/// spaces and takes `\"` and `\\` as a quote and a backslash, and outside
+/// quotes a backslash keeps the next sign as it is. Nothing else is
+/// special: no `$`, no `~`, no `*`, no `;`.
+pub fn split_command(line: &str) -> std::result::Result<Vec<String>, SplitError> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    // A word has started, also an empty one written as `""`.
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(inner) => word.push(inner),
+                        None => return Err(SplitError::OpenQuote),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(next @ ('"' | '\\')) => word.push(next),
+                            Some(next) => {
+                                word.push('\\');
+                                word.push(next);
+                            }
+                            None => return Err(SplitError::OpenQuote),
+                        },
+                        Some(inner) => word.push(inner),
+                        None => return Err(SplitError::OpenQuote),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some(next) => word.push(next),
+                    None => word.push('\\'),
+                }
+            }
+            other => {
+                started = true;
+                word.push(other);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return Err(SplitError::Empty);
+    }
+    Ok(words)
+}
+
+/// `true` when "other command" can start `program`: an absolute path to
+/// a file, or a bare name found in the absolute folders on `PATH`. A
+/// relative path is refused, as `run` refuses it.
+pub fn other_program_found(program: &str) -> bool {
+    resolve_other(program).is_some()
+}
+
 /// The name of the task file in the task folder.
 const TASK_FILE: &str = "task.txt";
 
@@ -1334,6 +1431,43 @@ pub fn changed_files(store: &Store, root: &Path) -> Result<ScanCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_command_is_split_into_words_without_a_shell() {
+        let split = |line: &str| split_command(line).unwrap();
+        assert_eq!(split("my-agent --json"), ["my-agent", "--json"]);
+        assert_eq!(split("  a   b\tc  "), ["a", "b", "c"]);
+        assert_eq!(
+            split("/opt/my agent/run --model 'big one' \"say \\\"hi\\\"\""),
+            ["/opt/my", "agent/run", "--model", "big one", "say \"hi\""]
+        );
+        assert_eq!(split("a\\ b c"), ["a b", "c"]);
+        assert_eq!(split("x '' y"), ["x", "", "y"]);
+        // Shell signs are only letters here.
+        assert_eq!(
+            split("run $HOME ~ * ; | && x"),
+            ["run", "$HOME", "~", "*", ";", "|", "&&", "x"]
+        );
+        assert_eq!(split_command("   "), Err(SplitError::Empty));
+        assert_eq!(split_command("run 'open"), Err(SplitError::OpenQuote));
+        assert_eq!(split_command("run \"open"), Err(SplitError::OpenQuote));
+    }
+
+    #[test]
+    fn other_command_wants_a_full_path_or_a_name_on_path() {
+        let folder = std::env::temp_dir().join(format!("und-other-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("agent");
+        std::fs::write(&program, "").unwrap();
+        assert!(other_program_found(program.to_str().unwrap()));
+        assert!(!other_program_found(
+            folder.join("missing").to_str().unwrap()
+        ));
+        assert!(!other_program_found("bin/agent"));
+        assert!(!other_program_found("./agent"));
+        assert!(!other_program_found("no-such-program-und-test"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn known_agents_come_in_the_order_they_are_offered() {
