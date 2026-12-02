@@ -6,6 +6,7 @@
 //! The capture names in the query (`@def.function`, `@ref.call`, ...) tell
 //! this code what each match means.
 
+mod data;
 mod go;
 mod http;
 mod python;
@@ -22,7 +23,7 @@ use crate::model::{Def, DefKind, FileFacts, Ref, RefKind, VarType};
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 8;
+pub const EXTRACTOR_VERSION: u32 = 9;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -385,6 +386,53 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
             facts.requests.push(found);
         }
     }
+    // Data kept in memory, and the functions that read or change it.
+    let (raw_data, raw_uses) =
+        data::find(grammar, tree.root_node(), bytes, spec.hooks, &facts.imports);
+    let defined = |parent: Option<usize>, name: &str| {
+        kept.iter()
+            .zip(&parents)
+            .any(|(raw, &def_parent)| def_parent == parent && raw.def.name == name)
+    };
+    for raw in raw_data {
+        let mut found = raw.data;
+        if raw.in_class {
+            // A static belongs to a class at the top level of the file.
+            found.parent = innermost_def(raw.byte).filter(|&class| {
+                parents[class].is_none() && kept[class].def.kind == DefKind::Class
+            });
+            if found.parent.is_none() {
+                continue;
+            }
+        }
+        // A function or class of the same name is what the name means.
+        let taken = defined(found.parent, &found.name)
+            || facts
+                .data
+                .iter()
+                .any(|other| other.parent == found.parent && other.name == found.name);
+        if !taken {
+            facts.data.push(found);
+        }
+    }
+    for raw in raw_uses {
+        let mut found = raw.found;
+        found.in_def = innermost_def(raw.byte);
+        let in_function = found
+            .in_def
+            .is_some_and(|def| matches!(kept[def].def.kind, DefKind::Function | DefKind::Method));
+        // One use of each kind per function is enough: the first.
+        let seen = facts.data_uses.iter().any(|other| {
+            other.in_def == found.in_def
+                && other.name == found.name
+                && other.qualifier == found.qualifier
+                && other.access == found.access
+        });
+        if in_function && !seen {
+            facts.data_uses.push(found);
+        }
+    }
+
     raw_binds.sort_by_key(|raw| raw.byte);
     raw_binds.dedup_by(|b, a| a.byte == b.byte && a.bind.field == b.bind.field);
     facts.var_types = raw_binds.into_iter().map(|raw| raw.bind).collect();

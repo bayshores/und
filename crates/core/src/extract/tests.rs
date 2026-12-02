@@ -1,6 +1,6 @@
 use super::extract;
 use crate::lang::Grammar;
-use crate::model::{DefKind, ImportKind, RefKind};
+use crate::model::{DataAccess, DataShape, DefKind, FileFacts, ImportKind, RefKind};
 
 #[test]
 fn finds_definitions_and_nesting() {
@@ -681,4 +681,326 @@ fn finds_awaited_generic_typescript_calls_and_counts_lines() {
         .collect();
     assert!(calls.contains(&("fetchItem", None)), "{calls:?}");
     assert!(calls.contains(&("postJson", Some("api"))), "{calls:?}");
+}
+
+/// The data of a file as (name, shape, class it sits in).
+fn data_of(facts: &FileFacts) -> Vec<(&str, DataShape, Option<&str>)> {
+    facts
+        .data
+        .iter()
+        .map(|d| {
+            let class = d.parent.map(|p| facts.defs[p].name.as_str());
+            (d.name.as_str(), d.shape, class)
+        })
+        .collect()
+}
+
+/// The uses of data as (function, `qualifier.name`, access), sorted.
+fn uses_of(facts: &FileFacts) -> Vec<(&str, String, DataAccess)> {
+    let mut uses: Vec<(&str, String, DataAccess)> = facts
+        .data_uses
+        .iter()
+        .map(|u| {
+            let name = match &u.qualifier {
+                Some(q) => format!("{q}.{}", u.name),
+                None => u.name.clone(),
+            };
+            (facts.defs[u.in_def.unwrap()].name.as_str(), name, u.access)
+        })
+        .collect();
+    uses.sort();
+    uses
+}
+
+#[test]
+fn python_finds_module_data_and_who_reads_or_changes_it() {
+    let source = r#"
+from app import store
+from app.cache import RECENT
+
+# Every scan, by its id.
+SCANS: dict[str, bytes] = {}
+NAMES = ["a", "b"]
+SEEN = set()
+BY_KIND = defaultdict(list)
+LIMIT = 10
+TITLE = "Scans"
+CLIENT = make_client()
+NAMES = []
+
+class Cache:
+    items = {}
+    size: list[int] = []
+
+def create(scan_id, data):
+    SCANS[scan_id] = data
+    NAMES.append(scan_id)
+    return len(SCANS)
+
+def read(scan_id):
+    return SCANS.get(scan_id), store.SAVED, RECENT[0], Cache.items
+
+def shadowed(SCANS):
+    SCANS[1] = 2
+
+def assigns_a_local():
+    NAMES = []
+    NAMES.append(1)
+
+def rebinds():
+    global SEEN
+    SEEN = set()
+
+def deletes(key):
+    del BY_KIND[key]
+    Cache.items[key] = 1
+
+def outer():
+    SEEN = set()
+    def inner():
+        SEEN.add(1)
+    return inner
+
+LIMIT_TIMES_TWO = LIMIT * 2
+"#;
+    let facts = extract(Grammar::Python, source).unwrap();
+    assert_eq!(
+        data_of(&facts),
+        vec![
+            ("SCANS", DataShape::Collection, None),
+            ("NAMES", DataShape::Collection, None),
+            ("SEEN", DataShape::Collection, None),
+            ("BY_KIND", DataShape::Collection, None),
+            ("items", DataShape::Collection, Some("Cache")),
+        ],
+        "numbers, texts and values made by a call are settings or unknown; \
+         a typed field in a class body belongs to each object"
+    );
+    let scans = &facts.data[0];
+    assert_eq!(scans.signature, "SCANS: dict[str, bytes] = {}");
+    assert_eq!(scans.doc.as_deref(), Some("Every scan, by its id."));
+    assert_eq!((scans.start_line, scans.end_line), (6, 6));
+
+    use DataAccess::{Change, Read, Write};
+    assert_eq!(
+        uses_of(&facts),
+        vec![
+            ("create", "NAMES".to_string(), Change),
+            ("create", "SCANS".to_string(), Read),
+            ("create", "SCANS".to_string(), Write),
+            ("deletes", "BY_KIND".to_string(), Write),
+            ("deletes", "Cache.items".to_string(), Write),
+            ("read", "Cache.items".to_string(), Read),
+            ("read", "RECENT".to_string(), Read),
+            ("read", "SCANS".to_string(), Read),
+            // An imported name may be data of another file: the linker
+            // finds out.
+            ("read", "store".to_string(), Read),
+            ("read", "store.SAVED".to_string(), Read),
+            ("rebinds", "SEEN".to_string(), Write),
+        ],
+        "a parameter, a local or a closure's variable of the same name is not the data"
+    );
+}
+
+#[test]
+fn typescript_finds_module_data_and_class_statics() {
+    let source = r#"
+import { cache } from "./cache";
+import * as store from "./store";
+
+export const scans: Record<string, Scan> = {};
+const queue = [] as Scan[];
+const byId = new Map<string, Scan>();
+let count = 0;
+const name = "scans";
+const api = { list: () => fetch("/scans") };
+const client = makeClient();
+
+class Registry {
+  static entries = new Set<string>();
+  items = [];
+}
+
+export function add(id: string, scan: Scan) {
+  scans[id] = scan;
+  byId.set(id, scan);
+  queue.push(scan);
+  Registry.entries.add(id);
+  cache.clear();
+}
+
+function read(id: string) {
+  return [scans[id], byId.get(id), store.saved, queue.length, { queue }];
+}
+
+function local() {
+  const byId = new Map();
+  byId.set(1, 2);
+  delete scans["a"];
+}
+
+const handler = (queue: Scan[]) => queue.push(1);
+"#;
+    let facts = extract(Grammar::TypeScript, source).unwrap();
+    assert_eq!(
+        data_of(&facts),
+        vec![
+            ("scans", DataShape::Object, None),
+            ("queue", DataShape::Collection, None),
+            ("byId", DataShape::Collection, None),
+            ("entries", DataShape::Collection, Some("Registry")),
+        ],
+        "numbers, texts, objects of functions and values made by a call are not data"
+    );
+    assert!(facts.data[0].exported && !facts.data[1].exported);
+
+    use DataAccess::{Change, Read, Write};
+    assert_eq!(
+        uses_of(&facts),
+        vec![
+            ("add", "Registry.entries".to_string(), Change),
+            ("add", "byId".to_string(), Change),
+            ("add", "cache".to_string(), Change),
+            ("add", "queue".to_string(), Change),
+            ("add", "scans".to_string(), Write),
+            ("local", "scans".to_string(), Write),
+            ("read", "byId".to_string(), Read),
+            ("read", "queue".to_string(), Read),
+            ("read", "scans".to_string(), Read),
+            ("read", "store".to_string(), Read),
+            ("read", "store.saved".to_string(), Read),
+        ]
+    );
+}
+
+#[test]
+fn go_finds_package_data_and_who_reads_or_changes_it() {
+    let source = r#"
+package store
+
+import "example.com/app/cache"
+
+var users = map[string]User{}
+var (
+    queue []Job
+    byName sync.Map
+    current = &Config{Port: 1}
+    limit = 10
+    title = "store"
+    made = NewThing()
+    ids = make(map[int]string)
+)
+
+func Add(name string, user User) {
+    users[name] = user
+    queue = append(queue, Job{})
+    byName.Store(name, user)
+    delete(ids, 1)
+    cache.Items[name] = 1
+}
+
+func Get(name string) User {
+    port := current.Port
+    _ = port
+    _ = Config{users: 1}
+    return users[name]
+}
+
+func Local(users map[string]User) {
+    users["a"] = User{}
+    for limit, queue := range ids {
+        _ = queue
+    }
+}
+"#;
+    let facts = extract(Grammar::Go, source).unwrap();
+    assert_eq!(
+        data_of(&facts),
+        vec![
+            ("users", DataShape::Collection, None),
+            ("queue", DataShape::Collection, None),
+            ("byName", DataShape::Collection, None),
+            ("current", DataShape::Object, None),
+            ("ids", DataShape::Collection, None),
+        ]
+    );
+
+    use DataAccess::{Change, Read, Write};
+    let uses: Vec<(&str, String, DataAccess)> = uses_of(&facts)
+        .into_iter()
+        .filter(|(_, name, _)| {
+            ["users", "queue", "byName", "current", "ids", "cache.Items"].contains(&name.as_str())
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        vec![
+            ("Add", "byName".to_string(), Change),
+            ("Add", "cache.Items".to_string(), Write),
+            ("Add", "ids".to_string(), Write),
+            ("Add", "queue".to_string(), Read),
+            ("Add", "queue".to_string(), Write),
+            ("Add", "users".to_string(), Write),
+            ("Get", "current".to_string(), Read),
+            ("Get", "users".to_string(), Read),
+            ("Local", "ids".to_string(), Read),
+        ],
+        "a parameter or a loop variable of the same name is not the data, \
+         and a key in a struct literal is a field's name"
+    );
+}
+
+#[test]
+fn rust_finds_statics_and_constant_collections() {
+    let source = r#"
+use crate::names::{RESERVED, lookup};
+
+/// Every scan, by its id.
+static SCANS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const WORDS: &[&str] = &["a", "b"];
+const DEFAULT: Style = Style { size: 1 };
+const LIMIT: usize = 10;
+const MAGIC: &[u8] = b"und";
+static NAME: &str = "und";
+
+fn add(scan: String) {
+    SCANS.lock().unwrap().push(scan);
+    if WORDS.contains(&"a") || RESERVED.len() > 0 {
+        println!("{}", DEFAULT.size);
+    }
+}
+
+fn local(WORDS: &[&str]) -> usize {
+    let SCANS = 1;
+    SCANS + WORDS.len()
+}
+
+fn count() -> usize {
+    SCANS.lock().unwrap().len()
+}
+"#;
+    let facts = extract(Grammar::Rust, source).unwrap();
+    assert_eq!(
+        data_of(&facts),
+        vec![
+            ("SCANS", DataShape::Collection, None),
+            ("WORDS", DataShape::Collection, None),
+            ("DEFAULT", DataShape::Object, None),
+        ],
+        "numbers, texts and bytes written as text are not data"
+    );
+    assert_eq!(facts.data[0].doc.as_deref(), Some("Every scan, by its id."));
+
+    use DataAccess::{Change, Read};
+    assert_eq!(
+        uses_of(&facts),
+        vec![
+            ("add", "DEFAULT".to_string(), Read),
+            ("add", "RESERVED".to_string(), Read),
+            ("add", "SCANS".to_string(), Change),
+            ("add", "WORDS".to_string(), Read),
+            ("count", "SCANS".to_string(), Read),
+        ]
+    );
 }
