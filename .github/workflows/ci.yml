@@ -23,6 +23,14 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      # No debug info: the tests do not need it, and leaving it out makes
+      # the build, the links and the saved cache much smaller.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # On Windows, link with the LLVM linker that comes with Rust. It is
+      # several times faster than Microsoft's link.exe for the test
+      # programs. Other systems ignore this setting.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +45,27 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
+      # The packages come from the restored pnpm store, so the install
+      # first tries without the network: one run waited 103 seconds for a
+      # registry answer it did not need. If the store lacks a package (a
+      # changed lockfile), it installs again with the network.
       - name: Build the web UI
         working-directory: ui
-        run: pnpm install --frozen-lockfile && pnpm build
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile --offline || pnpm install --frozen-lockfile
+          pnpm build
+      # The Windows runner's Rust also holds the 32-bit and the GNU targets,
+      # which this job never builds for. Updating Rust would download them
+      # too, so they are removed first.
+      - name: Remove unused Rust targets (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          rustup target list --installed | grep -vx x86_64-pc-windows-msvc | xargs -r rustup target remove
+      - name: Probe Defender (measuring aid)
+        if: runner.os == 'Windows'
+        run: Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, BehaviorMonitorEnabled
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
