@@ -155,9 +155,12 @@ pub enum BlockRole {
     /// It calls a function that sends a request, maybe through others.
     LeadsToSender,
     /// None of the above, but the code that sends or answers requests uses
-    /// its file, or the part starts in its file. The block stands for the
-    /// file's main function or class (`main`, else the one that code uses
-    /// the most), or for the whole file when it has none.
+    /// its file, or the part starts in its file. In a file whose functions
+    /// the senders call (directly, or through the calls that lead to the
+    /// request), there is one such block for each of those functions.
+    /// Otherwise the block stands for the file's main function or class
+    /// (`main`, else the one that code uses the most), or for the whole
+    /// file when it has none.
     Used,
 }
 
@@ -1018,10 +1021,12 @@ fn answering_draft(index: &GraphIndex, part: usize, sender: usize, requests: &Re
 }
 
 /// Adds the files of the part that the files with blocks use, and the
-/// files where the part starts: one block each, for its main symbol. A
-/// used file lies one row behind the files that send or answer; a file
-/// where the part starts lies in the last row, unless it sends or answers
-/// itself.
+/// files where the part starts. A file whose functions the senders call
+/// gets one block for each of them, so that the way of a request can
+/// stand on the function that sends it (`postJson` in `client.ts`). Any
+/// other such file gets one block, for its main symbol. A used file lies
+/// one row behind the files that send or answer; a file where the part
+/// starts lies in the last row, unless it sends or answers itself.
 fn add_used_files(index: &GraphIndex, part: usize, draft: &mut Draft) {
     let (_, uses) = index.file_links();
     let mattering: BTreeSet<usize> = draft.candidates.values().map(|c| c.file).collect();
@@ -1039,12 +1044,26 @@ fn add_used_files(index: &GraphIndex, part: usize, draft: &mut Draft) {
         .copied()
         .filter(|&file| in_part(file))
         .collect();
+    let called = called_by_senders(index, draft, &used);
     for &file in used.union(&starts) {
         if !draft.candidates.values().any(|c| c.file == file) {
-            let node = main_symbol(index, file, &mattering);
-            draft
-                .candidates
-                .insert(node, candidate(index, node, file, BlockRole::Used));
+            let in_file: Vec<(usize, (usize, usize))> = called
+                .iter()
+                .filter(|(&node, _)| index.file_of(node) == Some(file))
+                .map(|(&node, &counts)| (node, counts))
+                .collect();
+            if in_file.is_empty() {
+                let node = main_symbol(index, file, &mattering);
+                draft
+                    .candidates
+                    .insert(node, candidate(index, node, file, BlockRole::Used));
+            }
+            for (node, (linked, total)) in in_file {
+                let mut block = candidate(index, node, file, BlockRole::Used);
+                block.linked = linked;
+                block.total = total;
+                draft.candidates.insert(node, block);
+            }
         }
         let row = draft.rows.entry(file).or_insert(1);
         if starts.contains(&file) && *row != 0 {
@@ -1054,6 +1073,47 @@ fn add_used_files(index: &GraphIndex, part: usize, draft: &mut Draft) {
         }
     }
     draft.starts = starts;
+}
+
+/// The functions of the files in `used` that the functions that send a
+/// request call, directly or through others in those files, each with the
+/// linked and all requests of the senders that reach it.
+fn called_by_senders(
+    index: &GraphIndex,
+    draft: &Draft,
+    used: &BTreeSet<usize>,
+) -> BTreeMap<usize, (usize, usize)> {
+    let nodes = index.nodes();
+    let in_used = |node: usize| {
+        matches!(nodes[node].kind, NodeKind::Function | NodeKind::Class)
+            && index.file_of(node).is_some_and(|file| used.contains(&file))
+    };
+    let mut calls: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (edge, &(from, to)) in index.edges().iter().zip(index.edge_ends()) {
+        if edge.kind == EdgeKind::Calls && from != to && in_used(to) {
+            calls.entry(from).or_default().push(to);
+        }
+    }
+    let mut called: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let senders = draft
+        .candidates
+        .iter()
+        .filter(|(_, c)| c.role == BlockRole::Sends);
+    for (&sender, c) in senders {
+        let mut seen = BTreeSet::from([sender]);
+        let mut queue = VecDeque::from([sender]);
+        while let Some(node) = queue.pop_front() {
+            for &next in calls.get(&node).into_iter().flatten() {
+                if seen.insert(next) {
+                    let counts = called.entry(next).or_default();
+                    counts.0 += c.linked;
+                    counts.1 += c.total;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    called
 }
 
 /// The symbol a file is known by: its `main` function, else the symbol the
@@ -1662,9 +1722,13 @@ mod tests {
             web.slabs[0].blocks[4].requests, 1,
             "deleteScan leads to one"
         );
-        // `client.ts` is used by the senders: one block, for what they use.
-        assert_eq!(blocks(&index, &web.slabs[1]), ["getJson"]);
-        assert_eq!(web.slabs[1].blocks[0].role, BlockRole::Used);
+        // `client.ts` is used by the senders: one block for each of its
+        // functions that they call.
+        assert_eq!(blocks(&index, &web.slabs[1]), ["getJson", "postJson"]);
+        assert!(web.slabs[1]
+            .blocks
+            .iter()
+            .all(|block| block.role == BlockRole::Used));
         assert_eq!(blocks(&index, &web.slabs[2]), ["start"]);
         assert_eq!(
             blocks(&index, &server.slabs[0]),

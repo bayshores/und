@@ -59,7 +59,7 @@ impl ShellWindow {
             background: theme.canvas_bg,
             t,
             reduce_motion,
-            pointer: self.parts.pointer,
+            pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
             mode: self.parts.mode_now(),
             memo: self.parts.memo.clone(),

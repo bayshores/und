@@ -410,14 +410,13 @@ mod tests {
         svg.replace("</svg>\n", &format!("{group}</svg>\n"))
     }
 
-    /// Writes the check pictures. Run with `--ignored` and the two
-    /// environment variables of the module's comment.
-    #[test]
-    #[ignore]
-    fn parts_svg_writes_the_check_pictures() {
+    /// The folder `UND_PARTS_OUT` names, and the picture of the project
+    /// `UND_PARTS_PROJECT` names (else of the sample of the tests), with
+    /// the project's folder. `None` when no folder is named.
+    fn project_picture() -> Option<(PathBuf, PathBuf, PartsPicture)> {
         let Ok(out) = std::env::var("UND_PARTS_OUT") else {
             eprintln!("UND_PARTS_OUT is not set: nothing to write");
-            return;
+            return None;
         };
         let out = PathBuf::from(out);
         std::fs::create_dir_all(&out).unwrap();
@@ -445,6 +444,17 @@ mod tests {
         });
         let picture =
             PartsPicture::from_store(&index, &store, &name, &root).expect("the project fits");
+        Some((out, root, picture))
+    }
+
+    /// Writes the check pictures. Run with `--ignored` and the two
+    /// environment variables of the module's comment.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_check_pictures() {
+        let Some((out, _, picture)) = project_picture() else {
+            return;
+        };
         let bridge = picture.first_way().expect("a request can be followed");
         let way = picture.ways[bridge].as_ref().unwrap();
         let sends = way
@@ -570,5 +580,256 @@ mod tests {
             }
             std::fs::write(out.join(format!("{}.svg", moment.name)), svg).unwrap();
         }
+    }
+
+    /// Plays a scripted scene through the app's own state and frame code
+    /// at 30 frames a second and writes one SVG per frame into
+    /// `UND_PARTS_OUT/frames`, for a clip: the picture builds, idles, is
+    /// dragged, words and a block are pointed at, then Enter follows the
+    /// first request, the right arrow walks three stops, and Esc leaves.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_clip() {
+        use crate::anim::CAMERA_GLIDE_MS;
+        use crate::canvas::parts::{ModeNow, PartsState};
+        use crate::canvas::parts_frame::NoteOut;
+        use gpui::{point, px};
+
+        let Some((out, root, picture)) = project_picture() else {
+            return;
+        };
+        let frames_dir = out.join("frames");
+        let _ = std::fs::remove_dir_all(&frames_dir);
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+
+        const FPS: f32 = 30.0;
+        let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
+        // The keys of the end of the scene, in seconds.
+        let enter_at = 9.9_f32;
+        let follow_at = enter_at + 0.09;
+        let steps_at = [11.1_f32, 12.3, 13.5];
+        let esc_at = 14.7_f32;
+        let total = (16.0 * FPS) as usize;
+
+        let ease = |a: f32| {
+            let a = a.clamp(0.0, 1.0);
+            a * a * (3.0 - 2.0 * a)
+        };
+        let mix = |a: Pt, b: Pt, k: f32| point(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k);
+        // Where the drag starts: the middle of the picture, low.
+        let drag_at: Pt = point(window.0 * 0.5, window.1 * 0.62);
+        let drag_px = 25.0 / 0.4; // 0.4 degrees a pixel, as in `pointer_moved`.
+        let mut targets: Option<(Pt, Pt, Pt)> = None;
+        let mut last_notes: Vec<NoteOut> = Vec::new();
+        let mut last_pointed = None;
+        // The key down now and when; the step of the way and when.
+        let mut press: Option<(ActionKey, f32)> = None;
+        let mut step: Option<(f32, Option<usize>)> = None;
+        let mut reframe: Option<(f32, f32)> = None;
+        let once = |t: f32, at: f32| t >= at && t < at + 0.5 / FPS;
+
+        for i in 0..total {
+            let t = i as f32 / FPS;
+            // 1. What the hand does in this frame.
+            if (5.3..5.5).contains(&t) {
+                state.pointer_moved(point(px(drag_at.x), px(drag_at.y)), false);
+            } else if (5.5..7.3).contains(&t) {
+                if once(t, 5.5) {
+                    state.press_at(point(px(drag_at.x), px(drag_at.y)));
+                }
+                let dx = if t < 6.3 {
+                    drag_px * ease((t - 5.5) / 0.8)
+                } else if t < 6.6 {
+                    drag_px
+                } else {
+                    drag_px - drag_px * 0.5 * ease((t - 6.6) / 0.6)
+                };
+                state.pointer_moved(point(px(drag_at.x + dx), px(drag_at.y)), true);
+            } else if (7.3..7.5).contains(&t) {
+                if once(t, 7.3) {
+                    let at = state.pointer.unwrap();
+                    let click = state.release(at);
+                    eprintln!("{t:.2}s release: {click:?}");
+                }
+            } else if (7.5..enter_at).contains(&t) {
+                let (bridge, web, block) = *targets.get_or_insert_with(|| {
+                    let memo = state.memo.borrow();
+                    let centre = |target: Target| {
+                        memo.hits
+                            .iter()
+                            .find(|hit| hit.target == target)
+                            .map(|hit| {
+                                point(
+                                    hit.area.origin.x + hit.area.size.width / 2.0,
+                                    hit.area.origin.y + hit.area.size.height / 2.0,
+                                )
+                            })
+                    };
+                    let bridge = centre(Target::Word(Names::Bridges)).expect("a word for bridges");
+                    let web =
+                        centre(Target::Word(Names::Ground(0))).expect("a word for the web app");
+                    drop(memo);
+                    // A block: the nearest point to the middle that is one.
+                    let mut block = None;
+                    'search: for r in 0..60 {
+                        for k in 0..36 {
+                            let a = k as f32 * std::f32::consts::TAU / 36.0;
+                            let p: Pt = point(
+                                window.0 * 0.5 + a.cos() * r as f32 * 8.0,
+                                window.1 * 0.5 + a.sin() * r as f32 * 8.0,
+                            );
+                            if let Some(Target::Block(_)) = state.target_at(point(px(p.x), px(p.y)))
+                            {
+                                block = Some(p);
+                                break 'search;
+                            }
+                        }
+                    }
+                    let block = block.expect("a block on screen");
+                    (bridge, web, block)
+                });
+                let from = point(drag_at.x + drag_px * 0.5, drag_at.y);
+                let at = if t < 7.9 {
+                    mix(from, bridge, ease((t - 7.5) / 0.4))
+                } else if t < 8.4 {
+                    bridge
+                } else if t < 8.8 {
+                    mix(bridge, web, ease((t - 8.4) / 0.4))
+                } else if t < 9.0 {
+                    web
+                } else {
+                    mix(web, block, ease((t - 9.0) / 0.4))
+                };
+                state.pointer_moved(point(px(at.x), px(at.y)), false);
+            }
+
+            // 2. The keys: Enter follows the first request when its cap
+            // is down, the right arrow walks on, Esc leaves.
+            if once(t, enter_at) {
+                state.key_down(ActionKey::Main);
+                press = Some((ActionKey::Main, enter_at));
+            }
+            if once(t, follow_at) {
+                let first = picture.first_way().expect("a way");
+                assert!(state.start_following(first));
+                step = Some((t, None));
+                reframe = Some((window.0, t));
+            }
+            for &at in &steps_at {
+                if once(t, at) {
+                    let before = state.follow.map(|follow| follow.stop);
+                    assert!(state.step(1), "a stop at {at}");
+                    press = Some((ActionKey::Next, at));
+                    step = Some((t, before));
+                }
+            }
+            if once(t, esc_at) {
+                state.leave(false);
+                step = None;
+                reframe = Some((narrow.0, t));
+            }
+            let following = state.follow.is_some();
+            let room = if following { narrow } else { window };
+            let mode = ModeNow {
+                selected: None,
+                follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
+                    (follow.bridge, follow.stop, t - since, came_from)
+                }),
+                reframe: reframe
+                    .map(|(from, since)| (from, (t - since) / glide))
+                    .filter(|(_, share)| *share < 1.0),
+            };
+            let key_press = press
+                .map(|(key, since)| (key, t - since))
+                .filter(|(_, since)| *since < 1.0);
+
+            // 3. The frame, as `parts_paint` builds it.
+            let follow = state.memo.borrow().follow();
+            let input = FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: state.camera_now(),
+                colors: &colors,
+                size: room,
+                t,
+                reduce_motion: false,
+                pointer: state
+                    .pointer_for_frame()
+                    .map(|p| point(f32::from(p.x), f32::from(p.y))),
+                press: key_press,
+                follow,
+                mode: mode.with(&picture, room.0, false),
+            };
+            let frame = build_frame(&input, &measure);
+            if frame.pointed != last_pointed {
+                eprintln!("{t:.2}s pointed: {:?}", frame.pointed);
+                last_pointed = frame.pointed;
+            }
+            // A note's text that moves far in one frame is a jump.
+            for note in &frame.notes {
+                if let Some(before) = last_notes.iter().find(|n| n.kind == note.kind) {
+                    let d = ((note.text_at.x - before.text_at.x).powi(2)
+                        + (note.text_at.y - before.text_at.y).powi(2))
+                    .sqrt();
+                    if d > 12.0 {
+                        eprintln!("{t:.2}s note {:?} moved {d:.1} px in one frame", note.kind);
+                    }
+                }
+            }
+            last_notes = frame.notes.clone();
+            let dt = if i == 0 { 0.0 } else { 1.0 / FPS };
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                point(0.0, 0.0),
+                false,
+                room,
+                dt,
+            );
+
+            // 4. The SVG: the reading panel beside the picture while
+            // following, and the pointer on top.
+            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            if let Some(following) = input.mode.following {
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (PANEL_WIDTH, window.1),
+                        reduce_motion: false,
+                    },
+                    &measure,
+                );
+                svg = with_panel(
+                    svg,
+                    &panel,
+                    room.0 + PANEL_GAP,
+                    window.1,
+                    crate::canvas::parts_frame::color(theme.surface_sheet),
+                );
+            }
+            if let Some(p) = state.pointer {
+                let (x, y) = (f32::from(p.x), f32::from(p.y));
+                let pressed = (5.5..7.3).contains(&t);
+                let arrow = format!(
+                    "<g transform=\"translate({x} {y}) scale({s})\"><path d=\"M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></g>\n",
+                    s = if pressed { 1.0 } else { 1.1 }
+                );
+                let end = svg.rfind("</svg>").unwrap();
+                svg.insert_str(end, &arrow);
+            }
+            std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
+        }
+        eprintln!("wrote {total} frames");
     }
 }
