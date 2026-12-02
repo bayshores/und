@@ -238,6 +238,7 @@ impl ShellWindow {
                         }
                         EditKey::Space if self.parts.edit.carrying() => {
                             self.parts.key_down(ActionKey::Move);
+                            self.prepare_carry();
                         }
                         EditKey::Enter => {
                             self.parts.key_down(ActionKey::PutHere);
@@ -480,24 +481,46 @@ impl ShellWindow {
         cx.notify();
     }
 
-    /// The picture before the block was lifted, with function `id` moved
-    /// to feature `to`: where the carried block would stand.
-    fn carry_preview(&self, id: &str, to: &str) -> Option<std::rc::Rc<PartsPicture>> {
-        let proj = self.project.as_ref()?;
-        let base = self.parts.carry_base()?;
-        let features = base.features.as_ref()?;
-        let from = self.parts.edit.selected.as_deref()?;
-        if from == to {
-            return Some(base);
+    /// The picture with the carried block over feature `to`, made when
+    /// the block was lifted (`prepare_carry`).
+    fn carry_preview(&mut self, _id: &str, to: &str) -> Option<std::rc::Rc<PartsPicture>> {
+        self.prepare_carry();
+        self.parts.carry_picture(to)
+    }
+
+    /// Once a block is lifted: the picture before it was lifted, with its
+    /// function moved to each feature it can hover over. The view is
+    /// fitted to all of them at once, so it holds still during the carry.
+    fn prepare_carry(&mut self) {
+        if self.parts.has_carry_pictures() {
+            return;
         }
-        let explained = crate::canvas::parts_edit::moved(&features.said.explained, id, to);
-        let picture = base.with_features(
-            &proj.index,
-            &explained,
-            &folder_display_name(&proj.root),
-            &proj.root,
-        )?;
-        Some(std::rc::Rc::new(picture))
+        let keys = self.parts.carry_keys();
+        let (Some(proj), Some(base), Some(id), Some(from)) = (
+            self.project.as_ref(),
+            self.parts.carry_base(),
+            self.parts.edit.block.clone(),
+            self.parts.edit.selected.clone(),
+        ) else {
+            return;
+        };
+        let Some(features) = base.features.as_ref() else {
+            return;
+        };
+        let name = folder_display_name(&proj.root);
+        let pictures = keys
+            .into_iter()
+            .filter_map(|key| {
+                if key == from {
+                    return Some((key, base.clone()));
+                }
+                let explained =
+                    crate::canvas::parts_edit::moved(&features.said.explained, &id, &key);
+                let picture = base.with_features(&proj.index, &explained, &name, &proj.root)?;
+                Some((key, std::rc::Rc::new(picture)))
+            })
+            .collect();
+        self.parts.set_carry_pictures(pictures);
     }
 
     /// Writes a change of the person to the open project's map. The
@@ -580,7 +603,10 @@ impl ShellWindow {
                 };
                 match self.parts.edit_key(key) {
                     Answer::Change(change) => self.edit_change(change, cx),
-                    _ => cx.notify(),
+                    _ => {
+                        self.prepare_carry();
+                        cx.notify();
+                    }
                 }
             }
             ActionKey::Main => {

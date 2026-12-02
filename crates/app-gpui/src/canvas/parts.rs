@@ -281,6 +281,10 @@ pub struct ModeNow {
     /// Seconds since the carried block was lifted, and since a block was
     /// put down (`PartsState::lift_times`).
     pub lift_times: (Option<f32>, Option<f32>),
+    /// While a block is carried and lands: the pictures the view is
+    /// fitted to all at once.
+    pub held: Option<Vec<Rc<PartsPicture>>>,
+    pub carrying: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -310,6 +314,24 @@ pub(crate) fn lift_share(
             SELECTED_LIFT + (1.0 - SELECTED_LIFT) * (1.0 - share)
         }
         _ => SELECTED_LIFT,
+    }
+}
+
+/// How far the view has glided to the fit it holds while a block is
+/// carried: in as the block rises, out as it lands. With less motion it
+/// is there at once.
+pub(crate) fn held_share(
+    carrying: bool,
+    (lifted, landed): (Option<f32>, Option<f32>),
+    rm: bool,
+) -> f32 {
+    let curve =
+        |s: f32, len: Duration| crate::anim::ease_out_cubic((s / len.as_secs_f32()).min(1.0));
+    match (carrying, rm) {
+        (true, true) => 1.0,
+        (true, false) => lifted.map_or(1.0, |s| curve(s, LIFT_LEN)),
+        (false, true) => 0.0,
+        (false, false) => landed.map_or(0.0, |s| 1.0 - curve(s, LAND_LEN)),
     }
 }
 
@@ -397,6 +419,12 @@ impl ModeNow {
                     })
                 }),
             hiding: self.hiding.filter(|_| features.is_some()),
+            held_fit: features.and(self.held.as_deref()).map(|pictures| {
+                (
+                    pictures,
+                    held_share(self.carrying, self.lift_times, reduce_motion),
+                )
+            }),
             closing: features
                 .and(self.closing.as_ref())
                 .and_then(|(old, share)| {
@@ -582,6 +610,10 @@ pub struct PartsState {
     lifted: Option<Instant>,
     /// When a block was put down.
     landed: Option<Instant>,
+    /// While a block is carried and until it has landed: the picture for
+    /// each feature it can hover over, by feature key (the one it came
+    /// from with the picture before it was lifted).
+    carry_pictures: Vec<(String, Rc<PartsPicture>)>,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -626,6 +658,7 @@ impl PartsState {
             carry_base: None,
             lifted: None,
             landed: None,
+            carry_pictures: Vec::new(),
         }
     }
 
@@ -658,6 +691,7 @@ impl PartsState {
         self.carry_base = None;
         self.lifted = None;
         self.landed = None;
+        self.carry_pictures.clear();
         self.memo.borrow_mut().reset();
     }
 
@@ -732,6 +766,7 @@ impl PartsState {
                 self.carry_base = self.picture.as_ref().map(|(_, picture)| picture.clone());
                 self.lifted = Some(Instant::now());
                 self.landed = None;
+                self.carry_pictures.clear();
             }
             // Put down over the feature it came from: it lands in place.
             (true, false) if answer == Answer::Took => self.land(),
@@ -749,6 +784,33 @@ impl PartsState {
     /// The picture before the carried block was lifted.
     pub fn carry_base(&self) -> Option<Rc<PartsPicture>> {
         self.carry_base.clone()
+    }
+
+    /// The keys of the features the carried block can hover over, in
+    /// the order of `Tab`. Empty when no block is carried.
+    pub fn carry_keys(&self) -> Vec<String> {
+        if !self.edit.carrying() {
+            return Vec::new();
+        }
+        self.shown_features().into_iter().map(|s| s.key).collect()
+    }
+
+    /// `true` once the pictures of a carry are made.
+    pub fn has_carry_pictures(&self) -> bool {
+        !self.carry_pictures.is_empty()
+    }
+
+    /// The picture for each feature the carried block can hover over.
+    pub fn set_carry_pictures(&mut self, pictures: Vec<(String, Rc<PartsPicture>)>) {
+        self.carry_pictures = pictures;
+    }
+
+    /// The picture with the carried block over feature `key`.
+    pub fn carry_picture(&self, key: &str) -> Option<Rc<PartsPicture>> {
+        self.carry_pictures
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, picture)| picture.clone())
     }
 
     /// The carried block hovers over another feature: `picture` shows it
@@ -1391,6 +1453,15 @@ impl PartsState {
             hiding: self.hide_share(),
             closing: self.close_share(),
             lift_times: self.lift_times(),
+            held: (self.edit.carrying() || self.lift_times().1.is_some())
+                .then(|| {
+                    self.carry_pictures
+                        .iter()
+                        .map(|(_, picture)| picture.clone())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|pictures| !pictures.is_empty()),
+            carrying: self.edit.carrying(),
         }
     }
 

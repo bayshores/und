@@ -1104,6 +1104,10 @@ pub struct PartsMode<'a> {
     /// After a feature was hidden: the picture before, and how far the
     /// other features have come from their old places (0 to 1).
     pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,
+    /// While a block is carried: the pictures it can lead to, which the
+    /// view is fitted to all at once, and how far the view has glided
+    /// to that fit (0 to 1).
+    pub held_fit: Option<(&'a [std::rc::Rc<crate::canvas::parts::PartsPicture>], f32)>,
 }
 
 /// The selected feature as the frame draws it.
@@ -1132,6 +1136,19 @@ pub struct Frame {
     /// What the pointer is on, for the tests.
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
     pub pointed: Option<Target>,
+    /// Where a carried block hovers and its keys stand, so that the same
+    /// place holds while the picture glides to it.
+    pub carry: Option<CarryPlace>,
+}
+
+/// Where a carried block hovers: `h` px over its footprint and `dx` px to
+/// the side, and where its keys stand, measured from the block's box: the
+/// left of each piece, the line's middle and the room they keep.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarryPlace {
+    pub h: f32,
+    pub dx: f32,
+    pub spot: Option<(Vec<f32>, f32, [f32; 3])>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2086,7 +2103,7 @@ fn choose_note_place(
     room: (f32, f32),
     taken: &[Bounds<f32>],
     busy: &[Busy],
-    was: Option<Pt>,
+    (was, stay): (Option<Pt>, f32),
 ) -> (Pt, bool) {
     let (width, height) = laid;
     let (preferred_left, offset) = preferred;
@@ -2134,7 +2151,7 @@ fn choose_note_place(
         let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
         cost += 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
         if let Some(was) = was {
-            cost += 0.3 * (text_at.x - was.x).hypot(text_at.y - was.y);
+            cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
         }
         Some(cost)
     };
@@ -2982,6 +2999,45 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } = *input;
     let following = mode.following;
     let bare = mode.bare;
+    // While the others close up (a feature hidden, a block carried), the
+    // whole picture glides from where it was: each ground, slab, block and
+    // bridge from its old place. A carried block flies from where it
+    // hovered. Where and how high it hovers comes from the picture it
+    // glides to, so it does not jump on the way.
+    let settled = match (
+        mode.closing,
+        mode.explained.and_then(|ex| ex.words),
+        mode.edit,
+    ) {
+        (Some(_), Some(_), Some(edit)) if !rm && edit.carrying => {
+            build_frame(
+                &FrameInput {
+                    mode: PartsMode {
+                        closing: None,
+                        ..mode
+                    },
+                    ..*input
+                },
+                measure,
+            )
+            .carry
+        }
+        _ => None,
+    };
+    let blended = match (mode.closing, mode.explained.and_then(|ex| ex.words)) {
+        (Some((old, old_explained, share)), Some(said)) if !rm && share < 1.0 => {
+            let left = 1.0 - crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            Some(blend_scene(old, old_explained, scene, said, left))
+        }
+        _ => None,
+    };
+    let scene = blended.as_ref().map_or(scene, |(scene, _)| scene);
+    // How far each ground still is from its place, for the footprint of a
+    // carried block, which moves with its ground.
+    let ground_left: Vec<(f32, f32, f32)> = blended
+        .as_ref()
+        .map(|(_, left)| left.clone())
+        .unwrap_or_else(|| vec![(0.0, 0.0, 0.0); scene.grounds.len()]);
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
     let mut group = 0usize;
@@ -3117,84 +3173,105 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // A headline of two lines and the mark push the picture down.
     let picture_top = explained.map(|_| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
-    let view = FrameView::framed(
-        scene,
-        camera,
-        (mode.fit_width.unwrap_or(room.0), room.1),
-        bare,
-        picture_top,
-    );
-    // On the picture by feature, the picture may take the side margins
-    // for its block names, but no more.
-    let view = match view {
-        Some(view) if explained.is_some() => {
-            let need = names_need(&view, scene, words, measure);
-            let width = mode.fit_width.unwrap_or(room.0);
-            let top = picture_top.unwrap_or(PICTURE_TOP);
-            let middle = point(width / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
-            // As far as every block, and the names of the parts and the
-            // features, stay inside the window; the bare ends of a ground
-            // may go past its edge.
-            let mut most = f32::MAX;
-            let mut keep = |p: Pt| {
-                let (low, high) = (
-                    point(NAME_ROOM_SIDE, top - 24.0),
-                    point(width - NAME_ROOM_SIDE, room.1 - PICTURE_BOTTOM + 24.0),
-                );
-                for (at, middle, low, high) in [
-                    (p.x, middle.x, low.x, high.x),
-                    (p.y, middle.y, low.y, high.y),
-                ] {
-                    if at > middle + 0.5 {
-                        most = most.min((high - middle) / (at - middle));
-                    } else if at < middle - 0.5 {
-                        most = most.min((middle - low) / (middle - at));
+    // The view fitted to a scene: the one that shows, or each one a
+    // carried block can lead to.
+    let fit_of = |scene: &PartsScene, words: &PartsWords| -> Option<FrameView> {
+        let view = FrameView::framed(
+            scene,
+            camera,
+            (mode.fit_width.unwrap_or(room.0), room.1),
+            bare,
+            picture_top,
+        );
+        // On the picture by feature, the picture may take the side margins
+        // for its block names, but no more.
+        match view {
+            Some(view) if explained.is_some() => {
+                let need = names_need(&view, scene, words, measure);
+                let width = mode.fit_width.unwrap_or(room.0);
+                let top = picture_top.unwrap_or(PICTURE_TOP);
+                let middle = point(width / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
+                // As far as every block, and the names of the parts and the
+                // features, stay inside the window; the bare ends of a ground
+                // may go past its edge.
+                let mut most = f32::MAX;
+                let mut keep = |p: Pt| {
+                    let (low, high) = (
+                        point(NAME_ROOM_SIDE, top - 24.0),
+                        point(width - NAME_ROOM_SIDE, room.1 - PICTURE_BOTTOM + 24.0),
+                    );
+                    for (at, middle, low, high) in [
+                        (p.x, middle.x, low.x, high.x),
+                        (p.y, middle.y, low.y, high.y),
+                    ] {
+                        if at > middle + 0.5 {
+                            most = most.min((high - middle) / (at - middle));
+                        } else if at < middle - 0.5 {
+                            most = most.min((middle - low) / (middle - at));
+                        }
                     }
-                }
-            };
-            for ground in &scene.grounds {
-                for slab in &ground.slabs {
-                    for block in &slab.blocks {
-                        for (x, y, z) in block.area.corners() {
-                            keep(view.at(x, y, z));
+                };
+                for ground in &scene.grounds {
+                    for slab in &ground.slabs {
+                        for block in &slab.blocks {
+                            for (x, y, z) in block.area.corners() {
+                                keep(view.at(x, y, z));
+                            }
                         }
                     }
                 }
-            }
-            for g in 0..scene.grounds.len() {
-                if let Some(at) = ground_name_at(scene, &view, g) {
-                    keep(at);
+                for g in 0..scene.grounds.len() {
+                    if let Some(at) = ground_name_at(scene, &view, g) {
+                        keep(at);
+                    }
                 }
-            }
-            if let Some(said) = explained.and_then(|ex| ex.words) {
-                let mut probe = Vec::new();
-                for (_, area) in features::feature_name_ops(
-                    &mut probe,
-                    scene,
-                    &view,
-                    said,
-                    colors,
-                    measure,
-                    None,
-                    |_| 1.0,
-                ) {
-                    keep(area.origin);
-                    keep(point(
-                        area.origin.x + area.size.width,
-                        area.origin.y + area.size.height,
-                    ));
+                if let Some(said) = explained.and_then(|ex| ex.words) {
+                    let mut probe = Vec::new();
+                    for (_, area) in features::feature_name_ops(
+                        &mut probe,
+                        scene,
+                        &view,
+                        said,
+                        colors,
+                        measure,
+                        None,
+                        |_| 1.0,
+                    ) {
+                        keep(area.origin);
+                        keep(point(
+                            area.origin.x + area.size.width,
+                            area.origin.y + area.size.height,
+                        ));
+                    }
                 }
+                let grow = need.min(most).max(1.0);
+                Some(FrameView {
+                    left: middle.x - (middle.x - view.left) * grow,
+                    top: middle.y - (middle.y - view.top) * grow,
+                    scale: view.scale * grow,
+                    ..view
+                })
             }
-            let grow = need.min(most).max(1.0);
-            Some(FrameView {
-                left: middle.x - (middle.x - view.left) * grow,
-                top: middle.y - (middle.y - view.top) * grow,
-                scale: view.scale * grow,
-                ..view
-            })
+            view => view,
         }
-        view => view,
     };
+    let mut view = fit_of(scene, words);
+    // While a block is carried the view holds still: fitted once so that
+    // every place the block can go stays in it, and gliding there when
+    // the block is lifted and back once it is down.
+    if let (Some(rest), Some((pictures, share))) = (view, mode.held_fit) {
+        let held = pictures
+            .iter()
+            .filter_map(|picture| {
+                let features = picture.features.as_ref()?;
+                fit_of(&features.scene, &features.words)
+            })
+            .min_by(|a, b| a.scale.total_cmp(&b.scale));
+        if let Some(held) = held {
+            view = Some(view_between(rest, held, share.clamp(0.0, 1.0)));
+        }
+    }
+
     // While a feature is walked, the view frames its stops: it glides
     // there when the walk begins and back when it ends.
     let view = match (view, mode.walk_view) {
@@ -3444,7 +3521,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 room,
                 &taken,
                 &busy,
-                was,
+                // While a block is carried, a note stays where it is
+                // unless its place is taken.
+                (
+                    was,
+                    if mode.edit.is_some_and(|edit| edit.block.is_some()) {
+                        3.0
+                    } else {
+                        0.3
+                    },
+                ),
             );
             if on_left {
                 laid.align_right();
@@ -3536,6 +3622,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             notes: Vec::new(),
             view: None,
             pointed,
+            carry: None,
         };
     };
 
@@ -3649,7 +3736,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     GroundSide::Answers => colors.answers,
                 };
                 // The blocks of a selected feature are lit with its edge.
-                let lit = chosen(Target::Block(at)) || picked(at.ground);
+                // While a block is carried, only it is lit on the ground
+                // it hovers over; its edge shows the feature.
+                let lit = chosen(Target::Block(at))
+                    || (picked(at.ground)
+                        && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
@@ -3708,6 +3799,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             notes: Vec::new(),
             view: Some(view),
             pointed,
+            carry: None,
         };
     }
 
@@ -4364,24 +4456,52 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // A feature being hidden sinks and fades; after it, the others come
+    // from their old places (`blend_scene`).
+    if !rm {
+        if let Some((g, share)) = mode.hiding {
+            let share = crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
+            for op in &mut ops {
+                if ground_of(scene, op.what()) == Some(g) {
+                    *op = fade_op(
+                        shift_op(op.clone(), point(0.0, SINK_PX * share)),
+                        1.0 - share,
+                    );
+                }
+            }
+        }
+    }
+
     // Next to a selected feature's name: its keys, or while its name is
     // typed, the cursor and what Enter does or why the name was refused.
-    // A selected block stands up from its ground and casts a shadow on
-    // it; a carried one is lifted high, over everything else.
+    // A selected block stands up from its ground over its footprint; a
+    // carried one hovers high, in the accent, tied to the footprint where
+    // it will stand, where it covers no name and its keys have room.
     let lifted = edit.and_then(|edit| Some((edit.block?, edit)));
-    let mut beside: Option<(Bounds<f32>, Option<BlockRef>)> = None;
+    let mut carry_place: Option<CarryPlace> = None;
+    type Spot = ((Vec<f32>, f32), Vec<Bounds<f32>>);
+    let mut beside: Option<(Bounds<f32>, Option<BlockRef>, Option<Spot>)> = None;
+    let keys_of = |block: Option<BlockRef>, edit: EditView| -> &'static [ActionKey] {
+        match (block, edit.carrying, edit.typing) {
+            (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
+            (Some(_), false, _) => &[ActionKey::Move],
+            (None, _, Some(_)) => &[ActionKey::KeepName],
+            (None, _, None) => &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide],
+        }
+    };
+    let width_now = mode.fit_width.unwrap_or(room.0);
     if let Some((at, edit)) = lifted {
-        let by = LIFT_PX * edit.lift;
         let mine = |what: Thing| what == Thing::Block(at) || what == Thing::BlockName(at);
         let first = ops.iter().position(|op| mine(op.what()));
-        let (block_ops, rest): (Vec<DrawOp>, Vec<DrawOp>) =
+        let (mut block_ops, rest): (Vec<DrawOp>, Vec<DrawOp>) =
             ops.drain(..).partition(|op| mine(op.what()));
         ops = rest;
-        let block_ops: Vec<DrawOp> = block_ops
-            .into_iter()
-            .map(|op| shift_op(op, point(0.0, -by)))
-            .collect();
-        if let Some(first) = first {
+        let rect = block_ops
+            .iter()
+            .filter(|op| op.what() == Thing::Block(at))
+            .filter_map(|op| op_bounds(op, measure))
+            .reduce(|a, b| union(&a, &b));
+        if let (Some(first), Some(rect)) = (first, rect) {
             // The block stands on its slab's top.
             let mut area = scene.block(at).area;
             let slab = scene
@@ -4391,26 +4511,214 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 .area;
             area.y = slab.y + slab.height;
-            let shadow = shadow_ops(&view, area, edit.lift, colors.accent);
+            // The block itself flies from where it was; its footprint is
+            // its place on a ground that may still be gliding.
+            let flying = area;
+            if let (Some(_), Some(&(dx, dy, dz))) = (&blended, ground_left.get(at.ground)) {
+                let place = input.scene.block(at).area;
+                let slab = input
+                    .scene
+                    .slab(SlabRef {
+                        ground: at.ground,
+                        slab: at.slab,
+                    })
+                    .area;
+                area = Box3 {
+                    x: place.x + dx,
+                    y: slab.y + slab.height + dy,
+                    z: place.z + dz,
+                    ..place
+                };
+            }
+            let shadow: Vec<DrawOp> = shadow_ops(&view, area, edit.lift, colors.accent);
+            // What it must not cover, and what its keys keep away from.
+            let names: Vec<Mark> = ops
+                .iter()
+                .filter(|op| match op.what() {
+                    Thing::BlockName(other) => other != at,
+                    Thing::FeatureName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FileName(_)
+                    | Thing::Tag(_)
+                    | Thing::Note(_)
+                    | Thing::Stub(_) => true,
+                    _ => false,
+                })
+                // A note's line and mark may pass behind the block; its
+                // words may not.
+                .filter(|op| matches!(op, DrawOp::Text { .. } | DrawOp::Rect { .. }))
+                .flat_map(|op| marks_of(op, measure))
+                .collect();
+            // What the keys keep away from, in three kinds: words, tags and
+            // keys, which they never lie over; blocks, footprints and lines;
+            // and the edges of the grounds and bridges. The lights moving on
+            // the bridges do not count, or the keys would follow them.
+            let mut kinds: [Vec<Mark>; 3] = Default::default();
+            for op in ops.iter().chain(&shadow) {
+                let kind = match op {
+                    _ if matches!(op.what(), Thing::Light(_)) => continue,
+                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Key { .. } => 0,
+                    _ if is_edge(op.what()) => 2,
+                    _ => 1,
+                };
+                kinds[kind].extend(marks_of(op, measure));
+            }
+            let keys = keys_of(Some(at), edit);
+            let room_now = (width_now, room.1);
+            // How far it has risen, 0 at rest and 1 lifted.
+            let rise = ((edit.lift - crate::canvas::parts::SELECTED_LIFT)
+                / (1.0 - crate::canvas::parts::SELECTED_LIFT))
+                .clamp(0.0, 1.0);
+            // A carried block hovers where it covers no name: as near to
+            // 44 px over its footprint as it can, tried nearest first.
+            let hovers: Vec<(f32, f32)> = if let Some(place) = &settled {
+                vec![(place.h, place.dx)]
+            } else if edit.carrying {
+                // Where every place covers a name, the ones that cover the
+                // fewest.
+                let mut places: Vec<(usize, f32, f32, f32)> = (HOVER_LOW..=HOVER_HIGH)
+                    .step_by(4)
+                    .flat_map(|h| {
+                        (-HOVER_SIDE..=HOVER_SIDE)
+                            .step_by(8)
+                            .map(move |dx| (h as f32, dx as f32))
+                    })
+                    .map(|(h, dx)| {
+                        let full = shifted(rect, point(dx, -h));
+                        let covered = names.iter().filter(|mark| mark.near(&full, 2.0)).count();
+                        (covered, dx.abs() + 0.5 * (h - LIFT_PX).abs(), h, dx)
+                    })
+                    .collect();
+                places.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                let fewest = places.first().map_or(0, |place| place.0);
+                places
+                    .into_iter()
+                    .take_while(|place| place.0 == fewest)
+                    .take(HOVER_TRIES)
+                    .map(|(_, _, h, dx)| (h, dx))
+                    .collect()
+            } else {
+                vec![(LIFT_PX, 0.0)]
+            };
+            let mut first_free = None;
+            let mut chosen = settled.as_ref().map(|place| {
+                let at_rest = shifted(rect, point(place.dx, -place.h));
+                let spot = place.spot.as_ref().map(|(starts, middle, grade)| {
+                    let starts = starts.iter().map(|x| x + at_rest.origin.x).collect();
+                    ((starts, middle + at_rest.origin.y), at_rest, *grade)
+                });
+                (place.h, place.dx, spot, [0.0; 3])
+            });
+            // Within reach of the block; where nothing there is free of
+            // words, twice as far.
+            for reach in [BLOCK_KEYS_REACH, 2.0 * BLOCK_KEYS_REACH] {
+                if chosen.is_some() {
+                    break;
+                }
+                for &(h, dx) in &hovers {
+                    let full = shifted(rect, point(dx, -h));
+                    first_free.get_or_insert((h, dx));
+                    let at_rest = if edit.carrying {
+                        full
+                    } else {
+                        shifted(rect, point(0.0, -h * edit.lift))
+                    };
+                    if let Some((spot, grade)) =
+                        block_key_spot(&at_rest, keys, &kinds, room_now, reach, measure)
+                    {
+                        let better = chosen
+                            .as_ref()
+                            .is_none_or(|(_, _, _, best): &(f32, f32, _, [f32; 3])| grade > *best);
+                        if better {
+                            chosen = Some((h, dx, Some((spot, at_rest, grade)), grade));
+                        }
+                        if grade == [BLOCK_KEYS_ROOM; 3] {
+                            break;
+                        }
+                    }
+                }
+            }
+            let (h, dx, spot) = match chosen {
+                Some((h, dx, spot, _)) => (h, dx, spot),
+                None => {
+                    let (h, dx) = first_free.unwrap_or((LIFT_PX, 0.0));
+                    (h, dx, None)
+                }
+            };
+            carry_place = edit.carrying.then(|| CarryPlace {
+                h,
+                dx,
+                spot: spot.as_ref().map(|((starts, middle), at_rest, grade)| {
+                    (
+                        starts.iter().map(|x| x - at_rest.origin.x).collect(),
+                        middle - at_rest.origin.y,
+                        *grade,
+                    )
+                }),
+            });
+            let by = if edit.carrying {
+                point(dx * rise, -h * edit.lift)
+            } else {
+                point(0.0, -h * edit.lift)
+            };
+            let rect_now = shifted(rect, by);
+            for op in &mut block_ops {
+                *op = shift_op(op.clone(), by);
+                if edit.carrying {
+                    if let DrawOp::Polygon { edge, .. } = op {
+                        *edge = Some(colors.accent);
+                    }
+                }
+            }
             let first = first.min(ops.len());
             ops.splice(first..first, shadow);
-            let bounds = block_ops
-                .iter()
-                .filter(|op| op.what() == Thing::Block(at))
-                .filter_map(|op| op_bounds(op, measure))
-                .reduce(|a, b| union(&a, &b));
             if edit.carrying {
+                // Thin lines from the footprint up to the block's bottom.
+                for (x, z) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let corner = |a: Box3| view.at(a.x + a.width * x, a.y, a.z + a.depth * z);
+                    let from = corner(area);
+                    let up = corner(flying);
+                    let to = point(up.x + by.x, up.y + by.y);
+                    ops.push(DrawOp::Line {
+                        from,
+                        to,
+                        width: 1.0,
+                        color: colors.accent.opacity(0.55 * rise),
+                        what: Thing::Shadow,
+                    });
+                }
                 ops.extend(block_ops);
             } else {
+                let first = (first + 2).min(ops.len());
                 ops.splice(first..first, block_ops);
             }
-            beside = bounds.map(|bounds| (bounds, Some(at)));
+            // The keys move with the block while it rises.
+            let spot = spot.map(|((places, middle), at_rest, grade)| {
+                let (mx, my) = (
+                    rect_now.origin.x - at_rest.origin.x,
+                    rect_now.origin.y - at_rest.origin.y,
+                );
+                let places: Vec<f32> = places.into_iter().map(|x| x + mx).collect();
+                // Where the keys still lie over a block, it steps back.
+                let under = if grade[1] < 0.0 {
+                    beside_key_marks(keys, &places, middle + my, measure)
+                        .iter()
+                        .map(Mark::bounds)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ((places, middle + my), under)
+            });
+            beside = Some((rect_now, Some(at), spot));
         }
     }
     if beside.is_none() {
-        beside = edit.zip(picked_name).map(|(_, (_, name))| (name, None));
+        beside = edit
+            .zip(picked_name)
+            .map(|(_, (_, name))| (name, None, None));
     }
-    if let (Some(edit), Some((name, block))) = (edit, beside) {
+    if let (Some(edit), Some((name, block, spot))) = (edit, beside) {
         let g = edit.ground;
         // The keys step past what they would cover: a block, a name, a
         // tag or a note.
@@ -4428,13 +4736,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             })
             .filter_map(|op| op_bounds(op, measure))
             .collect();
-        let room = mode.fit_width.unwrap_or(room.0);
-        let keys: &[ActionKey] = match (block, edit.carrying, edit.typing) {
-            (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
-            (Some(_), false, _) => &[ActionKey::Move],
-            (None, _, Some(_)) => &[ActionKey::KeepName],
-            (None, _, None) => &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide],
-        };
+        let keys = keys_of(block, edit);
         // Next to a block there is no typed line.
         let edit = match block {
             Some(_) => EditView {
@@ -4443,21 +4745,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             },
             None => edit,
         };
-        let covered = beside_name_ops(
+        let (spot, under) = match spot {
+            Some((spot, under)) => (Some(spot), under),
+            None => (None, Vec::new()),
+        };
+        let mut covered = beside_name_ops(
             &mut ops,
             &mut hits,
             edit,
             keys,
             block.is_some(),
+            spot,
             name,
             &obstacles,
-            room,
+            width_now,
             colors,
             press,
             t,
             rm,
             measure,
         );
+        covered.extend(under);
         // What the keys still lie over steps back, so they read clearly.
         if !covered.is_empty() {
             // A block steps back whole, with its name.
@@ -4492,42 +4800,6 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
     }
-    // A feature being hidden sinks and fades; after it, the others come
-    // from their old places.
-    if !rm {
-        if let Some((g, share)) = mode.hiding {
-            let share = crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
-            for op in &mut ops {
-                if ground_of(scene, op.what()) == Some(g) {
-                    *op = fade_op(
-                        shift_op(op.clone(), point(0.0, SINK_PX * share)),
-                        1.0 - share,
-                    );
-                }
-            }
-        }
-        if let (Some((old, old_explained, share)), Some(said)) =
-            (mode.closing, explained.and_then(|ex| ex.words))
-        {
-            let left = 1.0 - crate::anim::ease_out_cubic(share.clamp(0.0, 1.0));
-            let from: Vec<Option<Pt>> = (0..scene.grounds.len())
-                .map(|g| {
-                    let key = &said.explained.features.get(scene.grounds[g].feature?)?.key;
-                    let was = crate::canvas::parts_edit::ground_of(old, old_explained, key)?;
-                    let (a, b) = (old.grounds[was].area, scene.grounds[g].area);
-                    let (p, q) = (view.at(a.x, a.y, a.z), view.at(b.x, b.y, b.z));
-                    Some(point((p.x - q.x) * left, (p.y - q.y) * left))
-                })
-                .collect();
-            if left > 0.0 {
-                for op in &mut ops {
-                    if let Some(by) = ground_of(scene, op.what()).and_then(|g| from[g]) {
-                        *op = shift_op(op.clone(), by);
-                    }
-                }
-            }
-        }
-    }
 
     Frame {
         ops,
@@ -4535,7 +4807,97 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         notes,
         view: Some(view),
         pointed,
+        carry: carry_place,
     }
+}
+
+/// `new` on its way from `old`, `left` of the way still to go (1 at the
+/// start, 0 there): each ground, slab, block and bridge of `new` that
+/// `old` has too stands between its two places. A ground is found by its
+/// feature, a slab by its file, a block by its function wherever it was,
+/// a bridge by its two ends; what is new moves with its ground. Also how
+/// far each ground still is from its place.
+#[allow(clippy::type_complexity)]
+fn blend_scene(
+    old: &PartsScene,
+    old_explained: &und_core::explain::Explained,
+    new: &PartsScene,
+    said: &crate::canvas::parts_features::FeatureWords,
+    left: f32,
+) -> (PartsScene, Vec<(f32, f32, f32)>) {
+    let mix = |a: Box3, b: Box3| Box3 {
+        x: b.x + (a.x - b.x) * left,
+        y: b.y + (a.y - b.y) * left,
+        z: b.z + (a.z - b.z) * left,
+        width: b.width + (a.width - b.width) * left,
+        height: b.height + (a.height - b.height) * left,
+        depth: b.depth + (a.depth - b.depth) * left,
+    };
+    let moved = |a: Box3, (dx, dy, dz): (f32, f32, f32)| Box3 {
+        x: a.x + dx,
+        y: a.y + dy,
+        z: a.z + dz,
+        ..a
+    };
+    let was_ground = |g: usize| -> Option<usize> {
+        let ground = &new.grounds[g];
+        match ground.feature {
+            Some(f) => {
+                let key = &said.explained.features.get(f)?.key;
+                crate::canvas::parts_edit::ground_of(old, old_explained, key)
+            }
+            None => old
+                .grounds
+                .iter()
+                .position(|was| was.feature.is_none() && was.name == ground.name),
+        }
+    };
+    let blocks_before: std::collections::HashMap<usize, Box3> = old
+        .grounds
+        .iter()
+        .flat_map(|ground| &ground.slabs)
+        .flat_map(|slab| &slab.blocks)
+        .map(|block| (block.node, block.area))
+        .collect();
+    let mut scene = new.clone();
+    let mut grounds_left = Vec::with_capacity(new.grounds.len());
+    for (g, ground) in scene.grounds.iter_mut().enumerate() {
+        let was = was_ground(g).map(|w| &old.grounds[w]);
+        let shift = was.map_or((0.0, 0.0, 0.0), |was| {
+            (
+                (was.area.x - ground.area.x) * left,
+                (was.area.y - ground.area.y) * left,
+                (was.area.z - ground.area.z) * left,
+            )
+        });
+        grounds_left.push(shift);
+        if let Some(was) = was {
+            ground.area = mix(was.area, ground.area);
+        }
+        for slab in &mut ground.slabs {
+            let was_slab = was.and_then(|was| was.slabs.iter().find(|s| s.file == slab.file));
+            slab.area = match was_slab {
+                Some(was_slab) => mix(was_slab.area, slab.area),
+                None => moved(slab.area, shift),
+            };
+            for block in &mut slab.blocks {
+                block.area = match blocks_before.get(&block.node) {
+                    Some(&was_block) => mix(was_block, block.area),
+                    None => moved(block.area, shift),
+                };
+            }
+        }
+    }
+    for bridge in &mut scene.bridges {
+        if let Some(was) = old
+            .bridges
+            .iter()
+            .find(|was| was.from == bridge.from && was.to == bridge.to && was.path == bridge.path)
+        {
+            bridge.area = mix(was.area, bridge.area);
+        }
+    }
+    (scene, grounds_left)
 }
 
 /// How high a lifted block rises, in pixels.
@@ -4579,6 +4941,330 @@ fn shadow_ops(view: &FrameView, area: Box3, lift: f32, accent: Hsla) -> Vec<Draw
             what: Thing::Shadow,
         },
     ]
+}
+
+/// Where a carried block may hover: from `HOVER_LOW` to `HOVER_HIGH` px
+/// over its footprint, high enough to clear the ground visibly, and up to
+/// `HOVER_SIDE` px to either side, where that covers no name. The
+/// `HOVER_TRIES` nearest such places are tried for room for the keys.
+const HOVER_LOW: i32 = 24;
+const HOVER_HIGH: i32 = 128;
+const HOVER_SIDE: i32 = 96;
+const HOVER_TRIES: usize = 16;
+/// The room kept between the keys next to a block and any edge, block or
+/// text, and the farthest they stand from the block.
+const BLOCK_KEYS_ROOM: f32 = 24.0;
+const BLOCK_KEYS_REACH: f32 = 60.0;
+
+/// What a drawing command leaves on the screen, for keeping room: the
+/// lines of an edge, or the box of a shape or words.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mark {
+    Line(Pt, Pt),
+    Box(Bounds<f32>),
+}
+
+impl Mark {
+    /// The smallest box around it.
+    fn bounds(&self) -> Bounds<f32> {
+        match self {
+            Mark::Box(b) => *b,
+            Mark::Line(a, b) => Bounds {
+                origin: point(a.x.min(b.x), a.y.min(b.y)),
+                size: size((a.x - b.x).abs(), (a.y - b.y).abs()),
+            },
+        }
+    }
+
+    /// `true` when the two come within `pad` of each other.
+    pub(crate) fn near_mark(&self, other: &Mark, pad: f32) -> bool {
+        if !overlaps(&self.bounds(), &other.bounds(), pad) {
+            return false;
+        }
+        match (self, other) {
+            (_, Mark::Box(b)) => self.near(b, pad),
+            (Mark::Box(a), _) => other.near(a, pad),
+            (Mark::Line(a, b), Mark::Line(c, d)) => {
+                let length = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                let steps = (length / 3.0).ceil().max(1.0) as usize;
+                (0..=steps).any(|n| {
+                    let f = n as f32 / steps as f32;
+                    let p = point(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f);
+                    to_segment(p, *c, *d) < pad
+                })
+            }
+        }
+    }
+
+    /// `true` when it comes within `pad` of `rect`.
+    pub(crate) fn near(&self, rect: &Bounds<f32>, pad: f32) -> bool {
+        match self {
+            Mark::Box(b) => overlaps(rect, b, pad),
+            Mark::Line(a, b) => {
+                let length = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                let steps = (length / 3.0).ceil().max(1.0) as usize;
+                (0..=steps).any(|n| {
+                    let f = n as f32 / steps as f32;
+                    let p = point(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f);
+                    p.x > rect.origin.x - pad
+                        && p.x < rect.origin.x + rect.size.width + pad
+                        && p.y > rect.origin.y - pad
+                        && p.y < rect.origin.y + rect.size.height + pad
+                })
+            }
+        }
+    }
+}
+
+/// How far `p` is from the segment `a`–`b`.
+fn to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length = dx * dx + dy * dy;
+    let f = if length > 0.0 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((p.x - a.x - dx * f).powi(2) + (p.y - a.y - dy * f).powi(2)).sqrt()
+}
+
+/// The outline of a keycap whose top corner is at `origin`: the six
+/// corners of a low box seen at `KEY_AXES`.
+fn key_outline(origin: Pt, label: &str) -> Vec<Mark> {
+    let width = key_width(label);
+    let up = crate::canvas::draw::key::BASE_HEIGHT + crate::canvas::draw::key::CAP_BOX_HEIGHT;
+    let at = |x: f32, y: f32, z: f32| {
+        point(
+            origin.x + KEY_AXES.x.x * x + KEY_AXES.y.x * y,
+            origin.y + KEY_AXES.x.y * x + KEY_AXES.y.y * y - z,
+        )
+    };
+    let corners = [
+        at(0.0, 0.0, up),
+        at(width, 0.0, up),
+        at(width, 0.0, 0.0),
+        at(width, KEY_DEPTH, 0.0),
+        at(0.0, KEY_DEPTH, 0.0),
+        at(0.0, KEY_DEPTH, up),
+    ];
+    (0..corners.len())
+        .map(|n| Mark::Line(corners[n], corners[(n + 1) % corners.len()]))
+        .collect()
+}
+
+/// Where the keys of a row stand and what they leave on the screen, for
+/// a row whose pieces start at `starts` on a line through `middle`. The
+/// same sums as `beside_name_ops`.
+fn beside_key_marks(
+    keys: &[ActionKey],
+    starts: &[f32],
+    middle: f32,
+    measure: &dyn Measure,
+) -> Vec<Mark> {
+    keys.iter()
+        .zip(starts)
+        .flat_map(|(key, &x)| {
+            let width = key_width(key.label());
+            let origin = point(x + KEY_DEPTH * 0.866, key_origin_y(width, middle));
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let words = Mark::Box(Bounds {
+                origin: point(
+                    origin.x + width * 0.866 + 14.0,
+                    middle - KEY_WORDS_HEIGHT / 2.0,
+                ),
+                size: size(
+                    measure.width(key.words(), KEY_WORDS_SIZE, weight, false),
+                    KEY_WORDS_HEIGHT,
+                ),
+            });
+            key_outline(origin, key.label()).into_iter().chain([words])
+        })
+        .collect()
+}
+
+/// The top corner of a key of `width` centered on a line through
+/// `middle`.
+fn key_origin_y(width: f32, middle: f32) -> f32 {
+    middle
+        - ((width + KEY_DEPTH) / 2.0
+            - crate::canvas::draw::key::BASE_HEIGHT
+            - crate::canvas::draw::key::CAP_BOX_HEIGHT)
+            / 2.0
+}
+
+/// The marks of a drawing command: the edges of a ground, slab, bridge
+/// or footprint, a line, or the box of anything else.
+pub(crate) fn marks_of(op: &DrawOp, measure: &dyn Measure) -> Vec<Mark> {
+    let edges = |points: &[Pt]| {
+        (0..points.len())
+            .map(|n| Mark::Line(points[n], points[(n + 1) % points.len()]))
+            .collect::<Vec<Mark>>()
+    };
+    match op {
+        DrawOp::Polygon { points, what, .. } => match what {
+            Thing::Block(_) | Thing::Key(_) => {
+                op_bounds(op, measure).map(Mark::Box).into_iter().collect()
+            }
+            _ => edges(points),
+        },
+        DrawOp::Ring { points, .. } => edges(points),
+        DrawOp::Line { from, to, .. } => vec![Mark::Line(*from, *to)],
+        DrawOp::Ellipse { center, rx, ry, .. } => vec![Mark::Box(Bounds {
+            origin: point(center.x - rx, center.y - ry),
+            size: size(rx * 2.0, ry * 2.0),
+        })],
+        DrawOp::Key { origin, label, .. } => key_outline(*origin, label),
+        _ => op_bounds(op, measure).map(Mark::Box).into_iter().collect(),
+    }
+}
+
+/// The width of each key with its words, as one piece on a line.
+fn key_pieces(keys: &[ActionKey], measure: &dyn Measure) -> Vec<f32> {
+    keys.iter()
+        .map(|key| {
+            let weight = if key.is_main() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            (KEY_DEPTH + key_width(key.label())) * 0.866
+                + 14.0
+                + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
+        })
+        .collect()
+}
+
+/// Where the keys next to block `rect` stand: the left of each piece and
+/// the line's middle, with the room they keep from each kind of mark in
+/// `kinds` (words; blocks and lines; edges), 24, 16, 8 or 0 px, or -1
+/// where they lie over one. They never lie over words. Within
+/// `reach` of the block, on its right when that is free, else
+/// on its left, inside the window by `BLOCK_KEYS_ROOM`. The place with
+/// the most room wins, the nearest of equals. `None` when every place
+/// lies over words.
+fn block_key_spot(
+    rect: &Bounds<f32>,
+    keys: &[ActionKey],
+    kinds: &[Vec<Mark>; 3],
+    room: (f32, f32),
+    reach: f32,
+    measure: &dyn Measure,
+) -> Option<KeySpot> {
+    const STEPS: [f32; 4] = [BLOCK_KEYS_ROOM, 16.0, 8.0, 0.0];
+    const RISE: [f32; 15] = [
+        0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0, -112.0,
+        112.0,
+    ];
+    let pieces = key_pieces(keys, measure);
+    let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len().max(1) - 1) as f32;
+    let starts_at = |x: f32| {
+        let mut at = x;
+        pieces
+            .iter()
+            .map(|&width| {
+                let place = at;
+                at += width + BESIDE_KEY_GAP;
+                place
+            })
+            .collect::<Vec<f32>>()
+    };
+    let middle = rect.origin.y + rect.size.height / 2.0;
+    // Only what lies near the places can matter.
+    let far = reach + total + 2.0 * BLOCK_KEYS_ROOM + KEY_DEPTH;
+    let around = Bounds {
+        origin: point(rect.origin.x - far, middle - 112.0 - far),
+        size: size(rect.size.width + 2.0 * far, 224.0 + 2.0 * far),
+    };
+    let near: Vec<Vec<&Mark>> = kinds
+        .iter()
+        .map(|marks| {
+            marks
+                .iter()
+                .filter(|m| overlaps(&m.bounds(), &around, 0.0))
+                .collect()
+        })
+        .collect();
+    let mut places: Vec<(f32, f32, f32)> = Vec::new();
+    let mut gap = BLOCK_KEYS_ROOM;
+    while gap <= reach {
+        for dy in RISE {
+            let cost = gap + 2.0 * f32::abs(dy);
+            places.push((cost, rect.origin.x + rect.size.width + gap, middle + dy));
+            places.push((cost + 200.0, rect.origin.x - gap - total, middle + dy));
+        }
+        gap += 6.0;
+    }
+    // Far enough above or below, the row may also start or end under
+    // the block.
+    for dy in RISE.into_iter().filter(|dy| dy.abs() >= 64.0) {
+        let cost = 2.0 * dy.abs() + 40.0;
+        places.push((cost, rect.origin.x, middle + dy));
+        places.push((
+            cost + 200.0,
+            rect.origin.x + rect.size.width - total,
+            middle + dy,
+        ));
+    }
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let block = Mark::Box(*rect);
+    let room_from = |row: &[Mark], from: &[&Mark]| {
+        STEPS
+            .into_iter()
+            .find(|&pad| {
+                !row.iter()
+                    .any(|mine| from.iter().any(|mark| mine.near_mark(mark, pad)))
+            })
+            .unwrap_or(-1.0)
+    };
+    let mut best: Option<(f32, f32, [f32; 3])> = None;
+    for (_, x, mid) in places {
+        let row = beside_key_marks(keys, &starts_at(x), mid, measure);
+        let Some(outer) = row.iter().map(Mark::bounds).reduce(|a, b| union(&a, &b)) else {
+            continue;
+        };
+        let inside = outer.origin.x >= BLOCK_KEYS_ROOM
+            && outer.origin.x + outer.size.width <= room.0 - BLOCK_KEYS_ROOM
+            && outer.origin.y >= BLOCK_KEYS_ROOM
+            && outer.origin.y + outer.size.height <= room.1 - BLOCK_KEYS_ROOM;
+        if !inside
+            || row
+                .iter()
+                .any(|mine| mine.near_mark(&block, BLOCK_KEYS_ROOM))
+        {
+            continue;
+        }
+        let words = room_from(&row, &near[0]);
+        // A place with less room from words than the best so far loses.
+        if words < 0.0 || best.is_some_and(|(_, _, most)| words < most[0]) {
+            continue;
+        }
+        let grade = [words, room_from(&row, &near[1]), room_from(&row, &near[2])];
+        if best.is_none_or(|(_, _, most)| grade > most) {
+            best = Some((x, mid, grade));
+        }
+        if grade == [BLOCK_KEYS_ROOM; 3] {
+            break;
+        }
+    }
+    let (x, mid, grade) = best?;
+    Some(((starts_at(x), mid), grade))
+}
+
+/// Where the keys next to a block stand (the left of each piece and the
+/// line's middle) and the room they keep.
+type KeySpot = ((Vec<f32>, f32), [f32; 3]);
+
+/// The edges of the grounds and bridges: the keys next to a block keep
+/// from them as far as they can, but may have to cross one.
+pub(crate) fn is_edge(what: Thing) -> bool {
+    matches!(
+        what,
+        Thing::Ground(_) | Thing::Rim(_) | Thing::Slab(_) | Thing::Edge(_) | Thing::Bridge(_)
+    )
 }
 
 /// The smallest box around both.
@@ -4871,6 +5557,7 @@ fn beside_name_ops(
     edit: EditView,
     keys: &[ActionKey],
     beside_block: bool,
+    fixed: Option<(Vec<f32>, f32)>,
     name: Bounds<f32>,
     obstacles: &[Bounds<f32>],
     room: f32,
@@ -5033,14 +5720,19 @@ fn beside_name_ops(
             places
         }
     };
+    // A place found for the keys next to a block comes first.
+    let places = match fixed {
+        Some((fixed, mid)) => {
+            middle = mid;
+            covered.clear();
+            fixed
+        }
+        None => places,
+    };
     for (&key, &x) in keys.iter().zip(&places) {
         let width = key_width(key.label());
         let origin_x = x + KEY_DEPTH * 0.866;
-        let origin_y = middle
-            - ((width + KEY_DEPTH) / 2.0
-                - crate::canvas::draw::key::BASE_HEIGHT
-                - crate::canvas::draw::key::CAP_BOX_HEIGHT)
-                / 2.0;
+        let origin_y = key_origin_y(width, middle);
         let pressed = match press {
             Some((down, since)) if down == key => keycap_press(since, 0.0, rm),
             _ => 0.0,
@@ -5710,6 +6402,7 @@ mod tests {
                 edit: None,
                 hiding: None,
                 closing: None,
+                held_fit: None,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -5969,6 +6662,7 @@ mod tests {
                     notes: Vec::new(),
                     view: None,
                     pointed: None,
+                    carry: None,
                 };
                 let stop = &way.stops[at];
                 assert_eq!(

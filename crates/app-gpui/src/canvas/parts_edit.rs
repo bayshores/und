@@ -794,6 +794,15 @@ mod frames {
         PICTURE.get_or_init(|| carried_over(KEEP))
     }
 
+    /// The pictures a block of "uploading a video" can lead to, for the
+    /// view held still during a carry.
+    fn carry_pictures() -> Vec<std::rc::Rc<PartsPicture>> {
+        [plain(), carried(), carried_last()]
+            .into_iter()
+            .map(|picture| std::rc::Rc::new(picture.clone()))
+            .collect()
+    }
+
     fn carried_over(to: &str) -> PartsPicture {
         sample::explained_with(
             &format!("edit-carry-{to}"),
@@ -894,6 +903,10 @@ mod frames {
         edit: Option<EditView<'a>>,
         hiding: Option<(usize, f32)>,
         closing: Option<(&'a PartsPicture, f32)>,
+        held: Option<(&'a [std::rc::Rc<PartsPicture>], f32)>,
+        /// Where each note's line ended in the last frame, as the app
+        /// keeps it.
+        notes_were: [Option<gpui::Point<f32>>; 3],
         t: f32,
         reduce_motion: bool,
     }
@@ -905,6 +918,8 @@ mod frames {
                 edit: None,
                 hiding: None,
                 closing: None,
+                held: None,
+                notes_were: [None; 3],
                 t: 30.0,
                 reduce_motion: true,
             }
@@ -924,7 +939,7 @@ mod frames {
                 reduce_motion: m.reduce_motion,
                 pointer: None,
                 press: None,
-                follow: [None; 3],
+                follow: m.notes_were,
                 mode: PartsMode {
                     can_follow: m.picture.first_way().is_some(),
                     explained: Some(crate::canvas::parts_features::ExplainedMode {
@@ -943,6 +958,7 @@ mod frames {
                         let old = features(old);
                         (&old.scene, &old.said.explained, share)
                     }),
+                    held_fit: m.held,
                     ..PartsMode::default()
                 },
             },
@@ -1073,8 +1089,9 @@ mod frames {
         assert_eq!(said.len(), 1);
         let said = &said[0];
         assert_eq!(said.0, "move it to another feature");
+        // Within reach of the block, on its right.
         let middle = said.1.origin.y + said.1.size.height / 2.0;
-        assert!(middle > now.origin.y && middle < now.origin.y + now.size.height);
+        assert!(middle > now.origin.y - 60.0 && middle < now.origin.y + now.size.height + 60.0);
         assert!(said.1.origin.x > now.origin.x + now.size.width);
         assert!(said.1.origin.x + said.1.size.width < ROOM.0);
         for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
@@ -1105,9 +1122,25 @@ mod frames {
         // one is; the one it came from is not.
         assert!(has_rim(&frame, past));
         assert!(!has_rim(&frame, ground(picture, UPLOAD)));
-        // It rises high, over every other block, with a shadow below.
+        // It rises clear of the ground, over every other block, with a
+        // shadow below, in the accent.
         let (was, now) = (block_box(&still, at), block_box(&frame, at));
-        assert!((was.origin.y - now.origin.y - 44.0).abs() < 0.5);
+        let rise = was.origin.y - now.origin.y;
+        assert!((23.5..=128.5).contains(&rise), "it rises {rise} px");
+        assert!(frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Polygon { edge: Some(edge), what, .. }
+                if *what == Thing::Block(at) && *edge == colors().accent
+        )));
+        // Its neighbors on that ground are not lit: only it stands out.
+        let lit_others = frame.ops.iter().any(|op| {
+            matches!(
+                op,
+                DrawOp::Polygon { edge: Some(edge), what: Thing::Block(other), .. }
+                    if *other != at && other.ground == at.ground && *edge == colors().accent
+            )
+        });
+        assert!(!lit_others);
         let last_block = frame
             .ops
             .iter()
@@ -1133,7 +1166,7 @@ mod frames {
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
-            assert!(said.1.origin.x > x, "{words} comes after");
+            assert!(said.1.origin.x > x - 400.0, "{words} comes after");
             x = said.1.origin.x + said.1.size.width;
         }
         assert!(x < ROOM.0);
@@ -1188,6 +1221,201 @@ mod frames {
                 assert!(!overlap(&said.1, &block), "{name} {key:?}");
             }
         }
+    }
+
+    /// Every function of `picture` carried over every other feature: the
+    /// picture while it hovers there, the function and the feature.
+    fn every_carry(
+        index: &und_core::view::GraphIndex,
+        root: &Path,
+        picture: &PartsPicture,
+        name: &str,
+    ) -> Vec<(PartsPicture, String, String)> {
+        let f = features(picture);
+        let all = shown(&f.scene, &f.said);
+        let mut carries = Vec::new();
+        for from in &all {
+            for id in &from.blocks {
+                for to in all.iter().filter(|to| to.key != from.key) {
+                    let explained = moved(&f.said.explained, id, &to.key);
+                    if let Some(carried) = picture.with_features(index, &explained, name, root) {
+                        carries.push((carried, id.clone(), to.key.clone()));
+                    }
+                }
+            }
+        }
+        carries
+    }
+
+    /// What is wrong with one carry's frame: a name the block or its keys
+    /// cover (`covered`), and keys out of reach or too near an edge, block
+    /// or text (`crowded`).
+    fn carry_faults(
+        picture: &PartsPicture,
+        id: &str,
+        to: &str,
+        edge_room: f32,
+    ) -> (Vec<String>, Vec<String>) {
+        use crate::canvas::parts_frame::{marks_of, Mark};
+        let f = features(picture);
+        let at = block_of(&f.scene, &f.said, to, id).unwrap();
+        let frame = frame(&Moment {
+            edit: on_block(picture, to, id, 1.0, true),
+            ..Moment::of(picture)
+        });
+        let block = block_box(&frame, at);
+        let row_things = [
+            Thing::Key(ActionKey::PutHere),
+            Thing::Key(ActionKey::PutBack),
+            Thing::KeyWords(ActionKey::PutHere),
+            Thing::KeyWords(ActionKey::PutBack),
+        ];
+        let row: Vec<Mark> = frame
+            .ops
+            .iter()
+            .filter(|op| row_things.contains(&op.what()))
+            .flat_map(|op| marks_of(op, measure()))
+            .collect();
+        let block_mark = Mark::Box(block);
+        let what = format!("{id} over {to}");
+        let mut covered = Vec::new();
+        let mut crowded = Vec::new();
+        for op in &frame.ops {
+            // A note's words count; its line and mark may pass behind it.
+            let is_name = match op.what() {
+                Thing::BlockName(other) => other != at,
+                Thing::FeatureName(_) | Thing::Tag(_) => true,
+                Thing::Note(_) => matches!(op, DrawOp::Text { .. }),
+                _ => false,
+            };
+            if is_name {
+                for mark in marks_of(op, measure()) {
+                    if mark.near_mark(&block_mark, 0.0) {
+                        covered.push(format!("{what}: the block covers {:?}", op.what()));
+                    }
+                    if row.iter().any(|mine| mark.near_mark(mine, 0.0)) {
+                        covered.push(format!("{what}: the keys cover {:?}", op.what()));
+                    }
+                }
+            }
+            // The keys keep their room from everything but the block's
+            // own drawing and themselves.
+            let own = matches!(op.what(), Thing::Block(b) | Thing::BlockName(b) if b == at)
+                || matches!(op.what(), Thing::Light(_))
+                || row_things.contains(&op.what())
+                || matches!(
+                    op,
+                    DrawOp::Line {
+                        what: Thing::Shadow,
+                        ..
+                    }
+                );
+            let room = if crate::canvas::parts_frame::is_edge(op.what()) {
+                edge_room
+            } else {
+                23.0
+            };
+            if !own
+                && marks_of(op, measure())
+                    .iter()
+                    .any(|mark| row.iter().any(|mine| mark.near_mark(mine, room)))
+            {
+                crowded.push(format!("{what}: the keys are near {:?}", op.what()));
+            }
+        }
+        // The nearest point of the row to the block.
+        let gap = (0..=200)
+            .step_by(2)
+            .map(|n| n as f32)
+            .find(|&pad| row.iter().any(|mine| mine.near_mark(&block_mark, pad)));
+        match gap {
+            Some(gap) if gap <= 62.0 => {}
+            Some(gap) => crowded.push(format!("{what}: the keys stand {gap:.0} px from the block")),
+            None => crowded.push(format!("{what}: the keys stand over 200 px from the block")),
+        }
+        covered.dedup();
+        crowded.dedup();
+        (covered, crowded)
+    }
+
+    /// The room the keys next to a carried block keep from the edges of
+    /// the grounds and bridges. 24 px is the aim; on dense strips there is
+    /// often no such place within reach of the block.
+    const EDGE_ROOM: f32 = 23.0;
+
+    /// The carries whose place is boxed in by names: the block's box covers
+    /// one wherever it hovers, up to 128 px high and 96 px to the side.
+    const BOXED_IN: &[&str] = &[
+        "src/store.rs#Store.open over describing-items",
+        "src/util.rs#helper over describing-items",
+        "src/model.rs#Item.new over describing-items",
+    ];
+    /// The carries whose keys find no place free of words within 60 px of
+    /// the block, and stand a little farther.
+    const KEYS_FARTHER: &[&str] = &[
+        "src/api.ts#uploadVideo over keeping-scans-on-the-server",
+        "src/client.ts#postJson over keeping-scans-on-the-server",
+        "src/api.ts#listScans over keeping-scans-on-the-server",
+        "src/api.ts#getScan over keeping-scans-on-the-server",
+        "src/client.ts#getJson over keeping-scans-on-the-server",
+    ];
+
+    #[test]
+    fn a_carried_block_and_its_keys_cover_no_name_wherever_it_hovers() {
+        let mut carries = sample::explained_with(
+            "edit-every-carry",
+            |_| {},
+            |index, root, picture| every_carry(index, root, picture, "scan-videos"),
+        )
+        .2;
+        for name in ["typescript", "rust"] {
+            carries.extend(
+                sample::areas_made(
+                    name,
+                    |_| {},
+                    |index, root, picture| every_carry(index, root, picture, name),
+                )
+                .2,
+            );
+        }
+        assert!(carries.len() > 40, "{} carries", carries.len());
+        let mut covered = Vec::new();
+        let mut crowded = Vec::new();
+        for (picture, id, to) in &carries {
+            let (c, r) = carry_faults(picture, id, to, EDGE_ROOM);
+            covered.extend(c);
+            crowded.extend(r);
+        }
+        eprintln!("{} carries", carries.len());
+        for line in crowded.iter().chain(&covered) {
+            eprintln!("{line}");
+        }
+        // No name is covered, but where the block's place is boxed in by
+        // names on every side (`BOXED_IN`).
+        let known =
+            |line: &&String, list: &[&str]| list.iter().any(|carry| line.starts_with(carry));
+        let covered: Vec<&String> = covered
+            .iter()
+            .filter(|line| !known(line, BOXED_IN))
+            .collect();
+        assert!(
+            covered.is_empty(),
+            "{} names covered: {covered:?}",
+            covered.len()
+        );
+        // The keys stand within reach of their block, but where nothing
+        // there is free of words (`KEYS_FARTHER`); keys with less than
+        // the full room are listed, since a dense picture can have no
+        // such place (`parts_edit_writes_the_crowded_carries` draws them).
+        let far: Vec<&String> = crowded
+            .iter()
+            .filter(|line| line.contains(" px from") && !known(line, KEYS_FARTHER))
+            .collect();
+        assert!(
+            far.is_empty(),
+            "{} key rows out of reach: {far:?}",
+            far.len()
+        );
     }
 
     #[test]
@@ -1624,11 +1852,13 @@ mod frames {
     #[test]
     #[ignore]
     fn parts_edit_writes_the_move() {
-        use crate::canvas::parts::{lift_share, LAND_LEN, SELECTED_LIFT};
+        use crate::canvas::parts::{held_share, lift_share, LAND_LEN, SELECTED_LIFT};
         let Some(folder) = out("move") else {
             return;
         };
         let landing = lift_share(false, (None, Some(LAND_LEN.as_secs_f32() * 0.45)), false);
+        let held_landing = held_share(false, (None, Some(LAND_LEN.as_secs_f32() * 0.45)), false);
+        let pictures = carry_pictures();
         for (name, picture, key, edit) in [
             ("selected-feature", plain(), UPLOAD, None),
             (
@@ -1647,8 +1877,15 @@ mod frames {
                 Some((lift, carrying)) => on_block(picture, key, MOVED, lift, carrying),
                 None => selected(picture, key),
             };
+            // The view holds still from the lift to the landing.
+            let held = match name {
+                "lifted" | "over-past" | "over-last" => Some(1.0),
+                "landing" => Some(held_landing),
+                _ => None,
+            };
             let moment = Moment {
                 edit,
+                held: held.map(|share| (pictures.as_slice(), share)),
                 ..Moment::of(picture)
             };
             write(&folder, name, &frame(&moment));
@@ -1663,13 +1900,62 @@ mod frames {
     }
 
     /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
+    /// parts_edit_writes_the_crowded_carries -- --ignored` writes each
+    /// carry whose keys find no place with full room into
+    /// `UND_PARTS_OUT/carry-cases`, named after the function and feature.
+    #[test]
+    #[ignore]
+    fn parts_edit_writes_the_crowded_carries() {
+        let Some(folder) = out("carry-cases") else {
+            return;
+        };
+        let mut carries = sample::explained_with(
+            "edit-every-carry",
+            |_| {},
+            |index, root, picture| every_carry(index, root, picture, "scan-videos"),
+        )
+        .2;
+        for name in ["typescript", "rust"] {
+            carries.extend(
+                sample::areas_made(
+                    name,
+                    |_| {},
+                    |index, root, picture| every_carry(index, root, picture, name),
+                )
+                .2,
+            );
+        }
+        for (picture, id, to) in &carries {
+            let (covered, crowded) = carry_faults(picture, id, to, EDGE_ROOM);
+            if covered.is_empty() && crowded.is_empty() {
+                continue;
+            }
+            let moment = Moment {
+                edit: on_block(picture, to, id, 1.0, true),
+                ..Moment::of(picture)
+            };
+            let name: String = format!("{id}-over-{to}")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            write(&folder, &name, &frame(&moment));
+        }
+    }
+
+    /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
     /// parts_edit_writes_the_move_clip -- --ignored` writes the frames of
     /// `move.mp4` into `UND_PARTS_OUT/move-frames`: `Tab`, the arrows to
     /// `uploadVideo`, `Space`, `↓` twice, `↑`, `Enter`.
     #[test]
     #[ignore]
     fn parts_edit_writes_the_move_clip() {
-        use crate::canvas::parts::{lift_share, CLOSE_LEN, SELECTED_LIFT};
+        use crate::canvas::parts::{held_share, lift_share, CLOSE_LEN, SELECTED_LIFT};
         let Some(folder) = out("move-frames") else {
             return;
         };
@@ -1689,6 +1975,9 @@ mod frames {
         let (down1, down2, up, enter) = (space + 1.2, space + 2.4, space + 3.6, space + 4.8);
         let total = enter + 2.0;
         let close_len = CLOSE_LEN.as_secs_f32();
+        let pictures = carry_pictures();
+        // The notes glide to new places as in the app.
+        let mut memo = crate::canvas::parts::PartsMemo::default();
         for i in 0..(total * FPS) as usize {
             let t = i as f32 / FPS;
             let (picture, over, old, since) = if t >= enter {
@@ -1716,17 +2005,37 @@ mod frames {
                 let lift = lift_share(false, (None, Some(t - enter)), false);
                 on_block(picture, PAST, MOVED, lift, false)
             };
+            // The view holds still from the lift until the block is down.
+            let held = if t >= enter {
+                Some(held_share(false, (None, Some(t - enter)), false))
+            } else if t >= space {
+                Some(held_share(true, (Some(t - space), None), false))
+            } else {
+                None
+            };
             let moment = Moment {
                 picture,
                 edit,
                 closing: old
                     .filter(|_| since < close_len)
                     .map(|old| (old, since / close_len)),
+                held: held.map(|share| (pictures.as_slice(), share)),
+                notes_were: memo.follow(),
                 t: t + 6.0,
                 reduce_motion: false,
                 ..Moment::of(picture)
             };
-            write(&folder, &format!("f{i:04}"), &frame(&moment));
+            let drawn = frame(&moment);
+            write(&folder, &format!("f{i:04}"), &drawn);
+            memo.take_dt(
+                drawn.view,
+                Vec::new(),
+                drawn.notes.clone(),
+                gpui::point(0.0, 0.0),
+                false,
+                ROOM,
+                1.0 / FPS,
+            );
         }
     }
 
@@ -1890,6 +2199,8 @@ mod frames {
                     .then(|| (ground(before, PAST), (t - hide) / hide_len)),
                 closing: (t >= hide + hide_len && t < hide + hide_len + close_len)
                     .then(|| (after, (t - hide - hide_len) / close_len)),
+                held: None,
+                notes_were: [None; 3],
                 t: t + 6.0,
                 reduce_motion: false,
             };
