@@ -100,7 +100,7 @@ pub struct Estimate {
 }
 
 /// Tokens of a text, counted as und counts them: characters / 4.
-fn tokens(text: &str) -> usize {
+pub(crate) fn tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 

@@ -6302,6 +6302,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rusqlite",
  "serde_json",
  "und-core",
  "und-server",
