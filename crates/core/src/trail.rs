@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::store::DATA_DIR;
-use crate::und_folder::{map_if_mine, open_database};
+use crate::und_folder::{map_if_mine, open_database, set_disk_wait, switch_to_wal, DiskWait};
 
 /// The longest text kept for a search or a question. Longer text is cut.
 const DETAIL_CHARS: usize = 200;
@@ -172,9 +172,14 @@ impl Trail {
             .with_context(|| format!("could not open the trail {}", path.display()))?;
         // Several hooks can write at the same moment: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        set_disk_wait(&conn, DiskWait::Full)?;
+        // Making the tables can be done again: in WAL mode it does not wait
+        // for the disk. See `DiskWait`.
+        if switch_to_wal(&conn)? {
+            set_disk_wait(&conn, DiskWait::Normal)?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS events (
+            "CREATE TABLE IF NOT EXISTS events (
                  id      INTEGER PRIMARY KEY AUTOINCREMENT,
                  at_ms   INTEGER NOT NULL,
                  session TEXT NOT NULL,
@@ -186,6 +191,9 @@ impl Trail {
              CREATE INDEX IF NOT EXISTS events_by_session ON events (session, id);
              CREATE TABLE IF NOT EXISTS trail_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // What the agents did cannot be scanned again: each event waits
+        // until it is on the disk.
+        set_disk_wait(&conn, DiskWait::Full)?;
         Ok(Trail { conn })
     }
 
@@ -450,6 +458,44 @@ mod tests {
             "tool_name": tool,
             "tool_input": input,
         })
+    }
+
+    /// What the agents did cannot be scanned again: on every open, each
+    /// event waits until it is on the disk.
+    #[test]
+    fn every_event_waits_for_the_disk() {
+        let (trail, dir) = trail("wait");
+        assert_eq!(
+            crate::und_folder::disk_wait(&trail.conn).unwrap(),
+            DiskWait::Full
+        );
+        drop(trail);
+        let again = Trail::open(&dir.join("trail.db")).unwrap();
+        assert_eq!(
+            crate::und_folder::disk_wait(&again.conn).unwrap(),
+            DiskWait::Full
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Where SQLite cannot use WAL, the trail stays in its old mode and
+    /// every commit waits for the disk.
+    #[test]
+    fn a_trail_without_wal_waits_for_the_disk() {
+        crate::und_folder::NO_WAL.set(true);
+        let (trail, dir) = trail("no-wal");
+        crate::und_folder::NO_WAL.set(false);
+        let mode: String = trail
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(
+            crate::und_folder::disk_wait(&trail.conn).unwrap(),
+            DiskWait::Full
+        );
+        drop(trail);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

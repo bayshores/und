@@ -26,7 +26,10 @@ use crate::explain::{
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
-use crate::und_folder::{make_folder, open_database, refuse_links, remove};
+use crate::und_folder::{
+    make_folder, open_database, refuse_links, remove, set_disk_wait, switch_to_wal, DiskWait,
+    NoDiskWait,
+};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -62,6 +65,9 @@ pub struct Store {
     /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
     /// without it.
     screens_label: bool,
+    /// The file is in WAL mode. Only then may a commit skip waiting for
+    /// the disk (`DiskWait`).
+    wal: bool,
 }
 
 /// A file's cached facts, still as JSON text.
@@ -135,9 +141,15 @@ impl Store {
         let (conn, made_now) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        set_disk_wait(&conn, DiskWait::Full)?;
+        let wal = switch_to_wal(&conn)?;
+        // Making the tables and the upgrades below can be done again: in
+        // WAL mode they do not wait for the disk. See `DiskWait`.
+        if wal {
+            set_disk_wait(&conn, DiskWait::Normal)?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS files (
                  path TEXT PRIMARY KEY,
                  hash TEXT NOT NULL,
@@ -240,6 +252,7 @@ impl Store {
             path: db_path.to_path_buf(),
             mine: false,
             screens_label: true,
+            wal,
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -281,6 +294,10 @@ impl Store {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
+        // From here on, every commit waits until it is on the disk, except
+        // the scan's own (`save_scan`): the words, edits, screenshots and
+        // choices in this file cannot be made again by a scan.
+        set_disk_wait(&store.conn, DiskWait::Full)?;
         store.mine = store.whose(key, made_now)?;
         Ok(store)
     }
@@ -479,15 +496,34 @@ impl Store {
     /// written or none of it. The transaction takes the write lock at its
     /// start (immediate), so another und program that is writing makes
     /// this one wait for the busy timeout, instead of failing halfway.
+    ///
+    /// The next scan makes all of it again, so in WAL mode this commit
+    /// does not wait for the disk (`DiskWait::Normal`).
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !self.wal {
+            return Self::write_scan(&mut self.conn, changed, removed, graph);
+        }
+        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+        let saved = Self::write_scan(no_wait.conn(), changed, removed, graph);
+        let back = no_wait.end();
+        saved?;
+        back
+    }
+
+    fn write_scan(
+        conn: &mut Connection,
+        changed: &[FileToSave],
+        removed: &[String],
+        graph: &Graph,
+    ) -> Result<()> {
+        #[cfg(test)]
+        tests::in_write_scan(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
@@ -1836,6 +1872,7 @@ mod tests {
             path: db.clone(),
             mine: true,
             screens_label: true,
+            wal: false,
         };
         store.screens_label = store.give_screens_a_label().unwrap();
         assert!(!store.screens_label);
@@ -1862,6 +1899,139 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
+    }
+
+    use std::cell::Cell;
+
+    use crate::und_folder::{disk_wait, NO_WAL};
+
+    thread_local! {
+        /// The disk wait `write_scan` ran with, on this thread.
+        static SEEN: Cell<Option<DiskWait>> = const { Cell::new(None) };
+        /// How the next `write_scan` on this thread ends: 0 as it should,
+        /// 1 with an error, 2 with a panic.
+        static SCAN_ENDS: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Called at the start of `write_scan`.
+    pub(super) fn in_write_scan(conn: &Connection) -> Result<()> {
+        SEEN.set(Some(disk_wait(conn)?));
+        match SCAN_ENDS.replace(0) {
+            1 => bail!("a scan that fails"),
+            2 => panic!("a scan that panics"),
+            _ => Ok(()),
+        }
+    }
+
+    fn fresh_db(name: &str) -> PathBuf {
+        let db = std::env::temp_dir().join(format!("und-store-{name}-{}.db", std::process::id()));
+        remove_db(&db);
+        db
+    }
+
+    fn remove_db(db: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    /// The scan runs without the disk wait, and every other write waits
+    /// again right after it: on a new database and on one opened again.
+    #[test]
+    fn only_the_scan_does_not_wait_for_the_disk() {
+        let db = fresh_db("wait");
+        for _ in 0..2 {
+            let mut store = Store::open(&db).unwrap();
+            assert!(store.wal);
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+            SEEN.set(None);
+            store.save_scan(&[], &[], &Graph::default()).unwrap();
+            assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        }
+        remove_db(&db);
+    }
+
+    /// A scan that fails or panics leaves the wait on for what comes next.
+    #[test]
+    fn a_failed_scan_leaves_the_disk_wait_on() {
+        let db = fresh_db("wait-fail");
+        let mut store = Store::open(&db).unwrap();
+        SCAN_ENDS.set(1);
+        assert!(store.save_scan(&[], &[], &Graph::default()).is_err());
+        assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SCAN_ENDS.set(2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.save_scan(&[], &[], &Graph::default())
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// The writes of what a scan cannot make again wait for the disk, also
+    /// right after a scan.
+    #[test]
+    fn words_screens_and_features_wait_for_the_disk() {
+        let db = fresh_db("wait-words");
+        let mut store = Store::open(&db).unwrap();
+        assert!(store.is_mine());
+        let graph = Graph::default();
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.set_meta("shown_by", "feature").unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        let screen = crate::screens::Screen {
+            id: 0,
+            image_hash: "ab".to_string(),
+            function: "src/a.ts#f".to_string(),
+            file: "src/a.ts".to_string(),
+            file_hash: "cd".to_string(),
+            source: crate::screens::Source::Person,
+            label: None,
+            added_at: 1,
+            image: PathBuf::new(),
+        };
+        store.add_screen(&screen).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.save_features(1, "agent", "about", "{}", &[]).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// Where SQLite cannot use WAL, nothing skips the disk wait: a commit
+    /// that does not wait could break the whole file there.
+    #[test]
+    fn without_wal_every_commit_waits_for_the_disk() {
+        let db = fresh_db("no-wal");
+        NO_WAL.set(true);
+        let mut store = Store::open(&db).unwrap();
+        NO_WAL.set(false);
+        assert!(!store.wal);
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SEEN.set(None);
+        store.save_scan(&[], &[], &Graph::default()).unwrap();
+        assert_eq!(SEEN.get(), Some(DiskWait::Full));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// SQLite keeps another mode, without an error, when WAL is not
+    /// possible (here a database in memory): `switch_to_wal` says so.
+    #[test]
+    fn switch_to_wal_reads_the_mode_sqlite_kept() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!switch_to_wal(&conn).unwrap());
     }
 
     #[test]

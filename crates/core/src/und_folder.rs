@@ -160,6 +160,102 @@ fn remove_if_there(path: &Path) -> Result<()> {
     }
 }
 
+/// How long each commit waits for the disk. In WAL mode neither choice can
+/// break the file; outside it only `Full` is safe (`switch_to_wal`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiskWait {
+    /// The commit returns once it is on the disk (SQLite's `FULL`). For
+    /// what a scan cannot make again.
+    Full,
+    /// The commit returns before it is on the disk (SQLite's `NORMAL`). A
+    /// power cut or a crash of the computer (not of und) can undo the last
+    /// commits since the last checkpoint. For what a scan makes again.
+    Normal,
+}
+
+/// Switches `conn` to WAL mode and says whether it is in it now. SQLite
+/// does not fail when it cannot switch (on some network or FUSE mounts,
+/// for example): it keeps the mode it had. Outside WAL, a commit with
+/// `DiskWait::Normal` can break the whole file on a power cut, so the
+/// caller then uses `DiskWait::Full` for every commit.
+pub(crate) fn switch_to_wal(conn: &Connection) -> Result<bool> {
+    #[cfg(test)]
+    let ask = if NO_WAL.get() {
+        // As on a mount where SQLite cannot use WAL: it keeps another mode.
+        "PRAGMA journal_mode = DELETE"
+    } else {
+        "PRAGMA journal_mode = WAL"
+    };
+    #[cfg(not(test))]
+    let ask = "PRAGMA journal_mode = WAL";
+    let mode: String = conn.query_row(ask, [], |row| row.get(0))?;
+    Ok(mode.eq_ignore_ascii_case("wal"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `switch_to_wal` on this thread finds WAL mode unavailable.
+    pub(crate) static NO_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the commits on its connection do not wait for the disk
+/// (`DiskWait::Normal`). Dropped, also when a panic unwinds through it, it
+/// sets `DiskWait::Full` again, so no later write runs without the wait.
+pub(crate) struct NoDiskWait<'a> {
+    conn: &'a mut Connection,
+}
+
+impl<'a> NoDiskWait<'a> {
+    /// Starts it on `conn`. Not inside a transaction, and only in WAL mode.
+    pub(crate) fn start(conn: &'a mut Connection) -> Result<NoDiskWait<'a>> {
+        set_disk_wait(conn, DiskWait::Normal)?;
+        Ok(NoDiskWait { conn })
+    }
+
+    pub(crate) fn conn(&mut self) -> &mut Connection {
+        self.conn
+    }
+
+    /// Ends it, with the error of setting `DiskWait::Full` again.
+    pub(crate) fn end(self) -> Result<()> {
+        let result = set_disk_wait(self.conn, DiskWait::Full);
+        // Set already: dropping it would only do it a second time.
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl Drop for NoDiskWait<'_> {
+    fn drop(&mut self) {
+        // Nothing to report from a drop; a connection that cannot even
+        // take a pragma fails its next write as well.
+        let _ = set_disk_wait(self.conn, DiskWait::Full);
+    }
+}
+
+/// Sets how long each next commit on `conn` waits for the disk. Not inside
+/// a transaction.
+pub(crate) fn set_disk_wait(conn: &Connection, wait: DiskWait) -> Result<()> {
+    let level = match wait {
+        DiskWait::Full => "FULL",
+        DiskWait::Normal => "NORMAL",
+    };
+    conn.pragma_update(None, "synchronous", level)?;
+    Ok(())
+}
+
+/// How long the commits on `conn` wait for the disk now.
+#[cfg(test)]
+pub(crate) fn disk_wait(conn: &Connection) -> Result<DiskWait> {
+    // SQLite gives 1 for NORMAL and 2 for FULL.
+    let level: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    Ok(if level >= 2 {
+        DiskWait::Full
+    } else {
+        DiskWait::Normal
+    })
+}
+
 /// Opens (or makes) the SQLite database at `db_path`, whose folder is
 /// there already, and says whether this open made the file. No part of
 /// it is followed when it is a link, and the file is opened as one that
