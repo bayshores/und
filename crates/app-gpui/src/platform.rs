@@ -272,6 +272,15 @@ pub fn watch_pinch(_on_pinch: impl Fn(f32) + 'static) -> Option<PinchWatch> {
 /// The app's own "Less motion" switch, in the Themes panel.
 static LESS_MOTION: AtomicBool = AtomicBool::new(false);
 
+/// Held by a test for as long as it sets the "Less motion" switch or
+/// depends on it. The switch is one for the whole program, and tests run
+/// side by side, so without this one test would change it under another.
+#[cfg(test)]
+pub fn motion_switch_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Sets the app's own "Less motion" switch. It is kept in the settings
 /// file (`AppSettings::less_motion`); this is the copy every screen reads.
 pub fn set_less_motion(on: bool) {
@@ -470,6 +479,10 @@ pub fn open_in_editor(
 ) -> Result<EditorCommand> {
     let detected = DetectedEditors::detect();
     let cmd = build_editor_command(path, line, pref, &detected);
+    // A test must not start a program on the computer it runs on.
+    if cfg!(test) {
+        return Ok(cmd);
+    }
     Command::new(&cmd.program)
         .args(&cmd.args)
         .spawn()

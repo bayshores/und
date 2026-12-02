@@ -27,6 +27,11 @@ tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 und-core.workspace = true
 
+# The window's tests open it in memory and press keys and click in it,
+# with no screen (`views/welcome/window_tests.rs`).
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
