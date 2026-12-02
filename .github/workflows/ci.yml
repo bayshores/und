@@ -109,15 +109,11 @@ jobs:
         run: |
           echo "processors: $NUMBER_OF_PROCESSORS"
           powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
-          cargo test --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/exes.txt"
-          while read -r exe; do
-            echo "== $exe"
-            start=$(date +%s.%N)
-            RUSTC_BOOTSTRAP=1 "$exe" --test-threads=1 -Z unstable-options --report-time > "$RUNNER_TEMP/out.txt" 2>&1 || true
-            echo "whole program, one thread: $(echo "$(date +%s.%N) - $start" | bc)"
-            sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/T \2 \1/p' "$RUNNER_TEMP/out.txt"
-            tail -3 "$RUNNER_TEMP/out.txt"
-          done < "$RUNNER_TEMP/exes.txt"
+          start=$(date +%s)
+          RUSTC_BOOTSTRAP=1 cargo test -- --test-threads=1 -Z unstable-options --report-time > "$RUNNER_TEMP/out.txt" 2>&1 || true
+          echo "one test at a time, with the rebuild: $(( $(date +%s) - start )) s"
+          grep -E "Running|Finished|test result" "$RUNNER_TEMP/out.txt"
+          sed -nE 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>/T \2 \1/p' "$RUNNER_TEMP/out.txt"
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
