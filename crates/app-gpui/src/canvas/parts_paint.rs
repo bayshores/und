@@ -297,7 +297,18 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         follow,
                         mode: mode.with(&picture, room.0, reduce_motion),
                     };
-                    let frame = build_frame(&input, &WindowMeasure { window });
+                    let mut frame = build_frame(&input, &WindowMeasure { window });
+                    // Each feature's way as a line, when the recipe asks.
+                    crate::canvas::ways_lines::add_to_frame(
+                        &mut frame.ops,
+                        &picture,
+                        &mode,
+                        frame.view.as_ref(),
+                        &colors,
+                        t,
+                        reduce_motion,
+                        &WindowMeasure { window },
+                    );
                     // The old look fades under the new one as it builds.
                     if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
                         let (scene, words) = mode.scene(old);
