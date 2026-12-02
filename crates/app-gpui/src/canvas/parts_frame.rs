@@ -1140,9 +1140,11 @@ fn note_pieces(
             } else {
                 "nothing on any"
             };
+            // Every word of a warning keeps the warning color; emphasis
+            // inside it is by weight and the code font only.
             vec![
                 Piece::plain(lead, colors.warning, NOTE_SIZE),
-                Piece::plain(&server, colors.server, NOTE_SIZE)
+                Piece::plain(&server, colors.warning, NOTE_SIZE)
                     .bold()
                     .naming(Names::Answering),
                 Piece::plain("answers", colors.warning, NOTE_SIZE),
@@ -1150,7 +1152,7 @@ fn note_pieces(
                     .mono()
                     .bold()
                     .whole(),
-                Piece::plain(&warning.spot.said(), colors.accent, PLACE_SIZE)
+                Piece::plain(&warning.spot.said(), colors.warning, PLACE_SIZE)
                     .mono()
                     .on_new_row(),
             ]
@@ -2057,6 +2059,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // File names beside the slabs, below the corner farthest left.
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
+            // A file whose one block stands for the whole file already
+            // shows its name on that block; once is enough.
+            if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) {
+                continue;
+            }
             let at = SlabRef { ground: g, slab: s };
             let (_, raw) = rise(PartsItem::Slab(at));
             let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
@@ -2619,6 +2626,66 @@ mod tests {
         assert_eq!(look("bridge"), Some((colors.bridge_word, FontWeight::BOLD)));
         assert_eq!(look("server"), Some((colors.server, FontWeight::BOLD)));
         assert_eq!(look("request"), Some((colors.text, FontWeight::NORMAL)));
+    }
+
+    #[test]
+    fn every_word_of_a_warning_note_has_the_warning_color() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let colors = colors();
+        let mut runs = 0;
+        let mut bold = Vec::new();
+        for op in &frame.ops {
+            if let DrawOp::Text {
+                text,
+                color,
+                weight,
+                what: Thing::Note(NoteKind::Warning),
+                ..
+            } = op
+            {
+                runs += 1;
+                assert_eq!(color.opacity(1.0), colors.warning, "{text}");
+                if *weight == FontWeight::BOLD {
+                    bold.push(text.as_str());
+                }
+            }
+        }
+        assert!(runs > 0, "the sample has a warning note");
+        // Emphasis is by weight (and the code font), not by color.
+        assert!(bold.contains(&"server"), "{bold:?}");
+    }
+
+    #[test]
+    fn a_block_for_the_whole_file_shows_the_name_once() {
+        let picture = picture();
+        let frame = idle(&picture);
+        let scene = &picture.scene;
+        let (g, s) = scene
+            .grounds
+            .iter()
+            .enumerate()
+            .find_map(|(g, ground)| {
+                let s = ground.slabs.iter().position(
+                    |slab| matches!(slab.blocks.as_slice(), [only] if only.node == slab.file),
+                )?;
+                Some((g, s))
+            })
+            .expect("main.py of the sample has no function");
+        assert_eq!(picture.words.files[g][s], "main.py");
+        let at = SlabRef { ground: g, slab: s };
+        let block = BlockRef {
+            ground: g,
+            slab: s,
+            block: 0,
+        };
+        assert_eq!(said(&frame, Thing::BlockName(block)), "main.py");
+        assert_eq!(said(&frame, Thing::FileName(at)), "");
+        let shown = texts(&frame, |_| true);
+        assert_eq!(shown.iter().filter(|text| *text == "main.py").count(), 1);
+        // A file with functions keeps its name beside its slab.
+        let files = texts(&frame, |thing| matches!(thing, Thing::FileName(_)));
+        assert!(files.iter().any(|file| file == "scans.py"), "{files:?}");
     }
 
     #[test]
