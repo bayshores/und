@@ -9,6 +9,11 @@
 //! - Python: argparse (`add_parser("scan")` with
 //!   `set_defaults(func=...)`), click (`@cli.command()`) and typer
 //!   (`@app.command()`).
+//! - TypeScript and JavaScript: commander (`program.command("scan")` with
+//!   `.action(..)`) and yargs (`.command("scan", "..", builder, handler)`),
+//!   in `commands/script.rs`.
+//! - Go: cobra (`&cobra.Command{Use: "scan", RunE: ..}` given to
+//!   `AddCommand`), in `commands/go.rs`.
 //!
 //! Only the commands that the code shows exactly are kept. A command whose
 //! name is made at run time, or whose handler is not named anywhere in the
@@ -16,6 +21,9 @@
 //!
 //! Only commands that run something are listed: for `und pin add` that is
 //! `pin add`, not `pin`, which only picks one of its own commands.
+
+mod go;
+mod script;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -56,7 +64,8 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Found {
     let mut found = match grammar {
         Grammar::Rust => rust(root, bytes),
         Grammar::Python => python(root, bytes),
-        Grammar::TypeScript | Grammar::Tsx | Grammar::Go => Found::default(),
+        Grammar::TypeScript | Grammar::Tsx => script::find(root, bytes),
+        Grammar::Go => go::find(root, bytes),
     };
     found
         .commands

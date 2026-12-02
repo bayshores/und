@@ -399,16 +399,10 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
                     continue;
                 }
             },
-            commands::RawHandler::Inline { byte, first, last } => match innermost_def(byte) {
-                Some(def) => CommandHandler::Inline {
-                    def,
-                    first_line: first,
-                    last_line: last,
-                },
-                None => {
-                    facts.commands_left_out += 1;
-                    continue;
-                }
+            commands::RawHandler::Inline { byte, first, last } => CommandHandler::Inline {
+                def: innermost_def(byte),
+                first_line: first,
+                last_line: last,
             },
             commands::RawHandler::Named {
                 name,
