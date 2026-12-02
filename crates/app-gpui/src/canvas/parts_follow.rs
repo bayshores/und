@@ -1,0 +1,793 @@
+//! Following one request on the new picture (board A2): the way of each
+//! bridge, read from the project once; how each box looks while one is
+//! followed; the numbered flags on the stops; the top line; and the
+//! reading panel with its sentence and the real code.
+//!
+//! Like `parts_frame.rs`, everything here is worked out without a window,
+//! as drawing commands.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+
+use gpui::{point, size, Bounds, FontWeight, Hsla};
+use und_core::layout_parts::{BlockRef, GroundSide, PartsScene, SlabRef};
+use und_core::request_chain::Leads;
+use und_core::requests::{RequestStatus, Requests};
+use und_core::view::GraphIndex;
+
+use crate::anim::motion::{bridge_light, key_drop, span, BridgeLight, IDLE_START, LIGHT_TRIP};
+use crate::anim::{ease_out_cubic, lerp};
+use crate::canvas::draw::key::Faces;
+use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_frame::{
+    brighten, lay_out, mix, request_words, text_ops, DrawOp, Measure, PartsColors, Piece, Thing,
+};
+
+/// Where a stop stands on the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOn {
+    Block(BlockRef),
+    /// Its file has a slab, but the function has no block of its own.
+    Slab(SlabRef),
+    /// Its file is not on the picture.
+    Nowhere,
+}
+
+/// One function on the way of a request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WayStop {
+    /// The function's name, as the code writes it.
+    pub name: String,
+    /// The file's path in the project.
+    pub path: String,
+    /// The line where the next thing happens, counted from 1.
+    pub line: u32,
+    pub leads: Leads,
+    pub side: GroundSide,
+    pub on: StopOn,
+    /// About twelve lines of the file around `line`: (number, text).
+    pub code: Vec<(u32, String)>,
+}
+
+/// The way of the request of one bridge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Way {
+    pub bridge: usize,
+    /// "POST /scans".
+    pub request: String,
+    /// `false` when no calls lead from where the web app starts to the
+    /// sender: the way begins at the sender.
+    pub from_start: bool,
+    pub stops: Vec<WayStop>,
+}
+
+/// How many lines of code the panel shows around a stop's line.
+const CODE_LINES: u32 = 12;
+/// How many of them come before the stop's line.
+const CODE_BEFORE: u32 = 9;
+
+/// The lines around `line` of `text`.
+fn code_around(text: &str, line: u32) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len() as u32;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut first = line.saturating_sub(CODE_BEFORE).max(1);
+    let last = (first + CODE_LINES - 1).min(count);
+    if last + 1 - first < CODE_LINES {
+        first = (last + 1).saturating_sub(CODE_LINES).max(1);
+    }
+    (first..=last)
+        .map(|number| {
+            let text = lines[number as usize - 1].replace('\t', "    ");
+            (number, text.trim_end().to_string())
+        })
+        .collect()
+}
+
+/// Where node `node` of file `file` stands on the picture, and on which
+/// side.
+fn stop_on(scene: &PartsScene, node: usize, file: usize) -> (StopOn, Option<GroundSide>) {
+    let mut slab_found = None;
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            for (b, block) in slab.blocks.iter().enumerate() {
+                if block.node == node {
+                    let at = BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    };
+                    return (StopOn::Block(at), Some(ground.side));
+                }
+            }
+            if slab.file == file && slab_found.is_none() {
+                // A block that stands for the whole file stands for this
+                // function too.
+                let whole = slab.blocks.iter().position(|block| block.node == slab.file);
+                let on = match whole {
+                    Some(b) => StopOn::Block(BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    }),
+                    None => StopOn::Slab(SlabRef { ground: g, slab: s }),
+                };
+                slab_found = Some((on, ground.side));
+            }
+        }
+    }
+    match slab_found {
+        Some((on, side)) => (on, Some(side)),
+        None => (StopOn::Nowhere, None),
+    }
+}
+
+/// The way of each bridge of `scene`, by bridge: `None` when it cannot be
+/// followed. `root` is the project's folder, to read the code; without it
+/// the stops have no code.
+pub fn ways_of(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    requests: &Requests,
+    root: Option<&Path>,
+) -> Vec<Option<Way>> {
+    let texts: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
+    let source = |path: &str| -> Option<String> {
+        let root = root?;
+        texts
+            .borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| std::fs::read_to_string(root.join(path)).ok())
+            .clone()
+    };
+    let start = scene
+        .grounds
+        .iter()
+        .filter(|ground| ground.side == GroundSide::Sends)
+        .flat_map(|ground| ground.slabs.iter())
+        .flat_map(|slab| {
+            slab.blocks
+                .iter()
+                .filter(move |block| block.node != slab.file)
+        })
+        .find(|block| block.starts)
+        .map(|block| block.node);
+    let nodes = index.nodes();
+    scene
+        .bridges
+        .iter()
+        .enumerate()
+        .map(|(b, bridge)| {
+            let request = requests.requests.iter().find(|request| {
+                request.status == RequestStatus::Linked
+                    && request.from == bridge.from
+                    && request
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| route.place == bridge.to)
+            })?;
+            let chain = index.request_chain(start, request, &source)?;
+            let stops = chain
+                .stops
+                .iter()
+                .map(|stop| {
+                    let node = &nodes[stop.node];
+                    let path = nodes[stop.file]
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| nodes[stop.file].id.clone());
+                    let (on, side) = stop_on(scene, stop.node, stop.file);
+                    let side = side.unwrap_or(if stop.leads == Leads::Answers {
+                        GroundSide::Answers
+                    } else {
+                        GroundSide::Sends
+                    });
+                    let code = source(&path)
+                        .map(|text| code_around(&text, stop.line))
+                        .unwrap_or_default();
+                    WayStop {
+                        name: node.name.clone(),
+                        path,
+                        line: stop.line,
+                        leads: stop.leads,
+                        side,
+                        on,
+                        code,
+                    }
+                })
+                .collect();
+            Some(Way {
+                bridge: b,
+                request: request_words(bridge.method.as_deref(), &bridge.path),
+                from_start: chain.from_start,
+                stops,
+            })
+        })
+        .collect()
+}
+
+/// The request being followed, at one moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Following<'a> {
+    pub way: &'a Way,
+    /// The stop the reader is at.
+    pub stop: usize,
+    /// Seconds since the reader came to it.
+    pub since: f32,
+    /// The stop the reader came from, for the motion of the step.
+    pub came_from: Option<usize>,
+}
+
+/// How a box looks while a request is followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Not on the way.
+    Dim,
+    /// A stop already passed.
+    Done,
+    /// The stop the reader is at.
+    Now,
+    /// A stop still ahead.
+    Later,
+    /// The bridge of the request.
+    Lit,
+}
+
+/// The look of stop number `stop` when the reader is at `at`.
+fn stop_look(stop: usize, at: usize) -> Look {
+    match stop.cmp(&at) {
+        std::cmp::Ordering::Less => Look::Done,
+        std::cmp::Ordering::Equal => Look::Now,
+        std::cmp::Ordering::Greater => Look::Later,
+    }
+}
+
+impl Following<'_> {
+    /// The stops that stand on `on`, by number.
+    fn stops_on(&self, on: StopOn) -> impl Iterator<Item = usize> + '_ {
+        self.way
+            .stops
+            .iter()
+            .enumerate()
+            .filter(move |(_, stop)| stop.on == on)
+            .map(|(number, _)| number)
+    }
+
+    /// The look of the stops on `on` when the reader is at `at`: the one
+    /// the reader is at wins, then one passed, then one ahead.
+    fn look_at(&self, on: StopOn, at: usize) -> Look {
+        let looks: Vec<Look> = self.stops_on(on).map(|stop| stop_look(stop, at)).collect();
+        if looks.is_empty() {
+            Look::Dim
+        } else if looks.contains(&Look::Now) {
+            Look::Now
+        } else if looks.contains(&Look::Done) {
+            Look::Done
+        } else {
+            Look::Later
+        }
+    }
+
+    pub fn block_look(&self, at: BlockRef) -> Look {
+        self.look_at(StopOn::Block(at), self.stop)
+    }
+
+    pub fn bridge_look(&self, bridge: usize) -> Look {
+        if bridge == self.way.bridge {
+            Look::Lit
+        } else {
+            Look::Dim
+        }
+    }
+
+    /// How far the step to this stop has gone, 0 to 1 (160 ms).
+    pub fn step_done(&self, reduce_motion: bool) -> f32 {
+        if reduce_motion || self.came_from.is_none() {
+            1.0
+        } else {
+            ease_out_cubic(span(self.since, 0.0, STEP_LEN))
+        }
+    }
+
+    /// The faces of a box on `on` with its usual faces `base`: the look of
+    /// the step before eases into the look now.
+    pub fn faces(
+        &self,
+        on: StopOn,
+        base: Faces,
+        colors: &PartsColors,
+        reduce_motion: bool,
+    ) -> (Faces, Look) {
+        let now = self.look_at(on, self.stop);
+        let faces_now = faces_for(now, base, colors);
+        match self.came_from {
+            Some(before) if !reduce_motion => {
+                let then = self.look_at(on, before);
+                let k = self.step_done(reduce_motion);
+                (blend(faces_for(then, base, colors), faces_now, k), now)
+            }
+            _ => (faces_now, now),
+        }
+    }
+
+    /// The light that runs along the bridge once when the step crosses
+    /// it, from the stop that sends to the one that answers.
+    pub fn crossing_light(&self, reduce_motion: bool) -> Option<BridgeLight> {
+        let before = self.came_from?;
+        let crossed = self.way.stops.get(before)?.leads == Leads::Sends
+            && self.way.stops.get(self.stop)?.leads == Leads::Answers;
+        if !crossed || reduce_motion || self.since >= LIGHT_TRIP {
+            return None;
+        }
+        bridge_light(IDLE_START + self.since, 0, reduce_motion)
+    }
+
+    pub fn at_last(&self) -> bool {
+        self.stop + 1 >= self.way.stops.len()
+    }
+}
+
+/// A step takes this long: the flag drops, the lit state and the panel
+/// cross-fade.
+pub const STEP_LEN: f32 = 0.16;
+
+/// The faces of a box with look `look` and usual faces `base`.
+pub fn faces_for(look: Look, base: Faces, colors: &PartsColors) -> Faces {
+    match look {
+        Look::Dim => Faces {
+            top: mix(colors.canvas, base.top, 0.18),
+            left: mix(colors.canvas, base.left, 0.14),
+            right: mix(colors.canvas, base.right, 0.1),
+            edge: colors.white.opacity(0.1),
+        },
+        Look::Done => brighten(base, 0.32),
+        Look::Now => brighten(base, 0.78),
+        Look::Later => base,
+        Look::Lit => brighten(base, 0.5),
+    }
+}
+
+fn blend(a: Faces, b: Faces, k: f32) -> Faces {
+    Faces {
+        top: mix(a.top, b.top, k),
+        left: mix(a.left, b.left, k),
+        right: mix(a.right, b.right, k),
+        edge: mix(a.edge, b.edge, k),
+    }
+}
+
+/// The color of a name on a box with look `look`.
+pub fn name_color(look: Look, colors: &PartsColors) -> Hsla {
+    match look {
+        Look::Dim => colors.text_quiet.opacity(0.4),
+        Look::Done | Look::Now | Look::Lit => colors.canvas,
+        Look::Later => colors.text,
+    }
+}
+
+/// `true` when the first stop's name says it answers a click or a form:
+/// `onClick`, `handleSubmit`.
+fn answers_a_click(name: &str) -> bool {
+    let after = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_uppercase)
+    };
+    let lower = name.to_lowercase();
+    after("on") || after("handle") || lower.contains("click") || lower.contains("submit")
+}
+
+const LINE_SIZE: f32 = 26.0;
+
+/// The top line while following: "following POST /scans from the click
+/// to the server", or from the first function when no click is known.
+pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Vec<Piece> {
+    let way = following.way;
+    let first = way.stops.first();
+    let mut pieces = vec![
+        Piece::plain("following", colors.text, LINE_SIZE).bold(),
+        Piece::plain(&way.request, colors.bridge_word, LINE_SIZE)
+            .bold()
+            .whole(),
+    ];
+    match first {
+        Some(first) if answers_a_click(&first.name) => {
+            pieces.push(Piece::plain("from the click to the", colors.text, LINE_SIZE).bold());
+        }
+        Some(first) => {
+            pieces.push(Piece::plain("from", colors.text, LINE_SIZE).bold());
+            pieces.push(
+                Piece::plain(&first.name, colors.part_color(first.side), LINE_SIZE)
+                    .bold()
+                    .mono(),
+            );
+            pieces.push(Piece::plain("to the", colors.text, LINE_SIZE).bold());
+        }
+        None => pieces.push(Piece::plain("to the", colors.text, LINE_SIZE).bold()),
+    }
+    pieces.push(Piece::plain("server", colors.server, LINE_SIZE).bold());
+    pieces
+}
+
+/// How far a flag's disc stands above its roof, and its size.
+const FLAG_POLE: f32 = 20.0;
+const FLAG_RADIUS: f32 = 10.0;
+const FLAG_NUMBER_SIZE: f32 = 11.5;
+
+/// A numbered flag standing on `roof` (the middle of a stop's roof on
+/// screen). Stops passed are filled green, the stop now white, stops
+/// ahead only outlined.
+pub fn flag_ops(
+    ops: &mut Vec<DrawOp>,
+    following: &Following,
+    stop: usize,
+    roof: Pt,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+    reduce_motion: bool,
+) {
+    let look = stop_look(stop, following.stop);
+    // The flag of the stop now drops in on each step.
+    let (opacity, drop) = if look == Look::Now && following.came_from.is_some() {
+        let arrival = key_drop(KEY_DROP_FROM + following.since, 0, reduce_motion);
+        (arrival.opacity, arrival.drop_px)
+    } else {
+        (1.0, 0.0)
+    };
+    let what = Thing::Flag(stop);
+    let center = point(roof.x, roof.y - FLAG_POLE - FLAG_RADIUS - drop);
+    ops.push(DrawOp::Line {
+        from: point(roof.x, roof.y - drop),
+        to: point(center.x, center.y + FLAG_RADIUS),
+        width: 1.0,
+        color: colors.text.opacity(0.6 * opacity),
+        what,
+    });
+    let (fill, number) = match look {
+        Look::Done => (Some(colors.success), colors.canvas),
+        Look::Now => (Some(colors.white), colors.canvas),
+        _ => (Some(colors.canvas.opacity(0.85)), colors.text),
+    };
+    if let Some(fill) = fill {
+        ops.push(DrawOp::Ellipse {
+            center,
+            rx: FLAG_RADIUS,
+            ry: FLAG_RADIUS,
+            color: fill.opacity(opacity),
+            what,
+        });
+    }
+    if !matches!(look, Look::Done | Look::Now) {
+        let ring = crate::canvas::parts_paint::ellipse_points(center, FLAG_RADIUS, FLAG_RADIUS);
+        ops.push(DrawOp::Ring {
+            points: ring,
+            width: 1.2,
+            color: colors.text.opacity(0.8 * opacity),
+            what,
+        });
+    }
+    let label = (stop + 1).to_string();
+    let width = measure.width(&label, FLAG_NUMBER_SIZE, FontWeight::BOLD, false);
+    ops.push(DrawOp::Text {
+        text: label,
+        at: point(center.x - width / 2.0, center.y - 9.0),
+        size: FLAG_NUMBER_SIZE,
+        line_height: 18.0,
+        color: number.opacity(opacity),
+        weight: FontWeight::BOLD,
+        mono: false,
+        halo: None,
+        what,
+    });
+}
+
+/// `motion::key_drop` starts its drop at this time: a flag's drop is that
+/// of the first key, started when the step is.
+const KEY_DROP_FROM: f32 = 4.1;
+
+// ---------------------------------------------------------------------------
+// The reading panel
+// ---------------------------------------------------------------------------
+
+/// The numbers of the panel, from board A2: its inner width is that of
+/// the app's panels (`views::frame::PANEL_WIDTH`).
+const PANEL_PAD: f32 = 29.0;
+const PANEL_TOP: f32 = 34.0;
+const SENTENCE_SIZE: f32 = 24.0;
+const SENTENCE_HEIGHT: f32 = 32.0;
+const PLACE_SIZE: f32 = 14.0;
+const PLACE_GAP: f32 = 46.0;
+const CODE_GAP: f32 = 33.0;
+const CODE_SIZE: f32 = 13.5;
+const CODE_ROW: f32 = 22.0;
+const CODE_ITEM_GAP: f32 = 6.0;
+/// The right edge of the line numbers, and the left edge of the code.
+const NUMBER_RIGHT: f32 = 48.0;
+const CODE_LEFT: f32 = 65.0;
+
+/// A code name in a sentence: the code font, in its part's color.
+fn name_piece(name: &str, side: GroundSide, colors: &PartsColors) -> Piece {
+    Piece::plain(name, colors.part_color(side), SENTENCE_SIZE)
+        .bold()
+        .mono()
+        .whole()
+}
+
+fn words_piece(text: &str, colors: &PartsColors) -> Piece {
+    Piece::plain(text, colors.text, SENTENCE_SIZE).bold()
+}
+
+/// The sentence of stop `number` of `way`, made from the code's own names.
+pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Piece> {
+    let Some(stop) = way.stops.get(number) else {
+        return Vec::new();
+    };
+    let this = name_piece(&stop.name, stop.side, colors);
+    let request = || {
+        Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
+            .bold()
+            .whole()
+    };
+    let asked = || {
+        Piece::plain(&way.request, colors.bridge_word, SENTENCE_SIZE)
+            .bold()
+            .whole()
+    };
+    let next = way.stops.get(number + 1);
+    let before = number.checked_sub(1).and_then(|n| way.stops.get(n));
+    match stop.leads {
+        Leads::Calls => match next {
+            Some(next) => vec![
+                this,
+                words_piece("calls", colors),
+                name_piece(&next.name, next.side, colors),
+            ],
+            None => vec![this],
+        },
+        Leads::Hands => vec![this, words_piece("writes the", colors), request(), asked()],
+        Leads::Sends => match before {
+            Some(before) if before.leads == Leads::Hands => vec![
+                name_piece(&before.name, before.side, colors),
+                words_piece("hands the", colors),
+                request(),
+                words_piece("to", colors),
+                this,
+                words_piece(", which sends it", colors),
+            ],
+            _ => vec![
+                this,
+                words_piece("sends", colors),
+                asked(),
+                words_piece("to the server", colors),
+            ],
+        },
+        Leads::Answers => vec![
+            words_piece("this is where the server answers", colors),
+            asked(),
+            words_piece(", in", colors),
+            this,
+        ],
+    }
+}
+
+/// What the panel shows at one moment.
+pub struct PanelInput<'a> {
+    pub following: Following<'a>,
+    pub colors: &'a PartsColors,
+    /// The panel's inner width and height.
+    pub size: (f32, f32),
+    pub reduce_motion: bool,
+}
+
+/// Where a stop's code puts its lit line, for the tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelOut {
+    /// The band behind the stop's line, in the panel.
+    pub band: Option<Bounds<f32>>,
+}
+
+/// Breaks a line of code into rows that fit `width`: at a space when one
+/// is near the end, else anywhere.
+fn code_rows(text: &str, width: f32, char_width: f32) -> Vec<String> {
+    let most = ((width / char_width.max(1.0)).floor() as usize).max(8);
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while chars.len() - start > most {
+        let window = &chars[start..start + most];
+        let cut = window
+            .iter()
+            .rposition(|&ch| ch == ' ')
+            .filter(|&at| at > most / 2)
+            .map_or(most, |at| at + 1);
+        rows.push(chars[start..start + cut].iter().collect());
+        start += cut;
+    }
+    rows.push(chars[start..].iter().collect());
+    rows
+}
+
+/// The panel's content for one stop, with its own alpha.
+fn stop_panel_ops(
+    ops: &mut Vec<DrawOp>,
+    way: &Way,
+    number: usize,
+    alpha: f32,
+    colors: &PartsColors,
+    room: (f32, f32),
+    measure: &dyn Measure,
+) -> Option<Bounds<f32>> {
+    if alpha <= 0.0 {
+        return None;
+    }
+    let stop = way.stops.get(number)?;
+    let pieces = sentence(way, number, colors);
+    let laid = lay_out(&pieces, room.0 - 2.0 * PANEL_PAD, SENTENCE_HEIGHT, measure);
+    text_ops(
+        ops,
+        &laid,
+        &pieces,
+        point(PANEL_PAD, PANEL_TOP),
+        |_| (alpha, 0.0),
+        Thing::PanelSentence,
+    );
+    let place_top = PANEL_TOP + laid.size().1 + PLACE_GAP - SENTENCE_HEIGHT / 2.0;
+    ops.push(DrawOp::Text {
+        text: stop.path.clone(),
+        at: point(PANEL_PAD, place_top),
+        size: PLACE_SIZE,
+        line_height: 20.0,
+        color: colors.accent.opacity(alpha),
+        weight: FontWeight::NORMAL,
+        mono: true,
+        halo: None,
+        what: Thing::PanelPlace,
+    });
+    let char_width = measure.width("M", CODE_SIZE, FontWeight::NORMAL, true);
+    let code_width = room.0 - CODE_LEFT - PANEL_PAD * 0.7;
+    let mut y = place_top + CODE_GAP;
+    let mut band = None;
+    for (line, text) in &stop.code {
+        let rows = code_rows(text, code_width, char_width);
+        let height = rows.len() as f32 * CODE_ROW;
+        if y + height > room.1 - 12.0 {
+            break;
+        }
+        let lit = *line == stop.line;
+        if lit {
+            let bounds = Bounds {
+                origin: point(0.0, y - CODE_ITEM_GAP / 2.0 - 2.0),
+                size: size(room.0, height + CODE_ITEM_GAP + 4.0),
+            };
+            ops.push(DrawOp::Rect {
+                bounds,
+                radius: 0.0,
+                fill: colors.accent.opacity(0.13 * alpha),
+                border: None,
+                what: Thing::PanelBand,
+            });
+            band = Some(bounds);
+        }
+        let number = line.to_string();
+        let width = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
+        ops.push(DrawOp::Text {
+            text: number,
+            at: point(NUMBER_RIGHT - width, y),
+            size: CODE_SIZE,
+            line_height: CODE_ROW,
+            color: if lit {
+                colors.text
+            } else {
+                colors.text_quiet.opacity(0.6)
+            }
+            .opacity(alpha),
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: None,
+            what: Thing::PanelCode,
+        });
+        for (k, row) in rows.iter().enumerate() {
+            if row.trim().is_empty() {
+                continue;
+            }
+            ops.push(DrawOp::Text {
+                text: row.clone(),
+                at: point(CODE_LEFT, y + k as f32 * CODE_ROW),
+                size: CODE_SIZE,
+                line_height: CODE_ROW,
+                color: if lit { colors.text } else { colors.text_quiet }.opacity(alpha),
+                weight: FontWeight::NORMAL,
+                mono: true,
+                halo: None,
+                what: Thing::PanelCode,
+            });
+        }
+        y += height + CODE_ITEM_GAP;
+    }
+    band
+}
+
+/// The reading panel: one sentence, the file's place, and the real code
+/// with the stop's line lit. On a step the old stop's content fades out
+/// as the new one fades in.
+pub fn build_panel(input: &PanelInput, measure: &dyn Measure) -> (Vec<DrawOp>, PanelOut) {
+    let PanelInput {
+        following,
+        colors,
+        size: room,
+        reduce_motion,
+    } = *input;
+    let mut ops = Vec::new();
+    let k = following.step_done(reduce_motion);
+    if let Some(before) = following.came_from.filter(|_| k < 1.0) {
+        stop_panel_ops(
+            &mut ops,
+            following.way,
+            before,
+            1.0 - k,
+            colors,
+            room,
+            measure,
+        );
+    }
+    let band = stop_panel_ops(
+        &mut ops,
+        following.way,
+        following.stop,
+        k,
+        colors,
+        room,
+        measure,
+    );
+    (ops, PanelOut { band })
+}
+
+/// The picture's width while it glides between the room it had and the
+/// room it has: `from` toward `to`, `k` of the way.
+pub fn glide_width(from: f32, to: f32, k: f32) -> f32 {
+    lerp(from, to, ease_out_cubic(k.clamp(0.0, 1.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_code_around_a_line_keeps_twelve_lines_inside_the_file() {
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let around = code_around(&text, 10);
+        assert_eq!(around.first().map(|l| l.0), Some(1));
+        assert_eq!(around.len(), 12);
+        let late = code_around(&text, 29);
+        assert_eq!(late.last().map(|l| l.0), Some(30));
+        assert_eq!(late.len(), 12);
+        assert!(code_around("one\ntwo\n", 1).len() == 2);
+    }
+
+    #[test]
+    fn long_code_lines_break_at_a_space_near_the_end() {
+        let rows = code_rows(
+            "const answer = await fetch(path, { method: 'POST' });",
+            200.0,
+            8.0,
+        );
+        assert!(rows.len() > 1);
+        assert!(rows.iter().all(|row| row.chars().count() <= 25));
+        assert_eq!(
+            rows.concat(),
+            "const answer = await fetch(path, { method: 'POST' });"
+        );
+    }
+
+    #[test]
+    fn a_click_is_named_only_when_the_code_says_so() {
+        assert!(answers_a_click("onClick"));
+        assert!(answers_a_click("handleSubmit"));
+        assert!(answers_a_click("saveOnClick"));
+        assert!(!answers_a_click("start"));
+        assert!(!answers_a_click("once"));
+    }
+}

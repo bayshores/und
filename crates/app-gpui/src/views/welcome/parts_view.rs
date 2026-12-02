@@ -6,7 +6,10 @@
 use super::*;
 use crate::canvas::parts::{PartsClick, PRESS_DOWN};
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
-use crate::canvas::parts_paint::{render_parts_canvas, PartsActions, PartsCanvasProps};
+use crate::canvas::parts_paint::{
+    render_parts_canvas, render_parts_panel, PartsActions, PartsCanvasProps,
+};
+use und_core::layout_parts::BlockRef;
 
 impl ShellWindow {
     /// `true` when the Map tab shows the new picture of the open project.
@@ -58,6 +61,7 @@ impl ShellWindow {
             reduce_motion,
             pointer: self.parts.pointer,
             press: self.parts.press_now(),
+            mode: self.parts.mode_now(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {
@@ -95,26 +99,72 @@ impl ShellWindow {
         }))
     }
 
+    /// The reading panel, while a request is followed on the picture.
+    pub(super) fn parts_panel_element(&self, theme: &ThemeTokens) -> Option<AnyElement> {
+        if !self.shows_parts() || self.parts.follow.is_none() {
+            return None;
+        }
+        let picture = self.parts.picture(&self.project.as_ref()?.root)?;
+        Some(render_parts_panel(
+            picture,
+            self.parts.mode_now(),
+            PartsColors::of(theme),
+            platform::reduce_motion_enabled(),
+        ))
+    }
+
     /// A release of the mouse button over the picture: a click on a block
-    /// opens its code as a click on the building does, a click on a key
-    /// presses it.
+    /// opens its code as a click on the building does, a click on a
+    /// bridge or its tag follows its request, a click on a key presses it.
     fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
         match target {
             Some(Target::Block(block)) => {
-                let file = self.project.as_ref().and_then(|proj| {
-                    let picture = self.parts.picture(&proj.root)?;
-                    Some(picture.words.file_ids[block.ground][block.slab].clone())
-                });
-                if let Some(file) = file {
-                    self.select_on_map(&file, cx);
+                self.parts.leave(false);
+                self.open_parts_block(block, cx);
+            }
+            Some(Target::Bridge(bridge)) => {
+                if self.parts.start_following(bridge) {
+                    cx.notify();
                 }
             }
             Some(Target::Key(key)) => self.press_action(key, cx),
             _ => {}
         }
+    }
+
+    /// Opens the code of a block, as a click on the building does.
+    fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
+        let file = self.project.as_ref().and_then(|proj| {
+            let picture = self.parts.picture(&proj.root)?;
+            Some(picture.words.file_ids[block.ground][block.slab].clone())
+        });
+        if let Some(file) = file {
+            self.select_on_map(&file, cx);
+        }
+    }
+
+    /// Escape on the picture: out of following, else out of the chosen
+    /// block or bridge. `false` when there was nothing to leave.
+    pub(super) fn parts_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if !on_map || !self.shows_parts() {
+            return false;
+        }
+        if self.parts.leave(!platform::reduce_motion_enabled()) {
+            cx.notify();
+            return true;
+        }
+        if self.parts.selected.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// The keys of the Map while the picture shows, and `B` while the
@@ -136,18 +186,68 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        if key == "r" {
+            // A quarter turn, as on the building.
+            self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
+            cx.notify();
+            return true;
+        }
+        if let Some(at_last) = self
+            .parts
+            .way()
+            .zip(self.parts.follow)
+            .map(|(way, follow)| follow.stop + 1 >= way.stops.len())
+        {
+            match key {
+                "enter" if at_last => self.press_action(ActionKey::Done, cx),
+                "enter" => self.press_action(ActionKey::Next, cx),
+                "right" if !at_last => self.press_action(ActionKey::Next, cx),
+                "left" => self.press_action(ActionKey::Back, cx),
+                "q" | "b" => {
+                    self.parts.leave(false);
+                    let action = if key == "q" {
+                        ActionKey::Quiz
+                    } else {
+                        ActionKey::Building
+                    };
+                    self.press_action(action, cx);
+                }
+                // Nothing else walks the picture while following.
+                "right" | "up" | "down" | "tab" | "o" | "f" | "p" => {}
+                _ => return false,
+            }
+            return true;
+        }
         match key {
-            "enter" => self.press_action(ActionKey::Main, cx),
+            "enter" => {
+                let action = match self.parts.selected {
+                    Some(Target::Block(_)) => ActionKey::Open,
+                    Some(Target::Bridge(_)) => ActionKey::FollowThis,
+                    _ => ActionKey::Main,
+                };
+                self.press_action(action, cx);
+            }
             "q" => self.press_action(ActionKey::Quiz, cx),
             "b" => self.press_action(ActionKey::Building, cx),
-            // A quarter turn, as on the building.
-            "r" => {
-                self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
-                cx.notify();
+            "left" | "right" | "up" | "down" => {
+                let (dx, dy) = match key {
+                    "left" => (-1, 0),
+                    "right" => (1, 0),
+                    "up" => (0, -1),
+                    _ => (0, 1),
+                };
+                if self.parts.select_step(dx, dy) {
+                    cx.notify();
+                }
             }
-            // The keys that walk the blocks of the building have nothing
-            // to walk here.
-            "left" | "right" | "up" | "down" | "tab" | "o" | "f" | "p" => {}
+            "tab" => {
+                if self.parts.select_bridge(back) {
+                    cx.notify();
+                }
+            }
+            // The building's outline and folder keys have nothing to do
+            // here.
+            "o" | "f" | "p" => {}
             _ => return false,
         }
         true
@@ -156,7 +256,14 @@ impl ShellWindow {
     /// A key of the action row goes down: its cap goes down at once, and
     /// its action runs when the cap is down.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
-        if !self.parts.key_down(key) {
+        let fresh = self.parts.key_down(key);
+        // A step along the way runs at once, also while the key is held:
+        // the step has motion of its own.
+        if matches!(key, ActionKey::Next | ActionKey::Back) {
+            self.run_action(key, cx);
+            return;
+        }
+        if !fresh {
             return;
         }
         cx.notify();
@@ -177,13 +284,45 @@ impl ShellWindow {
         };
         match key {
             ActionKey::Main => {
-                let start = self
+                let first = self
                     .parts
                     .picture(&root)
-                    .and_then(|picture| picture.words.start.clone());
-                if let Some(start) = start {
-                    self.open_project_file(&start.path, start.line, cx);
+                    .and_then(|picture| picture.first_way());
+                if let Some(bridge) = first {
+                    self.parts.start_following(bridge);
+                    cx.notify();
                 }
+            }
+            ActionKey::FollowThis => {
+                if let Some(Target::Bridge(bridge)) = self.parts.selected {
+                    self.parts.start_following(bridge);
+                    cx.notify();
+                }
+            }
+            ActionKey::Open => {
+                // The chosen block's code, in the editor, where it begins.
+                let place = match (self.parts.selected, self.parts.picture(&root)) {
+                    (Some(Target::Block(block)), Some(picture)) => {
+                        let node = picture.scene.block(block).node;
+                        self.project.as_ref().and_then(|proj| {
+                            let node = proj.index.nodes().get(node)?;
+                            Some((node.path.clone()?, node.start_line.unwrap_or(1)))
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((path, line)) = place {
+                    self.open_project_file(&path, line, cx);
+                }
+            }
+            ActionKey::Next | ActionKey::Back => {
+                if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                    cx.notify();
+                }
+            }
+            ActionKey::Done => {
+                self.parts.leave(!platform::reduce_motion_enabled());
+                cx.notify();
             }
             ActionKey::Quiz => self.select_tab(ActiveTab::Quiz, cx),
             ActionKey::Building => {

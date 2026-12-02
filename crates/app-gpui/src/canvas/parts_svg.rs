@@ -360,8 +360,9 @@ mod tests {
 
     use super::*;
     use crate::canvas::parts::PartsPicture;
+    use crate::canvas::parts_follow::{build_panel, Following, PanelInput};
     use crate::canvas::parts_frame::{
-        build_frame, ActionKey, FrameInput, Names, PartsColors, Target, FIRST_CAMERA,
+        build_frame, ActionKey, FrameInput, Names, PartsColors, PartsMode, Target, FIRST_CAMERA,
     };
     use crate::canvas::stack::StackCamera;
     use crate::theme::ThemeTokens;
@@ -383,6 +384,30 @@ mod tests {
         turn: f32,
         pointer: Option<Pt>,
         press: Option<(ActionKey, f32)>,
+        /// Following the first request: the stop, the stop before and
+        /// seconds since the step.
+        follow: Option<(usize, Option<usize>, f32)>,
+    }
+
+    /// The width of the picture beside the reading panel, and where the
+    /// panel starts (`views::frame`: the panel is 440 wide, 6 from the
+    /// picture).
+    const PANEL_WIDTH: f32 = 440.0;
+    const PANEL_GAP: f32 = 6.0;
+
+    /// `svg` with the reading panel's commands drawn on its panel at `x`.
+    fn with_panel(svg: String, ops: &[DrawOp], x: f32, height: f32, background: Hsla) -> String {
+        let mut group = String::new();
+        let _ = writeln!(
+            group,
+            "<rect x=\"{x}\" y=\"0\" width=\"{PANEL_WIDTH}\" height=\"{height}\" rx=\"12\" fill=\"{}\"/>\n<g transform=\"translate({x} 0)\">",
+            css(background)
+        );
+        for op in ops {
+            write_op(&mut group, op);
+        }
+        group.push_str("</g>\n");
+        svg.replace("</svg>\n", &format!("{group}</svg>\n"))
     }
 
     /// Writes the check pictures. Run with `--ignored` and the two
@@ -418,12 +443,33 @@ mod tests {
                 name.to_string_lossy().to_string()
             })
         });
-        let picture = PartsPicture::from_store(&index, &store, &name).expect("the project fits");
+        let picture =
+            PartsPicture::from_store(&index, &store, &name, &root).expect("the project fits");
+        let bridge = picture.first_way().expect("a request can be followed");
+        let way = picture.ways[bridge].as_ref().unwrap();
+        let sends = way
+            .stops
+            .iter()
+            .position(|stop| stop.leads == und_core::request_chain::Leads::Sends)
+            .unwrap();
+        let last = way.stops.len() - 1;
         let theme = ThemeTokens::static_noir();
         let colors = PartsColors::of(&theme);
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
-        let room = (1424.0, 838.0);
+        let window = (1424.0, 838.0);
+        let following = |moment: &Moment| {
+            moment.follow.map(|(stop, came_from, since)| Following {
+                way,
+                stop,
+                since,
+                came_from,
+            })
+        };
+        let room_of = |moment: &Moment| match moment.follow {
+            Some(_) => (window.0 - PANEL_WIDTH - PANEL_GAP, window.1),
+            None => window,
+        };
         let input = |moment: &Moment| FrameInput {
             scene: &picture.scene,
             words: &picture.words,
@@ -432,12 +478,18 @@ mod tests {
                 ..FIRST_CAMERA
             },
             colors: &colors,
-            size: room,
+            size: room_of(moment),
             t: moment.t,
             reduce_motion: false,
             pointer: moment.pointer,
             press: moment.press,
             follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                selected: None,
+                following: following(moment),
+                fit_width: None,
+            },
         };
         let at_rest = |name, t| Moment {
             name,
@@ -445,6 +497,7 @@ mod tests {
             turn: FIRST_CAMERA.turn,
             pointer: None,
             press: None,
+            follow: None,
         };
         let idle = build_frame(&input(&at_rest("idle", 5.0)), &measure);
         let word = idle
@@ -473,6 +526,18 @@ mod tests {
                 press: Some((ActionKey::Main, 0.09)),
                 ..at_rest("key-pressed", 10.87)
             },
+            Moment {
+                follow: Some((0, None, 5.0)),
+                ..at_rest("follow-first", 30.0)
+            },
+            Moment {
+                follow: Some((sends, Some(sends - 1), 5.0)),
+                ..at_rest("follow-sends", 30.0)
+            },
+            Moment {
+                follow: Some((last, Some(sends), 0.6)),
+                ..at_rest("follow-last", 30.0)
+            },
         ];
         for moment in &moments {
             let started = Instant::now();
@@ -483,7 +548,26 @@ mod tests {
                 frame.ops.len(),
                 started.elapsed().as_secs_f64() * 1000.0
             );
-            let svg = to_svg(&frame.ops, room.0, room.1, colors.canvas, &fonts);
+            let room = room_of(moment);
+            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            if let Some(following) = following(moment) {
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (PANEL_WIDTH, window.1),
+                        reduce_motion: false,
+                    },
+                    &measure,
+                );
+                svg = with_panel(
+                    svg,
+                    &panel,
+                    room.0 + PANEL_GAP,
+                    window.1,
+                    crate::canvas::parts_frame::color(theme.surface_sheet),
+                );
+            }
             std::fs::write(out.join(format!("{}.svg", moment.name)), svg).unwrap();
         }
     }

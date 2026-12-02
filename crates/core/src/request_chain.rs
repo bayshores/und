@@ -189,7 +189,7 @@ impl GraphIndex {
                 let line = node
                     .path
                     .as_deref()
-                    .and_then(|path| source(path))
+                    .and_then(source)
                     .and_then(|text| sending_line(&text, first, last))
                     .unwrap_or(first);
                 stops.push(ChainStop {

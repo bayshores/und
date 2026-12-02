@@ -588,7 +588,7 @@ impl ShellWindow {
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
             let name = folder_display_name(&canonical_root);
-            let parts = PartsPicture::from_store(&index, &store, &name);
+            let parts = PartsPicture::from_store(&index, &store, &name, &canonical_root);
             Ok::<ScannedBundle, anyhow::Error>(ScannedBundle {
                 name,
                 parts,
@@ -907,7 +907,7 @@ impl ShellWindow {
                 let index = Arc::new(GraphIndex::new(graph));
                 let name = folder_display_name(&bg_root);
                 Ok(MapReload::Changed {
-                    parts: PartsPicture::from_store(&index, &store, &name).map(Box::new),
+                    parts: PartsPicture::from_store(&index, &store, &name, &bg_root).map(Box::new),
                     overview: index.overview(),
                     index,
                     node_count,
@@ -1509,6 +1509,9 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        if self.parts_escape(cx) {
+            return;
+        }
         let Some(proj) = self.project.as_mut() else {
             return;
         };
@@ -2277,6 +2280,7 @@ impl ShellWindow {
         }
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
+        let parts_panel = self.parts_panel_element(theme);
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
@@ -2582,9 +2586,10 @@ impl ShellWindow {
         });
 
         let panel = code_sheet_animated.or_else(|| {
-            // The new picture takes the whole tab, as on its board.
+            // The new picture takes the whole tab, as on its board, but
+            // for the reading panel while a request is followed.
             if shows_parts {
-                return None;
+                return parts_panel;
             }
             let weak_pick = cx.weak_entity();
             let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
