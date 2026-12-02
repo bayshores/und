@@ -24,7 +24,7 @@ use crate::model::{CliCommand, CommandHandler, Def, DefKind, FileFacts, Ref, Ref
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 10;
+pub const EXTRACTOR_VERSION: u32 = 13;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -398,6 +398,11 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
                     facts.commands_left_out += 1;
                     continue;
                 }
+            },
+            commands::RawHandler::Inline { byte, first, last } => CommandHandler::Inline {
+                def: innermost_def(byte),
+                first_line: first,
+                last_line: last,
             },
             commands::RawHandler::Named {
                 name,

@@ -413,15 +413,17 @@ fn reach_order(calls: &BTreeMap<usize, Vec<usize>>, nodes: &[usize]) -> Vec<usiz
 /// `METHOD /path` with each part that changes as `*`, as `explain` stores
 /// it.
 pub(crate) fn covers_request(feature: &Feature, bridge: &PartsBridge) -> bool {
+    lists_request(feature, bridge.method.as_deref(), &bridge.path)
+}
+
+/// `covers_request` for a request given by its method (`None` when the
+/// code does not say) and its address as the route writes it.
+pub(crate) fn lists_request(feature: &Feature, method: Option<&str>, path_in_route: &str) -> bool {
     feature.body.requests.iter().any(|request| {
-        let Some((method, path)) = request.split_once(' ') else {
+        let Some((listed, path)) = request.split_once(' ') else {
             return false;
         };
-        path == bridge.path
-            && bridge
-                .method
-                .as_deref()
-                .is_none_or(|own| own.eq_ignore_ascii_case(method))
+        path == path_in_route && method.is_none_or(|own| own.eq_ignore_ascii_case(listed))
     })
 }
 
@@ -933,11 +935,22 @@ fn shift_ground(ground: &mut PartsGround, by: f32) {
 /// its slab and its place on the slab.
 type Moved = BTreeMap<BlockRef, (usize, usize)>;
 
+/// How many blocks of `slab` stand in its first row, the one nearest the
+/// gap, whose slab top is at `z`.
+fn slab_front(slab: &PartsSlab, z: f32) -> usize {
+    slab.blocks
+        .iter()
+        .filter(|block| (block.area.z - (z + SLAB_PAD)).abs() < 1e-3)
+        .count()
+}
+
 /// Lays out the answering ground `g` of the exact picture again. Its
 /// blocks with bridges stand in the row nearest the gap, each at the `x`
-/// that `handler_x` gives it; next blocks of one file share a slab. Its
-/// other blocks keep their slabs and rows of the exact picture, behind
-/// that row, each row centered. The ground's far edge lies at `z = -GAP`,
+/// that `handler_x` gives it; next blocks of one file share a slab. The
+/// other blocks of a file in that row stand on the same slab, in rows
+/// behind its first, so a file has one slab and one name. The other
+/// blocks keep their slabs and rows of the exact picture, behind that
+/// row, each row centered. The ground's far edge lies at `z = -GAP`,
 /// across the gap from the strips. Returns the ground and, for each block
 /// of the exact picture, its slab and place on the new ground.
 fn place_answering(
@@ -1012,6 +1025,45 @@ fn place_answering(
         }
         row = 1;
     }
+    // The other blocks of a file of the front row join its slab, in rows
+    // behind its first, as many to a row as its width holds.
+    let mut deepest = 0.0_f32;
+    for row_slabs in behind.values_mut() {
+        row_slabs.retain(|(file, blocks)| {
+            let Some(number) = slabs.iter().position(|slab| slab.file == *file) else {
+                return true;
+            };
+            let z = row_z(0);
+            let slab = &mut slabs[number];
+            let per_row = (((slab.area.width - 2.0 * SLAB_PAD + BLOCK_GAP)
+                / (BLOCK_WIDTH + BLOCK_GAP))
+                .floor() as usize)
+                .max(1);
+            for &at in blocks {
+                let place = slab.blocks.len() - slab_front(slab, z);
+                let (inner_row, column) = (place / per_row + 1, place % per_row);
+                let x = slab.area.x + SLAB_PAD + column as f32 * (BLOCK_WIDTH + BLOCK_GAP);
+                // As far apart as two rows of slabs, so that the taller
+                // blocks of the front row do not hide the ones behind.
+                let back = inner_row as f32 * (SLAB_DEPTH + ROW_GAP);
+                moved.insert(at, (number, slab.blocks.len()));
+                slab.blocks.push(block_at(at, x, z - back));
+                let extra = back;
+                slab.area.z = slab.area.z.min(z - extra);
+                slab.area.depth = SLAB_DEPTH + extra;
+                deepest = deepest.max(extra);
+            }
+            false
+        });
+    }
+    behind.retain(|_, row_slabs| !row_slabs.is_empty());
+    let row_z = |row: usize| {
+        if row == 0 {
+            row_z(0)
+        } else {
+            row_z(row) - deepest
+        }
+    };
     let front_span = slabs
         .first()
         .zip(slabs.last())
@@ -1091,7 +1143,7 @@ fn place_answering(
         }
     }
     let rows = row.max(1) as f32;
-    let depth = rows * SLAB_DEPTH + (rows - 1.0) * ROW_GAP + 2.0 * GROUND_MARGIN;
+    let depth = rows * SLAB_DEPTH + (rows - 1.0) * ROW_GAP + 2.0 * GROUND_MARGIN + deepest;
     let width = widest + 2.0 * GROUND_MARGIN;
     let ground = PartsGround {
         part: old.part,
@@ -1377,10 +1429,19 @@ pub(crate) mod tests {
                     depth: far - near,
                     ..content
                 };
+                // Blocks of one row of a slab stand apart, in order; a slab
+                // may have more rows, one behind the other.
                 for pair in slab.blocks.windows(2) {
-                    assert!(
-                        pair[0].area.x + pair[0].area.width + BLOCK_GAP <= pair[1].area.x + 0.01
-                    );
+                    if (pair[0].area.z - pair[1].area.z).abs() < 0.01 {
+                        assert!(
+                            pair[0].area.x + pair[0].area.width + BLOCK_GAP
+                                <= pair[1].area.x + 0.01
+                        );
+                    } else {
+                        assert!(
+                            pair[1].area.z + pair[1].area.depth + ROW_GAP <= pair[0].area.z + 0.01
+                        );
+                    }
                 }
             }
             let a = ground.area;
@@ -1408,7 +1469,12 @@ pub(crate) mod tests {
                     "{label}: row {row} of {} is not centered",
                     ground.name
                 );
-                assert!(slabs.iter().all(|slab| slab.area.z == slabs[0].area.z));
+                // Their near edges line up; a slab with more rows of blocks
+                // reaches further back.
+                let near = |slab: &PartsSlab| slab.area.z + slab.area.depth;
+                assert!(slabs
+                    .iter()
+                    .all(|slab| (near(slab) - near(slabs[0])).abs() < 0.01));
             }
         }
         // Bridges: parallel, never crossing, each from its strip to the face

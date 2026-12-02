@@ -255,6 +255,15 @@ impl Trail {
         Ok(events)
     }
 
+    /// The events where an agent changed or made a file, after the time
+    /// `at_ms` (milliseconds since 1970), oldest first.
+    pub fn edits_since(&self, at_ms: i64) -> Result<Vec<TrailEvent>> {
+        self.select(
+            "WHERE kind = 'edit' AND at_ms > ?1 ORDER BY id",
+            params![at_ms],
+        )
+    }
+
     /// Delete every event.
     pub fn clear(&self) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM events", [])?)

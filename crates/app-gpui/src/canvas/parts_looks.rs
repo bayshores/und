@@ -1432,6 +1432,9 @@ mod tests {
                         ground: g,
                         typing: None,
                         refused: None,
+                        block: None,
+                        lift: 0.0,
+                        carrying: false,
                     }),
                     ..PartsMode::default()
                 },

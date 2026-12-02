@@ -94,6 +94,33 @@ fn the_mermaid_diagram_has_a_box_for_every_layer_and_a_line_for_every_arrow() {
     });
 }
 
+/// `true` when every object in `text` has its keys sorted. Read with
+/// serde_json's `preserve_order` (as in a build with the app), a `Value`
+/// keeps the text's order, so sorting it again changes the text when the
+/// keys were not sorted.
+fn keys_sorted(text: &str) -> bool {
+    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+    serde_json::to_string_pretty(&und_core::json_order::sorted(value)).unwrap() == text
+}
+
+#[test]
+fn the_export_is_the_same_text_in_every_build() {
+    with_fixture("same-text", "typescript", |store, index, _| {
+        let tour = index.tour(store.meta("tour").unwrap().as_deref());
+        let graph = index.ua_json("sample", None, &tour);
+        let text = serde_json::to_string_pretty(&graph).unwrap();
+        assert!(keys_sorted(&text));
+        // `und export --format bundle`: its project and lessons.
+        let bundle = index.bundle(store, "sample", &|_: &str| None).unwrap();
+        assert!(keys_sorted(
+            &serde_json::to_string_pretty(&bundle.project).unwrap()
+        ));
+        for lesson in bundle.lessons.values() {
+            assert!(keys_sorted(&serde_json::to_string_pretty(lesson).unwrap()));
+        }
+    });
+}
+
 #[test]
 fn the_understand_anything_graph_has_its_required_parts_and_no_loose_ends() {
     for language in ["typescript", "python", "rust", "go"] {

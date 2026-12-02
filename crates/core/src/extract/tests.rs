@@ -1017,6 +1017,14 @@ fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
         .map(|command| {
             let handler = match &command.handler {
                 CommandHandler::Def(def) => format!("def:{}", facts.defs[*def].name),
+                CommandHandler::Inline {
+                    def,
+                    first_line,
+                    last_line,
+                } => {
+                    let around = def.map_or("(file)", |def| facts.defs[def].name.as_str());
+                    format!("in:{around}:{first_line}-{last_line}")
+                }
                 CommandHandler::Named {
                     name, qualifier, ..
                 } => match qualifier {
@@ -1244,4 +1252,100 @@ fn main() {
             "v2-import 6 call:import",
         ]
     );
+}
+
+#[test]
+fn commander_commands_nest_through_names() {
+    let source = r#"
+import { program } from "commander";
+import { pull } from "./pull";
+
+const remote = program.command("remote").description("Other copies.");
+remote.command("add <url>").action(async (url) => {
+  await pull(url);
+});
+remote.command("rm").action(handlers.remove);
+program.command("serve", "Run from its own file.");
+program.command("quiet");
+other.command("lost").action(pull);
+"#;
+    let (listed, left_out) = commands(Grammar::TypeScript, source);
+    assert_eq!(
+        listed,
+        [
+            "remote add 6 in:(file):6-8",
+            "remote rm 9 call:handlers::remove"
+        ]
+    );
+    // A command with no action, and one of an object we cannot see.
+    // (`.command("serve", "..")` runs another file: not commander's
+    // form, and yargs' check counts it as it has no handler.)
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn yargs_commands_nest_through_builders() {
+    let source = r#"
+import yargs from "yargs";
+
+function list() {}
+
+yargs(process.argv.slice(2))
+  .command("remote", "Other copies.", (y) =>
+    y.command(["add <url>", "a"], "Add one.", () => {}, (argv) => {
+      list();
+    }),
+  )
+  .command({ command: "list", describe: "All.", handler: list })
+  .command("$0", "The default.", () => {}, list)
+  .command("about", "No handler.")
+  .parse();
+"#;
+    let (listed, left_out) = commands(Grammar::TypeScript, source);
+    assert_eq!(listed, ["remote add 8 in:(file):8-10", "list 12 def:list"]);
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn cobra_commands_nest_and_need_their_parent_in_the_file() {
+    let source = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+var remoteCmd = &cobra.Command{Use: "remote"}
+
+func init() {
+	addCmd := &cobra.Command{Use: "add <url>", RunE: remote.Add}
+	remoteCmd.AddCommand(addCmd)
+	rootCmd.AddCommand(remoteCmd)
+	otherCmd.AddCommand(&cobra.Command{Use: "lost", Run: lost})
+}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Go, source);
+    assert_eq!(listed, ["remote add 11 call:remote::Add"]);
+    // Added to a command of another file.
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_cobra_command_added_from_another_file_is_counted() {
+    let source = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var scanCmd = &cobra.Command{Use: "scan", RunE: runScan}
+
+func runScan(cmd *cobra.Command, args []string) error { return nil }
+"#;
+    let (listed, left_out) = commands(Grammar::Go, source);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(left_out, 1);
 }

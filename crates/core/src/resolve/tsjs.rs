@@ -146,12 +146,10 @@ impl TsJsResolver {
                 None | Some("") | Some(".") | Some("./") => config_dir.to_string(),
                 Some(base_url) => join_dirs(config_dir, base_url.trim_start_matches("./")),
             };
-            let mut alias_matched = false;
-            for (alias, targets) in &config.paths {
-                let Some(wildcard) = match_alias(alias, source) else {
-                    continue;
-                };
-                alias_matched = true;
+            let best = best_alias(&config.paths, source);
+            let alias_matched = best.is_some();
+            if let Some((targets, wildcard)) = best {
+                // Each target in turn, until one is a file.
                 for target in targets {
                     let mapped = target.replacen('*', wildcard, 1);
                     let candidate = join_normalized(&base_dir, &mapped);
@@ -266,7 +264,9 @@ fn parse_ts_config(json: &Value) -> TsConfig {
         .and_then(|o| o.get("paths"))
         .and_then(Value::as_object)
     {
-        for (alias, targets) in map {
+        // Sorted on purpose, the same in every build: the first alias
+        // that matches wins. See `json_order`.
+        for (alias, targets) in crate::json_order::entries(map) {
             let targets: Vec<String> = targets
                 .as_array()
                 .map(|list| {
@@ -284,6 +284,34 @@ fn parse_ts_config(json: &Value) -> TsConfig {
 
 /// Match an import against an alias such as `@/*`. Returns the text that
 /// the `*` stands for (empty when the alias has no `*` and matches exactly).
+/// The alias of `paths` that TypeScript uses for `source`, as its
+/// resolver does (`MatchPatternOrExact` and `FindBestPatternMatch`): an
+/// alias with no `*` that equals `source` wins; else, of the patterns that
+/// match, the one with the longest text before its `*`; of two alike, the
+/// first. Only that alias's targets are tried. Returns its targets and
+/// the text the `*` stands for.
+fn best_alias<'p, 's>(
+    paths: &'p [(String, Vec<String>)],
+    source: &'s str,
+) -> Option<(&'p [String], &'s str)> {
+    if let Some((_, targets)) = paths.iter().find(|(alias, _)| alias == source) {
+        return Some((targets, ""));
+    }
+    let mut best: Option<(usize, &'p [String], &'s str)> = None;
+    for (alias, targets) in paths {
+        let Some(star) = alias.find('*') else {
+            continue;
+        };
+        let Some(wildcard) = match_alias(alias, source) else {
+            continue;
+        };
+        if best.is_none_or(|(longest, _, _)| star > longest) {
+            best = Some((star, targets, wildcard));
+        }
+    }
+    best.map(|(_, targets, wildcard)| (targets, wildcard))
+}
+
 fn match_alias<'a>(alias: &str, source: &'a str) -> Option<&'a str> {
     match alias.split_once('*') {
         None => (source == alias).then_some(""),
@@ -484,6 +512,83 @@ mod tests {
         );
         assert_eq!(
             r.resolve("@/missing", "api/src/server.ts"),
+            ImportTarget::Missing
+        );
+    }
+
+    /// A resolver with one tsconfig at the root, holding `paths`.
+    fn with_paths(files: &[&str], paths: &[(&str, &[&str])]) -> TsJsResolver {
+        let mut r = resolver(files);
+        let paths = paths
+            .iter()
+            .map(|(alias, targets)| {
+                let targets = targets.iter().map(|t| t.to_string()).collect();
+                (alias.to_string(), targets)
+            })
+            .collect();
+        r.ts_configs.insert(
+            String::new(),
+            TsConfig {
+                base_url: None,
+                paths,
+            },
+        );
+        r
+    }
+
+    #[test]
+    fn the_alias_with_the_longest_prefix_wins_in_either_order() {
+        let files = [
+            "src/components/Button.ts",
+            "src/ui/Button.ts",
+            "src/lib/db.ts",
+        ];
+        let short: (&str, &[&str]) = ("@/*", &["./src/*"]);
+        let long: (&str, &[&str]) = ("@/components/*", &["./src/ui/*"]);
+        for paths in [[short, long], [long, short]] {
+            let r = with_paths(&files, &paths);
+            assert_eq!(
+                r.resolve("@/components/Button", "src/main.ts"),
+                ImportTarget::File("src/ui/Button.ts".into())
+            );
+            assert_eq!(
+                r.resolve("@/lib/db", "src/main.ts"),
+                ImportTarget::File("src/lib/db.ts".into())
+            );
+        }
+    }
+
+    #[test]
+    fn an_exact_alias_wins_over_a_pattern() {
+        let files = ["src/config/index.ts", "src/settings.ts"];
+        let exact: (&str, &[&str]) = ("@config", &["./src/settings.ts"]);
+        let pattern: (&str, &[&str]) = ("@conf*", &["./src/conf*"]);
+        for paths in [[exact, pattern], [pattern, exact]] {
+            let r = with_paths(&files, &paths);
+            assert_eq!(
+                r.resolve("@config", "src/main.ts"),
+                ImportTarget::File("src/settings.ts".into())
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_tries_its_next_target_when_the_first_is_no_file() {
+        let r = with_paths(
+            &["lib/shared/db.ts"],
+            &[("@/*", &["./src/*", "./lib/shared/*"])],
+        );
+        assert_eq!(
+            r.resolve("@/db", "src/main.ts"),
+            ImportTarget::File("lib/shared/db.ts".into())
+        );
+        // The best alias's targets are all tried; a shorter alias is not.
+        let r = with_paths(
+            &["src/components/Missing.ts"],
+            &[("@/*", &["./src/*"]), ("@/components/*", &["./ui/*"])],
+        );
+        assert_eq!(
+            r.resolve("@/components/Missing", "src/main.ts"),
             ImportTarget::Missing
         );
     }
