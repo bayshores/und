@@ -322,7 +322,7 @@ pub fn minutes_for(stops: usize) -> u32 {
 /// A dim picture: every box in one dark tone with the cool tint of the
 /// grounds (`tint`), a little lighter for what stands higher, so the
 /// shapes still read (board C1).
-fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
+pub(crate) fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
     let l = match mode {
         ThemeMode::Dark => 0.05 + color.l * 0.28,
         ThemeMode::Light => 0.75 + color.l * 0.2,
@@ -336,7 +336,7 @@ fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
 }
 
 /// Moves a command by `by`.
-fn moved(op: DrawOp, by: Pt) -> DrawOp {
+pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
     let at = |p: Pt| point(p.x + by.x, p.y + by.y);
     match op {
         DrawOp::Polygon {
@@ -665,7 +665,12 @@ fn key_op(
 /// A key's origin (`canvas::draw::key`) when its left corner is at `x`
 /// and its middle at `y`, and the right end of the key.
 fn key_place(key: WayKey, x: f32, y: f32) -> (Pt, f32) {
-    let width = key_width(key.label());
+    key_place_of(key.label(), x, y)
+}
+
+/// The same for a key with this label.
+pub(crate) fn key_place_of(label: &str, x: f32, y: f32) -> (Pt, f32) {
+    let width = key_width(label);
     let origin_x = x + KEY_DEPTH * 0.866;
     let origin_y = y - ((width + KEY_DEPTH) / 2.0 - BASE_HEIGHT - CAP_BOX_HEIGHT) / 2.0;
     (point(origin_x, origin_y), origin_x + width * 0.866)
