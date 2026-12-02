@@ -118,7 +118,7 @@ impl StoryState {
         }
 
         // Gather real inter-part edges from the root view.
-        let root_links = collect_root_links(index, elapsed_ms);
+        let root_links = collect_root_links(index);
 
         // Pick up to 4 primary parts for the Story, ensuring the strongest
         // connected pair is included. Their order is the order the Story
@@ -283,7 +283,20 @@ fn file_outgoing_counts(index: &GraphIndex) -> Vec<usize> {
     outgoing.into_iter().map(|s| s.len()).collect()
 }
 
-fn collect_root_links(index: &GraphIndex, elapsed_ms: u128) -> Vec<OverviewLink> {
+/// How two parts are linked, as the small line under "How Web app talks
+/// to Server": the answer to that title. It holds no name of a part (the
+/// title has both) and no timing.
+fn link_words(has_request: bool, code_links: usize) -> String {
+    if has_request {
+        "With web requests".to_string()
+    } else if code_links == 1 {
+        "Through 1 code link".to_string()
+    } else {
+        format!("Through {code_links} code links")
+    }
+}
+
+fn collect_root_links(index: &GraphIndex) -> Vec<OverviewLink> {
     let Some(root) = index.view(ROOT_VIEW) else {
         return Vec::new();
     };
@@ -295,17 +308,7 @@ fn collect_root_links(index: &GraphIndex, elapsed_ms: u128) -> Vec<OverviewLink>
             let total = edge.count + edge.back_count;
             let has_request =
                 edge.kinds.contains(&"requests") || edge.back_kinds.contains(&"requests");
-            let label = if has_request {
-                if elapsed_ms > 0 {
-                    format!("reads live map in {:.2}s", elapsed_ms as f64 / 1000.0)
-                } else {
-                    "sends live requests".to_string()
-                }
-            } else if total == 1 {
-                "shares 1 code link".to_string()
-            } else {
-                format!("shares {total} code links")
-            };
+            let label = link_words(has_request, total);
             OverviewLink {
                 src_part_id: edge.src,
                 dst_part_id: edge.dst,
@@ -652,7 +655,7 @@ fn build_six_stops(
         let dst_name = dst_card.map(|p| p.name.as_str()).unwrap_or("Core");
 
         let title = format!("How {src_name} talks to {dst_name}");
-        let sub = format!("{src_name} {}", link.label);
+        let sub = link.label.clone();
         let flow_step = tour
             .steps
             .iter()
@@ -1177,6 +1180,13 @@ mod tests {
             ]),
             ["App Entry · ui/a/main.tsx", "App Entry · ui/b/main.tsx"]
         );
+    }
+
+    #[test]
+    fn the_line_of_a_link_says_how_two_parts_are_linked_and_holds_no_timing() {
+        assert_eq!(link_words(true, 4), "With web requests");
+        assert_eq!(link_words(false, 1), "Through 1 code link");
+        assert_eq!(link_words(false, 12), "Through 12 code links");
     }
 
     #[test]
