@@ -575,6 +575,47 @@ pub struct AppSettings {
     /// The id of the agent used last (`"command"` for another command).
     #[serde(default)]
     pub last_agent: Option<String>,
+    /// The yeses to "explain this project with this agent?", kept here
+    /// and never in the project, so a `.und` folder that came with a
+    /// cloned project cannot say the person agreed.
+    #[serde(default)]
+    pub explain_allowed: Vec<ExplainAllowed>,
+}
+
+/// One yes: this agent (or this exact command) may explain the project in
+/// this folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainAllowed {
+    /// The project folder, canonical (symlinks resolved).
+    pub root: PathBuf,
+    /// The known agent's id, or `"command"` for another command.
+    pub agent: String,
+    /// The exact words of another command; empty for a known agent.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl ExplainAllowed {
+    /// The entry for `agent` in the folder `root`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer to explain (#205) calls it")
+    )]
+    pub fn of(root: &Path, agent: &agents::AgentCommand) -> Self {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        match agent {
+            agents::AgentCommand::Known { agent, .. } => Self {
+                root,
+                agent: agent.id.to_string(),
+                command: Vec::new(),
+            },
+            agents::AgentCommand::Other(words) => Self {
+                root,
+                agent: "command".to_string(),
+                command: words.clone(),
+            },
+        }
+    }
 }
 
 /// Which coding agent explains the projects.
@@ -654,11 +695,35 @@ impl Default for AppSettings {
             agent: AgentChoice::Auto,
             spend: SpendRule::AskOncePerProject,
             last_agent: None,
+            explain_allowed: Vec::new(),
         }
     }
 }
 
 impl AppSettings {
+    /// `true` when the person said yes to `agent` explaining the project in
+    /// `root`. Another agent, another command or another folder asks again.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer to explain (#205) calls it")
+    )]
+    pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
+        self.explain_allowed
+            .contains(&ExplainAllowed::of(root, agent))
+    }
+
+    /// Keeps the yes to `agent` explaining the project in `root`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer to explain (#205) calls it")
+    )]
+    pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
+        let entry = ExplainAllowed::of(root, agent);
+        if !self.explain_allowed.contains(&entry) {
+            self.explain_allowed.push(entry);
+        }
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         crate::config::folder().map(|dir| dir.join("settings.json"))
     }
@@ -817,6 +882,25 @@ impl ThemeStore {
         self.settings.spend = spend;
         let _ = self.settings.save();
     }
+
+    /// See [`AppSettings::explain_allowed`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer to explain (#205) calls it")
+    )]
+    pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
+        self.settings.explain_allowed(root, agent)
+    }
+
+    /// Keeps the yes in the person's settings file, never in the project.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer to explain (#205) calls it")
+    )]
+    pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
+        self.settings.allow_explain(root, agent);
+        let _ = self.settings.save();
+    }
 }
 
 #[cfg(test)]
@@ -838,6 +922,7 @@ mod tests {
         assert_eq!(loaded.agent, AgentChoice::Auto);
         assert_eq!(loaded.spend, SpendRule::AskOncePerProject);
         assert_eq!(loaded.last_agent, None);
+        assert!(loaded.explain_allowed.is_empty());
         // And the new fields come back as saved.
         let mut saved = loaded;
         saved.agent = AgentChoice::Command(vec!["/opt/agent".into(), "--json".into()]);
@@ -849,6 +934,57 @@ mod tests {
         assert_eq!(again.spend, SpendRule::GoAhead);
         assert_eq!(again.last_agent.as_deref(), Some("codex"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_yes_to_explain_holds_for_one_folder_and_one_agent() {
+        let base = std::env::temp_dir().join(format!("und-allow-{}", std::process::id()));
+        let project = base.join("project");
+        let other = base.join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let claude = agents::AgentCommand::Known {
+            agent: agents::known("claude").unwrap(),
+            path: PathBuf::from("/opt/claude"),
+        };
+        let codex = agents::AgentCommand::Known {
+            agent: agents::known("codex").unwrap(),
+            path: PathBuf::from("/opt/codex"),
+        };
+        let command = agents::AgentCommand::Other(vec!["/opt/agent".into(), "--json".into()]);
+        let mut settings = AppSettings::default();
+        assert!(!settings.explain_allowed(&project, &claude));
+        settings.allow_explain(&project, &claude);
+        settings.allow_explain(&project, &claude);
+        assert_eq!(settings.explain_allowed.len(), 1);
+        assert!(settings.explain_allowed(&project, &claude));
+        // Another agent, another folder: ask again.
+        assert!(!settings.explain_allowed(&project, &codex));
+        assert!(!settings.explain_allowed(&other, &claude));
+        // The same folder through a symlink is the same project.
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&project, &link).unwrap();
+            assert!(settings.explain_allowed(&link, &claude));
+        }
+        // Another command, even by one word, asks again.
+        settings.allow_explain(&project, &command);
+        assert!(settings.explain_allowed(&project, &command));
+        let changed = agents::AgentCommand::Other(vec!["/opt/agent".into()]);
+        assert!(!settings.explain_allowed(&project, &changed));
+        // The yeses are saved with the settings.
+        let path = base.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let again = AppSettings::load_from(&path).unwrap();
+        assert!(again.explain_allowed(&project, &claude));
+        assert!(again.explain_allowed(&project, &command));
+        // The store keeps the yes in the settings.
+        let mut store = ThemeStore::new(AppSettings::default(), ThemeMode::Dark, false);
+        store.allow_explain(&project, &codex);
+        assert!(store.explain_allowed(&project, &codex));
+        assert!(!store.explain_allowed(&project, &claude));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn found(id: &str) -> agents::Found {
