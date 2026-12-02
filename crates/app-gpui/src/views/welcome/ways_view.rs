@@ -467,7 +467,11 @@ impl ShellWindow {
         };
         match lead {
             Lead::Follow => {
-                self.parts.start_tour();
+                // No features stored yet: the person's agent is offered
+                // first, or runs at once (boards B1 and B2).
+                if !self.begin_explain(cx) {
+                    self.parts.start_tour();
+                }
             }
             Lead::Features => {
                 self.parts.show_by_feature();

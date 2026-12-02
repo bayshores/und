@@ -506,6 +506,7 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                run: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -977,6 +978,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: state.by_feature,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
@@ -1142,6 +1144,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: state.by_feature,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
@@ -1376,6 +1379,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: None,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {

@@ -1184,6 +1184,8 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        // Leaving the project stops its agent.
+        self.parts.explain = None;
         self.ways_in = None;
         self.stop_agent_watch();
         self.story_state = None;
@@ -4444,6 +4446,7 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 }
 
 mod agent_view;
+mod explain_view;
 pub(crate) use agent_view::agent_said;
 mod parts_view;
 mod ways_view;

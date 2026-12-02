@@ -4,6 +4,7 @@ pub mod agent_pick;
 pub mod draw;
 pub mod overview;
 pub mod parts;
+pub mod parts_explain;
 pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;

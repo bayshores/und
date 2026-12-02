@@ -597,10 +597,6 @@ pub struct ExplainAllowed {
 
 impl ExplainAllowed {
     /// The entry for `agent` in the folder `root`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the offer to explain (#205) calls it")
-    )]
     pub fn of(root: &Path, agent: &agents::AgentCommand) -> Self {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         match agent {
@@ -703,20 +699,12 @@ impl Default for AppSettings {
 impl AppSettings {
     /// `true` when the person said yes to `agent` explaining the project in
     /// `root`. Another agent, another command or another folder asks again.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the offer to explain (#205) calls it")
-    )]
     pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
         self.explain_allowed
             .contains(&ExplainAllowed::of(root, agent))
     }
 
     /// Keeps the yes to `agent` explaining the project in `root`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the offer to explain (#205) calls it")
-    )]
     pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
         let entry = ExplainAllowed::of(root, agent);
         if !self.explain_allowed.contains(&entry) {
@@ -883,20 +871,22 @@ impl ThemeStore {
         let _ = self.settings.save();
     }
 
+    /// Keeps `id` as the agent used last, after a run.
+    pub fn set_last_agent(&mut self, id: &str) {
+        self.settings.last_agent = Some(id.to_string());
+        let _ = self.settings.save();
+    }
+
     /// See [`AppSettings::explain_allowed`].
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "the offer to explain (#205) calls it")
+        allow(dead_code, reason = "the offer reads the settings it is given")
     )]
     pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
         self.settings.explain_allowed(root, agent)
     }
 
     /// Keeps the yes in the person's settings file, never in the project.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the offer to explain (#205) calls it")
-    )]
     pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
         self.settings.allow_explain(root, agent);
         let _ = self.settings.save();
