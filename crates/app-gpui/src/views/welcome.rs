@@ -4352,6 +4352,9 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 }
 
 #[cfg(test)]
+mod window_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use und_core::extract::extract;

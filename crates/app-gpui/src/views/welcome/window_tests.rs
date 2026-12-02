@@ -1,0 +1,450 @@
+//! Tests that open the main window in memory, with no screen, and press
+//! keys and click in it (GPUI's `test-support`). They check what a person
+//! could before only check by hand: that each tab can be used with the
+//! keyboard alone, and that a click on a block does what the hint under
+//! the picture says.
+//!
+//! Nothing is drawn that can be looked at, so these tests check what the
+//! window knows after a key or a click, not how it looks.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::config::TestConfigFolder;
+use crate::state::QuizSecondTry;
+use crate::theme::AppSettings;
+
+/// A small project on disk: eight code files that use each other.
+struct SampleProject {
+    root: PathBuf,
+}
+
+impl SampleProject {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("package.json", "{ \"name\": \"sample\" }\n"),
+            (
+                "src/main.ts",
+                "import { show } from './ui';\nimport { load } from './data';\nexport function start() { show(load()); }\n",
+            ),
+            (
+                "src/ui.ts",
+                "import { format } from './format';\nimport { color } from './theme';\nexport function show(rows: string[]) { return rows.map(format).map(color); }\n",
+            ),
+            (
+                "src/data.ts",
+                "import { format } from './format';\nimport { read } from './store';\nexport function load() { return [format(read())]; }\n",
+            ),
+            (
+                "src/store.ts",
+                "import { parse } from './parse';\nexport function read() { return parse('a'); }\n",
+            ),
+            (
+                "src/parse.ts",
+                "export function parse(text: string) { return text.trim(); }\n",
+            ),
+            (
+                "src/format.ts",
+                "export function format(text: string) { return text.trim(); }\n",
+            ),
+            (
+                "src/theme.ts",
+                "import { names } from './names';\nexport function color(text: string) { return names() + text; }\n",
+            ),
+            ("src/names.ts", "export function names() { return 'blue'; }\n"),
+        ];
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        Self { root }
+    }
+
+    /// The same project kept with Git: one commit, then one more function
+    /// in `src/format.ts` that is not committed.
+    fn with_a_change(name: &str) -> Self {
+        let project = Self::new(name);
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(&project.root)
+                .output()
+                .expect("git is installed");
+            assert!(done.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "First version"]);
+        let file = project.root.join("src/format.ts");
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(
+            "export function shout(text: string) { return format(text).toUpperCase(); }\n",
+        );
+        std::fs::write(file, text).unwrap();
+        project
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for SampleProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Lets the window's own work run: timers, the reading of the project,
+/// and a redraw.
+fn step(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.run_until_parked();
+}
+
+/// Runs the window until `done` holds. Fails with `what` when it never does.
+fn wait_for(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&ShellWindow) -> bool,
+) {
+    for _ in 0..400 {
+        if window.read_with(cx, |window, _| done(window)) {
+            return;
+        }
+        step(cx);
+        // The camera's glide and Git run on the real clock.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("never happened: {what}");
+}
+
+/// Opens the main window on the project and waits until its map is read.
+fn open_window<'a>(
+    project: &SampleProject,
+    less_motion: bool,
+    cx: &'a mut TestAppContext,
+) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        let settings = AppSettings {
+            less_motion,
+            ..AppSettings::default()
+        };
+        cx.set_global(ThemeStore::new(settings, ThemeMode::Dark, false));
+        crate::register_menus(cx);
+    });
+    let path = project.path().to_path_buf();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+    });
+    wait_for(&window, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
+    (window, cx)
+}
+
+/// Waits until the building stands still, so that a block is where the
+/// last drawing put it.
+fn let_the_building_settle(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) {
+    step(cx);
+    wait_for(window, cx, "the building stands still", |window| {
+        window.stack.is_settled() && !window.stack.keeps_moving(true)
+    });
+    step(cx);
+}
+
+fn tab(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> ActiveTab {
+    window.read_with(cx, |window, _| window.project.as_ref().unwrap().active_tab)
+}
+
+fn selected(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> Option<String> {
+    window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().selected_file_id.clone()
+    })
+}
+
+/// Every tab, used with the keyboard alone.
+fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change(if less_motion { "keys-less" } else { "keys" });
+    let (window, cx) = open_window(&project, less_motion, cx);
+    assert_eq!(
+        crate::platform::reduce_motion_enabled(),
+        less_motion || crate::platform::system_reduce_motion()
+    );
+
+    // Cmd with a number changes the tab (Ctrl on Windows and Linux:
+    // "secondary" is the one of the two that the computer uses).
+    for (keys, shown) in [
+        ("secondary-2", ActiveTab::Story),
+        ("secondary-3", ActiveTab::Quiz),
+        ("secondary-4", ActiveTab::Changes),
+        ("secondary-1", ActiveTab::Map),
+    ] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(tab(&window, cx), shown, "after {keys}");
+    }
+
+    // Map: an arrow key selects a file.
+    assert_eq!(selected(&window, cx), None);
+    cx.simulate_keystrokes("right");
+    let first = selected(&window, cx).expect("an arrow key selects a file");
+    // The start file is alone on its floor: Down goes to the floor below.
+    cx.simulate_keystrokes("down");
+    let second = selected(&window, cx).expect("the next arrow key selects a file");
+    assert_ne!(first, second, "the arrow key moves on");
+
+    // Map: Enter opens the selected file in the editor. (In a test no
+    // editor is started: `platform::open_in_editor`.)
+    cx.simulate_keystrokes("enter");
+    let notice = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().notice_message.clone()
+    });
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with(&format!("Opened {second}:1"))),
+        "{notice:?}"
+    );
+
+    // Map: Tab goes to a file that the selected one uses.
+    cx.simulate_keystrokes("secondary-1");
+    let uses_one = window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        proj.index
+            .node_detail(&second)
+            .is_some_and(|detail| detail.uses.iter().any(|used| !used.test))
+    });
+    cx.simulate_keystrokes("tab");
+    let after_tab = selected(&window, cx).expect("a file stays selected");
+    assert_eq!(
+        after_tab != second,
+        uses_one,
+        "Tab follows a link when there is one"
+    );
+
+    // Map: Escape takes the selection away.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(selected(&window, cx), None);
+
+    // Map: O gives the arrow keys to the list, and Enter picks its row.
+    cx.simulate_keystrokes("o");
+    let at = window.read_with(cx, |window, _| {
+        assert!(window.list_keys);
+        window.stack.cursor.clone()
+    });
+    assert!(at.is_some(), "the list has a row the keys are at");
+    cx.simulate_keystrokes("down");
+    let below = window.read_with(cx, |window, _| window.stack.cursor.clone());
+    assert_ne!(at, below, "Down moves to the next row");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(selected(&window, cx), below, "Enter selects the row's file");
+    assert!(!window.read_with(cx, |window, _| window.list_keys));
+
+    // Map: F lays the map flat, and F again stands it up.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("f");
+    assert!(window.read_with(cx, |window, _| window.map_flat));
+    cx.simulate_keystrokes("f");
+    assert!(!window.read_with(cx, |window, _| window.map_flat));
+
+    // Map: R turns the building a quarter.
+    let turn = window.read_with(cx, |window, _| window.stack.camera.turn);
+    cx.simulate_keystrokes("r");
+    assert_ne!(
+        window.read_with(cx, |window, _| window.stack.camera.turn),
+        turn
+    );
+
+    // Story: Right and Space go on, Left goes back.
+    cx.simulate_keystrokes("secondary-2");
+    let story_step = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, cx| {
+            window
+                .story_state
+                .as_ref()
+                .expect("the Story is there")
+                .read(cx)
+                .step_number()
+        })
+    };
+    let began = story_step(&window, cx);
+    cx.simulate_keystrokes("right");
+    assert_eq!(story_step(&window, cx), began + 1);
+    cx.simulate_keystrokes("space");
+    assert_eq!(story_step(&window, cx), began + 2);
+    cx.simulate_keystrokes("left");
+    assert_eq!(story_step(&window, cx), began + 1);
+
+    // Quiz: a letter answers, Enter is "Try again" and then "Next".
+    cx.simulate_keystrokes("secondary-3");
+    step(cx);
+    let (answer, choices) = window.read_with(cx, |window, _| {
+        let quiz = &window.project.as_ref().unwrap().quiz;
+        let question = quiz
+            .current_question()
+            .expect("the sample project has a quiz");
+        (question.answer, question.choices.len())
+    });
+    let letters = ["a", "b", "c", "d"];
+    let wrong = (0..choices).find(|choice| *choice != answer).unwrap();
+    cx.simulate_keystrokes(letters[wrong]);
+    let offered = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().quiz.second_try
+    });
+    if choices > 2 {
+        assert!(
+            matches!(offered, Some(QuizSecondTry::Offered(choice)) if choice == wrong),
+            "a wrong first answer offers a second try"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes(letters[answer]);
+    }
+    let answered = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let quiz = &window.project.as_ref().unwrap().quiz;
+            (
+                quiz.is_current_answered(),
+                quiz.question_index,
+                quiz.finished,
+            )
+        })
+    };
+    let (is_answered, question, _) = answered(&window, cx);
+    assert!(is_answered, "the question is answered");
+    cx.simulate_keystrokes("enter");
+    let (_, next, finished) = answered(&window, cx);
+    assert!(
+        next == question + 1 || finished,
+        "Enter goes to the next question"
+    );
+
+    // Changes: Down opens the first changed file, Escape goes back.
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(&window, cx, "the changes are read", |window| {
+        window.project.as_ref().unwrap().changes.impact.is_some()
+    });
+    let changed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window
+                .project
+                .as_ref()
+                .unwrap()
+                .changes
+                .selected_file
+                .clone()
+        })
+    };
+    assert_eq!(changed(&window, cx), None);
+    cx.simulate_keystrokes("down");
+    assert_eq!(changed(&window, cx).as_deref(), Some("src/format.ts"));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(changed(&window, cx), None);
+}
+
+#[gpui::test]
+fn every_tab_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    use_every_tab_with_the_keyboard(false, cx);
+}
+
+#[gpui::test]
+fn every_tab_can_be_used_with_the_keyboard_alone_with_less_motion(cx: &mut TestAppContext) {
+    use_every_tab_with_the_keyboard(true, cx);
+}
+
+#[gpui::test]
+fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("quiz-click");
+    let (window, cx) = open_window(&project, false, cx);
+
+    cx.simulate_keystrokes("secondary-3");
+    let_the_building_settle(&window, cx);
+
+    // The first lettered block that can be seen, and where it is drawn.
+    let (choice, answer, place) = window.update(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        let scene = window.stack.scene_for(&proj.root, &proj.index);
+        let answer = proj
+            .quiz
+            .current_question()
+            .expect("the sample project has a quiz")
+            .answer;
+        quiz_choice_blocks(&proj.quiz, &proj.index, &scene)
+            .into_iter()
+            .find_map(|(choice, block)| Some((choice, answer, window.stack.place_of(&block)?)))
+            .expect("a lettered block is drawn")
+    });
+
+    cx.simulate_click(place, Modifiers::none());
+
+    window.read_with(cx, |window, _| {
+        let quiz = &window.project.as_ref().unwrap().quiz;
+        if choice == answer {
+            assert!(
+                quiz.is_current_answered(),
+                "the right block answers the question"
+            );
+        } else {
+            assert!(
+                matches!(quiz.second_try, Some(QuizSecondTry::Offered(wrong)) if wrong == choice)
+                    || quiz.is_current_answered(),
+                "a wrong block counts as the answer that was picked"
+            );
+        }
+    });
+}
+
+#[gpui::test]
+fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("changes-click");
+    let (window, cx) = open_window(&project, false, cx);
+
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(&window, cx, "the changes are read", |window| {
+        window.project.as_ref().unwrap().changes.impact.is_some()
+    });
+    let_the_building_settle(&window, cx);
+
+    let place = window.update(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert_eq!(proj.changes.selected_file, None);
+        let scene = window.stack.scene_for(&proj.root, &proj.index);
+        let block = scene
+            .block_id_of("src/format.ts")
+            .expect("the changed file has a block");
+        window
+            .stack
+            .place_of(&block)
+            .expect("the changed block is drawn")
+    });
+
+    cx.simulate_click(place, Modifiers::none());
+
+    let shown = window.read_with(cx, |window, _| {
+        window
+            .project
+            .as_ref()
+            .unwrap()
+            .changes
+            .selected_file
+            .clone()
+    });
+    assert_eq!(shown.as_deref(), Some("src/format.ts"));
+}

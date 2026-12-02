@@ -447,6 +447,44 @@ impl StackState {
         Some(scene.floors[floor].blocks[block].id.clone())
     }
 
+    /// A place of the window where this block was drawn last: the middle
+    /// of what can be seen of it. For a test that clicks on a block.
+    /// `None` when the block is not drawn, or when others hide it.
+    #[cfg(test)]
+    pub fn place_of(&self, id: &str) -> Option<Point<Pixels>> {
+        let drawn = self.painted_at.get()?;
+        let (left, top) = (f32::from(drawn.origin.x), f32::from(drawn.origin.y));
+        let (wide, high) = (f32::from(drawn.size.width), f32::from(drawn.size.height));
+        let mut places: Vec<(f32, f32)> = Vec::new();
+        let mut y = top;
+        while y < top + high {
+            let mut x = left;
+            while x < left + wide {
+                if self
+                    .block_under(gpui::point(gpui::px(x), gpui::px(y)))
+                    .as_deref()
+                    == Some(id)
+                {
+                    places.push((x, y));
+                }
+                x += 2.0;
+            }
+            y += 2.0;
+        }
+        let count = places.len() as f32;
+        let middle = (
+            places.iter().map(|place| place.0).sum::<f32>() / count,
+            places.iter().map(|place| place.1).sum::<f32>() / count,
+        );
+        let at = |(x, y): (f32, f32)| gpui::point(gpui::px(x), gpui::px(y));
+        let first = *places.first()?;
+        if self.block_under(at(middle)).as_deref() == Some(id) {
+            Some(at(middle))
+        } else {
+            Some(at(first))
+        }
+    }
+
     pub fn press(&mut self, position: Point<Pixels>) {
         self.drag = Some((position, position, false));
     }
