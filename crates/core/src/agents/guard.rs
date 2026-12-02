@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Set by `stop_all`: no program starts after it.
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -49,9 +50,26 @@ struct Entry {
     /// The program's process id, and on Unix its process group.
     pid: u32,
     folder: PathBuf,
+    /// The run is ending: its `Guard` is ending the program and removing
+    /// the folder, and may have closed the Job already.
+    done: bool,
     /// The Job's handle, as a number, while the `Guard` holds it open.
     #[cfg(windows)]
     job: Option<usize>,
+}
+
+/// Removes `folder`, trying again for up to `patience`: on Windows a
+/// folder cannot go while a program that is ending still runs in it.
+fn remove_folder(folder: &Path, patience: Duration) {
+    let deadline = Instant::now() + patience;
+    loop {
+        match std::fs::remove_dir_all(folder) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if Instant::now() >= deadline => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 fn running() -> MutexGuard<'static, Vec<Entry>> {
@@ -70,15 +88,17 @@ pub(super) fn stopped() -> bool {
 /// task folders. No program starts after it in this process: a run that
 /// is going ends as stopped (`RunError::Cancelled`), and a new one ends
 /// so at once. For the end of und: a second Ctrl-C, or the app quitting.
-/// It does not wait for the runs to return.
+/// It does not wait for the runs to return; it waits up to five seconds
+/// for the task folders to go (on Windows, the programs must end first).
 pub fn stop_all() {
     let running = running();
     STOPPED.store(true, Ordering::SeqCst);
-    for entry in running.iter() {
+    for entry in running.iter().filter(|entry| !entry.done) {
         #[cfg(windows)]
         match entry.job {
-            // SAFETY: the `Guard` that owns the handle removes its entry,
-            // under this same lock, before it closes the handle.
+            // SAFETY: the `Guard` that owns the handle marks its entry
+            // done, under this same lock, before it closes the handle, and
+            // done entries are skipped here.
             Some(job) => unsafe {
                 windows_sys::Win32::System::JobObjects::TerminateJobObject(job as _, 1);
             },
@@ -86,7 +106,13 @@ pub fn stop_all() {
         }
         #[cfg(unix)]
         kill_group(entry.pid);
-        let _ = std::fs::remove_dir_all(&entry.folder);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for entry in running.iter() {
+        remove_folder(
+            &entry.folder,
+            deadline.saturating_duration_since(Instant::now()),
+        );
     }
 }
 
@@ -94,6 +120,7 @@ pub fn stop_all() {
 pub(super) struct Guard {
     id: u64,
     pid: u32,
+    folder: PathBuf,
     #[cfg(unix)]
     watchdog: Option<Child>,
     #[cfg(windows)]
@@ -135,6 +162,7 @@ pub(super) fn spawn(command: &mut Command, folder: &Path) -> std::io::Result<(Ch
     let guard = Guard {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
         pid: child.id(),
+        folder: folder.to_path_buf(),
         #[cfg(unix)]
         watchdog: watchdog(child.id()).ok(),
         #[cfg(windows)]
@@ -152,6 +180,7 @@ pub(super) fn spawn(command: &mut Command, folder: &Path) -> std::io::Result<(Ch
         id: guard.id,
         pid: guard.pid,
         folder: folder.to_path_buf(),
+        done: false,
         #[cfg(windows)]
         job: guard.job.as_ref().map(|job| job.0 as usize),
     });
@@ -189,7 +218,12 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        running().retain(|entry| entry.id != self.id);
+        // Marked first, so `stop_all` leaves the program (and the Job's
+        // handle) alone from here on; taken off the list only once the
+        // task folder is gone, so an exit in between still removes it.
+        if let Some(entry) = running().iter_mut().find(|entry| entry.id == self.id) {
+            entry.done = true;
+        }
         #[cfg(unix)]
         if let Some(mut watchdog) = self.watchdog.take() {
             // Killed before its pipe closes, so it never acts.
@@ -199,6 +233,8 @@ impl Drop for Guard {
         // The Job closes here, and with it whatever is still in it.
         #[cfg(windows)]
         drop(self.job.take());
+        remove_folder(&self.folder, Duration::from_secs(2));
+        running().retain(|entry| entry.id != self.id);
     }
 }
 
