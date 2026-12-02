@@ -19,6 +19,7 @@
 //! for descriptions and stores the answers.
 
 pub mod agents;
+pub mod body_hash;
 pub mod catchup;
 pub mod enrich;
 pub mod explain;

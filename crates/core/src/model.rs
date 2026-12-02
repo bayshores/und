@@ -344,6 +344,12 @@ pub struct Node {
     /// Exact line count of the file or symbol span when known.
     #[serde(default)]
     pub loc: Option<u32>,
+    /// A hash of the function's or class's own lines, kept by the scan
+    /// (see `body_hash`). `None` when it is not known: a node that is not a
+    /// function or class, or a map saved before the hash existed. Not
+    /// knowing is never the same as having changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
