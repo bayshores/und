@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::lang::{is_test_path, FileClass, Lang};
 use crate::model::{
-    Confidence, DefKind, Edge, EdgeKind, FileFacts, Graph, ImportKind, Node, NodeKind, Ref, RefKind,
+    Confidence, DataAccess, DataShape, DataUse, DefKind, Edge, EdgeKind, FileFacts, Graph,
+    ImportKind, Node, NodeKind, Ref, RefKind,
 };
 use go::GoResolver;
 use python::PythonResolver;
@@ -1814,6 +1815,9 @@ impl<'a> Linker<'a> {
             }
         }
 
+        // ---- data kept in memory, and the functions that read or change it ----
+        self.link_data(&mut nodes, &mut edges);
+
         // ---- requests: a web app's request -> the server code that answers it ----
         http::link_requests(self.files, &self.def_ids, &mut |from, to, line| {
             edges.add(
@@ -1834,6 +1838,192 @@ impl<'a> Linker<'a> {
             stats,
             unlinked,
         }
+    }
+}
+
+/// A piece of data, addressed as (index of its file, index in its
+/// `FileFacts::data`).
+type DataRef = (usize, usize);
+
+impl Linker<'_> {
+    /// Data nodes, and `reads` and `writes` edges from the functions that
+    /// name them. A use is linked only when its name leads to exactly this
+    /// data: through the file's own top level, an import, the files of the
+    /// same Go package, or `module.NAME` and `Class.NAME`. Nothing is
+    /// guessed from a name alone.
+    fn link_data(&self, nodes: &mut Vec<Node>, edges: &mut EdgeSet) {
+        // Graph id of each piece of data; `None` when a function or class
+        // already has that id.
+        let mut data_ids: Vec<Vec<Option<String>>> = Vec::with_capacity(self.files.len());
+        for (file_index, file) in self.files.iter().enumerate() {
+            let Some(facts) = &file.facts else {
+                data_ids.push(Vec::new());
+                continue;
+            };
+            let taken: HashSet<&str> = self.def_ids[file_index]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut ids = Vec::with_capacity(facts.data.len());
+            for data in &facts.data {
+                let (id, parent) = match data.parent {
+                    Some(class) => {
+                        let class_id = &self.def_ids[file_index][class];
+                        (format!("{class_id}.{}", data.name), class_id.clone())
+                    }
+                    None => (format!("{}#{}", file.path, data.name), file.path.clone()),
+                };
+                if taken.contains(id.as_str()) {
+                    ids.push(None);
+                    continue;
+                }
+                edges.add(
+                    &parent,
+                    &id,
+                    EdgeKind::Contains,
+                    Confidence::Exact,
+                    Some(data.start_line),
+                );
+                nodes.push(Node {
+                    id: id.clone(),
+                    kind: NodeKind::Data,
+                    subkind: None,
+                    name: data.name.clone(),
+                    path: Some(file.path.clone()),
+                    start_line: Some(data.start_line),
+                    end_line: Some(data.end_line),
+                    parent: Some(parent),
+                    exported: data.exported,
+                    signature: Some(data.signature.clone()),
+                    doc: data.doc.clone(),
+                    summary: None,
+                    loc: Some(data.end_line.saturating_sub(data.start_line) + 1),
+                });
+                ids.push(Some(id));
+            }
+            data_ids.push(ids);
+        }
+
+        for (file_index, file) in self.files.iter().enumerate() {
+            let Some(facts) = &file.facts else { continue };
+            for data_use in &facts.data_uses {
+                let Some(def) = data_use.in_def else { continue };
+                let Some((data_file, data)) = self.resolve_data(file_index, data_use) else {
+                    continue;
+                };
+                let Some(dst) = &data_ids[data_file][data] else {
+                    continue;
+                };
+                let shape = self.files[data_file]
+                    .facts
+                    .as_ref()
+                    .map(|facts| facts.data[data].shape);
+                let kind = match (data_use.access, shape) {
+                    (DataAccess::Write, _) | (DataAccess::Change, Some(DataShape::Collection)) => {
+                        EdgeKind::Writes
+                    }
+                    _ => EdgeKind::Reads,
+                };
+                edges.add(
+                    &self.def_ids[file_index][def],
+                    dst,
+                    kind,
+                    Confidence::Exact,
+                    Some(data_use.line),
+                );
+            }
+        }
+    }
+
+    /// The data a use names, if its name leads to exactly one.
+    fn resolve_data(&self, file: usize, data_use: &DataUse) -> Option<DataRef> {
+        let name = data_use.name.as_str();
+        let Some(qualifier) = &data_use.qualifier else {
+            if let Some(data) = self.data_in(file, name, None) {
+                return Some((file, data));
+            }
+            let facts = self.facts(file)?;
+            if let Some(&(import, name_index)) = self.bindings[file].get(name) {
+                let imported = &facts.imports[import].names[name_index].name;
+                if imported == "*" {
+                    return None;
+                }
+                let target = self.target_file(file, import)?;
+                return self.data_export(target, imported, 5);
+            }
+            // Go: the files of one folder that say the same `package`
+            // share their top-level names.
+            if self.lang(file) == Some(Lang::Go) {
+                let package = *self.package_of_dir.get(dir_of(&self.files[file].path))?;
+                return self.packages[package].iter().find_map(|&member| {
+                    let same_package = self.facts(member)?.package == facts.package;
+                    let data = self.data_in(member, name, None).filter(|_| same_package)?;
+                    Some((member, data))
+                });
+            }
+            return None;
+        };
+        match self.lookup(file, qualifier, data_use.in_def) {
+            Lookup::Namespace(target) => self.data_export(target, name, 5),
+            Lookup::Package(package) => self.packages[package]
+                .iter()
+                .find_map(|&member| Some((member, self.data_in(member, name, None)?))),
+            Lookup::Def((class_file, class)) => {
+                let is_class = self.facts(class_file)?.defs[class].kind == DefKind::Class;
+                let data = self
+                    .data_in(class_file, name, Some(class))
+                    .filter(|_| is_class)?;
+                Some((class_file, data))
+            }
+            _ => None,
+        }
+    }
+
+    /// Data called `name` at the top level of `file` (`class: None`) or in
+    /// one of its classes.
+    fn data_in(&self, file: usize, name: &str, class: Option<usize>) -> Option<usize> {
+        self.facts(file)?
+            .data
+            .iter()
+            .position(|data| data.parent == class && data.name == name)
+    }
+
+    /// The data `file` offers under `name`: its own, or one it imports and
+    /// passes on (`export { X } from "./y"`, Rust's `pub use`, and the
+    /// names a Python package's `__init__.py` imports).
+    fn data_export(&self, file: usize, name: &str, depth: u8) -> Option<DataRef> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some(data) = self.data_in(file, name, None) {
+            return Some((file, data));
+        }
+        let facts = self.facts(file)?;
+        // `export { local as name }`
+        for export in facts.exports.iter().filter(|e| e.exported == name) {
+            if let Some(data) = self.data_in(file, &export.local, None) {
+                return Some((file, data));
+            }
+        }
+        let python = self.lang(file) == Some(Lang::Python);
+        for (import_index, import) in facts.imports.iter().enumerate() {
+            let passes_on = import.kind == ImportKind::ReExport
+                || (python && import.kind == ImportKind::Import);
+            if !passes_on {
+                continue;
+            }
+            for imported in &import.names {
+                if imported.local != name || imported.name == "*" {
+                    continue;
+                }
+                if let Some(target) = self.target_file(file, import_index) {
+                    if let Some(found) = self.data_export(target, &imported.name, depth - 1) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

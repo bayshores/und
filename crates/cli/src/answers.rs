@@ -380,3 +380,43 @@ pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_a_piece_of_data_says_who_reads_and_writes_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+        let db = std::env::temp_dir().join(format!("und-answers-data-{}.db", std::process::id()));
+        let report = scan(&ScanOptions {
+            root,
+            db_path: Some(db.clone()),
+            force: true,
+        })
+        .unwrap();
+        let text = query_text(
+            QueryKind::About,
+            &Store::open(&report.db_path).unwrap(),
+            "SCANS",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&db);
+        let file = "backend/app/api/scans.py";
+        assert!(
+            text.starts_with(&format!("data       {file}:6-6")),
+            "{text}"
+        );
+        assert!(text.contains("SCANS: dict[str, bytes] = {}"), "{text}");
+        for line in [
+            "used by (5):",
+            "create_scan  [reads]",
+            "create_scan  [writes]",
+            "get_scan  [reads]",
+            "list_scans  [reads]",
+            "upload_video  [writes]",
+        ] {
+            assert!(text.contains(line), "{line} is missing from:\n{text}");
+        }
+    }
+}
