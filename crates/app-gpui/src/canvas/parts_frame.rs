@@ -2451,6 +2451,9 @@ fn rest_block_names(
         for (s, slab) in ground.slabs.iter().enumerate() {
             for (b, block) in slab.blocks.iter().enumerate() {
                 let name = &words.blocks[g][s][b];
+                if name.is_empty() {
+                    continue;
+                }
                 let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let top = slab.area.y + slab.area.height + a.height;
@@ -3406,7 +3409,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             taken.extend(
                 crate::canvas::parts_commands::sign_places(scene, view, said, measure)
                     .into_iter()
-                    .flatten(),
+                    .flatten()
+                    .map(|place| place.bounds),
             );
         }
         let mut busy = busy_shapes(scene, view, words, measure);
@@ -3939,6 +3943,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     continue;
                 }
                 let name = &words.blocks[g][s][b];
+                if name.is_empty() {
+                    continue;
+                }
                 let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let top = slab.area.y + slab.area.height * slab_grow + a.height * grow;
@@ -4175,9 +4182,29 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }));
             ((raw - 0.55) / 0.45).clamp(0.0, 1.0)
         };
-        crate::canvas::parts_commands::sign_ops(
+        let places = crate::canvas::parts_commands::sign_ops(
             &mut ops, scene, &view, said, measure, colors, &shown,
         );
+        // A click on a sign follows its command, as Enter does; on a
+        // command that leads nowhere it opens its code.
+        for (slab, place) in places.iter().enumerate() {
+            let Some(place) = place else { continue };
+            let from = BlockRef {
+                ground: 0,
+                slab,
+                block: 0,
+            };
+            let target = scene
+                .bridges
+                .iter()
+                .position(|bridge| bridge.from_block == Some(from))
+                .map_or(Target::Block(from), Target::Bridge);
+            hits.push(Hit {
+                target,
+                area: place.bounds,
+                group: 0,
+            });
+        }
     }
 
     // A tag on each bridge: its method and path, where it covers no
