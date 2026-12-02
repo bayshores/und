@@ -31,6 +31,7 @@ use crate::canvas::draw::key::{
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::lights;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
@@ -165,6 +166,10 @@ pub enum Thing {
     Caret,
     /// The sentence of a refused feature name.
     Refused,
+    /// The paragraph the person can say out loud (board C2).
+    Said,
+    /// The gold edge of a block whose function went dim (board C2).
+    Dimmed(BlockRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -188,6 +193,9 @@ pub enum NoteKind {
     Changed(u8),
     /// "these didn't change", with a line to each feature that did not.
     Unchanged,
+    /// "changed since you understood it", on the dim function number `n`
+    /// of board C2.
+    Dimmed(u8),
 }
 
 impl NoteKind {
@@ -203,7 +211,7 @@ impl NoteKind {
             NoteKind::Finished => 1,
             NoteKind::Said(_) => 2,
             NoteKind::Unchanged => 0,
-            NoteKind::Changed(n) => 1 + usize::from(n) % 2,
+            NoteKind::Changed(n) | NoteKind::Dimmed(n) => 1 + usize::from(n) % 2,
         }
     }
 }
@@ -255,6 +263,10 @@ pub enum ActionKey {
     Hide,
     /// Next to a typed name, Enter: keeps it.
     KeepName,
+    /// With the lights on, Enter: walks the next feature to light.
+    LightUp,
+    /// With the lights on, C: copies the paragraph to say out loud.
+    CopySaid,
 }
 
 impl ActionKey {
@@ -268,7 +280,9 @@ impl ActionKey {
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::WalkThis
-            | ActionKey::KeepName => "Enter",
+            | ActionKey::KeepName
+            | ActionKey::LightUp => "Enter",
+            ActionKey::CopySaid => "C",
             ActionKey::Rename => "R",
             ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
@@ -307,6 +321,8 @@ impl ActionKey {
             ActionKey::Rename => "rename it",
             ActionKey::Hide => "hide it",
             ActionKey::KeepName => "keep this name",
+            ActionKey::LightUp => "light it up",
+            ActionKey::CopySaid => "copy what i can say",
         }
     }
 
@@ -325,6 +341,7 @@ impl ActionKey {
                 | ActionKey::Walk
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
+                | ActionKey::LightUp
         )
     }
 }
@@ -1526,6 +1543,7 @@ fn note_pieces(
         | NoteKind::Reading
         | NoteKind::Finished
         | NoteKind::Changed(_)
+        | NoteKind::Dimmed(_)
         | NoteKind::Unchanged => Vec::new(),
     }
 }
@@ -1708,6 +1726,8 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
         NoteKind::Finished => (false, point(260.0, -170.0), NOTE_WIDTH),
         NoteKind::Changed(n) if n % 2 == 0 => (true, point(-120.0, -70.0), WARNING_WIDTH),
         NoteKind::Changed(_) => (false, point(120.0, 70.0), WARNING_WIDTH),
+        NoteKind::Dimmed(n) if n % 2 == 0 => (true, point(-140.0, 150.0), WARNING_WIDTH),
+        NoteKind::Dimmed(_) => (false, point(140.0, 150.0), WARNING_WIDTH),
         NoteKind::Unchanged => (false, point(150.0, -90.0), NOTE_WIDTH),
     }
 }
@@ -3086,6 +3106,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let explained = mode
         .explained
         .filter(|_| (following.is_none() || walking) && found.is_none() && !bare);
+    // Board C2: what the person explained is lit.
+    let lights = explained
+        .filter(|_| following.is_none())
+        .and_then(|ex| ex.lights());
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -3159,6 +3183,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if explained.is_some_and(|ex| ex.out_of_date().is_some()) => {
             keys.extend([ActionKey::Update, ActionKey::Later]);
         }
+        (None, _) if lights.is_some() => {
+            let lights = lights.expect("lights are on");
+            if lights.next.is_some() {
+                keys.push(ActionKey::LightUp);
+            }
+            if !lights.said.is_empty() {
+                keys.push(ActionKey::CopySaid);
+            }
+        }
         (None, _) if explained.is_some() => {
             if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
@@ -3191,12 +3224,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if bare {
         keys.clear();
     }
-    let words_of = |key: ActionKey| match (key, mode.walk) {
-        (ActionKey::Walk, Some(name)) => format!("walk me through {}", name.to_lowercase()),
+    let next_light = lights.and_then(|lights| lights.next.as_ref());
+    let words_of = |key: ActionKey| match (key, mode.walk, next_light) {
+        (ActionKey::Walk, Some(name), _) => format!("walk me through {}", name.to_lowercase()),
+        (ActionKey::LightUp, _, Some((name, _))) => format!("light up {name}"),
         _ => key.words().to_string(),
     };
     let tail_of = |key: ActionKey| match (key, explained.and_then(|ex| ex.out_of_date())) {
         (ActionKey::Update, Some(out)) => features::update_tail(out, colors, KEY_WORDS_SIZE),
+        (ActionKey::LightUp, _) => next_light
+            .map(|(_, minutes)| lights::light_up_tail(*minutes, colors, KEY_WORDS_SIZE))
+            .unwrap_or_default(),
         _ => Vec::new(),
     };
     let (key_places, row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
@@ -3216,12 +3254,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         size: size(room.0, room.1 - (row_y - 34.0)),
     };
 
+    // Board C2: the paragraph to say out loud, in a column at the right;
+    // the picture keeps to the left of it.
+    let said = lights.filter(|lights| !lights.said.is_empty()).map(|view| {
+        let (x, width, size) = lights::said_column(room.0);
+        let pieces = lights::said_pieces(view, colors, size);
+        let laid = lay_out(&pieces, width, size * lights::SAID_LINE, measure);
+        (pieces, laid, x)
+    });
+    let fit_width = mode
+        .fit_width
+        .or(said.as_ref().map(|(_, _, x)| x - SAID_GAP));
+
     // A headline of two lines and the mark push the picture down.
     let picture_top = explained.map(|_| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
     let view = FrameView::framed(
         scene,
         camera,
-        (mode.fit_width.unwrap_or(room.0), room.1),
+        (fit_width.unwrap_or(room.0), room.1),
         bare,
         picture_top,
     );
@@ -3230,7 +3280,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let view = match view {
         Some(view) if explained.is_some() => {
             let need = names_need(&view, scene, words, measure);
-            let width = mode.fit_width.unwrap_or(room.0);
+            let width = fit_width.unwrap_or(room.0);
             let top = picture_top.unwrap_or(PICTURE_TOP);
             let middle = point(width / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
             // As far as every block, and the names of the parts and the
@@ -3334,7 +3384,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 way,
                 at,
                 camera,
-                (mode.fit_width.unwrap_or(room.0), room.1),
+                (fit_width.unwrap_or(room.0), room.1),
                 picture_top.unwrap_or(PICTURE_TOP),
                 measure,
             )
@@ -3344,6 +3394,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }),
         (view, _) => view,
     };
+
+    // The paragraph stands beside the middle of the picture.
+    let said = said.map(|(pieces, laid, x)| {
+        let top = picture_top.unwrap_or(PICTURE_TOP);
+        let middle = (top + room.1 - PICTURE_BOTTOM) / 2.0;
+        let y = (middle - laid.size().1 / 2.0).max(top);
+        (pieces, laid, point(x, y))
+    });
 
     // The notes: their dots, sentences and places. While a request is
     // followed the reading panel speaks instead.
@@ -3364,6 +3422,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let gliding_back = mode.walk_view.is_some();
     if let (Some(view), None, false, false) = (&view, &following, bare, gliding_back) {
         let mut taken = vec![line_bounds, row_bounds];
+        // The paragraph's whole column: a note above or below it would
+        // read as part of it.
+        if let Some((_, laid, origin)) = &said {
+            taken.push(Bounds {
+                origin: point(origin.x - SAID_GAP / 2.0, 0.0),
+                size: size(laid.size().0 + SAID_GAP / 2.0, room.1),
+            });
+        }
         // Nor do they come near a part's name: a note beside it on the
         // same line would read as one sentence with it.
         // On its own line, twice as far: the eye runs along a line.
@@ -3443,6 +3509,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 kinds.extend((0..changed).map(|n| NoteKind::Changed(n as u8)));
                 if !ex.unchanged_grounds(scene).is_empty() {
                     kinds.push(NoteKind::Unchanged);
+                }
+                if let Some(lights) = ex.lights() {
+                    let dimmed = lights.dim_blocks(scene).len().min(DIMMED_NOTES);
+                    kinds.extend((0..dimmed).map(|n| NoteKind::Dimmed(n as u8)));
                 }
                 kinds
             }
@@ -3532,6 +3602,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .and_then(|ex| ex.changed_grounds(scene).get(usize::from(n)).copied())
                     .map(|(g, _)| on_ground(g)),
                 NoteKind::Unchanged => unchanged.first().copied(),
+                NoteKind::Dimmed(n) => explained
+                    .and_then(|ex| ex.lights())
+                    .and_then(|lights| lights.dim_blocks(scene).get(usize::from(n)).map(|d| d.0))
+                    .map(on_block),
             };
             let Some(anchor) = anchor else {
                 continue;
@@ -3566,6 +3640,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .unwrap_or_default(),
                 (NoteKind::Unchanged, _) => explained
                     .map(|ex| features::unchanged_pieces(&ex, colors, NOTE_SIZE))
+                    .unwrap_or_default(),
+                (NoteKind::Dimmed(n), _) => explained
+                    .and_then(|ex| ex.lights())
+                    .and_then(|lights| {
+                        let dims = lights.dim_blocks(scene);
+                        let (_, dim) = dims.get(usize::from(n))?;
+                        Some(crate::canvas::lights::dim_pieces(
+                            dim, colors, NOTE_SIZE, PLACE_SIZE,
+                        ))
+                    })
                     .unwrap_or_default(),
                 _ => note_pieces(kind, words, scene, colors),
             };
@@ -3799,12 +3883,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let faces = match (&following, found) {
                     (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
                     (None, Some(found)) => faces_for(found.look(StopOn::Block(at)), faces, colors),
-                    (None, None) => {
-                        match explained.and_then(|ex| ex.look(scene, StopOn::Block(at))) {
-                            Some(look) => features::faces(look, faces, colors),
-                            None => faces,
-                        }
-                    }
+                    (None, None) => match (
+                        lights,
+                        explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
+                    ) {
+                        // Each light comes on in turn.
+                        (Some(lights), _) => blend_faces(
+                            features::faces(Look::Dim, faces, colors),
+                            features::faces(Look::Done, faces, colors),
+                            lights.share(scene.block(at).node, t, rm),
+                        ),
+                        (None, Some(look)) => features::faces(look, faces, colors),
+                        (None, None) => faces,
+                    },
                 };
                 let shown = Shown {
                     area,
@@ -3813,6 +3904,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: 0.0,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Block(at));
+                // A function that changed since the person understood it
+                // has a gold edge.
+                if lights.is_some_and(|lights| lights.is_dim(scene.block(at).node)) {
+                    let outline = box_outline(&view, &area);
+                    let alpha = shown.alpha;
+                    ops.push(DrawOp::Ring {
+                        points: outline.clone(),
+                        width: 7.0,
+                        color: colors.warning.opacity(0.16 * alpha),
+                        what: Thing::Dimmed(at),
+                    });
+                    ops.push(DrawOp::Ring {
+                        points: outline,
+                        width: 1.5,
+                        color: colors.warning.opacity(alpha),
+                        what: Thing::Dimmed(at),
+                    });
+                }
             }
             PartsItem::Bridge(b) => {
                 let grow = bridge_grow(t, bridge_rank(b), rm);
@@ -3831,6 +3940,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     }
                     // The places found stand on the boxes; every bridge is dim.
                     None if found.is_some() => faces_for(Look::Dim, colors.bridge, colors),
+                    None if lights.is_some() => {
+                        let lights = lights.expect("lights are on");
+                        blend_faces(
+                            features::faces(Look::Dim, colors.bridge, colors),
+                            features::faces(Look::Done, colors.bridge, colors),
+                            lights.bridge_share(scene, &scene.bridges[b], t, rm),
+                        )
+                    }
                     None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
                         Some(look) => features::faces(look, colors.bridge, colors),
                         None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
@@ -3958,7 +4075,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 {
                     continue;
                 }
-                let color = look.map_or(colors.text, |look| name_color(look, colors));
+                let color = match lights {
+                    // Dim names stay readable; a lit one turns dark on its
+                    // pale roof as its light comes on.
+                    Some(lights) => mix(
+                        lights::dim_words(colors),
+                        name_color(Look::Done, colors),
+                        lights.share(block.node, t, rm),
+                    ),
+                    None => look.map_or(colors.text, |look| name_color(look, colors)),
+                };
                 ops.push(DrawOp::Text {
                     text: name.clone(),
                     at: point(
@@ -4032,7 +4158,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let top = picture_top.unwrap_or(PICTURE_TOP) - 24.0;
         let bottom = room.1 - PICTURE_BOTTOM + 24.0;
         area.origin.x >= SIDE_ROOM
-            && area.origin.x + area.size.width <= mode.fit_width.unwrap_or(room.0) - SIDE_ROOM
+            && area.origin.x + area.size.width <= fit_width.unwrap_or(room.0) - SIDE_ROOM
             && area.origin.y >= top
             && area.origin.y + area.size.height <= bottom
     };
@@ -4099,7 +4225,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             measure,
             typed_name,
             |g| {
-                if rm {
+                // With the lights on, the name of a feature not lit yet is
+                // dim.
+                let dim = match (lights, scene.grounds[g].feature) {
+                    (Some(lights), Some(f)) if !lights.lit_features.contains(&f) => UNLIT_NAME,
+                    _ => 1.0,
+                };
+                dim * if rm {
                     1.0
                 } else {
                     crate::anim::ease_out_cubic(
@@ -4111,7 +4243,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // A name the window would cut (the view frames a walked
         // feature's stops) is left out whole, and so is one that falls into
         // the top line or the keys.
-        let width = mode.fit_width.unwrap_or(room.0);
+        let width = fit_width.unwrap_or(room.0);
         let cut: Vec<usize> = boxes
             .iter()
             .filter(|(_, area)| {
@@ -4336,7 +4468,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 );
                 let color = match plan.kind {
                     NoteKind::Said(_) => colors.claim.opacity(0.8),
-                    NoteKind::Changed(_) => colors.warning.opacity(0.8),
+                    NoteKind::Changed(_) | NoteKind::Dimmed(_) => colors.warning.opacity(0.8),
                     _ => colors.note_line,
                 };
                 ops.push(DrawOp::Line {
@@ -4468,6 +4600,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Thing::TopLine,
     );
 
+    // The paragraph to say out loud.
+    if let (Some((pieces, laid, origin)), Some(view)) = (&said, lights) {
+        let arrive = view.said_arrival(t, rm);
+        text_ops(
+            &mut ops,
+            laid,
+            pieces,
+            *origin,
+            |_| (arrive, (1.0 - arrive) * 6.0),
+            Thing::Said,
+        );
+    }
+
     // The key row.
     let breath = breathing(t, rm);
     for (number, place) in key_places.iter().enumerate() {
@@ -4563,7 +4708,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             })
             .filter_map(|op| op_bounds(op, measure))
             .collect();
-        let room = mode.fit_width.unwrap_or(room.0);
+        let room = fit_width.unwrap_or(room.0);
         let covered = beside_name_ops(
             &mut ops, &mut hits, edit, name, &obstacles, room, colors, press, t, rm, measure,
         );
@@ -4648,6 +4793,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
 /// How far a hidden feature sinks, in pixels.
 const SINK_PX: f32 = 28.0;
+/// Between the picture and the paragraph of board C2.
+const SAID_GAP: f32 = 48.0;
+/// The most notes on functions that went dim, on board C2.
+const DIMMED_NOTES: usize = 2;
+/// The opacity of the name of a feature that is not lit yet.
+const UNLIT_NAME: f32 = 0.6;
+
+/// The faces between `a` (at 0) and `b` (at 1).
+fn blend_faces(a: Faces, b: Faces, share: f32) -> Faces {
+    Faces {
+        top: mix(a.top, b.top, share),
+        left: mix(a.left, b.left, share),
+        right: mix(a.right, b.right, share),
+        edge: mix(a.edge, b.edge, share),
+    }
+}
 /// Between a feature's name and the keys next to it, and between them.
 const BESIDE_GAP: f32 = 18.0;
 const BESIDE_KEY_GAP: f32 = 26.0;
@@ -4877,7 +5038,7 @@ fn fade_op(op: DrawOp, share: f32) -> DrawOp {
 
 /// The box a drawing command covers on the screen, for the shapes and
 /// words the keys next to a name must not cover.
-fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
+pub(crate) fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
     let around = |points: &[Pt]| {
         let first = *points.first()?;
         let (mut lo, mut hi) = (first, first);
@@ -5464,6 +5625,7 @@ mod tests {
                         | NoteKind::Reading
                         | NoteKind::Finished
                         | NoteKind::Changed(_)
+                        | NoteKind::Dimmed(_)
                         | NoteKind::Unchanged => unreachable!("no typed words or agent here"),
                     };
                     assert!(
