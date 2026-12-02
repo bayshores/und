@@ -348,6 +348,17 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
         is_light,
     );
 
+    let parts = derive_part_colors(
+        canvas_bg,
+        text_primary,
+        is_light,
+        PartSources {
+            blue: raw.ansi[4],
+            yellow: raw.ansi[3],
+            cyan: raw.ansi[6],
+        },
+    );
+
     let palette_dots = [
         raw.ansi[0].unwrap_or(base.palette_dots[0]),
         accent_danger,
@@ -398,6 +409,10 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
         accent_outgoing,
         accent_success,
         accent_danger,
+        accent_web_app: parts.web_app,
+        accent_server: parts.server,
+        accent_bridge: parts.bridge,
+        accent_warning: parts.warning,
         primary_cta_bg: text_primary,
         primary_cta_text: surface_primary,
         syntax_keyword,
@@ -411,6 +426,121 @@ fn build_safe_theme(raw: RawPalette) -> ThemeTokens {
         swatch_chip_bg: surface_elevated,
         swatch_bar_bg: accent_primary,
         palette_dots,
+    }
+}
+
+/// The colors of a theme that the part colors are derived from. A color the
+/// theme does not have is `None`, and the built-in theme of the same mode
+/// stands in for it.
+pub struct PartSources {
+    pub blue: Option<u32>,
+    pub yellow: Option<u32>,
+    pub cyan: Option<u32>,
+}
+
+/// The four colors for a web app, a server, a bridge and a warning.
+pub struct PartColors {
+    pub web_app: u32,
+    pub server: u32,
+    pub bridge: u32,
+    pub warning: u32,
+}
+
+/// Two part colors closer than this (distance in RGB, out of about 441)
+/// are too alike to tell apart in a picture.
+pub const PART_COLOR_MIN_DISTANCE: f64 = 40.0;
+
+/// How readable a part color must be on the canvas.
+pub const PART_COLOR_MIN_CONTRAST: f64 = 4.5;
+
+pub fn color_distance(a: u32, b: u32) -> f64 {
+    let (ar, ag, ab) = unpack(a);
+    let (br, bg, bb) = unpack(b);
+    let squares = (ar - br).powi(2) + (ag - bg).powi(2) + (ab - bb).powi(2);
+    squares.sqrt() * 255.0
+}
+
+/// Derives the web app, server, bridge and warning colors of a theme from
+/// its blue, yellow and cyan. Each one is made readable on the canvas. When
+/// a color is too close to one already chosen, the next try is the color of
+/// the built-in theme of the same mode, then that color pulled toward the text.
+pub fn derive_part_colors(
+    canvas_bg: u32,
+    text_primary: u32,
+    is_light: bool,
+    sources: PartSources,
+) -> PartColors {
+    let base = if is_light {
+        ThemeTokens::coastal_linen()
+    } else {
+        ThemeTokens::static_noir()
+    };
+    let warm_anchor = if is_light { 0x6B5A44 } else { 0xE8DCC8 };
+
+    // The web app is a calm, pale blue; the server a muted tan.
+    let web_app = (
+        sources
+            .blue
+            .map(|blue| mix(blue, text_primary, 0.3))
+            .unwrap_or(base.accent_web_app),
+        base.accent_web_app,
+    );
+    let bridge = (
+        sources.cyan.unwrap_or(base.accent_bridge),
+        base.accent_bridge,
+    );
+    let warning = (
+        sources.yellow.unwrap_or(base.accent_warning),
+        base.accent_warning,
+    );
+    let server = (
+        sources
+            .yellow
+            .map(|yellow| mix(yellow, warm_anchor, 0.45))
+            .unwrap_or(base.accent_server),
+        base.accent_server,
+    );
+
+    let mut chosen: Vec<u32> = Vec::with_capacity(4);
+    let mut pick = |(derived, fallback): (u32, u32)| -> u32 {
+        let mut candidates = vec![derived, fallback];
+        for step in [0.2, 0.4, 0.6] {
+            candidates.push(mix(fallback, text_primary, step));
+        }
+        let readable: Vec<u32> = candidates
+            .into_iter()
+            .map(|color| ensure_contrast(color, canvas_bg, PART_COLOR_MIN_CONTRAST, is_light))
+            .collect();
+        let gap = |color: u32| {
+            chosen
+                .iter()
+                .map(|&other| color_distance(color, other))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let color = readable
+            .iter()
+            .copied()
+            .find(|&color| gap(color) >= PART_COLOR_MIN_DISTANCE)
+            .unwrap_or_else(|| {
+                readable
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| gap(a).total_cmp(&gap(b)))
+                    .unwrap_or(derived)
+            });
+        chosen.push(color);
+        color
+    };
+
+    let web_app = pick(web_app);
+    let bridge = pick(bridge);
+    let warning = pick(warning);
+    let server = pick(server);
+    PartColors {
+        web_app,
+        server,
+        bridge,
+        warning,
     }
 }
 
@@ -675,5 +805,55 @@ palette = 7=#a9b1d6
         let ghostty = import_theme_bytes("ghostty-auto", None, SAMPLE_GHOSTTY.as_bytes())
             .expect("auto detect ghostty");
         assert_eq!(ghostty.mode, ThemeMode::Dark);
+    }
+
+    fn assert_distinct_readable_part_colors(theme: &ThemeTokens) {
+        let parts = [
+            theme.accent_web_app,
+            theme.accent_server,
+            theme.accent_bridge,
+            theme.accent_warning,
+        ];
+        for (i, a) in parts.iter().enumerate() {
+            assert!(
+                contrast_ratio(*a, theme.canvas_bg) >= PART_COLOR_MIN_CONTRAST,
+                "{}: {a:06X} is hard to read on the canvas",
+                theme.name
+            );
+            for b in &parts[..i] {
+                assert!(
+                    color_distance(*a, *b) >= PART_COLOR_MIN_DISTANCE,
+                    "{}: {a:06X} is too close to {b:06X}",
+                    theme.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn imported_themes_of_every_format_get_four_distinct_readable_part_colors() {
+        let ghostty = parse_ghostty("tokyo-night", SAMPLE_GHOSTTY).expect("parse ghostty");
+        let zed = parse_zed_json("fallback", SAMPLE_ZED_JSON).expect("parse zed");
+        let iterm =
+            parse_itermcolors("Midnight", SAMPLE_ITERM_XML.as_bytes()).expect("parse iterm");
+        for theme in [&ghostty, &zed, &iterm] {
+            assert_distinct_readable_part_colors(theme);
+        }
+    }
+
+    #[test]
+    fn imported_themes_with_a_dull_palette_still_get_distinct_part_colors() {
+        // Every color is the same grey, dark and light.
+        let dark = "background = #222222\nforeground = #dddddd\n\
+            palette = 3=#888888\npalette = 4=#888888\npalette = 6=#888888\n";
+        let light = "background = #f0f0f0\nforeground = #222222\n\
+            palette = 3=#888888\npalette = 4=#888888\npalette = 6=#888888\n";
+        for source in [dark, light] {
+            let theme = parse_ghostty("dull", source).expect("parse dull");
+            assert_distinct_readable_part_colors(&theme);
+        }
+        // A palette with no colors at all uses the built-in ones.
+        let bare = parse_ghostty("bare", "background = #101010\n").expect("parse bare");
+        assert_distinct_readable_part_colors(&bare);
     }
 }
