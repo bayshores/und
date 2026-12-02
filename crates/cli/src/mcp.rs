@@ -348,14 +348,15 @@ fn without_verbatim_prefix(root: &Path) -> PathBuf {
     }
 }
 
-/// On Windows, the path's prefix is a plain drive letter or none
-/// (`Path::components`); on other systems a path has no prefix.
+/// On Windows, the path's prefix is a drive letter, also in its `\\?\C:`
+/// form, or none (`Path::components`); on other systems a path has no
+/// prefix.
 fn path_has_plain_prefix(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(prefix)) = path.components().next() {
-            return matches!(prefix.kind(), Prefix::Disk(_));
+            return matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
         }
     }
     let _ = path;

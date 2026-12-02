@@ -5,11 +5,16 @@
 //! and sends the person's login to it.
 
 /// `path`, as text only, names no network place or device: no `\\`
-/// start (`\\host\share`, `\\?\UNC\...`, `\\.\pipe`), no colon but
-/// after a drive letter, and no part named like a Windows device (`CON`,
-/// `NUL`, `COM1`, ...). Judged the same on every system.
+/// start (`\\host\share`, `\\?\UNC\...`, `\\.\pipe`) but the
+/// `\\?\C:\` form of a drive that `canonicalize` gives on Windows, no
+/// colon but after a drive letter, and no part named like a Windows
+/// device (`CON`, `NUL`, `COM1`, ...). Judged the same on every system.
 pub fn is_plain(path: &str) -> bool {
     let text = path.replace('/', "\\");
+    let text = match text.strip_prefix("\\\\?\\") {
+        Some(rest) if is_drive(rest) => rest.to_string(),
+        _ => text,
+    };
     if text.starts_with("\\\\") {
         return false;
     }
@@ -18,6 +23,15 @@ pub fn is_plain(path: &str) -> bool {
         _ => &text[..],
     };
     !rest.contains(':') && !rest.split('\\').any(is_device_name)
+}
+
+/// `text` starts with a drive: `C:` alone or followed by `\`.
+fn is_drive(text: &str) -> bool {
+    match text.as_bytes() {
+        [drive, b':'] => drive.is_ascii_alphabetic(),
+        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 /// A file name Windows takes as a device, with any extension.
@@ -53,6 +67,7 @@ mod tests {
             "console.png",
             "com10.png",
             "lpt0.png",
+            "\\\\?\\C:\\Users\\me\\shot.png",
         ] {
             assert!(is_plain(plain), "{plain}");
         }
@@ -60,9 +75,11 @@ mod tests {
             "\\\\host\\share\\shot.png",
             "//host/share/shot.png",
             "\\\\?\\UNC\\host\\share\\shot.png",
-            "\\\\?\\C:\\shot.png",
             "\\\\.\\pipe\\name",
             "\\\\.\\COM1",
+            "\\\\?\\GLOBALROOT\\Device\\x",
+            "\\\\?\\C:shot.png:x",
+            "\\\\?\\\\host\\share",
             "shot.png:hidden",
             "C:\\temp\\x:y.png",
             "CON",
