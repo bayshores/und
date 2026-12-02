@@ -76,7 +76,7 @@ fn a_map_from_someone_else_is_not_shown_until_started_fresh() {
 
     // To this person, none of it is shown, and nothing can be added.
     let fresh =
-        format!("{FOREIGN_MAP}. Run `und scan --fresh` to replace it with a map of your own");
+        format!("{FOREIGN_MAP}. run `und scan --fresh` to replace it with a map of your own");
     for args in [
         vec!["explain", path],
         vec!["explain", path, "--task"],

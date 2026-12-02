@@ -153,7 +153,7 @@ fn a_foreign_database_shows_none_of_its_words() {
         assert!(error.is::<NotYours>());
         assert_eq!(
             error.to_string(),
-            format!("{FOREIGN_MAP}. Run `und scan --fresh` to replace it with a map of your own")
+            format!("{FOREIGN_MAP}. run `und scan --fresh` to replace it with a map of your own")
         );
     }
 }

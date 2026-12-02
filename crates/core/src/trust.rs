@@ -51,7 +51,7 @@ impl std::fmt::Display for NotYours {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{FOREIGN_MAP}. Run `{FRESH_COMMAND}` to replace it with a map of your own"
+            "{FOREIGN_MAP}. run `{FRESH_COMMAND}` to replace it with a map of your own"
         )
     }
 }
@@ -60,7 +60,7 @@ impl std::error::Error for NotYours {}
 
 /// The sentence und says when a project's `.und` folder, or a file in it,
 /// is a link to another place.
-pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. Delete the .und folder, then run `und scan`";
+pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. delete the .und folder, then run `und scan`";
 
 /// The error of opening a map through a link (`LINKED_MAP`). Nothing was
 /// written.
