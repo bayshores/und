@@ -37,6 +37,8 @@ pub enum StopOn {
 /// One function on the way of a request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WayStop {
+    /// The function's node (`GraphIndex::nodes()`).
+    pub node: usize,
     /// The function's name, as the code writes it.
     pub name: String,
     /// The file's path in the project.
@@ -189,6 +191,7 @@ pub fn ways_of(
                         .map(|text| code_around(&text, stop.line))
                         .unwrap_or_default();
                     WayStop {
+                        node: stop.node,
                         name: node.name.clone(),
                         path,
                         line: stop.line,

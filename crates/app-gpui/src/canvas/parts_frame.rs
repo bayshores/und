@@ -1230,6 +1230,158 @@ impl PartsColors {
 }
 
 // ---------------------------------------------------------------------------
+// Where a box is on the screen
+// ---------------------------------------------------------------------------
+
+/// The outline of box `a` on the screen: the convex hull of its eight
+/// corners, in order around it.
+pub(crate) fn box_outline(view: &FrameView, a: &Box3) -> Vec<Pt> {
+    let mut points: Vec<Pt> = Vec::with_capacity(8);
+    for x in [a.x, a.x + a.width] {
+        for y in [a.y, a.y + a.height] {
+            for z in [a.z, a.z + a.depth] {
+                points.push(view.at(x, y, z));
+            }
+        }
+    }
+    points.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
+    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut hull: Vec<Pt> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let list: Vec<Pt> = if pass == 0 {
+            points.clone()
+        } else {
+            points.iter().rev().copied().collect()
+        };
+        for p in list {
+            while hull.len() >= start + 2
+                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+/// Where a flag stands on box `a`: near the corner of its roof that is
+/// highest on the screen, as on board A2, so that its disc floats above
+/// the box and clear of the name in the roof's middle.
+pub(crate) fn flag_foot(view: &FrameView, a: &Box3) -> Pt {
+    let top = a.y + a.height;
+    let middle = view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0);
+    let far = [
+        view.at(a.x, top, a.z),
+        view.at(a.x + a.width, top, a.z),
+        view.at(a.x + a.width, top, a.z + a.depth),
+        view.at(a.x, top, a.z + a.depth),
+    ]
+    .into_iter()
+    .min_by(|p, q| p.y.total_cmp(&q.y))
+    .unwrap_or(middle);
+    // A little inside the corner, so the pole stands on the roof.
+    point(
+        far.x + (middle.x - far.x) * 0.2,
+        far.y + (middle.y - far.y) * 0.2,
+    )
+}
+
+/// Where a file name of `width` goes beside its slab, whose bottom
+/// corners on the screen are `corners`: below the corner farthest left,
+/// else below another corner, else nudged outward from one, wherever no
+/// block or bridge in `outlines` covers it.
+fn file_name_place(corners: &[Pt; 4], width: f32, outlines: &[Vec<Pt>]) -> Pt {
+    let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
+    let free = |at: Pt| {
+        let r = Bounds {
+            origin: point(at.x, at.y + 3.0),
+            size: size(width, 12.0),
+        };
+        !outlines
+            .iter()
+            .any(|outline| rect_meets_outline(&r, outline))
+    };
+    let mut order: Vec<Pt> = corners.to_vec();
+    // The corner farthest left first, the lower one of two alike.
+    order.sort_by(|p, q| {
+        p.x.round()
+            .total_cmp(&q.x.round())
+            .then(q.y.total_cmp(&p.y))
+    });
+    let center = point(
+        corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
+        corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
+    );
+    // Below each corner, then a little farther out from the slab's middle
+    // each time, then sideways of that.
+    for step in 0..=8 {
+        for corner in &order {
+            let (dx, dy) = (corner.x - center.x, corner.y - center.y);
+            let length = (dx * dx + dy * dy).sqrt().max(1.0);
+            let out = 8.0 * step as f32;
+            let nudged = point(corner.x + dx / length * out, corner.y + dy / length * out);
+            for side in [0.0, -1.0, 1.0] {
+                let at = place(point(nudged.x + side * (width / 2.0 + 4.0), nudged.y));
+                if free(at) {
+                    return at;
+                }
+            }
+        }
+    }
+    place(order[0])
+}
+
+/// `true` when the rectangle `r` and the convex outline `outline` share
+/// more than an edge.
+pub(crate) fn rect_meets_outline(r: &Bounds<f32>, outline: &[Pt]) -> bool {
+    if outline.len() < 3 {
+        return false;
+    }
+    let corners = [
+        r.origin,
+        point(r.origin.x + r.size.width, r.origin.y),
+        point(r.origin.x + r.size.width, r.origin.y + r.size.height),
+        point(r.origin.x, r.origin.y + r.size.height),
+    ];
+    let mut axes: Vec<Pt> = vec![point(1.0, 0.0), point(0.0, 1.0)];
+    for (k, p) in outline.iter().enumerate() {
+        let q = outline[(k + 1) % outline.len()];
+        axes.push(point(q.y - p.y, p.x - q.x));
+    }
+    for axis in axes {
+        let span = |list: &[Pt]| {
+            list.iter()
+                .map(|p| p.x * axis.x + p.y * axis.y)
+                .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+        };
+        let (a0, a1) = span(&corners);
+        let (b0, b1) = span(outline);
+        if a1 <= b0 + 0.01 || b1 <= a0 + 0.01 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The outlines of every block and bridge of `scene` at rest.
+pub(crate) fn box_outlines(scene: &PartsScene, view: &FrameView) -> Vec<Vec<Pt>> {
+    let blocks = scene
+        .grounds
+        .iter()
+        .flat_map(|ground| ground.slabs.iter())
+        .flat_map(|slab| slab.blocks.iter())
+        .map(|block| box_outline(view, &block.area));
+    let bridges = scene
+        .bridges
+        .iter()
+        .map(|bridge| box_outline(view, &bridge.area));
+    blocks.chain(bridges).collect()
+}
+
+// ---------------------------------------------------------------------------
 // The frame
 // ---------------------------------------------------------------------------
 
@@ -2155,7 +2307,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
-    // File names beside the slabs, below the corner farthest left.
+    // File names beside the slabs, below the corner farthest left, or
+    // where no block or bridge covers them.
+    let outlines = box_outlines(scene, &view);
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
             // A file whose one block stands for the whole file already
@@ -2176,22 +2330,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 view.at(a.x + a.width, a.y, a.z + a.depth),
                 view.at(a.x, a.y, a.z + a.depth),
             ];
-            let corner = corners
-                .iter()
-                .copied()
-                .reduce(|best, p| {
-                    if p.x < best.x - 0.5 || (p.x - best.x).abs() <= 0.5 && p.y > best.y {
-                        p
-                    } else {
-                        best
-                    }
-                })
-                .unwrap_or(corners[0]);
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
+            let place = file_name_place(&corners, width, &outlines);
             ops.push(DrawOp::Text {
                 text: name.clone(),
-                at: point(corner.x - width / 2.0, corner.y + 14.0 - 9.0),
+                at: place,
                 size: FILE_NAME_SIZE,
                 line_height: 18.0,
                 // A step quieter than the names on the blocks, as on
@@ -2328,17 +2472,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The numbered flags on the stops of a followed request.
     if let Some(following) = &following {
         for (number, stop) in following.way.stops.iter().enumerate() {
-            let roof = match stop.on {
-                StopOn::Block(at) => {
-                    let a = scene.block(at).area;
-                    view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0)
-                }
-                StopOn::Slab(at) => {
-                    let a = scene.slab(at).area;
-                    view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0)
-                }
+            let area = match stop.on {
+                StopOn::Block(at) => scene.block(at).area,
+                StopOn::Slab(at) => scene.slab(at).area,
                 StopOn::Nowhere => continue,
             };
+            let roof = flag_foot(&view, &area);
             flag_ops(&mut ops, following, number, roof, colors, measure, rm);
         }
     }
@@ -3135,12 +3274,21 @@ mod tests {
 
     /// The frame while the first request is followed, at stop `stop`.
     fn following_frame(picture: &PartsPicture, stop: usize, room: (f32, f32)) -> Frame {
+        following_frame_from(picture, stop, room, FIRST_CAMERA)
+    }
+
+    fn following_frame_from(
+        picture: &PartsPicture,
+        stop: usize,
+        room: (f32, f32),
+        camera: StackCamera,
+    ) -> Frame {
         let colors = colors();
         let bridge = picture.first_way().expect("a way");
         let input = FrameInput {
             scene: &picture.scene,
             words: &picture.words,
-            camera: FIRST_CAMERA,
+            camera,
             colors: &colors,
             size: room,
             t: 30.0,
@@ -3188,7 +3336,11 @@ mod tests {
         let way = picture.ways[bridge].as_ref().unwrap();
         assert!(way.from_start);
         for stop in &way.stops {
-            assert!(stop.on != StopOn::Nowhere, "{} stands somewhere", stop.name);
+            // Each function on the way stands on its own block.
+            let StopOn::Block(at) = stop.on else {
+                panic!("{} has no block", stop.name)
+            };
+            assert_eq!(picture.scene.block(at).node, stop.node, "{}", stop.name);
             assert!(
                 stop.code.iter().any(|(number, _)| *number == stop.line),
                 "the code of {} shows its line",
@@ -3250,7 +3402,15 @@ mod tests {
                 StopOn::Slab(at) => picture.scene.slab(at).area,
                 StopOn::Nowhere => unreachable!(),
             };
-            let roof = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+            let roof = flag_foot(&view, &a);
+            // The foot is on the roof of the box.
+            assert!(rect_meets_outline(
+                &Bounds {
+                    origin: point(roof.x - 0.5, roof.y - 0.5),
+                    size: size(1.0, 1.0)
+                },
+                &box_outline(&view, &a)
+            ));
             let foot = frame
                 .ops
                 .iter()
@@ -3417,5 +3577,144 @@ mod tests {
                 "this is where the server answers POST /scans, in create_scan",
             ]
         );
+    }
+
+    /// The three projects of these tests: the sample, the sample with a
+    /// second group of requests, and a web app that calls `fetch` itself.
+    fn three_pictures() -> Vec<PartsPicture> {
+        vec![
+            picture(),
+            sample::picture_of("more", &[sample::FILES, sample::MORE_FILES]).1,
+            sample::picture_of("fetch", &[sample::FETCH_FILES]).1,
+        ]
+    }
+
+    /// Where the letters of a text command are, about.
+    fn letters(op: &DrawOp) -> Option<Bounds<f32>> {
+        match op {
+            DrawOp::Text {
+                text,
+                at,
+                size: font,
+                mono,
+                weight,
+                ..
+            } => Some(Bounds {
+                origin: point(at.x, at.y + 3.0),
+                size: size(CharMeasure.width(text, *font, *weight, *mono), 12.0),
+            }),
+            _ => None,
+        }
+    }
+
+    fn meet(a: &Bounds<f32>, b: &Bounds<f32>) -> bool {
+        a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    }
+
+    #[test]
+    fn a_flag_never_covers_the_name_of_its_own_block() {
+        for picture in three_pictures() {
+            let Some(bridge) = picture.first_way() else {
+                continue;
+            };
+            let way = picture.ways[bridge].as_ref().unwrap();
+            for turn in [0.0, -30.0, 30.0] {
+                let camera = StackCamera {
+                    turn: FIRST_CAMERA.turn + turn,
+                    ..FIRST_CAMERA
+                };
+                for at in 0..way.stops.len() {
+                    let frame = following_frame_from(&picture, at, (1000.0, 838.0), camera);
+                    for (n, stop) in way.stops.iter().enumerate() {
+                        let StopOn::Block(block) = stop.on else {
+                            continue;
+                        };
+                        let disc = frame
+                            .ops
+                            .iter()
+                            .find_map(|op| match op {
+                                DrawOp::Ellipse {
+                                    center, rx, what, ..
+                                } if *what == Thing::Flag(n) => Some(Bounds {
+                                    origin: point(center.x - rx, center.y - rx),
+                                    size: size(2.0 * rx, 2.0 * rx),
+                                }),
+                                _ => None,
+                            })
+                            .expect("a disc");
+                        for name in frame
+                            .ops
+                            .iter()
+                            .filter(|op| op.what() == Thing::BlockName(block))
+                            .filter_map(letters)
+                        {
+                            assert!(
+                                !meet(&disc, &name),
+                                "flag {} covers the name of {} at turn {turn}",
+                                n + 1,
+                                stop.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_file_name_is_covered_by_a_block_or_a_bridge() {
+        for (k, picture) in three_pictures().into_iter().enumerate() {
+            let mut frames = vec![("normal", idle(&picture))];
+            if picture.first_way().is_some() {
+                frames.push(("following", following_frame(&picture, 0, (978.0, 838.0))));
+            }
+            for (what, frame) in frames {
+                let view = frame.view.expect("a view");
+                let outlines = box_outlines(&picture.scene, &view);
+                let names: Vec<&DrawOp> = frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op.what(), Thing::FileName(_)))
+                    .collect();
+                assert!(!names.is_empty());
+                for op in names {
+                    let bounds = letters(op).unwrap();
+                    assert!(
+                        !outlines
+                            .iter()
+                            .any(|outline| rect_meets_outline(&bounds, outline)),
+                        "picture {k}, {what}: {op:?} is covered"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_outline_meets_only_what_it_covers() {
+        let square = [
+            point(0.0, 0.0),
+            point(10.0, 0.0),
+            point(10.0, 10.0),
+            point(0.0, 10.0),
+        ];
+        let at = |x: f32, y: f32| Bounds {
+            origin: point(x, y),
+            size: size(4.0, 4.0),
+        };
+        assert!(rect_meets_outline(&at(8.0, 8.0), &square));
+        assert!(!rect_meets_outline(&at(11.0, 2.0), &square));
+        // A diamond: the box beside its corner is free.
+        let diamond = [
+            point(5.0, 0.0),
+            point(10.0, 5.0),
+            point(5.0, 10.0),
+            point(0.0, 5.0),
+        ];
+        assert!(!rect_meets_outline(&at(7.5, 7.5), &diamond));
+        assert!(rect_meets_outline(&at(4.0, 4.0), &diamond));
     }
 }

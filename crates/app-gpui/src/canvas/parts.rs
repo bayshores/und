@@ -169,12 +169,28 @@ impl PartsMemo {
         reduce_motion: bool,
         room: (f32, f32),
     ) {
-        self.room = Some(room);
         let now = Instant::now();
         let dt = self
             .last_paint
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         self.last_paint = Some(now);
+        self.take_dt(view, hits, notes, origin, reduce_motion, room, dt);
+    }
+
+    /// `take` with a given time since the last frame: the clip test steps
+    /// the springs at a fixed rate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_dt(
+        &mut self,
+        view: Option<FrameView>,
+        hits: Vec<Hit>,
+        notes: Vec<NoteOut>,
+        origin: Pt,
+        reduce_motion: bool,
+        room: (f32, f32),
+        dt: f32,
+    ) {
+        self.room = Some(room);
         let mut following = false;
         let mut follow = [None; 3];
         for note in &notes {
@@ -687,6 +703,15 @@ impl PartsState {
         true
     }
 
+    /// The pointer as the frame sees it: none while the picture is
+    /// dragged, so nothing lights up under the hand that turns it.
+    pub fn pointer_for_frame(&self) -> Option<Point<Pixels>> {
+        if self.drag.is_some_and(|(_, _, moved)| moved) {
+            return None;
+        }
+        self.pointer
+    }
+
     /// The pointer left the picture.
     pub fn pointer_left(&mut self) -> bool {
         self.pointer = None;
@@ -772,10 +797,73 @@ pub(crate) mod sample {
         ),
     ];
 
+    /// The sample with a second group of requests: users, sent from their
+    /// own file through the same helpers, answered by their own file.
+    pub const MORE_FILES: &[(&str, &str)] = &[
+        (
+            "src/users.ts",
+            "import { getJson, postJson } from './client';\n\n\
+             export function listUsers() {\n  return getJson('/users');\n}\n\n\
+             export function addUser(name: string) {\n  return postJson('/users', name);\n}\n",
+        ),
+        (
+            "backend/app/users.py",
+            "from fastapi import APIRouter\n\nrouter = APIRouter(prefix=\"/users\")\n\n\
+             @router.get(\"\")\ndef list_users():\n    return []\n\n\
+             @router.post(\"\")\ndef add_user():\n    return {}\n",
+        ),
+    ];
+
+    /// A web app that sends every request with `fetch` itself, from one
+    /// file with many functions, to a server of two files.
+    pub const FETCH_FILES: &[(&str, &str)] = &[
+        (
+            "package.json",
+            "{ \"name\": \"notes-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+        ),
+        (
+            "src/main.tsx",
+            "import { loadNotes } from './notes';\n\nexport function main() {\n  loadNotes();\n}\n\nmain();\n",
+        ),
+        (
+            "src/notes.ts",
+            "export function loadNotes() {\n  return fetch('/notes');\n}\n\n\
+             export function saveNote() {\n  return fetch('/notes', { method: 'POST' });\n}\n\n\
+             export function loadTags() {\n  return fetch('/tags');\n}\n\n\
+             export function saveTag() {\n  return fetch('/tags', { method: 'POST' });\n}\n",
+        ),
+        (
+            "backend/pyproject.toml",
+            "[project]\nname = \"notes-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+        ),
+        ("backend/app/__init__.py", ""),
+        (
+            "backend/app/main.py",
+            "from fastapi import FastAPI\n\nfrom .notes import router as notes\nfrom .tags import router as tags\n\napp = FastAPI()\napp.include_router(notes)\napp.include_router(tags)\n",
+        ),
+        (
+            "backend/app/notes.py",
+            "from fastapi import APIRouter\n\nrouter = APIRouter(prefix=\"/notes\")\n\n\
+             @router.get(\"\")\ndef list_notes():\n    return []\n\n\
+             @router.post(\"\")\ndef add_note():\n    return {}\n",
+        ),
+        (
+            "backend/app/tags.py",
+            "from fastapi import APIRouter\n\nrouter = APIRouter(prefix=\"/tags\")\n\n\
+             @router.get(\"\")\ndef list_tags():\n    return []\n\n\
+             @router.post(\"\")\ndef add_tag():\n    return {}\n",
+        ),
+    ];
+
     /// Writes the project into `root`.
     pub fn write(root: &Path) {
+        write_files(root, FILES);
+    }
+
+    /// Writes `files` into `root`, which is emptied first.
+    pub fn write_files(root: &Path, files: &[(&str, &str)]) {
         let _ = std::fs::remove_dir_all(root);
-        for (path, text) in FILES {
+        for (path, text) in files {
             let file = root.join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, text).unwrap();
@@ -785,11 +873,21 @@ pub(crate) mod sample {
     /// The project written to a folder of its own and scanned, and its
     /// picture.
     pub fn picture(name: &str) -> (PathBuf, PartsPicture) {
+        picture_of(name, &[FILES])
+    }
+
+    /// The picture of a project of the files of `groups`, written to a
+    /// folder of its own and scanned.
+    pub fn picture_of(name: &str, groups: &[&[(&str, &str)]]) -> (PathBuf, PartsPicture) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("und-parts-{name}-{}-{number}", std::process::id()));
-        write(&root);
+        let files: Vec<(&str, &str)> = groups
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .collect();
+        write_files(&root, &files);
         let report = scan(&ScanOptions {
             root: root.clone(),
             db_path: None,
@@ -874,6 +972,30 @@ mod tests {
         assert!(state.follow.is_none());
         assert_eq!(state.camera_now(), turned, "the camera is as it was");
         assert!(!state.leave(false));
+    }
+
+    #[test]
+    fn nothing_is_lit_by_pointing_while_the_picture_is_dragged() {
+        let mut state = PartsState::new();
+        let at = gpui::point(gpui::px(100.0), gpui::px(100.0));
+        state.pointer_moved(at, false);
+        assert_eq!(state.pointer_for_frame(), Some(at), "pointing lights");
+        state.press_at(at);
+        assert_eq!(
+            state.pointer_for_frame(),
+            Some(at),
+            "a press alone is no drag"
+        );
+        let far = gpui::point(gpui::px(160.0), gpui::px(130.0));
+        assert!(state.pointer_moved(far, true));
+        assert_eq!(state.pointer_for_frame(), None, "no light during the drag");
+        assert_eq!(state.pointed, None);
+        state.release(far);
+        assert_eq!(
+            state.pointer_for_frame(),
+            Some(far),
+            "pointing lights again"
+        );
     }
 
     #[test]
