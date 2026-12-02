@@ -365,6 +365,11 @@ pub(crate) fn draft_path(path: &Path) -> Result<std::path::PathBuf> {
 /// a day (left by a program that ended between the two steps) are
 /// deleted.
 pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
+    write_bytes(path, text.as_bytes())
+}
+
+/// `write_text` for bytes.
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("a file in no folder")?;
     make_folder(dir)?;
     if is_link(path) {
@@ -377,7 +382,7 @@ pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
         .create_new(true)
         .open(&draft)
         .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
+            file.write_all(bytes)?;
             // On disk before the rename, so a crash leaves the old file
             // or the whole new one.
             file.sync_all()

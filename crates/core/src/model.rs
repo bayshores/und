@@ -77,10 +77,18 @@ pub struct CliCommand {
 #[serde(rename_all = "snake_case")]
 pub enum CommandHandler {
     /// A definition of this file: its index into `FileFacts::defs`. The
-    /// function itself (`@app.command() def scan()`), or the function
-    /// whose code runs the command right where it picks it (a `match`
-    /// arm with a block of code in it).
+    /// function itself: `@app.command() def scan()`.
     Def(usize),
+    /// Code written right where the command is picked: a `match` arm
+    /// with a block of code in it, or a function written in place
+    /// (`.action(async () => { .. })`, `RunE: func(..) error { .. }`).
+    /// Lines `first_line` to `last_line` of definition `def`, or of the
+    /// top of the file when `def` is `None`.
+    Inline {
+        def: Option<usize>,
+        first_line: u32,
+        last_line: u32,
+    },
     /// A function the code names: `run_scan(path)` in a `match` arm,
     /// `explain::run(..)`, or `set_defaults(func=handlers.scan)`. It may
     /// be in another file; `commands::handler_id` finds it.

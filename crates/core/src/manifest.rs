@@ -134,7 +134,11 @@ fn read_package_json(text: &str) -> Option<Read> {
         "optionalDependencies",
     ] {
         if let Some(object) = value.get(table).and_then(|v| v.as_object()) {
-            deps.extend(object.keys().map(|key| key.to_lowercase()));
+            deps.extend(
+                crate::json_order::keys(object)
+                    .into_iter()
+                    .map(|key| key.to_lowercase()),
+            );
         }
     }
     Some(Read {

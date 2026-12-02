@@ -109,6 +109,28 @@ impl std::fmt::Display for NoKey {
 
 impl std::error::Error for NoKey {}
 
+/// The person's own settings folder, where their key and their
+/// screenshots are kept: `UND_SETTINGS_DIR` when set, else
+/// `<config folder>/und` once a program called `use_person_settings`.
+/// `None` for a library user or a test that named neither: then und
+/// writes nothing there.
+pub fn settings_folder() -> Result<Option<PathBuf>> {
+    Ok(match std::env::var_os(SETTINGS_VARIABLE) {
+        Some(folder) => Some(PathBuf::from(folder)),
+        None if PERSON_SETTINGS.load(Ordering::SeqCst) => match dirs::config_dir() {
+            Some(dir) => Some(dir.join("und")),
+            None => {
+                return Err(NoKey {
+                    folder: PathBuf::from("the settings folder"),
+                    reason: "this computer has no settings folder".to_string(),
+                }
+                .into())
+            }
+        },
+        None => None,
+    })
+}
+
 /// `error` as a reason after "because": its own sentence, with the
 /// system's error in round brackets after it.
 fn because(error: &anyhow::Error) -> String {
@@ -127,21 +149,7 @@ fn because(error: &anyhow::Error) -> String {
 pub(crate) fn key_for_store() -> Result<PersonKey> {
     static PROCESS: OnceLock<PersonKey> = OnceLock::new();
     static PERSON: Mutex<Option<PersonKey>> = Mutex::new(None);
-    let folder = match std::env::var_os(SETTINGS_VARIABLE) {
-        Some(folder) => Some(PathBuf::from(folder)),
-        None if PERSON_SETTINGS.load(Ordering::SeqCst) => match dirs::config_dir() {
-            Some(dir) => Some(dir.join("und")),
-            None => {
-                return Err(NoKey {
-                    folder: PathBuf::from("the settings folder"),
-                    reason: "this computer has no settings folder".to_string(),
-                }
-                .into())
-            }
-        },
-        None => None,
-    };
-    let Some(folder) = folder else {
+    let Some(folder) = settings_folder()? else {
         return Ok(PROCESS.get_or_init(PersonKey::random).clone());
     };
     let mut person = PERSON

@@ -2003,6 +2003,42 @@ fn busy_shapes(
             no_line: true,
         });
     }
+    // On the picture by feature, a note's line through the name of a
+    // block or a file reads as crossing it out, as through a tag.
+    if features::by_feature(scene) {
+        let mut names = rest_block_names(scene, view, words, measure);
+        let outlines = box_outlines(scene, view);
+        for (g, ground) in scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) || !slab.drawn
+                {
+                    continue;
+                }
+                let a = slab.area;
+                let corners = [
+                    view.at(a.x, a.y, a.z),
+                    view.at(a.x + a.width, a.y, a.z),
+                    view.at(a.x + a.width, a.y, a.z + a.depth),
+                    view.at(a.x, a.y, a.z + a.depth),
+                ];
+                let name = &words.files[g][s];
+                let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
+                names.push(Bounds {
+                    origin: file_name_place(&corners, width, &outlines),
+                    size: size(width, 18.0),
+                });
+            }
+        }
+        for bounds in names {
+            busy.push(Busy {
+                bounds,
+                hull: rect_hull(&bounds),
+                hard: true,
+                line_cost: 60.0,
+                no_line: true,
+            });
+        }
+    }
     // On the picture by feature the grounds are full of names and lanes: a
     // note keeps off them as off a block, in the free room around them.
     let grounds_count = features::by_feature(scene);
