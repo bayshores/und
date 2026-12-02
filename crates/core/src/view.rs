@@ -508,9 +508,36 @@ impl GraphIndex {
         self.part_number[file].map(|number| &self.parts[number])
     }
 
-    /// The number of a file's part in `parts`.
-    pub(crate) fn part_number_of(&self, file: usize) -> Option<usize> {
-        self.part_number[file]
+    /// The number of a file's part: its place in `parts()`. `None` for a
+    /// node that is not a file.
+    pub fn part_number_of(&self, file: usize) -> Option<usize> {
+        self.part_number.get(file).copied().flatten()
+    }
+
+    /// The files of part number `part` (its place in `parts()`), as node
+    /// indices sorted by path. Empty for a number that is not a part.
+    pub fn files_of_part(&self, part: usize) -> &[usize] {
+        self.parts
+            .get(part)
+            .map_or(&[], |part| self.files_in_layer(part))
+    }
+
+    /// The functions, methods and classes of a file, as node indices in
+    /// source order: a class comes before the methods inside it. Empty for
+    /// a node that is not a file.
+    pub fn symbols_of_file(&self, file: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        if self.file_of(file) != Some(file) {
+            return found;
+        }
+        // The children of each node are sorted by their first line, so
+        // visiting each child before the next one keeps source order.
+        let mut stack: Vec<usize> = self.children[file].iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            found.push(node);
+            stack.extend(self.children[node].iter().rev().copied());
+        }
+        found
     }
 
     /// The part with this id.
