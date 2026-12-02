@@ -34,7 +34,7 @@ enum Fake<'a> {
     /// Sleeps for 30 seconds.
     Sleeps,
     /// Starts a program that sleeps, writes that program's id to this
-    /// file, and waits for it.
+    /// file, prints `started`, and waits for it.
     StartsChild(&'a Path),
     /// Writes two lines to standard error and exits with 3.
     Fails,
@@ -65,7 +65,7 @@ fn fake_agent(fake: Fake) -> AgentCommand {
         Fake::StartsChild(pid_file) => vec![
             "sh".into(),
             "-c".into(),
-            "sleep 30 & echo $! > \"$1\"; wait".into(),
+            "sleep 30 & echo $! > \"$1\"; echo started; wait".into(),
             "_".into(),
             path(pid_file),
         ],
@@ -99,7 +99,7 @@ fn fake_agent(fake: Fake) -> AgentCommand {
             "-Command".into(),
             format!(
                 "$p = Start-Process -FilePath ping -ArgumentList '-n','30','127.0.0.1' \
-                 -PassThru -NoNewWindow; Set-Content -Path '{}' -Value $p.Id; Start-Sleep 30",
+                 -PassThru -NoNewWindow; Set-Content -Path '{}' -Value $p.Id; Write-Output started; Start-Sleep 30",
                 path(pid_file)
             ),
         ],
@@ -264,17 +264,31 @@ fn what_the_agent_started_is_stopped_too() {
     let work = work_folder("child");
     let pid_file = work.join("child.pid");
     let cancel = AtomicBool::new(false);
-    // PowerShell takes a few seconds to start on a Windows runner, so it
-    // gets longer before the timeout.
-    let timeout = Duration::from_secs(if cfg!(windows) { 10 } else { 1 });
-    let (result, _, _) = run_fake(
+    // The fake prints a line once its child runs and the id is written.
+    // That output, with the id in place, stops the run, so the test waits for an event instead of
+    // a fixed time (PowerShell alone takes seconds to start on Windows).
+    // Timeout and stop kill the tree the same way; the timeout itself is
+    // tested above.
+    let result = run(
         &fake_agent(Fake::StartsChild(&pid_file)),
         &work,
         "task",
-        timeout,
+        Limits::with_timeout(Duration::from_secs(30)),
         &cancel,
+        |event| {
+            // The child's own output may come first; stop once the id is
+            // there.
+            let written =
+                fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<u32>().is_ok());
+            if matches!(event, RunEvent::Output { .. }) && written {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
     );
-    assert!(matches!(result, Err(RunError::TimedOut { .. })));
+    assert!(
+        matches!(result, Err(RunError::Cancelled { .. })),
+        "{result:?}"
+    );
     let child: u32 = fs::read_to_string(&pid_file)
         .expect("the fake agent wrote its child's id")
         .trim()
