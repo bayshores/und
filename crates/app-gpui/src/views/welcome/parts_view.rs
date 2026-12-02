@@ -174,10 +174,18 @@ impl ShellWindow {
             cx.notify();
             return true;
         }
-        // Out of a typed name, else out of the selected feature.
-        if self.parts.edit_key(EditKey::Esc) != Answer::Pass {
-            cx.notify();
-            return true;
+        // Out of a typed name or a carry, else out of the selected
+        // block, else out of the selected feature.
+        match self.parts.edit_key(EditKey::Esc) {
+            Answer::Pass => {}
+            Answer::Took => {
+                cx.notify();
+                return true;
+            }
+            Answer::Change(change) => {
+                self.edit_change(change, cx);
+                return true;
+            }
         }
         if self.parts.selected.take().is_some() {
             cx.notify();
@@ -213,14 +221,29 @@ impl ShellWindow {
             "enter" => Some(EditKey::Enter),
             "r" => Some(EditKey::Char('r')),
             "h" => Some(EditKey::Char('h')),
+            "space" => Some(EditKey::Space),
+            "up" => Some(EditKey::Up),
+            "down" => Some(EditKey::Down),
+            "left" => Some(EditKey::Left),
+            "right" => Some(EditKey::Right),
             _ => None,
         };
         if let Some(edit_key) = edit_key {
             match self.parts.edit_key(edit_key) {
                 Answer::Pass => {}
                 Answer::Took => {
-                    if matches!(edit_key, EditKey::Char('r')) {
-                        self.parts.key_down(ActionKey::Rename);
+                    match edit_key {
+                        EditKey::Char('r') => {
+                            self.parts.key_down(ActionKey::Rename);
+                        }
+                        EditKey::Space if self.parts.edit.carrying() => {
+                            self.parts.key_down(ActionKey::Move);
+                            self.prepare_carry();
+                        }
+                        EditKey::Enter => {
+                            self.parts.key_down(ActionKey::PutHere);
+                        }
+                        _ => {}
                     }
                     cx.notify();
                     return true;
@@ -430,8 +453,74 @@ impl ShellWindow {
                     .detach();
                 }
             }
+            EditChange::Carry { function, to } => {
+                if let Some(picture) = self.carry_preview(&function, &to) {
+                    self.parts.carry_shows(picture, !rm);
+                }
+            }
+            EditChange::PutBack => {
+                self.parts.key_down(ActionKey::PutBack);
+                self.parts.put_back(!rm);
+            }
+            EditChange::Move { function, to } => {
+                self.parts.key_down(ActionKey::PutHere);
+                match self.write_feature(|store| store.move_function(&function, &to)) {
+                    Ok(()) => {
+                        let picture = self.features_from_store();
+                        if let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) {
+                            self.parts.moved(&root, picture);
+                        }
+                    }
+                    Err(sentence) => {
+                        self.parts.put_back(!rm);
+                        self.parts.edit.refuse(&sentence);
+                    }
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// The picture with the carried block over feature `to`, made when
+    /// the block was lifted (`prepare_carry`).
+    fn carry_preview(&mut self, _id: &str, to: &str) -> Option<std::rc::Rc<PartsPicture>> {
+        self.prepare_carry();
+        self.parts.carry_picture(to)
+    }
+
+    /// Once a block is lifted: the picture before it was lifted, with its
+    /// function moved to each feature it can hover over. The view is
+    /// fitted to all of them at once, so it holds still during the carry.
+    fn prepare_carry(&mut self) {
+        if self.parts.has_carry_pictures() {
+            return;
+        }
+        let keys = self.parts.carry_keys();
+        let (Some(proj), Some(base), Some(id), Some(from)) = (
+            self.project.as_ref(),
+            self.parts.carry_base(),
+            self.parts.edit.block.clone(),
+            self.parts.edit.selected.clone(),
+        ) else {
+            return;
+        };
+        let Some(features) = base.features.as_ref() else {
+            return;
+        };
+        let name = folder_display_name(&proj.root);
+        let pictures = keys
+            .into_iter()
+            .filter_map(|key| {
+                if key == from {
+                    return Some((key, base.clone()));
+                }
+                let explained =
+                    crate::canvas::parts_edit::moved(&features.said.explained, &id, &key);
+                let picture = base.with_features(&proj.index, &explained, &name, &proj.root)?;
+                Some((key, std::rc::Rc::new(picture)))
+            })
+            .collect();
+        self.parts.set_carry_pictures(pictures);
     }
 
     /// Writes a change of the person to the open project's map. The
@@ -448,16 +537,20 @@ impl ShellWindow {
 
     /// The picture by feature as the map now says, at once.
     fn show_features_again(&mut self, closes: bool) {
-        let Some(proj) = self.project.as_ref() else {
+        let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return;
         };
-        let root = proj.root.clone();
-        let picture = und_core::store::Store::open(&und_core::store::Store::default_path(&root))
-            .ok()
-            .and_then(|store| {
-                PartsPicture::from_store(&proj.index, &store, &folder_display_name(&root), &root)
-            });
+        let picture = self.features_from_store();
         self.parts.features_changed(&root, picture, closes);
+    }
+
+    /// The picture of the open project as its map says now.
+    fn features_from_store(&self) -> Option<PartsPicture> {
+        let proj = self.project.as_ref()?;
+        let root = &proj.root;
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(root)).ok()?;
+        PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
     /// A key of the action row goes down: its cap goes down at once, and
@@ -494,15 +587,26 @@ impl ShellWindow {
             // update itself (#242).
             ActionKey::Update | ActionKey::Later => {}
             // The keys next to a selected feature's name.
-            ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide | ActionKey::KeepName => {
+            ActionKey::WalkThis
+            | ActionKey::Rename
+            | ActionKey::Hide
+            | ActionKey::KeepName
+            | ActionKey::Move
+            | ActionKey::PutHere
+            | ActionKey::PutBack => {
                 let key = match key {
                     ActionKey::Rename => EditKey::Char('r'),
                     ActionKey::Hide => EditKey::Char('h'),
+                    ActionKey::Move => EditKey::Space,
+                    ActionKey::PutBack => EditKey::Esc,
                     _ => EditKey::Enter,
                 };
                 match self.parts.edit_key(key) {
                     Answer::Change(change) => self.edit_change(change, cx),
-                    _ => cx.notify(),
+                    _ => {
+                        self.prepare_carry();
+                        cx.notify();
+                    }
                 }
             }
             ActionKey::OtherCommands => {
