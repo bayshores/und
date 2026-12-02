@@ -686,7 +686,7 @@ mod tests {
 
     /// Board B6 on `fixtures/webapp`, into `UND_PARTS_OUT/changed`: one
     /// changed file, two, three, a feature whose code is gone, a renamed
-    /// feature, on strips, islands and the building, and a narrow window;
+    /// feature, on strips and islands, and a narrow window;
     /// then the frames of the gold edge and the notes arriving, 30 a
     /// second, into `UND_PARTS_OUT/changed-frames`.
     #[test]
@@ -757,12 +757,7 @@ mod tests {
                 1424.0,
             ),
             (
-                "7-building",
-                webapp_with("b6-building", Arrange::Building, &measure, one),
-                1424.0,
-            ),
-            (
-                "8-narrow",
+                "7-narrow",
                 webapp_with("b6-narrow", Arrange::Strips, &measure, one),
                 1100.0,
             ),

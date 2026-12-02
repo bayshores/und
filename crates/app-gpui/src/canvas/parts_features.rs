@@ -650,12 +650,17 @@ pub fn changed_pieces(paths: &[String], colors: &PartsColors, size: f32) -> Vec<
 
 /// The one note on the features that did not change.
 pub fn unchanged_pieces(mode: &ExplainedMode, colors: &PartsColors, size: f32) -> Vec<Piece> {
-    let text = match mode.kept() {
-        Kept::Nothing => "these didn't change",
-        Kept::Renamed => "these didn't change, and anything you renamed stays",
-        Kept::Changed => "these didn't change, and anything you changed stays",
+    // Two sentences, each on its own row, broken where a person pauses.
+    let kept = match mode.kept() {
+        Kept::Nothing => None,
+        Kept::Renamed => Some("and anything you renamed stays"),
+        Kept::Changed => Some("and anything you changed stays"),
     };
-    vec![Piece::plain(text, colors.text, size)]
+    let mut pieces = vec![Piece::plain("these didn't change", colors.text, size)];
+    if let Some(kept) = kept {
+        pieces.push(Piece::plain(kept, colors.text, size).on_new_row());
+    }
+    pieces
 }
 
 /// Under the headline of board B6, the features whose code is gone: they
@@ -1053,7 +1058,6 @@ pub(crate) mod sample {
     pub enum Arrange {
         Strips,
         Islands,
-        Building,
     }
 
     /// Scans `root` and stores `answer`; `change` may change what was
@@ -1098,9 +1102,6 @@ pub(crate) mod sample {
             Arrange::Islands => und_core::layout_islands::build_feature_islands(
                 &index, &requests, &explained, &depth,
             ),
-            Arrange::Building => {
-                und_core::layout_building::build_feature_building(&index, &explained, &depth)
-            }
         }
         .expect("the features fit");
         let exact = build_parts(&index, &requests).expect("the exact picture");
@@ -2263,8 +2264,19 @@ mod tests {
         });
         assert_eq!(
             joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
-            "these didn't change, and anything you renamed stays"
+            "these didn't change and anything you renamed stays"
         );
+        // Broken where a person pauses, each part on its own row.
+        let rows: std::collections::BTreeSet<i32> = frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Note(NoteKind::Unchanged))
+            .filter_map(|op| match op {
+                DrawOp::Text { at, .. } => Some(at.y.round() as i32),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 2);
         assert!(joined(&frame, |what| matches!(what, Thing::FeatureName(_)))
             .contains("browsing old scans"));
     }
@@ -2319,7 +2331,7 @@ mod tests {
             ("strips", sample::Arrange::Strips, 1424.0, Box::new(one)),
             ("narrow", sample::Arrange::Strips, 1100.0, Box::new(one)),
             ("islands", sample::Arrange::Islands, 1424.0, Box::new(one)),
-            ("building", sample::Arrange::Building, 1424.0, Box::new(one)),
+            // The building comes back here with its new layout (#257).
             (
                 "three",
                 sample::Arrange::Strips,
@@ -2362,6 +2374,71 @@ mod tests {
                         "{name}: {:?} and {:?} overlap",
                         note.kind, other.kind
                     );
+                }
+            }
+            // Their lines cross no block, bridge, tag or name either.
+            let names: Vec<gpui::Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        at,
+                        size,
+                        line_height,
+                        weight,
+                        mono,
+                        what: Thing::FeatureName(_) | Thing::GroundName(_),
+                        ..
+                    } => Some(gpui::Bounds {
+                        origin: *at,
+                        size: gpui::size(
+                            CharMeasure.width(text, *size, *weight, *mono),
+                            *line_height,
+                        ),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            for op in &frame.ops {
+                let DrawOp::Line { from, to, what, .. } = op else {
+                    continue;
+                };
+                if !matches!(
+                    what,
+                    Thing::Note(NoteKind::Changed(_) | NoteKind::Unchanged)
+                ) {
+                    continue;
+                }
+                let length = (to.x - from.x).hypot(to.y - from.y);
+                let steps = (length / 3.0) as usize;
+                for k in 3..steps {
+                    let share = k as f32 / steps as f32;
+                    let p = gpui::point(
+                        from.x + (to.x - from.x) * share,
+                        from.y + (to.y - from.y) * share,
+                    );
+                    for shape in &frame.ops {
+                        let DrawOp::Polygon {
+                            points, what: w, ..
+                        } = shape
+                        else {
+                            continue;
+                        };
+                        if matches!(w, Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_)) {
+                            assert!(
+                                !inside(points, p),
+                                "{name}: the line of {what:?} crosses {w:?}"
+                            );
+                        }
+                    }
+                    for b in &names {
+                        let within = p.x > b.origin.x
+                            && p.x < b.origin.x + b.size.width
+                            && p.y > b.origin.y
+                            && p.y < b.origin.y + b.size.height;
+                        assert!(!within, "{name}: the line of {what:?} crosses a name");
+                    }
                 }
             }
             for note in notes {

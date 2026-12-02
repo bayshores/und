@@ -1250,6 +1250,37 @@ pub(crate) fn lay_out(
     }
 }
 
+/// A note's sentence, wrapped so that no row it wraps to holds a single
+/// word: narrower until the last word has company, as a person would
+/// break the line.
+fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
+    let alone = |laid: &Laid| {
+        (1..laid.rows).any(|row| {
+            let words: Vec<&Placed> = laid.words.iter().filter(|w| w.row == row).collect();
+            let groups: std::collections::BTreeSet<usize> = words.iter().map(|w| w.group).collect();
+            // A row a piece begins on its own (the place under a warning)
+            // is not a wrapped one.
+            groups.len() == 1 && !words.first().is_some_and(|w| pieces[w.piece].new_row)
+        })
+    };
+    let first = lay_out(pieces, width, NOTE_HEIGHT, measure);
+    if !alone(&first) {
+        return first;
+    }
+    let mut narrower = first.width;
+    for _ in 0..16 {
+        narrower -= 16.0;
+        if narrower < width * 0.5 {
+            break;
+        }
+        let laid = lay_out(pieces, narrower, NOTE_HEIGHT, measure);
+        if !alone(&laid) {
+            return laid;
+        }
+    }
+    first
+}
+
 /// The boxes of each run: words of one piece next to each other on a row
 /// make one box. (piece, bounds relative to the sentence's top left).
 fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
@@ -1634,6 +1665,27 @@ fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
     }
 }
 
+/// The corners of `b`, as an outline.
+fn rect_hull(b: &Bounds<f32>) -> Vec<Pt> {
+    hull_of(vec![
+        b.origin,
+        point(b.origin.x + b.size.width, b.origin.y),
+        point(b.origin.x + b.size.width, b.origin.y + b.size.height),
+        point(b.origin.x, b.origin.y + b.size.height),
+    ])
+}
+
+/// `true` when a note's line from `from` to `to` crosses no block,
+/// bridge, tag or name. The thing its dot stands on does not count.
+fn line_is_free(from: Pt, to: Pt, busy: &[Busy], names: &[Vec<Pt>]) -> bool {
+    let crosses = |hull: &[Pt]| !ring_contains(hull, from) && length_inside(hull, from, to) > 0.5;
+    !busy
+        .iter()
+        .filter(|shape| shape.no_line)
+        .any(|shape| crosses(&shape.hull))
+        && !names.iter().any(|hull| crosses(hull))
+}
+
 /// What a note's line pays for crossing the line of another note.
 const LINE_CROSSING: f32 = 400.0;
 
@@ -1751,6 +1803,8 @@ struct Busy {
     hard: bool,
     /// What a note's line pays for each pixel it runs across this shape.
     line_cost: f32,
+    /// A note's line never runs across it: a block, a bridge or a tag.
+    no_line: bool,
 }
 
 /// The outline around points (Andrew's monotone chain), counterclockwise
@@ -1889,6 +1943,7 @@ fn busy_shapes(
             hull,
             hard: true,
             line_cost: 60.0,
+            no_line: true,
         });
     }
     // On the picture by feature the grounds are full of names and lanes: a
@@ -1912,6 +1967,7 @@ fn busy_shapes(
             hull,
             hard,
             line_cost: 12.0,
+            no_line: !matches!(item, PartsItem::Ground(_)),
         });
     }
     busy
@@ -3121,7 +3177,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 )));
             }
         }
-        let busy = busy_shapes(scene, view, words, measure);
+        let mut busy = busy_shapes(scene, view, words, measure);
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
             (None, Some(_)) if walking => Vec::new(),
@@ -3169,6 +3225,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let on_ground = |g: usize| ground_dot(scene, view, g, &names);
         // The lines of the notes placed so far.
         let mut drawn_lines: Vec<(Pt, Pt)> = Vec::new();
+        // The names a note's line keeps off: the features' and the parts'.
+        let mut name_rects: Vec<Vec<Pt>> = names.iter().map(rect_hull).collect();
+        for (g, name) in words.grounds.iter().enumerate() {
+            if let Some(at) = ground_name_at(scene, view, g) {
+                let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+                name_rects.push(rect_hull(&Bounds {
+                    origin: at,
+                    size: size(width, 26.0),
+                }));
+            }
+        }
+        // On board B6 the notes and their lines keep off the feature names
+        // as off a block.
+        if explained.is_some_and(|ex| ex.out_of_date().is_some()) {
+            for hull in &name_rects {
+                busy.push(Busy {
+                    bounds: bounds_of(hull),
+                    hull: hull.clone(),
+                    hard: true,
+                    line_cost: 60.0,
+                    no_line: true,
+                });
+            }
+        }
         let unchanged: Vec<Pt> = explained
             .map(|ex| ex.unchanged_grounds(scene))
             .unwrap_or_default()
@@ -3248,7 +3328,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 continue;
             }
             let (preferred_left, offset, width) = note_offset(kind);
-            let mut laid = lay_out(&pieces, width, NOTE_HEIGHT, measure);
+            let mut laid = lay_out_note(&pieces, width, measure);
             let was = follow[kind.index()];
             let more: Vec<Pt> = if kind == NoteKind::Unchanged {
                 unchanged.iter().skip(1).copied().collect()
@@ -3268,6 +3348,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if on_left {
                 laid.align_right();
             }
+            // A line of the note on the features that did not change that
+            // would cross a block, a bridge, a tag or a name is left out:
+            // the features whose lines are free carry the note, and if none
+            // is, the nearest one.
+            let (anchor, more) = if kind == NoteKind::Unchanged {
+                let free: Vec<Pt> = std::iter::once(anchor)
+                    .chain(more.iter().copied())
+                    .filter(|&from| line_is_free(from, goal, &busy, &name_rects))
+                    .collect();
+                match free.split_first() {
+                    Some((first, rest)) => (*first, rest.to_vec()),
+                    None => (anchor, Vec::new()),
+                }
+            } else {
+                (anchor, more)
+            };
             let (w, h) = laid.size();
             // Two notes of board B6 side by side on one line would read as
             // one sentence: beside each other they keep well apart.
