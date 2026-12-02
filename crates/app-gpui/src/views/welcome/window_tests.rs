@@ -186,12 +186,13 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
         less_motion || crate::platform::system_reduce_motion()
     );
 
-    // Cmd with a number changes the tab.
+    // Cmd with a number changes the tab (Ctrl on Windows and Linux:
+    // "secondary" is the one of the two that the computer uses).
     for (keys, shown) in [
-        ("cmd-2", ActiveTab::Story),
-        ("cmd-3", ActiveTab::Quiz),
-        ("cmd-4", ActiveTab::Changes),
-        ("cmd-1", ActiveTab::Map),
+        ("secondary-2", ActiveTab::Story),
+        ("secondary-3", ActiveTab::Quiz),
+        ("secondary-4", ActiveTab::Changes),
+        ("secondary-1", ActiveTab::Map),
     ] {
         cx.simulate_keystrokes(keys);
         assert_eq!(tab(&window, cx), shown, "after {keys}");
@@ -220,7 +221,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     );
 
     // Map: Tab goes to a file that the selected one uses.
-    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_keystrokes("secondary-1");
     let uses_one = window.read_with(cx, |window, _| {
         let proj = window.project.as_ref().unwrap();
         proj.index
@@ -269,7 +270,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     );
 
     // Story: Right and Space go on, Left goes back.
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes("secondary-2");
     let story_step = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
         window.read_with(cx, |window, cx| {
             window
@@ -289,7 +290,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     assert_eq!(story_step(&window, cx), began + 1);
 
     // Quiz: a letter answers, Enter is "Try again" and then "Next".
-    cx.simulate_keystrokes("cmd-3");
+    cx.simulate_keystrokes("secondary-3");
     step(cx);
     let (answer, choices) = window.read_with(cx, |window, _| {
         let quiz = &window.project.as_ref().unwrap().quiz;
@@ -332,7 +333,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     );
 
     // Changes: Down opens the first changed file, Escape goes back.
-    cx.simulate_keystrokes("cmd-4");
+    cx.simulate_keystrokes("secondary-4");
     wait_for(&window, cx, "the changes are read", |window| {
         window.project.as_ref().unwrap().changes.impact.is_some()
     });
@@ -371,7 +372,7 @@ fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
     let project = SampleProject::new("quiz-click");
     let (window, cx) = open_window(&project, false, cx);
 
-    cx.simulate_keystrokes("cmd-3");
+    cx.simulate_keystrokes("secondary-3");
     let_the_building_settle(&window, cx);
 
     // The first lettered block that can be seen, and where it is drawn.
@@ -415,7 +416,7 @@ fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
     let project = SampleProject::with_a_change("changes-click");
     let (window, cx) = open_window(&project, false, cx);
 
-    cx.simulate_keystrokes("cmd-4");
+    cx.simulate_keystrokes("secondary-4");
     wait_for(&window, cx, "the changes are read", |window| {
         window.project.as_ref().unwrap().changes.impact.is_some()
     });
