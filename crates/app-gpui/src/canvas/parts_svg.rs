@@ -354,6 +354,9 @@ pub fn fonts_folder() -> PathBuf {
 mod round3;
 
 #[cfg(test)]
+mod round4;
+
+#[cfg(test)]
 mod tests {
     use std::time::Instant;
 

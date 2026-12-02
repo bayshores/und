@@ -44,7 +44,7 @@ const BLOCK_H: f32 = 26.0;
 /// The room in front of the words for the light block.
 const CURSOR_ROOM: f32 = 22.0;
 
-fn rgba(color: Hsla, alpha: f32) -> String {
+pub(super) fn rgba(color: Hsla, alpha: f32) -> String {
     let c = Rgba::from(color);
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!(
@@ -56,12 +56,12 @@ fn rgba(color: Hsla, alpha: f32) -> String {
     )
 }
 
-fn smooth(x: f32) -> f32 {
+pub(super) fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
+pub(super) fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
 }
 
@@ -162,12 +162,12 @@ fn slots_of(variant: char, actions: &[RowAction], measure: &dyn Measure) -> Vec<
 
 /// Everything a look needs to know about one action at one moment.
 #[derive(Clone, Copy, Debug, Default)]
-struct Beat {
-    look: ButtonLook,
+pub(super) struct Beat {
+    pub(super) look: ButtonLook,
     /// The mouse button is down on it.
-    held: bool,
-    since_press: f32,
-    since_cannot: Option<f32>,
+    pub(super) held: bool,
+    pub(super) since_press: f32,
+    pub(super) since_cannot: Option<f32>,
 }
 
 /// The light block of look `G`.
@@ -185,7 +185,7 @@ struct Cursor {
     clippy::too_many_arguments,
     reason = "a line of SVG text in a check picture"
 )]
-fn put(
+pub(super) fn put(
     svg: &mut String,
     x: f32,
     base: f32,
@@ -209,7 +209,7 @@ fn put(
     );
 }
 
-const DEFS: &str = "<defs>\n\
+pub(super) const DEFS: &str = "<defs>\n\
 <filter id=\"bl3\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"3\"/></filter>\n\
 <filter id=\"bl5\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"5\"/></filter>\n\
 <filter id=\"bl8\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"8\"/></filter>\n\
@@ -717,7 +717,7 @@ fn draw_i(
     svg
 }
 
-fn shift(op: &mut DrawOp, dy: f32) {
+pub(super) fn shift(op: &mut DrawOp, dy: f32) {
     match op {
         DrawOp::Polygon { points, .. } | DrawOp::Ring { points, .. } => {
             for p in points.iter_mut() {
@@ -754,7 +754,7 @@ const RING_REACH: f32 = 760.0;
 /// Blocks farther than this from the button do not move.
 const BOB_REACH: f32 = 900.0;
 
-fn inside(point: Pt, ring: &[Pt]) -> bool {
+pub(super) fn inside(point: Pt, ring: &[Pt]) -> bool {
     let mut inside = false;
     let mut j = ring.len() - 1;
     for i in 0..ring.len() {
@@ -769,7 +769,7 @@ fn inside(point: Pt, ring: &[Pt]) -> bool {
     inside
 }
 
-fn area(ring: &[Pt]) -> f32 {
+pub(super) fn area(ring: &[Pt]) -> f32 {
     let mut sum = 0.0;
     let mut j = ring.len() - 1;
     for i in 0..ring.len() {
@@ -973,13 +973,13 @@ fn ring_svg(origin: Pt, since_ms: f32, colors: &PartsColors, reduce: bool) -> St
     svg
 }
 
-const ARROW: &str = "M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z";
-const HAND: &str = "M-1 -1 C-1 -3 1 -3 1 -1 L1 6 L1 4 C1 2.5 3.5 2.5 3.5 4 L3.5 5 C3.5 3.5 6 3.5 6 5 L6 6 C6 4.6 8.5 4.6 8.5 6 L8.5 14 C8.5 17.5 6.5 19.5 3.5 19.5 L1 19.5 C-1.5 19.5 -2.6 18 -3.6 16 L-6.5 10.5 C-7.2 9 -5.6 8.2 -4.6 9.2 L-1 12.5 Z";
+pub(super) const ARROW: &str = "M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z";
+pub(super) const HAND: &str = "M-1 -1 C-1 -3 1 -3 1 -1 L1 6 L1 4 C1 2.5 3.5 2.5 3.5 4 L3.5 5 C3.5 3.5 6 3.5 6 5 L6 6 C6 4.6 8.5 4.6 8.5 6 L8.5 14 C8.5 17.5 6.5 19.5 3.5 19.5 L1 19.5 C-1.5 19.5 -2.6 18 -3.6 16 L-6.5 10.5 C-7.2 9 -5.6 8.2 -4.6 9.2 L-1 12.5 Z";
 
-const FPS: f32 = 240.0;
-const TOTAL_S: f32 = 6.0;
+pub(super) const FPS: f32 = 240.0;
+pub(super) const TOTAL_S: f32 = 6.0;
 /// The stretches played again at a quarter of the speed, in seconds.
-const SLOW: [(f32, f32); 3] = [(0.55, 1.85), (1.85, 3.35), (4.15, 4.85)];
+pub(super) const SLOW: [(f32, f32); 3] = [(0.55, 1.85), (1.85, 3.35), (4.15, 4.85)];
 
 /// The scene of the clips, played at 240 frames a second.
 #[test]

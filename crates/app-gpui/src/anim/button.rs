@@ -151,7 +151,7 @@ pub const BOB_MS: f32 = 170.0;
 /// An action that cannot be done shakes, and dims, this long.
 pub const CANNOT_MS: f32 = 240.0;
 /// How far its words shake sideways, at most.
-pub const CANNOT_SHAKE_PX: f32 = 3.5;
+pub const CANNOT_SHAKE_PX: f32 = 2.0;
 
 /// How far a flight of the light block has come, `since_ms` after it
 /// started: 0 at the start, 1 at the end, and a little over 1 once (about
@@ -162,6 +162,89 @@ pub fn cursor_spring(since_ms: f32, reduce_motion: bool) -> f32 {
     }
     let u = (since_ms / CURSOR_SPRING_MS).max(0.0);
     1.0 - (-6.0 * u).exp() * (0.75 * std::f32::consts::TAU * u).cos()
+}
+
+// Round 4 of issue #311: bubbles that squash, glow that breathes.
+
+/// The resting light breathes in and out this often.
+pub const BREATH_MS: f32 = 2800.0;
+/// A capsule squashes in this long when pressed, and pops back (past its
+/// size once, then still) in `POP_MS` after the release.
+pub const SQUASH_MS: f32 = 70.0;
+pub const POP_MS: f32 = 280.0;
+/// The glow blooms in this long when pressed and fades in `BLOOM_MS`
+/// after the release.
+pub const BLOOM_IN_MS: f32 = 90.0;
+pub const BLOOM_MS: f32 = 420.0;
+/// A ripple of light runs outward along the row, this long, after a release.
+pub const RIPPLE_MS: f32 = 560.0;
+/// One edge of a liquid capsule follows the other this late.
+pub const LIQUID_LAG_MS: f32 = 32.0;
+
+/// How strong the resting light is, 0.55 to 1, breathing. Steady with
+/// Motion: Less.
+pub fn breath(now_ms: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.8;
+    }
+    0.775 + 0.225 * (std::f32::consts::TAU * now_ms / BREATH_MS).sin()
+}
+
+/// How squashed a capsule is, 0 to 1: it goes down at once while pressed
+/// (`SQUASH_MS`), and after the release comes back past its size by
+/// almost half of the squash, once, and rests. A color-only look has none.
+pub fn squash(
+    held: bool,
+    since_press_ms: f32,
+    since_release_ms: Option<f32>,
+    reduce_motion: bool,
+) -> f32 {
+    if reduce_motion {
+        return 0.0;
+    }
+    if held {
+        return ease_out_cubic(since_press_ms / SQUASH_MS);
+    }
+    match since_release_ms {
+        Some(since) if (0.0..POP_MS).contains(&since) => {
+            let u = since / POP_MS;
+            (-1.4 * u).exp() * (std::f32::consts::TAU * 0.72 * u).cos() * (1.0 - u * u * u)
+        }
+        _ => 0.0,
+    }
+}
+
+/// How far the glow has bloomed, 0 to 1: up at once while pressed, then
+/// fading after the release. With Motion: Less it is on while pressed and
+/// off at once after.
+pub fn bloom(
+    held: bool,
+    since_press_ms: f32,
+    since_release_ms: Option<f32>,
+    reduce_motion: bool,
+) -> f32 {
+    if held {
+        return if reduce_motion {
+            1.0
+        } else {
+            ease_out_cubic(since_press_ms / BLOOM_IN_MS)
+        };
+    }
+    match since_release_ms {
+        Some(since) if !reduce_motion && (0.0..BLOOM_MS).contains(&since) => {
+            1.0 - ease_out_cubic(since / BLOOM_MS)
+        }
+        _ => 0.0,
+    }
+}
+
+/// How far a ripple has run, 0 to 1, `since_ms` after a release. `None`
+/// after, and always with Motion: Less.
+pub fn ripple(since_ms: f32, reduce_motion: bool) -> Option<f32> {
+    if reduce_motion || !(0.0..RIPPLE_MS).contains(&since_ms) {
+        return None;
+    }
+    Some(ease_out_cubic(since_ms / RIPPLE_MS))
 }
 
 /// How far the block has shot across the words, 0 to 1 over `SELECT_MS`.
@@ -575,6 +658,35 @@ mod tests {
         assert_eq!(cannot_shake_dx(40.0, true), 0.0);
         assert!(cannot_dip(CANNOT_MS / 2.0) > 0.99);
         assert_eq!(cannot_dip(CANNOT_MS), 0.0);
+    }
+
+    #[test]
+    fn the_round_four_timings_squash_pop_bloom_and_breathe() {
+        // The breath stays between 0.55 and 1 and is steady with Motion: Less.
+        let samples: Vec<f32> = (0..28).map(|n| breath(n as f32 * 100.0, false)).collect();
+        assert!(samples.iter().all(|b| (0.549..=1.001).contains(b)));
+        assert!(samples.iter().copied().fold(0.0, f32::max) > 0.95);
+        assert_eq!(breath(0.0, true), breath(900.0, true));
+        // Down in the first frames of a press, past its size once after the
+        // release, still at the end.
+        assert!(squash(true, 20.0, None, false) > 0.5);
+        assert_eq!(squash(true, SQUASH_MS, None, false), 1.0);
+        assert!((squash(false, 0.0, Some(0.0), false) - 1.0).abs() < 1e-6);
+        let after: Vec<f32> = (0..=28)
+            .map(|n| squash(false, 0.0, Some(n as f32 * 10.0), false))
+            .collect();
+        let past = after.iter().copied().fold(f32::MAX, f32::min);
+        assert!(past < -0.2 && past > -0.6, "past its size by a bit: {past}");
+        assert_eq!(squash(false, 0.0, Some(POP_MS), false), 0.0);
+        assert_eq!(squash(true, 50.0, None, true), 0.0);
+        // The bloom comes in and fades; the ripple runs and ends.
+        assert_eq!(bloom(true, BLOOM_IN_MS, None, false), 1.0);
+        assert_eq!(bloom(false, 0.0, Some(BLOOM_MS), false), 0.0);
+        assert_eq!(bloom(true, 0.0, None, true), 1.0);
+        assert_eq!(bloom(false, 0.0, Some(10.0), true), 0.0);
+        assert!(ripple(100.0, false).is_some());
+        assert!(ripple(RIPPLE_MS, false).is_none());
+        assert!(ripple(100.0, true).is_none());
     }
 
     #[test]
