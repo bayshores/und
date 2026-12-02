@@ -32,7 +32,7 @@ use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
-use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn};
+use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -62,7 +62,7 @@ const KEY_WORDS_HEIGHT: f32 = 26.0;
 /// Room kept free for the top line, the key row and the sides when the
 /// picture is fitted.
 const PICTURE_TOP: f32 = 120.0;
-const PICTURE_BOTTOM: f32 = 95.0;
+pub(crate) const PICTURE_BOTTOM: f32 = 95.0;
 const PICTURE_SIDE: f32 = 48.0;
 /// The side margin the picture by feature may shrink to, so that the
 /// blocks' names fit on a narrow window.
@@ -72,6 +72,8 @@ const NAME_END_ROOM: f32 = 6.0;
 /// A note keeps this far from the edges and from other text.
 const EDGE: f32 = 16.0;
 const NOTE_PAD: f32 = 8.0;
+/// The least room between a note and a part's name, in every direction.
+pub(crate) const PART_NAME_CLEAR: f32 = 48.0;
 const NOTE_SIZE: f32 = 16.0;
 const NOTE_HEIGHT: f32 = 23.2;
 /// The code place under a note's sentence.
@@ -79,7 +81,7 @@ const PLACE_SIZE: f32 = 15.0;
 const NOTE_WIDTH: f32 = 380.0;
 const WARNING_WIDTH: f32 = 300.0;
 /// Names on blocks, beside slabs and on bridges, in the code font.
-const BLOCK_NAME_SIZE: f32 = 11.0;
+pub(crate) const BLOCK_NAME_SIZE: f32 = 11.0;
 /// How much smaller a block's name may get to fit on its roof.
 const MIN_NAME_SHRINK: f32 = 8.0 / BLOCK_NAME_SIZE;
 const FILE_NAME_SIZE: f32 = 11.0;
@@ -1028,6 +1030,9 @@ pub struct PartsMode<'a> {
     /// The exact picture shows in place of the picture by feature: `E`
     /// goes back to it.
     pub exact_back: bool,
+    /// The walked feature's way, the stop the reader is (or was last) at,
+    /// and how far the view has come to frame its stops (0 to 1, eased).
+    pub walk_view: Option<(&'a Way, usize, f32)>,
 }
 
 /// A painted frame.
@@ -2237,9 +2242,180 @@ fn name_fit(roof: &[Pt; 4], width: f32) -> Option<(f32, Pt)> {
     (k >= MIN_NAME_SHRINK - 1e-4).then(|| (k, roof_middle(roof)))
 }
 
-/// `view`, moved in on the stops of the walked feature by as much as
-/// every block's name needs to fit its roof at the smallest size, and
-/// centered on those stops. `view` itself when the names fit already.
+/// While a feature is walked, the smallest size of a block's name off the
+/// way; a smaller one is left out.
+const WALK_NAME_FLOOR: f32 = 10.0;
+
+/// How much room the numbered flags need above the stops, in pixels.
+const WALK_FLAG_ROOM: f32 = 48.0;
+/// The free room around the stops of a walked feature, in pixels.
+const WALK_MARGIN: f32 = 36.0;
+/// The least room between the stops and the picture's left and right
+/// edges, when their names need the view that close.
+const WALK_EDGE: f32 = 4.0;
+
+/// The view that frames the stops `range` of a walked feature (their
+/// blocks and the bridges between them, with a margin and room for the
+/// flags above) as large as the picture's room allows. When the names on
+/// the stops would still be drawn smaller than their normal size, it
+/// moves closer, as far as the stops keep inside the picture without the
+/// margin. `true` when every name on them is then at least
+/// `WALK_NAME_FLOOR`.
+#[allow(clippy::too_many_arguments)]
+fn stops_view(
+    scene: &PartsScene,
+    words: &PartsWords,
+    way: &Way,
+    range: std::ops::Range<usize>,
+    camera: StackCamera,
+    room: (f32, f32),
+    top: f32,
+    measure: &dyn Measure,
+) -> Option<(FrameView, bool)> {
+    let stops = &way.stops[range.start.min(way.stops.len())..range.end.min(way.stops.len())];
+    let plain = StackCamera {
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        ..camera
+    };
+    let view = FrameView::framed(scene, plain, room, false, Some(top))?;
+    let on_way = |on: StopOn| stops.iter().any(|stop| stop.on == on);
+    let mut areas: Vec<Box3> = Vec::new();
+    for stop in stops {
+        match stop.on {
+            StopOn::Block(at) => areas.push(scene.block(at).area),
+            StopOn::Slab(at) => areas.push(scene.slab(at).area),
+            StopOn::Nowhere => {}
+        }
+    }
+    for bridge in &scene.bridges {
+        let from = bridge
+            .from_block
+            .is_some_and(|at| on_way(StopOn::Block(at)));
+        if from && on_way(StopOn::Block(bridge.to_block)) {
+            areas.push(bridge.area);
+        }
+    }
+    let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+    for area in &areas {
+        for (x, y, z) in area.corners() {
+            let p = view.at(x, y, z);
+            low = point(low.x.min(p.x), low.y.min(p.y));
+            high = point(high.x.max(p.x), high.y.max(p.y));
+        }
+    }
+    if low.x > high.x {
+        return Some((view, true));
+    }
+    let bottom = room.1 - PICTURE_BOTTOM;
+    let (seen_x, seen_y) = ((high.x - low.x).max(1.0), (high.y - low.y).max(1.0));
+    let width = room.0 - 2.0 * (PICTURE_SIDE + WALK_MARGIN);
+    let height = bottom - top - WALK_FLAG_ROOM - 2.0 * WALK_MARGIN;
+    let framed = (width / seen_x).min(height / seen_y).max(1.0);
+    // How close the names on all the stops need it, each at its normal
+    // size: those outside `range` may still be in the frame.
+    let (mut names, mut floor): (f32, f32) = (1.0, 1.0);
+    for stop in &way.stops {
+        let StopOn::Block(at) = stop.on else {
+            continue;
+        };
+        let slab = &scene.grounds[at.ground].slabs[at.slab];
+        let a = scene.block(at).area;
+        let y = slab.area.y + slab.area.height + a.height;
+        let xs = [
+            view.at(a.x, y, a.z).x,
+            view.at(a.x + a.width, y, a.z).x,
+            view.at(a.x + a.width, y, a.z + a.depth).x,
+            view.at(a.x, y, a.z + a.depth).x,
+        ];
+        let span =
+            xs.iter().fold(f32::MIN, |m, x| m.max(*x)) - xs.iter().fold(f32::MAX, |m, x| m.min(*x));
+        let name = &words.blocks[at.ground][at.slab][at.block];
+        let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
+        names = names.max((width + 2.0 * NAME_END_ROOM) / span.max(1.0));
+        let least = width * WALK_NAME_FLOOR / BLOCK_NAME_SIZE;
+        floor = floor.max((least + 2.0 * NAME_END_ROOM) / span.max(1.0));
+    }
+    // As close as the stops keep inside the picture, without the margin:
+    // in a narrow window they may come near its edges.
+    let width = room.0 - 2.0 * WALK_EDGE;
+    let height = bottom - top - WALK_FLAG_ROOM;
+    let most = (width / seen_x).min(height / seen_y).max(framed);
+    let by = names.clamp(framed, most).min(6.0);
+    let center = point((low.x + high.x) / 2.0, (low.y + high.y) / 2.0);
+    let goal = point(room.0 / 2.0, (top + WALK_FLAG_ROOM + bottom) / 2.0);
+    // Then the camera's own zoom and pan, around the picture's middle.
+    let anchor = point(room.0 / 2.0, (top + bottom) / 2.0);
+    let left = goal.x - (center.x - view.left) * by;
+    let top_at = goal.y - (center.y - view.top) * by;
+    let view = FrameView {
+        left: anchor.x + camera.pan_x + (left - anchor.x) * camera.zoom,
+        top: anchor.y + camera.pan_y + (top_at - anchor.y) * camera.zoom,
+        scale: view.scale * by * camera.zoom,
+        ..view
+    };
+    Some((view, floor <= by + 1e-3))
+}
+
+/// The view of a walked feature: it frames all the feature's stops, so
+/// that what lies outside them may run out of the frame. When the window
+/// is too narrow for their names, it frames the stop the reader is at and
+/// the stops on either side, and glides along as the reader steps.
+/// `at` is the stop, and the stop the reader came from with how far the
+/// step has come (0 to 1, eased). `camera` turns and tilts the view, and
+/// its zoom and pan move it from there, as on any other picture.
+#[allow(clippy::too_many_arguments)]
+fn walk_view(
+    scene: &PartsScene,
+    words: &PartsWords,
+    way: &Way,
+    at: (usize, Option<(usize, f32)>),
+    camera: StackCamera,
+    room: (f32, f32),
+    top: f32,
+    measure: &dyn Measure,
+) -> Option<FrameView> {
+    let view = |range| stops_view(scene, words, way, range, camera, room, top, measure);
+    let (all, fits) = view(0..way.stops.len())?;
+    if fits {
+        return Some(all);
+    }
+    // The stop with the ones on either side, else with the next, else
+    // with the one before, else alone.
+    let near = |stop: usize| {
+        let ranges = [
+            stop.saturating_sub(1)..stop + 2,
+            stop..stop + 2,
+            stop.saturating_sub(1)..stop + 1,
+        ];
+        ranges
+            .into_iter()
+            .filter_map(&view)
+            .find(|(_, fits)| *fits)
+            .or_else(|| view(stop..stop + 1))
+            .map(|(view, _)| view)
+    };
+    let (stop, came) = at;
+    let here = near(stop)?;
+    Some(
+        match came.and_then(|(from, share)| Some((near(from)?, share))) {
+            Some((from, share)) if share < 1.0 => view_between(from, here, share),
+            _ => here,
+        },
+    )
+}
+
+/// `from` on the way to `to`: `share` 0 is `from`, 1 is `to`.
+fn view_between(from: FrameView, to: FrameView, share: f32) -> FrameView {
+    FrameView {
+        left: from.left + (to.left - from.left) * share,
+        top: from.top + (to.top - from.top) * share,
+        scale: from.scale + (to.scale - from.scale) * share,
+        ..to
+    }
+}
+
 /// How much larger the picture must be drawn for every block's name to
 /// fit its roof at the smallest size: 1 when they fit already.
 fn names_need(
@@ -2293,45 +2469,6 @@ fn names_need(
         }
     }
     need
-}
-
-fn closer_on_walk(
-    view: FrameView,
-    scene: &PartsScene,
-    words: &PartsWords,
-    following: &Following,
-    room: (f32, f32),
-    top: f32,
-    measure: &dyn Measure,
-) -> FrameView {
-    let need = names_need(&view, scene, words, measure);
-    if need <= 1.0 {
-        return view;
-    }
-    let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
-    for stop in &following.way.stops {
-        let area = match stop.on {
-            StopOn::Block(at) => scene.block(at).area,
-            StopOn::Slab(at) => scene.slab(at).area,
-            StopOn::Nowhere => continue,
-        };
-        for (x, y, z) in area.corners() {
-            let p = view.at(x, y, z);
-            low = point(low.x.min(p.x), low.y.min(p.y));
-            high = point(high.x.max(p.x), high.y.max(p.y));
-        }
-    }
-    if low.x > high.x {
-        return view;
-    }
-    let center = point((low.x + high.x) / 2.0, (low.y + high.y) / 2.0);
-    let goal = point(room.0 / 2.0, (top + room.1 - PICTURE_BOTTOM) / 2.0);
-    FrameView {
-        left: goal.x - (center.x - view.left) * need,
-        top: goal.y - (center.y - view.top) * need,
-        scale: view.scale * need,
-        ..view
-    }
 }
 
 /// The point at `share` (0 to 1) along a bridge's length, on its top.
@@ -2565,22 +2702,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         bare,
         picture_top,
     );
-    // While a feature is walked the picture is narrower, beside the
-    // reading panel. When a block's name would not fit its roof even at
-    // the smallest size, the camera moves in on the feature's stops.
-    let view = match (view, &following) {
-        (Some(view), Some(following)) if walking => Some(closer_on_walk(
-            view,
-            scene,
-            words,
-            following,
-            (mode.fit_width.unwrap_or(room.0), room.1),
-            picture_top.unwrap_or(PICTURE_TOP),
-            measure,
-        )),
-        // On the picture by feature, the picture may take the side margins
-        // for that, but no more.
-        (Some(view), None) if explained.is_some() => {
+    // On the picture by feature, the picture may take the side margins
+    // for its block names, but no more.
+    let view = match view {
+        Some(view) if explained.is_some() => {
             let need = names_need(&view, scene, words, measure);
             let width = mode.fit_width.unwrap_or(room.0);
             let top = picture_top.unwrap_or(PICTURE_TOP);
@@ -2645,6 +2770,35 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 ..view
             })
         }
+        view => view,
+    };
+    // While a feature is walked, the view frames its stops: it glides
+    // there when the walk begins and back when it ends.
+    let view = match (view, mode.walk_view) {
+        (Some(rest), Some((way, stop, share))) => Some({
+            let at = (
+                stop,
+                following.as_ref().and_then(|f| {
+                    let share = crate::anim::ease_out_cubic(
+                        (f.since * 1000.0 / crate::anim::CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0),
+                    );
+                    Some((f.came_from?, if rm { 1.0 } else { share }))
+                }),
+            );
+            walk_view(
+                scene,
+                words,
+                way,
+                at,
+                camera,
+                (mode.fit_width.unwrap_or(room.0), room.1),
+                picture_top.unwrap_or(PICTURE_TOP),
+                measure,
+            )
+            .map_or(rest, |walked| {
+                view_between(rest, walked, share.clamp(0.0, 1.0))
+            })
+        }),
         (view, _) => view,
     };
 
@@ -2660,17 +2814,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         goal: Pt,
     }
     let mut plans: Vec<NotePlan> = Vec::new();
-    if let (Some(view), None, false) = (&view, &following, bare) {
+    // They wait while the view glides back from a walked feature's
+    // stops, so that no sentence lies over a block on the way.
+    let gliding_back = mode.walk_view.is_some();
+    if let (Some(view), None, false, false) = (&view, &following, bare, gliding_back) {
         let mut taken = vec![line_bounds, row_bounds];
-        // Nor do they cover a part's name.
+        // Nor do they come near a part's name: a note beside it on the
+        // same line would read as one sentence with it.
+        // On its own line, twice as far: the eye runs along a line.
+        let clear = PART_NAME_CLEAR - NOTE_PAD;
+        let along = 2.0 * PART_NAME_CLEAR - NOTE_PAD;
         for (g, name) in words.grounds.iter().enumerate() {
             if let Some(at) = ground_name_at(scene, view, g) {
+                let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
                 taken.push(Bounds {
-                    origin: at,
-                    size: size(
-                        measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false),
-                        26.0,
-                    ),
+                    origin: point(at.x - along, at.y - clear),
+                    size: size(width + 2.0 * along, 26.0 + 2.0 * clear),
                 });
             }
         }
@@ -3088,15 +3247,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let on_way = look.is_some_and(|look| look != Look::Dim);
                 // A name lies inside its roof, a little smaller when the
                 // roof is narrow. On the picture by feature every block keeps
-                // its name: while a feature is walked the camera moves in
-                // until each fits (`closer_on_walk`).
+                // its name. While a feature is walked the view frames its
+                // stops large enough for their names (`walk_view`); a name
+                // that would be drawn smaller than `WALK_NAME_FLOOR` is left
+                // out, as in a narrow window are those of stops far from
+                // the reader.
                 let (k, middle) = match name_fit(&roof, width) {
                     Some(fit) => fit,
+                    None if walking => continue,
                     None if pointed_here || on_way || by_feature => {
                         (MIN_NAME_SHRINK, roof_middle(&roof))
                     }
                     None => continue,
                 };
+                if walking && BLOCK_NAME_SIZE * k < WALK_NAME_FLOOR - 1e-3 {
+                    continue;
+                }
                 let (size, width) = (BLOCK_NAME_SIZE * k, width * k);
                 let color = look.map_or(colors.text, |look| name_color(look, colors));
                 ops.push(DrawOp::Text {
@@ -3166,6 +3332,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // Inside the picture: between the top line and the keys, and inside
+    // the window's sides.
+    let inside_picture = |area: &Bounds<f32>| {
+        let top = picture_top.unwrap_or(PICTURE_TOP) - 24.0;
+        let bottom = room.1 - PICTURE_BOTTOM + 24.0;
+        area.origin.x >= 0.0
+            && area.origin.x + area.size.width <= mode.fit_width.unwrap_or(room.0)
+            && area.origin.y >= top
+            && area.origin.y + area.size.height <= bottom
+    };
+
     // Each ground's name, below its front left edge, in the part's color.
     // On a picture by feature, each part's name once, below the front
     // left edge of all its strips (board B2); the features' names lie on
@@ -3174,6 +3351,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let Some(at) = ground_name_at(scene, &view, g) else {
             continue;
         };
+        // While the view frames a walked feature's stops, a name that
+        // falls outside the picture (into the top line, the keys or past
+        // an edge) is left out.
+        if mode.walk_view.is_some() {
+            let width = measure.width(&words.grounds[g], GROUND_NAME_SIZE, FontWeight::BOLD, false);
+            let area = Bounds {
+                origin: at,
+                size: size(width, 26.0),
+            };
+            if !inside_picture(&area) {
+                continue;
+            }
+        }
         let arrive = if rm {
             1.0
         } else {
@@ -3214,12 +3404,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     )
                 }
             });
-        // A name the window would cut (the camera moved in on a walked
-        // feature) is left out whole.
+        // A name the window would cut (the view frames a walked
+        // feature's stops) is left out whole, and so is one that falls into
+        // the top line or the keys.
         let width = mode.fit_width.unwrap_or(room.0);
         let cut: Vec<usize> = boxes
             .iter()
-            .filter(|(_, area)| area.origin.x < 0.0 || area.origin.x + area.size.width > width)
+            .filter(|(_, area)| {
+                area.origin.x < 0.0
+                    || area.origin.x + area.size.width > width
+                    || (mode.walk_view.is_some() && !inside_picture(area))
+            })
             .map(|(g, _)| *g)
             .collect();
         ops.retain(
@@ -4208,6 +4403,7 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                walk_view: None,
             },
         };
         build_frame(&input, &CharMeasure)

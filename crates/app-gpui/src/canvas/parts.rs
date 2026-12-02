@@ -206,6 +206,10 @@ pub struct ModeNow {
     pub next_request: bool,
     /// The places that match typed words.
     pub found: Option<Rc<FoundState>>,
+    /// The walked feature, and how far the view has come to frame its
+    /// stops: 0 is the whole picture, 1 the stops. It glides in when the
+    /// walk begins and back out when it ends.
+    pub walk_view: Option<(WayAt, usize, f32)>,
 }
 
 impl ModeNow {
@@ -252,6 +256,15 @@ impl ModeNow {
                 )
             }),
             exact_back: self.by_feature == Some(false),
+            walk_view: self
+                .walk_view
+                .map(|(at, stop, share)| match reduce_motion {
+                    true if self.follow.is_some() => (at, stop, 1.0),
+                    true => (at, stop, 0.0),
+                    false => (at, stop, share),
+                })
+                .filter(|(_, _, share)| *share > 0.0)
+                .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
         }
     }
 
@@ -275,6 +288,8 @@ pub struct FollowState {
     came_from: Option<usize>,
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
+    /// When following began.
+    began: Instant,
 }
 
 /// A note's text following its dot.
@@ -398,6 +413,9 @@ pub struct PartsState {
     activation: Option<Subscription>,
     /// The request being followed.
     pub follow: Option<FollowState>,
+    /// The feature walk that ended, and when its view began to glide
+    /// back to the whole picture.
+    walk_left: Option<(WayAt, usize, Instant)>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The requests are followed one after the other (way 1 of the first
@@ -436,6 +454,7 @@ impl PartsState {
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
             follow: None,
+            walk_left: None,
             selected: None,
             tour: false,
             found: None,
@@ -605,6 +624,8 @@ impl PartsState {
         let camera_before = self
             .follow
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
+        let began = self.follow.map_or_else(Instant::now, |follow| follow.began);
+        self.walk_left = None;
         if self.follow.is_none() {
             self.start_reframe();
         }
@@ -614,6 +635,7 @@ impl PartsState {
             step_at: Instant::now(),
             came_from: None,
             camera_before,
+            began,
         });
         self.selected = None;
         self.pointed = None;
@@ -821,6 +843,19 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
+        if matches!(follow.way, WayAt::Feature(_)) {
+            // How far the view had come, so that it glides back from there.
+            let share = self.walk_share(follow.began);
+            let back =
+                Duration::from_secs_f32((1.0 - share).max(0.0) * CAMERA_GLIDE_MS as f32 / 1000.0);
+            self.walk_left = Some((
+                follow.way,
+                follow.stop,
+                Instant::now()
+                    .checked_sub(back)
+                    .unwrap_or_else(Instant::now),
+            ));
+        }
         self.start_reframe();
         self.move_camera(follow.camera_before, glides);
         true
@@ -995,7 +1030,25 @@ impl PartsState {
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
             found: self.found.clone(),
+            walk_view: match (self.follow, self.walk_left) {
+                (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
+                    follow.way,
+                    follow.stop,
+                    ease_out_cubic(self.walk_share(follow.began)),
+                )),
+                (None, Some((at, stop, left))) => {
+                    let share = 1.0 - self.walk_share(left);
+                    (share > 0.0).then(|| (at, stop, ease_out_cubic(share)))
+                }
+                _ => None,
+            },
         }
+    }
+
+    /// How far a glide that began at `began` has come, 0 to 1, before
+    /// easing.
+    fn walk_share(&self, began: Instant) -> f32 {
+        (began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0)
     }
 
     fn glide_running(&self) -> bool {
@@ -1609,7 +1662,9 @@ mod feature_screens {
     use super::*;
     use crate::canvas::parts_follow::{build_panel, PanelInput, WaySource};
     use crate::canvas::parts_frame::Measure;
-    use crate::canvas::parts_frame::{build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing};
+    use crate::canvas::parts_frame::{
+        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, BLOCK_NAME_SIZE, PICTURE_BOTTOM,
+    };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
     use und_core::layout_parts::PartsScene;
@@ -1977,70 +2032,181 @@ mod feature_screens {
                     if walking {
                         assert!(run(&mut state, "enter"));
                     }
-                    let mode = state.mode_now();
-                    let (scene, words) = mode.scene(picture);
-                    let room = if walking {
-                        (window - crate::views::frame::PANEL_WIDTH - 6.0, 838.0)
-                    } else {
-                        (window, 838.0)
-                    };
-                    let frame = build_frame(
-                        &FrameInput {
-                            scene,
-                            words,
-                            camera: crate::canvas::stack::StackCamera {
-                                turn: FIRST_CAMERA.turn + turn,
-                                ..FIRST_CAMERA
-                            },
-                            colors: &colors,
-                            size: room,
-                            t: 30.0,
-                            reduce_motion: true,
-                            pointer: None,
-                            press: None,
-                            follow: [None; 3],
-                            mode: mode.with(picture, room.0, true),
-                        },
-                        &measure,
-                    );
-                    let label = format!("{window} px, walking {walking}, turned {turn}");
-                    assert_names_fit(&frame, scene, &measure, &label);
-                    // No feature's name is cut by the window's edge.
-                    for op in &frame.ops {
-                        if let DrawOp::Text {
-                            text,
-                            at,
-                            size,
-                            weight,
-                            what: Thing::FeatureName(_),
-                            ..
-                        } = op
-                        {
-                            let width = measure.width(text, *size, *weight, false);
-                            assert!(
-                                at.x >= 0.0 && at.x + width <= room.0 + 0.5,
-                                "{label}: {text} is cut"
-                            );
+                    // While walking, at each of the feature's stops in turn.
+                    let stops = state.features().map_or(0, |features| {
+                        features.walks[features.lead().unwrap()].stops.len()
+                    });
+                    for step in 0..if walking { stops } else { 1 } {
+                        if step > 0 {
+                            assert!(state.step(1));
                         }
+                        let mode = state.mode_now();
+                        let (scene, words) = mode.scene(picture);
+                        let room = if walking {
+                            (window - crate::views::frame::PANEL_WIDTH - 6.0, 838.0)
+                        } else {
+                            (window, 838.0)
+                        };
+                        let frame = build_frame(
+                            &FrameInput {
+                                scene,
+                                words,
+                                camera: crate::canvas::stack::StackCamera {
+                                    turn: FIRST_CAMERA.turn + turn,
+                                    ..FIRST_CAMERA
+                                },
+                                colors: &colors,
+                                size: room,
+                                t: 30.0,
+                                reduce_motion: true,
+                                pointer: None,
+                                press: None,
+                                follow: [None; 3],
+                                mode: mode.with(picture, room.0, true),
+                            },
+                            &measure,
+                        );
+                        let label =
+                            format!("{window} px, walking {walking}, turned {turn}, step {step}");
+                        assert_names_fit(&frame, scene, &measure, &label);
+                        // No feature's name is cut by the window's edge.
+                        for op in &frame.ops {
+                            if let DrawOp::Text {
+                                text,
+                                at,
+                                size,
+                                weight,
+                                what: Thing::FeatureName(_),
+                                ..
+                            } = op
+                            {
+                                let width = measure.width(text, *size, *weight, false);
+                                assert!(
+                                    at.x >= 0.0 && at.x + width <= room.0 + 0.5,
+                                    "{label}: {text} is cut"
+                                );
+                            }
+                        }
+                        // While a feature is walked, the view frames its stops: each
+                        // of their blocks is named at the normal size (at 1100 px
+                        // at least 10 px) and lies inside the picture; in a narrow
+                        // window at least the stop the reader is at. A name is
+                        // left out rather than drawn under 10 px.
+                        if walking {
+                            let (at, at_stop, _, _) = mode.follow.unwrap();
+                            let way = picture.way(at).unwrap();
+                            let least = if window >= 1424.0 {
+                                BLOCK_NAME_SIZE
+                            } else {
+                                10.0
+                            };
+                            for (stop_at, stop) in way.stops.iter().enumerate() {
+                                let StopOn::Block(block) = stop.on else {
+                                    continue;
+                                };
+                                // In a narrow window the other stops may be out of
+                                // the frame, their names left out.
+                                if window < 1424.0 && stop_at != at_stop {
+                                    continue;
+                                }
+                                let (name, at, size) = frame
+                                    .ops
+                                    .iter()
+                                    .find_map(|op| match op {
+                                        DrawOp::Text {
+                                            text,
+                                            at,
+                                            size,
+                                            what: Thing::BlockName(b),
+                                            ..
+                                        } if *b == block => Some((text, *at, *size)),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| panic!("{label}: a stop has no name"));
+                                assert!(size >= least - 0.01, "{label}: {name} is {size} px");
+                                let width =
+                                    measure.width(name, size, gpui::FontWeight::NORMAL, true);
+                                let inside = at.x >= 0.0
+                                    && at.x + width <= room.0
+                                    && at.y >= 0.0
+                                    && at.y <= room.1 - PICTURE_BOTTOM;
+                                assert!(inside, "{label}: {name} is outside the picture");
+                            }
+                            for op in &frame.ops {
+                                if let DrawOp::Text {
+                                    text,
+                                    size,
+                                    what: Thing::BlockName(_),
+                                    ..
+                                } = op
+                                {
+                                    assert!(*size >= 10.0 - 0.01, "{label}: {text} is {size} px");
+                                }
+                            }
+                            continue;
+                        }
+                        // A note keeps clear of every part's name, in every
+                        // direction, so the two never read as one line.
+                        let letters = |op: &DrawOp| match op {
+                            DrawOp::Text {
+                                text,
+                                at,
+                                size,
+                                weight,
+                                mono,
+                                ..
+                            } => Some((
+                                text.clone(),
+                                *at,
+                                measure.width(text, *size, *weight, *mono),
+                                *size,
+                            )),
+                            _ => None,
+                        };
+                        let clear = crate::canvas::parts_frame::PART_NAME_CLEAR;
+                        for name in frame
+                            .ops
+                            .iter()
+                            .filter(|op| matches!(op.what(), Thing::GroundName(_)))
+                            .filter_map(letters)
+                        {
+                            for note in frame
+                                .ops
+                                .iter()
+                                .filter(|op| matches!(op.what(), Thing::Note(_)))
+                                .filter_map(letters)
+                            {
+                                let apart_x = note.1.x >= name.1.x + name.2 + clear
+                                    || name.1.x >= note.1.x + note.2 + clear;
+                                let apart_y = note.1.y >= name.1.y + 1.2 * name.3 + clear
+                                    || name.1.y >= note.1.y + 1.2 * note.3 + clear;
+                                assert!(
+                                    apart_x || apart_y,
+                                    "{label}: the note word {:?} is near the part name {:?}",
+                                    note.0,
+                                    name.0
+                                );
+                            }
+                        }
+                        // On the picture by feature every block has its name.
+                        let blocks = frame
+                            .ops
+                            .iter()
+                            .filter_map(|op| match op.what() {
+                                Thing::Block(at) => Some(at),
+                                _ => None,
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let names = frame
+                            .ops
+                            .iter()
+                            .filter_map(|op| match op.what() {
+                                Thing::BlockName(at) => Some(at),
+                                _ => None,
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!(blocks, names, "{label}");
                     }
-                    // On the picture by feature every block has its name.
-                    let blocks = frame
-                        .ops
-                        .iter()
-                        .filter_map(|op| match op.what() {
-                            Thing::Block(at) => Some(at),
-                            _ => None,
-                        })
-                        .collect::<std::collections::BTreeSet<_>>();
-                    let names = frame
-                        .ops
-                        .iter()
-                        .filter_map(|op| match op.what() {
-                            Thing::BlockName(at) => Some(at),
-                            _ => None,
-                        })
-                        .collect::<std::collections::BTreeSet<_>>();
-                    assert_eq!(blocks, names, "{label}");
                 }
             }
         }

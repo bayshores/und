@@ -505,6 +505,7 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                walk_view: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -775,7 +776,8 @@ mod tests {
     #[test]
     #[ignore]
     fn parts_svg_writes_the_features_clip() {
-        use crate::anim::CAMERA_GLIDE_MS;
+        use crate::anim::{ease_out_cubic, CAMERA_GLIDE_MS};
+        use crate::canvas::parts::WayAt;
         use crate::canvas::parts::{sample, ModeNow, PartsState};
         use gpui::{point, px};
 
@@ -816,6 +818,10 @@ mod tests {
         let mut press: Option<(ActionKey, f32)> = None;
         let mut step: Option<(f32, Option<usize>)> = None;
         let mut reframe: Option<(f32, f32)> = None;
+        // The walked feature's view: when it began to glide in, and when
+        // back out.
+        let mut walked: Option<(WayAt, f32)> = None;
+        let mut left: Option<(WayAt, usize, f32)> = None;
 
         for i in 0..total {
             let t = i as f32 / FPS;
@@ -861,6 +867,7 @@ mod tests {
                 assert!(state.run_feature_action(ActionKey::Walk));
                 step = Some((t, None));
                 reframe = Some((window.0, t));
+                walked = state.follow.map(|follow| (follow.way, t));
             }
             for &at in &steps_at {
                 if once(t, at) {
@@ -871,9 +878,14 @@ mod tests {
                 }
             }
             if once(t, esc_at) {
+                let last_stop = state.follow.map(|f| f.stop);
                 state.leave(false);
                 step = None;
                 reframe = Some((narrow.0, t));
+                left = walked
+                    .take()
+                    .zip(last_stop)
+                    .map(|((at, _), stop)| (at, stop, t));
             }
             if once(t, exact_at + 0.09) || once(t, back_at + 0.09) {
                 assert!(state.switch_exact());
@@ -891,6 +903,17 @@ mod tests {
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
                 found: None,
+                walk_view: match (walked, left) {
+                    (Some((at, since)), _) => Some((
+                        at,
+                        state.follow.map_or(0, |follow| follow.stop),
+                        ease_out_cubic((t - since) / glide),
+                    )),
+                    (None, Some((at, stop, since))) => {
+                        Some((at, stop, ease_out_cubic(1.0 - (t - since) / glide)))
+                    }
+                    _ => None,
+                },
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1122,6 +1145,7 @@ mod tests {
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
                 found: None,
+                walk_view: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
