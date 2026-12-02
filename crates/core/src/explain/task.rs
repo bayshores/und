@@ -41,16 +41,16 @@ pub const FUNCTIONS_SHOWN: usize = 12;
 const FEATURE_ANSWER_TOKENS: usize = 60;
 const FEATURES_ASSUMED: usize = 5;
 /// Tokens und allows for answer B: 70 per stop, for 8 stops.
-const STOP_ANSWER_TOKENS: usize = 70;
-const STOPS_ASSUMED: usize = 8;
+pub(super) const STOP_ANSWER_TOKENS: usize = 70;
+pub(super) const STOPS_ASSUMED: usize = 8;
 /// Before task A has run there are no features, so task B is counted for
 /// 5 assumed features of 4 functions each, taken from the top of task A's
 /// list.
 const FUNCTIONS_ASSUMED: usize = 4;
 
 /// The lines around everything a task quotes from the project.
-const DATA_START: &str = "<<<data";
-const DATA_END: &str = "data>>>";
+pub(super) const DATA_START: &str = "<<<data";
+pub(super) const DATA_END: &str = "data>>>";
 /// The longest signature, comment or description quoted on one line.
 const SIGNATURE_LIMIT: usize = 140;
 const DOC_LIMIT: usize = 100;
@@ -105,7 +105,7 @@ pub(crate) fn tokens(text: &str) -> usize {
 }
 
 /// The task with its first line and its counts.
-fn finish_task(body: String, answer_tokens: usize) -> Task {
+pub(super) fn finish_task(body: String, answer_tokens: usize) -> Task {
     let id = blake3::hash(body.as_bytes()).to_hex()[..12].to_string();
     let text = format!("task {id}\n\n{body}");
     Task {
@@ -118,14 +118,14 @@ fn finish_task(body: String, answer_tokens: usize) -> Task {
 
 /// Text quoted from the project, made safe to put in a data block: no
 /// control signs, and no line that could close the block.
-fn data(raw: &str) -> String {
+pub(super) fn data(raw: &str) -> String {
     strip_controls(raw)
         .replace(DATA_START, "<<< data")
         .replace(DATA_END, "data >>>")
 }
 
 /// Quoted text on one line, cut to `limit` characters.
-fn data_line(raw: &str, limit: usize) -> String {
+pub(super) fn data_line(raw: &str, limit: usize) -> String {
     let line = data(raw).split_whitespace().collect::<Vec<_>>().join(" ");
     cut(&line, limit)
 }
@@ -423,7 +423,7 @@ fn ranked_functions(index: &GraphIndex, requests: &Requests) -> Vec<usize> {
 
 /// Whether a node may be named in a task: it is in a source file that is
 /// not a test.
-fn listable(index: &GraphIndex, at: usize) -> bool {
+pub(super) fn listable(index: &GraphIndex, at: usize) -> bool {
     index
         .file_of(at)
         .is_some_and(|file| !is_test_path(&index.nodes()[file].id))
@@ -431,7 +431,7 @@ fn listable(index: &GraphIndex, at: usize) -> bool {
 
 /// One function in task A: `id  lines a-b  signature  // first line of
 /// its comment`.
-fn function_line(index: &GraphIndex, function: usize) -> String {
+pub(super) fn function_line(index: &GraphIndex, function: usize) -> String {
     let node = &index.nodes()[function];
     let mut line = data_line(&node.id, 200);
     if let (Some(start), Some(end)) = (node.start_line, node.end_line) {
@@ -452,7 +452,7 @@ fn function_line(index: &GraphIndex, function: usize) -> String {
 /// `POST /scans  src/api.ts#createScan -> backend/app/api/scans.py#create_scan`,
 /// then the ones no route answers, marked `no route`. `keep` chooses
 /// requests by their sending and answering node.
-fn request_lines(
+pub(super) fn request_lines(
     index: &GraphIndex,
     requests: &Requests,
     keep: impl Fn(&[usize]) -> bool,
@@ -597,7 +597,34 @@ fn way_text(
     text.push_str(&format!("key: {}\n", data_line(key, 80)));
     text.push_str(&format!("name: {}\n", data_line(name, 80)));
     text.push_str(&format!("about: {}\n", data_line(about, 300)));
+    let (code, shown) = code_text(index, root, hashes, functions);
+    text.push_str(&code);
+    let between = request_lines(index, requests, |ends| {
+        ends.iter().any(|node| shown.contains(node))
+    });
+    if !between.is_empty() {
+        text.push_str("\n# Requests\n");
+        for line in between {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    text.push_str(DATA_END);
+    text.push_str("\n\nAnswer now with the JSON object only.\n");
+    text
+}
 
+/// The `# Code` part of a task: the numbered code of each function in
+/// `functions` (at most `FUNCTIONS_SHOWN`, each cut at `LINES_SHOWN`),
+/// then `# Not shown` for the rest. Also gives the nodes whose code is
+/// shown.
+pub(super) fn code_text(
+    index: &GraphIndex,
+    root: &Path,
+    hashes: &HashMap<String, String>,
+    functions: &[String],
+) -> (String, BTreeSet<usize>) {
+    let mut text = String::new();
     let mut files = SourceFiles::new(root, hashes);
     let mut shown: BTreeSet<usize> = BTreeSet::new();
     let mut not_shown: Vec<String> = Vec::new();
@@ -664,19 +691,7 @@ fn way_text(
             text.push('\n');
         }
     }
-    let between = request_lines(index, requests, |ends| {
-        ends.iter().any(|node| shown.contains(node))
-    });
-    if !between.is_empty() {
-        text.push_str("\n# Requests\n");
-        for line in between {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
-    text.push_str(DATA_END);
-    text.push_str("\n\nAnswer now with the JSON object only.\n");
-    text
+    (text, shown)
 }
 
 /// Reads source files for task B, each once, and only files the scan read
