@@ -11,10 +11,18 @@
 //!   in by und and started directly. Nothing from the project (file names,
 //!   code) becomes an argument: the task goes in on standard input or in a
 //!   file in a temporary folder.
+//! - The agent runs in that temporary folder, never in the project. The
+//!   project may be a stranger's repository, and agents load settings,
+//!   hooks and tool servers from the folder they start in. The task holds
+//!   all the code the agent needs.
+//! - Programs are looked for only in absolute folders, never in the
+//!   current folder, and on Windows a child does not look for programs in
+//!   its own working folder either.
 //! - Every known agent runs in its own read-only mode, as its documentation
-//!   describes. The caller also checks afterwards that no file of the
-//!   project changed (`files_unchanged`) and throws the answer away if one
-//!   did.
+//!   describes. The caller also checks afterwards that the files of the
+//!   last scan are unchanged (`changed_files`), as a second line.
+//! - Text from the agent that reaches a message has its control signs
+//!   (terminal escape codes) taken out.
 //! - On timeout or stop, the agent and every program it started are
 //!   killed, not only the agent itself.
 //! - The agent's output stays in memory and is never written to disk.
@@ -60,7 +68,8 @@ pub struct KnownAgent {
     /// The arguments after the program, with placeholders (see `run`).
     pub template: &'static [&'static str],
     /// The task goes on standard input. When false, standard input is
-    /// empty and the template names `{task_file}`.
+    /// empty and the agent reads the task from `task.txt` in its working
+    /// folder (also named by `{task_file}`).
     pub stdin: bool,
     /// How to find the answer in the output.
     pub output: OutputKind,
@@ -82,10 +91,13 @@ const COMMON_PATHS: &[&str] = &[
 ///
 /// Every template comes from the agent's own documentation (read on
 /// 2026-12-02; flags change, so check them again before a release), and
-/// uses no flag the documentation does not list. Each keeps the agent read
-/// only: no edit tool, no shell tool, nothing that approves everything.
-/// Claude Code has no flag for the working folder; und starts every agent
-/// with the project as its working folder instead.
+/// uses no flag the documentation does not list for that command. Each
+/// keeps the agent read only: no edit tool, no shell tool, nothing that
+/// approves everything, and as few tools as the agent allows, since the
+/// task holds all the code it needs. Every agent runs in und's empty task
+/// folder, never in the project, so no settings, hooks or tool servers of
+/// the project are loaded; where the agent documents a flag that also
+/// skips the user's own hooks, tool servers or instructions, it is used.
 ///
 /// Left out, and reachable as "other command" instead:
 /// - Cursor's command-line agent: its documentation pages now redirect to
@@ -102,11 +114,18 @@ const COMMON_PATHS: &[&str] = &[
 /// - Amp: it has no read-only mode. Switching its tools off takes a
 ///   settings file, and a project's own `.amp/settings.json` overrides the
 ///   settings file und would pass.
+/// - Aider: its documentation does not say that no question waits for an
+///   answer in a run without a person, and the only documented way around
+///   its questions, `--yes-always`, says yes to every one of them.
 pub const KNOWN: &[KnownAgent] = &[
     // https://code.claude.com/docs/en/headless
     // https://code.claude.com/docs/en/cli-reference
-    // `--permission-mode dontAsk` "denies every call that would otherwise
-    // prompt"; `--tools` "Restrict which built-in tools Claude can use".
+    // `--tools`: "Use "" to disable all" built-in tools. `--permission-mode
+    // dontAsk`: "Claude Code denies every call that would otherwise
+    // prompt". `--strict-mcp-config`: "Skip the MCP servers configured in
+    // places such as .mcp.json, ~/.claude.json, or a plugin" (none are
+    // passed). `--disable-slash-commands`: "Disable all skills and
+    // commands for this session". "Non-interactive mode reads stdin".
     KnownAgent {
         id: "claude",
         name: "Claude Code",
@@ -119,7 +138,9 @@ pub const KNOWN: &[KnownAgent] = &[
             "--permission-mode",
             "dontAsk",
             "--tools",
-            "Read,Grep,Glob",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
             "--max-turns",
             "4",
         ],
@@ -129,12 +150,13 @@ pub const KNOWN: &[KnownAgent] = &[
     },
     // https://learn.chatgpt.com/docs/non-interactive-mode
     // https://learn.chatgpt.com/docs/developer-commands?surface=cli
-    // "By default, codex exec runs in a read-only sandbox", and
-    // `--sandbox read-only` says so even when the user's configuration
-    // says otherwise; `-` reads the prompt from standard input. `codex exec`
-    // asks no questions, and its flag table lists no `--ask-for-approval`.
-    // `--skip-git-repo-check` lets it run in a project that is not a Git
-    // repository; the sandbox stays read-only.
+    // "By default, codex exec runs in a read-only sandbox"; the flags of
+    // `codex exec` include `--sandbox read-only`, `--ignore-user-config`
+    // ("Do not load $CODEX_HOME/config.toml. Authentication still uses
+    // CODEX_HOME"), `--skip-git-repo-check` ("Allow running outside a Git
+    // repository", as the task folder is), and `--output-last-message`
+    // ("Write the assistant's final message to a file"); `-` reads the
+    // prompt from standard input. The list has no `--ask-for-approval`.
     KnownAgent {
         id: "codex",
         name: "Codex",
@@ -144,9 +166,8 @@ pub const KNOWN: &[KnownAgent] = &[
             "exec",
             "--sandbox",
             "read-only",
+            "--ignore-user-config",
             "--skip-git-repo-check",
-            "-C",
-            "{project}",
             "--output-last-message",
             "{answer_file}",
             "-",
@@ -155,39 +176,18 @@ pub const KNOWN: &[KnownAgent] = &[
         output: OutputKind::Plain,
         overhead_tokens: 6_000,
     },
-    // https://aider.chat/docs/config/options.html
-    // https://aider.chat/docs/usage/modes.html
-    // `--chat-mode ask`: aider "will discuss your code and answer questions
-    // about it, but never make changes"; `--dry-run` "without modifying
-    // files"; no shell commands suggested, no Git. No `--yes-always`, which
-    // would say yes to every question.
-    KnownAgent {
-        id: "aider",
-        name: "Aider",
-        binary: "aider",
-        extra_paths: &[],
-        template: &[
-            "--chat-mode",
-            "ask",
-            "--dry-run",
-            "--no-git",
-            "--no-suggest-shell-commands",
-            "--no-pretty",
-            "--no-stream",
-            "--message-file",
-            "{task_file}",
-        ],
-        stdin: false,
-        output: OutputKind::Plain,
-        overhead_tokens: 2_000,
-    },
     // https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference
-    // `--available-tools` "Only these tools will be available to the
-    // model": `view` "Read files or directories", `glob`, `grep`; no shell,
-    // `create`, `edit` or `apply_patch`. Plan mode on top ("blocked from
-    // editing your project files"). `-s` "Output only the agent response";
-    // `--no-ask-user` asks no questions. `@` before a path includes the
-    // file "as context", so the agent needs no tool to read the task.
+    // `--available-tools`: "Only these tools will be available to the
+    // model"; `view` "Read files or directories" is the only one left, no
+    // shell, `create`, `edit` or `apply_patch`. `--mode=MODE` "(choices:
+    // interactive, plan, autopilot)"; plan mode is "blocked from editing
+    // your project files". `--disable-builtin-mcps`: "Disable the built-in
+    // server set for this run". `--no-custom-instructions`: "Disable
+    // loading of custom instructions from AGENTS.md and related files".
+    // `--no-ask-user`: "the agent works autonomously without asking
+    // questions". `-s`: "Output only the agent response". "Use @ followed
+    // by a file or directory path in the prompt to include it as context":
+    // `task.txt` sits in the working folder, so the path has no spaces.
     KnownAgent {
         id: "copilot",
         name: "GitHub Copilot CLI",
@@ -195,14 +195,14 @@ pub const KNOWN: &[KnownAgent] = &[
         extra_paths: &[],
         template: &[
             "-p",
-            "answer the task in the file @{task_file}",
-            "--available-tools=view,glob,grep",
-            "-s",
+            "answer the task in @task.txt",
+            "--available-tools=view",
             "--mode",
             "plan",
+            "--disable-builtin-mcps",
+            "--no-custom-instructions",
             "--no-ask-user",
-            "-C",
-            "{project}",
+            "-s",
         ],
         stdin: false,
         output: OutputKind::Plain,
@@ -211,10 +211,12 @@ pub const KNOWN: &[KnownAgent] = &[
     // https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/
     // https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/
     // `--approval-mode` "Set approval mode (plan, ...)"; plan mode is
-    // "Read-only analysis only" and shell commands are "Not executed". `-p`
-    // with piped input is documented (`cat README.md | qwen --prompt ...`).
-    // The JSON output "is an array of message objects";
-    // the last, `"type":"result"`, holds `result` and `usage`.
+    // "Read-only analysis only" and shell commands are "Not executed".
+    // `--safe-mode`: "Disable all customizations — context files, hooks,
+    // extensions, skills, MCP servers, ...". `-p` with piped input is
+    // documented (`cat README.md | qwen --prompt ...`). The JSON output "is
+    // an array of message objects"; the last, `"type":"result"`, holds
+    // `result` and `usage`.
     KnownAgent {
         id: "qwen",
         name: "Qwen Code",
@@ -223,6 +225,7 @@ pub const KNOWN: &[KnownAgent] = &[
         template: &[
             "--approval-mode",
             "plan",
+            "--safe-mode",
             "--output-format",
             "json",
             "-p",
@@ -252,32 +255,41 @@ pub struct Found {
 /// How long `--version` may take before und gives up on it.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The known agents installed on this computer, in the order of `KNOWN`.
-/// Looks on `PATH` and in each agent's install folders. Starts each found
-/// program once with `--version`, so call it off the main thread. Tests
-/// get an empty list, so no test ever starts a real agent.
-pub fn detect() -> Vec<Found> {
-    if cfg!(test) {
-        return Vec::new();
-    }
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
+/// The folders where agents are usually installed: the absolute folders
+/// on `PATH`, then the install folders of `COMMON_PATHS` and each agent's
+/// `extra_paths`. Only the und programs call this, with `detect_in`; tests
+/// pass their own folders, so no test can find and start a real agent.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path_dirs();
     let extra = COMMON_PATHS
         .iter()
         .chain(KNOWN.iter().flat_map(|agent| agent.extra_paths.iter()));
     for folder in extra {
         if let Some(dir) = expand_home(folder) {
-            if !dirs.contains(&dir) {
+            if dir.is_absolute() && !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
     }
-    detect_in(&dirs)
+    dirs
+}
+
+/// The folders on `PATH`. An empty or relative entry means the current
+/// folder, which may be a stranger's project, so those are dropped.
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The known agents whose program is in one of `dirs`, in the order of
-/// `KNOWN`, each with its `--version` line.
+/// `KNOWN`, each with its `--version` line. Folders that are not absolute
+/// are skipped. Starts each found program once with `--version` (side by
+/// side, at most `VERSION_TIMEOUT`), so call it off the main thread.
 pub fn detect_in(dirs: &[PathBuf]) -> Vec<Found> {
     let located: Vec<(&'static KnownAgent, PathBuf)> = KNOWN
         .iter()
@@ -317,10 +329,11 @@ fn expand_home(folder: &str) -> Option<PathBuf> {
     }
 }
 
-/// The first file named like the program in one of `dirs`. On Windows,
-/// npm installs `.cmd` files, so those and `.exe` are looked for first.
+/// The first file named like the program in one of the absolute folders
+/// of `dirs`. On Windows, npm installs `.cmd` files, so those and `.exe`
+/// are looked for first.
 fn find_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().find_map(|dir| {
+    dirs.iter().filter(|dir| dir.is_absolute()).find_map(|dir| {
         program_names(name)
             .into_iter()
             .map(|file| dir.join(file))
@@ -342,13 +355,16 @@ fn program_names(name: &str) -> Vec<String> {
 
 /// The first line `<path> --version` prints within `VERSION_TIMEOUT`.
 fn read_version(path: &Path) -> Option<String> {
+    // An empty folder of its own as the working folder, so the program
+    // loads nothing from wherever und was started.
+    let folder = TaskFolder::new().ok()?;
     let mut command = Command::new(path);
     command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    own_process_group(&mut command);
+    isolate(&mut command, &folder.path);
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
@@ -357,7 +373,7 @@ fn read_version(path: &Path) -> Option<String> {
         let _ = (&mut stdout).take(4096).read_to_end(&mut text);
         let _ = sender.send(text);
     });
-    let deadline = Instant::now() + VERSION_TIMEOUT;
+    let deadline = Instant::now().checked_add(VERSION_TIMEOUT)?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -574,15 +590,18 @@ const TICK: Duration = Duration::from_millis(100);
 /// output open before und stops waiting for them.
 const LEFTOVER_GRACE: Duration = Duration::from_secs(1);
 
-/// Runs `cmd` on `task` in the `project` folder and returns its answer.
+/// Runs `cmd` on `task` and returns its answer.
 ///
-/// The program starts with `project` as its working folder and the user's
-/// own environment plus `NO_COLOR=1` and `UND_TASK=1`. These placeholders
-/// in its arguments are filled in: `{task_file}` (a file that holds the
-/// task), `{project}`, `{answer_file}` (a file the program may write its
-/// answer to instead of standard output). The two files live in a new temporary folder that is
-/// removed afterwards. The task also goes on standard input, which is then
-/// closed (for a known agent only when its `stdin` is true).
+/// The program starts in a new temporary folder with a name no one can
+/// guess, which is its working folder and is removed afterwards, never in
+/// the project. It gets the user's own environment plus `NO_COLOR=1` and
+/// `UND_TASK=1`. Two placeholders in its arguments are filled in:
+/// `{task_file}` (`task.txt` in that folder, which holds the task) and
+/// `{answer_file}` (a file there the program may write its answer to
+/// instead of standard output). The task goes on standard input, which is
+/// then closed, unless a known agent takes no standard input. `task.txt`
+/// is written only when the task does not go on standard input or an
+/// argument names `{task_file}`, so no extra copy of the code is on disk.
 ///
 /// Every 100 ms the run checks `cancel` and `limits.timeout`; on either it
 /// kills the program and everything it started. The answer is the answer
@@ -590,7 +609,6 @@ const LEFTOVER_GRACE: Duration = Duration::from_secs(1);
 /// agent's own wrapper taken off.
 pub fn run(
     cmd: &AgentCommand,
-    project: &Path,
     task: &str,
     limits: Limits,
     cancel: &AtomicBool,
@@ -626,15 +644,16 @@ pub fn run(
     let folder = TaskFolder::new().map_err(|e| RunError::TaskFolder {
         reason: lowercase_reason(&e),
     })?;
-    let task_file = folder.path.join("task.txt");
+    let task_file = folder.path.join(TASK_FILE);
     let answer_file = folder.path.join("answer.txt");
-    std::fs::write(&task_file, task).map_err(|e| RunError::TaskFolder {
-        reason: lowercase_reason(&e),
-    })?;
+    if !use_stdin || words.iter().any(|word| word.contains("{task_file}")) {
+        std::fs::write(&task_file, task).map_err(|e| RunError::TaskFolder {
+            reason: lowercase_reason(&e),
+        })?;
+    }
 
     let values: Vec<(&str, &OsStr)> = vec![
         ("{task_file}", task_file.as_os_str()),
-        ("{project}", project.as_os_str()),
         ("{answer_file}", answer_file.as_os_str()),
     ];
     let args: Vec<OsString> = words.iter().map(|word| fill(word, &values)).collect();
@@ -642,7 +661,6 @@ pub fn run(
     let mut command = Command::new(&program);
     command
         .args(&args)
-        .current_dir(project)
         .env("NO_COLOR", "1")
         .env("UND_TASK", "1")
         .stdin(if use_stdin {
@@ -652,7 +670,7 @@ pub fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    own_process_group(&mut command);
+    isolate(&mut command, &folder.path);
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             RunError::NotInstalled {
@@ -760,18 +778,23 @@ pub fn run(
     })
 }
 
-/// A program named by "other command": a path as it is, a bare name
-/// looked up on `PATH` (on Windows also as `.cmd` and `.exe`).
+/// A program named by "other command": an absolute path as it is, a bare
+/// name looked up in the absolute folders on `PATH` (on Windows also as
+/// `.cmd` and `.exe`). A relative path is refused: it would depend on the
+/// folder und was started in.
 fn resolve_other(program: &str) -> Option<PathBuf> {
     let path = Path::new(program);
-    if path.components().count() > 1 || path.is_absolute() {
+    if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
     }
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    find_program(program, &dirs)
+    if path.components().count() > 1 {
+        return None;
+    }
+    find_program(program, &path_dirs())
 }
+
+/// The name of the task file in the task folder.
+const TASK_FILE: &str = "task.txt";
 
 /// Replaces each placeholder in `word` by its value, in one pass, so a
 /// value that holds a placeholder's name is never replaced again.
@@ -803,16 +826,7 @@ struct TaskFolder {
 
 impl TaskFolder {
     fn new() -> std::io::Result<TaskFolder> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "und-task-{}-{}-{nanos}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = std::env::temp_dir().join(format!("und-task-{}", unguessable()));
         // `create` fails when the folder exists, so und never writes into
         // a folder someone else prepared.
         #[cfg(unix)]
@@ -824,6 +838,26 @@ impl TaskFolder {
         std::fs::DirBuilder::new().create(&path)?;
         Ok(TaskFolder { path })
     }
+}
+
+/// 32 hex digits no one can guess: two hashes keyed by the random keys the
+/// standard library takes from the operating system for each `RandomState`.
+fn unguessable() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(count);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
 }
 
 impl Drop for TaskFolder {
@@ -927,7 +961,8 @@ fn supervise(
     progress: &mut impl FnMut(RunEvent),
 ) -> Supervised {
     let started = Instant::now();
-    let deadline = started + timeout;
+    // A timeout too long for the clock means no deadline.
+    let deadline = started.checked_add(timeout);
     let mut status: Option<(ExitStatus, Instant)> = None;
     let mut open_pipes = 2;
     let mut seconds_told = 0;
@@ -938,7 +973,7 @@ fn supervise(
             return Supervised::Cancelled;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|deadline| now >= deadline) {
             stop(child, status.is_none());
             return Supervised::TimedOut;
         }
@@ -974,7 +1009,9 @@ fn supervise(
             seconds_told = seconds;
             progress(RunEvent::Running { seconds });
         }
-        let wait = TICK.min(deadline.saturating_duration_since(now));
+        let wait = deadline.map_or(TICK, |deadline| {
+            TICK.min(deadline.saturating_duration_since(now))
+        });
         match news.recv_timeout(wait) {
             Ok(PipeNews::Grew(bytes)) => progress(RunEvent::Output { bytes }),
             Ok(PipeNews::Closed) => open_pipes -= 1,
@@ -994,9 +1031,13 @@ fn stop(child: &mut Child, running: bool) {
     let _ = child.wait();
 }
 
-/// Starts the program in a process group of its own (Unix), so the whole
-/// group can be killed at once, and without a console window (Windows).
-fn own_process_group(command: &mut Command) {
+/// Starts the program in `folder`, in a process group of its own (Unix),
+/// so the whole group can be killed at once, and without a console window
+/// (Windows). On Windows `NoDefaultCurrentDirectoryInExePath` stops
+/// `cmd.exe` (which runs npm's `.cmd` files) from looking for programs
+/// such as `node` in the working folder first.
+fn isolate(command: &mut Command, folder: &Path) {
+    command.current_dir(folder);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1007,6 +1048,7 @@ fn own_process_group(command: &mut Command) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
 }
 
@@ -1021,20 +1063,29 @@ fn kill_tree(child: &mut Child) {
         let taskkill = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
             .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-        let _ = Command::new(taskkill)
+        let started = Command::new(taskkill)
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .spawn();
+        // A stuck `taskkill` must not hang a stop: it gets 5 seconds.
+        if let Ok(mut taskkill) = started {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(taskkill.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = taskkill.kill();
+            let _ = taskkill.wait();
+        }
     }
     kill_group(child.id());
     let _ = child.kill();
 }
 
 /// Kills the process group the program leads (Unix). The group was made
-/// at start (`own_process_group`), so this reaches the programs it started
+/// at start (`isolate`), so this reaches the programs it started
 /// too. Nothing on Windows, where `kill_tree` uses `taskkill`.
 fn kill_group(pid: u32) {
     #[cfg(unix)]
@@ -1051,9 +1102,12 @@ fn kill_group(pid: u32) {
     let _ = pid;
 }
 
-/// The first line with text in it, trimmed and cut to 200 characters.
+/// The first line with text in it, without terminal escape codes or other
+/// control signs, trimmed and cut to 200 characters. It comes from the
+/// agent and ends up in a message on a screen or in a terminal.
 fn first_line(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let clean = crate::explain::strip_controls(text);
+    let line = clean.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(line.chars().take(200).collect())
 }
 
@@ -1163,27 +1217,74 @@ fn used_tokens(object: &serde_json::Value) -> Option<usize> {
         .filter_map(|part| usage.get(part).and_then(|v| v.as_u64()))
         .collect();
     if counts.is_empty() {
-        None
-    } else {
-        Some(counts.iter().sum::<u64>() as usize)
+        return None;
+    }
+    let sum = counts
+        .iter()
+        .fold(0u64, |sum, count| sum.saturating_add(*count));
+    Some(usize::try_from(sum).unwrap_or(usize::MAX))
+}
+
+/// What `changed_files` found. Paths as the scan stores them, sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanCheck {
+    /// Files whose content differs from what the last scan hashed.
+    pub changed: Vec<String>,
+    /// Files of the last scan that are no longer there.
+    pub gone: Vec<String>,
+    /// Files of the last scan that are there but could not be read, so
+    /// whether they changed is unknown.
+    pub unreadable: Vec<String>,
+}
+
+impl ScanCheck {
+    /// No file of the last scan changed, went away or became unreadable.
+    pub fn is_clean(&self) -> bool {
+        self.changed.is_empty() && self.gone.is_empty() && self.unreadable.is_empty()
     }
 }
 
-/// The files of the last scan whose content is not what the scan saw:
-/// changed, or gone. Run after an agent, to refuse its answer when it
-/// changed the project. Paths as the scan stores them, sorted.
-pub fn files_unchanged(store: &Store, root: &Path) -> Result<Vec<String>> {
+/// Hashes again every file the last scan hashed (`Store::file_hashes`) and
+/// says which changed, which are gone and which could not be read.
+///
+/// A second line of defense after an agent ran: agents run outside the
+/// project and read only, so this should find nothing. It sees only the
+/// files the scan knows. It does not see new files, hidden files, files
+/// git ignores, or anything outside the project, so a clean result does
+/// not prove the agent touched nothing.
+pub fn changed_files(store: &Store, root: &Path) -> Result<ScanCheck> {
+    enum Seen {
+        Same,
+        Changed,
+        Gone,
+        Unreadable,
+    }
     let hashes: HashMap<String, String> = store.file_hashes()?;
-    let mut changed: Vec<String> = hashes
+    let seen: Vec<(String, Seen)> = hashes
         .par_iter()
-        .filter(|(path, hash)| match std::fs::read(root.join(path)) {
-            Ok(bytes) => blake3::hash(&bytes).to_hex().as_str() != hash.as_str(),
-            Err(_) => true,
+        .map(|(path, hash)| {
+            let seen = match std::fs::read(root.join(path)) {
+                Ok(bytes) if blake3::hash(&bytes).to_hex().as_str() == hash.as_str() => Seen::Same,
+                Ok(_) => Seen::Changed,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seen::Gone,
+                Err(_) => Seen::Unreadable,
+            };
+            (path.clone(), seen)
         })
-        .map(|(path, _)| path.clone())
         .collect();
-    changed.sort();
-    Ok(changed)
+    let mut check = ScanCheck::default();
+    for (path, seen) in seen {
+        match seen {
+            Seen::Same => {}
+            Seen::Changed => check.changed.push(path),
+            Seen::Gone => check.gone.push(path),
+            Seen::Unreadable => check.unreadable.push(path),
+        }
+    }
+    check.changed.sort();
+    check.gone.sort();
+    check.unreadable.sort();
+    Ok(check)
 }
 
 #[cfg(test)]
@@ -1193,7 +1294,7 @@ mod tests {
     #[test]
     fn known_agents_come_in_the_order_they_are_offered() {
         let ids: Vec<&str> = KNOWN.iter().map(|agent| agent.id).collect();
-        assert_eq!(ids, ["claude", "codex", "aider", "copilot", "qwen"]);
+        assert_eq!(ids, ["claude", "codex", "copilot", "qwen"]);
     }
 
     #[test]
@@ -1220,8 +1321,18 @@ mod tests {
                 }
             }
             assert!(
-                agent.stdin || agent.template.iter().any(|w| w.contains("{task_file}")),
+                agent.stdin
+                    || agent
+                        .template
+                        .iter()
+                        .any(|w| w.contains("{task_file}") || w.contains(TASK_FILE)),
                 "{} gets the task neither on standard input nor in a file",
+                agent.id
+            );
+            // The agent never learns where the project is.
+            assert!(
+                !agent.template.iter().any(|w| w.contains("{project}")),
+                "{} names the project",
                 agent.id
             );
         }
@@ -1230,12 +1341,12 @@ mod tests {
     #[test]
     fn placeholders_are_filled_once() {
         let values: Vec<(&str, &OsStr)> = vec![
-            ("{task_file}", OsStr::new("/tmp/t/{project}")),
-            ("{project}", OsStr::new("/home/a b")),
+            ("{task_file}", OsStr::new("/tmp/t/{answer_file}")),
+            ("{answer_file}", OsStr::new("/tmp/a b")),
         ];
         assert_eq!(
-            fill("read {task_file} in {project}", &values),
-            OsString::from("read /tmp/t/{project} in /home/a b")
+            fill("read {task_file} to {answer_file} in {project}", &values),
+            OsString::from("read /tmp/t/{answer_file} to /tmp/a b in {project}")
         );
         assert_eq!(fill("{other} {", &values), OsString::from("{other} {"));
     }
@@ -1316,7 +1427,36 @@ mod tests {
     }
 
     #[test]
-    fn detect_finds_nothing_in_tests() {
-        assert!(detect().is_empty());
+    fn agent_text_loses_its_escape_codes() {
+        let said = "\u{1b}[31merror\u{1b}[0m: \u{1b}]0;new title\u{7}bad\u{8}key\nmore";
+        assert_eq!(first_line(said).as_deref(), Some("error: bad key"));
+        let error = r#"{"error":{"message":"\u001b[2Jquota\u0007 exceeded"}}"#;
+        assert!(matches!(
+            unwrap_output(OutputKind::JsonField("response"), error),
+            Unwrapped::AgentError(Some(said)) if said == "quota  exceeded"
+        ));
+    }
+
+    #[test]
+    fn the_search_folders_are_all_absolute() {
+        assert!(search_dirs().iter().all(|dir| dir.is_absolute()));
+    }
+
+    #[test]
+    fn a_huge_usage_count_does_not_overflow() {
+        let object = serde_json::json!({"usage": {"input_tokens": u64::MAX, "output_tokens": 5}});
+        assert_eq!(
+            used_tokens(&object),
+            Some(usize::try_from(u64::MAX).unwrap_or(usize::MAX))
+        );
+    }
+
+    #[test]
+    fn task_folders_have_names_no_one_can_guess() {
+        let a = TaskFolder::new().unwrap();
+        let b = TaskFolder::new().unwrap();
+        assert_ne!(a.path, b.path);
+        let name = a.path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), "und-task-".len() + 32);
     }
 }
