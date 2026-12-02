@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use und_core::explain::{
-    apply_features, features_task, way_task, Arrangement, RecipeEdits, ShownBy, Words,
+    apply_features, features_task, way_task, Arrangement, RecipeEdits, ShownBy, Ways, Words,
 };
 use und_core::requests::requests_in_store;
 use und_core::store::Store;
@@ -129,7 +129,7 @@ fn person_order_is_completed() {
     store
         .set_recipe_edits(&RecipeEdits {
             order: Some(vec![PAST.into(), "gone".into(), PAST.into(), UPLOAD.into()]),
-            ways: Some(true),
+            ways: Some(Ways::Lines),
             ..RecipeEdits::default()
         })
         .unwrap();
@@ -151,7 +151,8 @@ fn person_order_is_completed() {
     let explained = store.explained().unwrap().unwrap();
     assert_eq!(explained.recipe.order, [PAST, KEEP]);
     assert_eq!(explained.recipe.lead, PAST);
-    assert_eq!(store.recipe_edits().unwrap().ways, Some(true));
+    assert_eq!(store.recipe_edits().unwrap().ways, Some(Ways::Lines));
+    assert_eq!(explained.recipe.ways, Ways::Lines);
 }
 
 #[test]

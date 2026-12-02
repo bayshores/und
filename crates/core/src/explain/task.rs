@@ -166,6 +166,7 @@ You may add a recipe for the picture. It chooses; und places and paints. It has 
 - lead: the key of the feature a newcomer should see first.
 - home: for a function that is in two features, the feature it is drawn on, as {"function id": "feature key"}.
 - show: up to 6 function ids that should be drawn even if the picture would leave them out.
+- ways: "lines" to draw the way through each feature as a line from block to block, or "off".
 
 Rules:
 - Use only the ids and requests listed below. Do not open, search or run any file: everything you need is in this task.
@@ -191,7 +192,8 @@ The answer's shape:
     "order": ["doing-something"],
     "lead": "doing-something",
     "home": {},
-    "show": []
+    "show": [],
+    "ways": "off"
   }
 }
 

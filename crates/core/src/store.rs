@@ -23,7 +23,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
     check_name, strip_controls, Arrangement, Explained, Feature, FeatureBody, NewFeature,
-    RecipeEdits, ShownBy, Words,
+    RecipeEdits, ShownBy, Ways, Words,
 };
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
@@ -1348,7 +1348,8 @@ impl Store {
                 raw.remove("lead");
             }
         }
-        if edits.ways.is_some() {
+        if let Some(ways) = edits.ways {
+            raw.insert("ways".into(), ways.as_str().into());
             edited.push("ways".to_string());
         }
         let raw = serde_json::Value::Object(raw);
@@ -1385,7 +1386,14 @@ impl Store {
                     .map(|keys| keys.iter().filter_map(key).collect())
             }),
             lead: raw.get("lead").and_then(key),
-            ways: raw.get("ways").and_then(serde_json::Value::as_bool),
+            // Stored as "off" or "lines"; the first version stored a bool.
+            ways: match raw.get("ways") {
+                Some(serde_json::Value::String(name)) => Ways::from_name(name),
+                Some(serde_json::Value::Bool(lines)) => {
+                    Some(if *lines { Ways::Lines } else { Ways::Off })
+                }
+                _ => None,
+            },
         })
     }
 
@@ -1408,7 +1416,7 @@ impl Store {
             raw.insert("lead".into(), lead.as_str().into());
         }
         if let Some(ways) = edits.ways {
-            raw.insert("ways".into(), ways.into());
+            raw.insert("ways".into(), ways.as_str().into());
         }
         self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
         self.mark_changed()
