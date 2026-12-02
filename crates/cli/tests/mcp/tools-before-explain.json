@@ -1,0 +1,166 @@
+{
+  "instructions_start": "und keeps an exact map of this project, read from its code: every file, function and class, and every link between them (calls and imports). Ask these tools before reading files to find where something is, what uses it, or what a change affects. At the start of a task, when you know no names yet, call `pack` with the task in plain words. Links marked `likely` were matched by name only.",
+  "tools": [
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "For a task in plain words (\"fix the login redirect\"), the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. Call this first when you start a task and know no names yet.",
+      "inputSchema": {
+        "properties": {
+          "max_tokens": {
+            "description": "About how long the answer may be, in tokens. The default is 1500.",
+            "type": "integer"
+          },
+          "task": {
+            "description": "What the work is about, in plain words. Names of functions, classes or files help when you know them.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "name": "pack"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Everything the map knows about a function, class or file: what it is, where it is (file and lines), its description, what it uses and what uses it. Start here.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "about"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Where a function, class or file is defined: its kind, file and line range.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "find_definition"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Which functions call this function, with the line of each call.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "callers"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Which functions this function calls, with the line of each call.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "callees"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Which files this file imports.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "imports"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Which files import this file.",
+      "inputSchema": {
+        "properties": {
+          "name": {
+            "description": "A function or class name (`add`, `Cart`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "importers"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "What changed since a git commit, which other files use the changed code, and which tests to run. Use before or after editing.",
+      "inputSchema": {
+        "properties": {
+          "since": {
+            "description": "The commit to compare with. `HEAD` (the default) shows work not committed yet; `HEAD~1` the commit before the last one.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "changes"
+    }
+  ]
+}
