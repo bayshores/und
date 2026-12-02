@@ -29,6 +29,11 @@ use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind}
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
 
+/// How long a connection waits for another und program that is writing to
+/// the same map, before it gives up with "database is busy". Set on every
+/// connection in `Store::open`, and only there.
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -77,6 +82,8 @@ impl Store {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("could not open the database {}", db_path.display()))?;
+        // Before the first statement: switching to WAL is a write too.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -262,14 +269,18 @@ impl Store {
     }
 
     /// Save the result of a scan in one transaction: either all of it is
-    /// written or none of it.
+    /// written or none of it. The transaction takes the write lock at its
+    /// start (immediate), so another und program that is writing makes
+    /// this one wait for the busy timeout, instead of failing halfway.
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
@@ -465,7 +476,9 @@ impl Store {
         names: &[(String, GroupName)],
         current: &BTreeSet<String>,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO group_names (key, name, about) VALUES (?1, ?2, ?3)
@@ -489,7 +502,9 @@ impl Store {
 
     /// Save descriptions as (path, hash of the file they describe, text).
     pub fn save_summaries(&mut self, summaries: &[(String, String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO summaries (path, hash, summary) VALUES (?1, ?2, ?3)
@@ -1421,6 +1436,23 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_connection_waits_for_the_busy_timeout_of_the_store() {
+        let db = std::env::temp_dir().join(format!("und-store-busy-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let store = Store::open(&db).unwrap();
+        let waits: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(waits, BUSY_TIMEOUT.as_millis() as i64);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 
     #[test]
     fn the_print_of_the_files_changes_with_a_file_and_only_then() {
