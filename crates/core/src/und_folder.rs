@@ -160,6 +160,42 @@ fn remove_if_there(path: &Path) -> Result<()> {
     }
 }
 
+/// How long each commit waits for the disk. und's databases are in WAL
+/// mode, where neither choice can break the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiskWait {
+    /// The commit returns once it is on the disk (SQLite's `FULL`). For
+    /// what a scan cannot make again.
+    Full,
+    /// The commit returns before it is on the disk (SQLite's `NORMAL`). A
+    /// power cut or a crash of the computer (not of und) can undo the last
+    /// commits since the last checkpoint. For what a scan makes again.
+    Normal,
+}
+
+/// Sets how long each next commit on `conn` waits for the disk. Not inside
+/// a transaction.
+pub(crate) fn set_disk_wait(conn: &Connection, wait: DiskWait) -> Result<()> {
+    let level = match wait {
+        DiskWait::Full => "FULL",
+        DiskWait::Normal => "NORMAL",
+    };
+    conn.pragma_update(None, "synchronous", level)?;
+    Ok(())
+}
+
+/// How long the commits on `conn` wait for the disk now.
+#[cfg(test)]
+pub(crate) fn disk_wait(conn: &Connection) -> Result<DiskWait> {
+    // SQLite gives 1 for NORMAL and 2 for FULL.
+    let level: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    Ok(if level >= 2 {
+        DiskWait::Full
+    } else {
+        DiskWait::Normal
+    })
+}
+
 /// Opens (or makes) the SQLite database at `db_path`, whose folder is
 /// there already, and says whether this open made the file. No part of
 /// it is followed when it is a link, and the file is opened as one that

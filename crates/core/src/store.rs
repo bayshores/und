@@ -26,7 +26,9 @@ use crate::explain::{
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
 use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
-use crate::und_folder::{make_folder, open_database, refuse_links, remove};
+use crate::und_folder::{
+    make_folder, open_database, refuse_links, remove, set_disk_wait, DiskWait,
+};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -132,6 +134,9 @@ impl Store {
         let (conn, made_now) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // Making the tables and the upgrades below can be done again: they
+        // do not wait for the disk. See `DiskWait`.
+        set_disk_wait(&conn, DiskWait::Normal)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -278,6 +283,10 @@ impl Store {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
+        // From here on, every commit waits until it is on the disk, except
+        // the scan's own (`save_scan`): the words, edits, screenshots and
+        // choices in this file cannot be made again by a scan.
+        set_disk_wait(&store.conn, DiskWait::Full)?;
         store.mine = store.whose(key, made_now)?;
         Ok(store)
     }
@@ -476,7 +485,23 @@ impl Store {
     /// written or none of it. The transaction takes the write lock at its
     /// start (immediate), so another und program that is writing makes
     /// this one wait for the busy timeout, instead of failing halfway.
+    ///
+    /// The next scan makes all of it again, so this commit does not wait
+    /// for the disk (`DiskWait::Normal`).
     pub fn save_scan(
+        &mut self,
+        changed: &[FileToSave],
+        removed: &[String],
+        graph: &Graph,
+    ) -> Result<()> {
+        set_disk_wait(&self.conn, DiskWait::Normal)?;
+        let saved = self.write_scan(changed, removed, graph);
+        let back = set_disk_wait(&self.conn, DiskWait::Full);
+        saved?;
+        back
+    }
+
+    fn write_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
@@ -1856,6 +1881,29 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(waits, BUSY_TIMEOUT.as_millis() as i64);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    /// On every open, what a scan cannot make again waits for the disk;
+    /// only the scan's own commit does not, and the wait comes back after
+    /// it.
+    #[test]
+    fn only_the_scan_does_not_wait_for_the_disk() {
+        use crate::und_folder::disk_wait;
+        let db = std::env::temp_dir().join(format!("und-store-wait-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        for _ in 0..2 {
+            // Made the first time, opened again the second.
+            let mut store = Store::open(&db).unwrap();
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+            let graph = Graph::default();
+            store.save_scan(&[], &[], &graph).unwrap();
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
