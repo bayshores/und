@@ -38,7 +38,7 @@ fn plan(project: &Path, db_path: &Path, budget: Option<usize>) -> Plan {
 #[test]
 fn descriptions_are_planned_stored_and_asked_again_only_after_a_change() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
-    let work = std::env::temp_dir().join(format!("und-enrich-{}", std::process::id()));
+    let work = crate::own_file::own_path("enrich");
     let _ = fs::remove_dir_all(&work);
     let project = work.join("shop");
     copy_folder(&fixture, &project);
@@ -148,7 +148,7 @@ fn write_rings(project: &Path) {
 
 #[test]
 fn groups_of_files_get_names_that_are_checked_and_kept() {
-    let work = std::env::temp_dir().join(format!("und-groups-{}", std::process::id()));
+    let work = crate::own_file::own_path("groups");
     let _ = fs::remove_dir_all(&work);
     let project = work.join("rings");
     write_rings(&project);

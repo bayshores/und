@@ -48,7 +48,7 @@ fn git(folder: &Path, args: &[&str]) {
 #[test]
 fn changed_code_and_the_files_that_use_it() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/rust");
-    let work = std::env::temp_dir().join(format!("und-impact-{}", std::process::id()));
+    let work = crate::own_file::own_path("impact");
     let _ = fs::remove_dir_all(&work);
     let project = work.join("shop");
     copy_folder(&fixture, &project);

@@ -13,7 +13,7 @@ use und_core::{scan, ScanOptions};
 /// Each command of the project in `root` as `name -> handler`, sorted,
 /// and how many commands were left out.
 fn commands_of(root: &Path, label: &str) -> (Vec<String>, u32) {
-    let db = std::env::temp_dir().join(format!("und-commands-{label}-{}.db", std::process::id()));
+    let db = crate::own_file::own_path(&format!("commands-{label}.db"));
     let report = scan(&ScanOptions {
         root: root.to_path_buf(),
         db_path: Some(db.clone()),
@@ -121,7 +121,7 @@ fn und_s_own_commands_are_found() {
 
 /// Each command with where it leads, as text, and the two facts.
 fn joined(root: &Path, label: &str) -> (Vec<String>, Option<String>, Option<String>) {
-    let db = std::env::temp_dir().join(format!("und-joined-{label}-{}.db", std::process::id()));
+    let db = crate::own_file::own_path(&format!("joined-{label}.db"));
     scan(&ScanOptions {
         root: root.to_path_buf(),
         db_path: Some(db.clone()),

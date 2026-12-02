@@ -51,8 +51,7 @@ fn fixtures_reach_their_minimum_link_rates() {
     for minimum in MINIMUMS {
         let language = minimum.language;
         // The database goes to a temporary file, so the fixtures stay clean.
-        let db_path =
-            std::env::temp_dir().join(format!("und-fixture-{language}-{}.db", std::process::id()));
+        let db_path = crate::own_file::own_path(&format!("fixture-{language}.db"));
         let report = scan(&ScanOptions {
             root: fixtures.join(language),
             db_path: Some(db_path.clone()),
