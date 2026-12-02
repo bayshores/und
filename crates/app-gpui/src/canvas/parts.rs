@@ -109,7 +109,9 @@ impl FeaturePicture {
             .map(|_| lead)
     }
 
-    /// The feature of ground `g`, on a strip.
+    /// The feature of ground `g`. The check pictures use it; the app
+    /// selects a feature by its ground (`parts_edit`).
+    #[cfg(test)]
     pub fn feature_of(&self, g: usize) -> Option<usize> {
         self.scene.grounds.get(g)?.feature
     }
@@ -247,6 +249,14 @@ pub struct ModeNow {
     /// stops: 0 is the whole picture, 1 the stops. It glides in when the
     /// walk begins and back out when it ends.
     pub walk_view: Option<(WayAt, usize, f32)>,
+    /// The feature selected on the picture by feature, with its typed
+    /// name.
+    pub edit: Option<crate::canvas::parts_edit::FeatureEdit>,
+    /// A feature being hidden: its ground, and how far it has sunk.
+    pub hiding: Option<(usize, f32)>,
+    /// After a feature was hidden: the picture before, and how far the
+    /// others have come from their old places.
+    pub closing: Option<(Rc<PartsPicture>, f32)>,
 }
 
 impl ModeNow {
@@ -302,6 +312,28 @@ impl ModeNow {
                 })
                 .filter(|(_, _, share)| *share > 0.0)
                 .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
+            edit: features
+                .zip(self.edit.as_ref())
+                .and_then(|(features, edit)| {
+                    let explained = &features.said.explained;
+                    let key = edit.selected.as_deref()?;
+                    Some(crate::canvas::parts_frame::EditView {
+                        ground: crate::canvas::parts_edit::ground_of(
+                            &features.scene,
+                            explained,
+                            key,
+                        )?,
+                        typing: edit.typing.as_deref(),
+                        refused: edit.refused.as_deref(),
+                    })
+                }),
+            hiding: self.hiding.filter(|_| features.is_some()),
+            closing: features
+                .and(self.closing.as_ref())
+                .and_then(|(old, share)| {
+                    let old = old.features.as_ref()?;
+                    Some((&old.scene, &old.said.explained, *share))
+                }),
         }
     }
 
@@ -467,7 +499,18 @@ pub struct PartsState {
     /// first screen, for a project an agent explained), `Some(false)`
     /// while `E` shows the exact picture in its place.
     pub by_feature: Option<bool>,
+    /// The feature selected on the picture by feature, and its typed name.
+    pub edit: crate::canvas::parts_edit::FeatureEdit,
+    /// A feature being hidden: its ground, and when it began to sink.
+    hiding: Option<(usize, Instant)>,
+    /// After a feature was hidden: the picture before, and when the
+    /// others began to close up.
+    closing: Option<(Rc<PartsPicture>, Instant)>,
 }
+
+/// How long a hidden feature takes to sink, and the others to close up.
+pub const HIDE_LEN: Duration = Duration::from_millis(450);
+pub const CLOSE_LEN: Duration = Duration::from_millis(500);
 
 impl Default for PartsState {
     fn default() -> Self {
@@ -497,6 +540,9 @@ impl PartsState {
             found: None,
             reframe: None,
             by_feature: None,
+            edit: Default::default(),
+            hiding: None,
+            closing: None,
         }
     }
 
@@ -523,6 +569,9 @@ impl PartsState {
         self.selected = None;
         self.reframe = None;
         self.by_feature = None;
+        self.edit = Default::default();
+        self.hiding = None;
+        self.closing = None;
         self.memo.borrow_mut().reset();
     }
 
@@ -545,6 +594,82 @@ impl PartsState {
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
         self.by_feature = self.by_feature.filter(|_| explained);
+        self.keep_edit();
+    }
+
+    /// The person renamed or hid a feature: the picture by feature as it
+    /// is now shows at once, from where the camera is, with the feature
+    /// still selected when it shows. `closes` lets the others come from
+    /// their old places.
+    pub fn features_changed(&mut self, root: &Path, picture: Option<PartsPicture>, closes: bool) {
+        let old = self.picture(root);
+        self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        self.hiding = None;
+        self.closing = old.filter(|_| closes).map(|old| (old, Instant::now()));
+        self.pointed = None;
+        self.keep_edit();
+    }
+
+    /// Drops a selection whose feature no longer shows.
+    fn keep_edit(&mut self) {
+        let shown = self.shown_features();
+        self.edit.keep_to(&shown);
+    }
+
+    /// The features on the picture by feature, in the order of `Tab`.
+    fn shown_features(&self) -> Vec<crate::canvas::parts_edit::Shown> {
+        self.features()
+            .map(|features| {
+                crate::canvas::parts_edit::shown(&features.scene, &features.said.explained)
+            })
+            .unwrap_or_default()
+    }
+
+    /// A key for the selection and the typed name, while the picture by
+    /// feature shows and nothing is followed or found.
+    pub fn edit_key(
+        &mut self,
+        key: crate::canvas::parts_edit::EditKey,
+    ) -> crate::canvas::parts_edit::Answer {
+        use crate::canvas::parts_edit::Answer;
+        if !self.shows_by_feature() || self.follow.is_some() || self.found.is_some() {
+            return Answer::Pass;
+        }
+        let shown = self.shown_features();
+        crate::canvas::parts_edit::key(&mut self.edit, &shown, key)
+    }
+
+    /// Feature `key` begins to sink; the view hides it in the store once
+    /// it is down.
+    pub fn begin_hiding(&mut self, key: &str) {
+        let ground = self.features().and_then(|features| {
+            crate::canvas::parts_edit::ground_of(&features.scene, &features.said.explained, key)
+        });
+        self.hiding = ground.map(|g| (g, Instant::now()));
+    }
+
+    /// The place of feature `key` in `Explained::features`.
+    pub fn feature_place(&self, key: &str) -> Option<usize> {
+        self.features()?
+            .said
+            .explained
+            .features
+            .iter()
+            .position(|feature| feature.key == key)
+    }
+
+    fn hide_share(&self) -> Option<(usize, f32)> {
+        self.hiding.map(|(g, began)| {
+            let share = began.elapsed().as_secs_f32() / HIDE_LEN.as_secs_f32();
+            (g, share.min(1.0))
+        })
+    }
+
+    fn close_share(&self) -> Option<(Rc<PartsPicture>, f32)> {
+        self.closing.as_ref().and_then(|(old, began)| {
+            let share = began.elapsed().as_secs_f32() / CLOSE_LEN.as_secs_f32();
+            (share < 1.0).then(|| (old.clone(), share))
+        })
     }
 
     /// The picture of `root`, when it has one.
@@ -622,6 +747,8 @@ impl PartsState {
             || self.reframe_share().is_some()
             || self.glide_running()
             || self.memo.borrow().following
+            || (!reduce_motion
+                && (self.edit.typing() || self.hiding.is_some() || self.close_share().is_some()))
     }
 
     /// How far the picture has glided to its new width, while it does.
@@ -812,7 +939,7 @@ impl PartsState {
     }
 
     /// A click on the picture by feature: a feature's name, or a block on
-    /// its strip, walks that feature. `false` when it was not for it.
+    /// its ground, selects that feature. `false` when it was not for it.
     pub fn click_feature(&mut self, target: Option<Target>) -> bool {
         if !self.shows_by_feature() || self.follow.is_some() {
             return false;
@@ -822,13 +949,14 @@ impl PartsState {
             Some(Target::Block(at)) => at.ground,
             _ => return false,
         };
-        match self
-            .features()
-            .and_then(|features| features.feature_of(ground))
-        {
-            Some(feature) => self.start_walk(feature),
-            None => false,
-        }
+        let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
+            return false;
+        };
+        let Some(features) = picture.features.as_ref() else {
+            return false;
+        };
+        self.edit
+            .select_ground(&features.scene, &features.said.explained, ground)
     }
 
     /// The picture by feature of the open project, when it has one.
@@ -1092,6 +1220,9 @@ impl PartsState {
                 }
                 _ => None,
             },
+            edit: Some(self.edit.clone()).filter(|edit| edit.selected.is_some()),
+            hiding: self.hide_share(),
+            closing: self.close_share(),
         }
     }
 
@@ -2054,7 +2185,8 @@ mod feature_screens {
     }
 
     #[test]
-    fn a_click_on_a_features_name_walks_it() {
+    fn a_click_on_a_features_name_selects_it_and_enter_walks_it() {
+        use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
         let (_, picture) = picture();
         let mut state = state();
         state.show_by_feature();
@@ -2065,6 +2197,11 @@ mod feature_screens {
             .find(|hit| matches!(hit.target, Target::Feature(_)))
             .expect("a name to click");
         assert!(state.click_feature(Some(name.target)));
+        assert!(state.follow.is_none());
+        let Answer::Change(EditChange::Walk(key)) = state.edit_key(EditKey::Enter) else {
+            panic!("Enter walks the selected feature");
+        };
+        assert!(state.start_walk(state.feature_place(&key).unwrap()));
         assert!(matches!(
             state.follow.map(|follow| follow.way),
             Some(WayAt::Feature(_))

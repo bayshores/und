@@ -506,6 +506,9 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -1121,6 +1124,9 @@ mod tests {
                     }
                     _ => None,
                 },
+                edit: None,
+                hiding: None,
+                closing: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1286,6 +1292,9 @@ mod tests {
                     }
                     _ => None,
                 },
+                edit: None,
+                hiding: None,
+                closing: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1510,6 +1519,9 @@ mod tests {
                 next_request: false,
                 found: None,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))

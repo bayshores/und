@@ -566,8 +566,20 @@ pub fn top_line_pieces(
 /// while no words of the agent are on screen.
 pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
     let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
+    // A name the person gave is theirs, not the agent's.
+    let given = words
+        .explained
+        .features
+        .iter()
+        .filter(|feature| renamed(feature))
+        .count();
+    let except = match given {
+        0 => String::new(),
+        1 => " except the name you gave".to_string(),
+        _ => " except the names you gave".to_string(),
+    };
     Some(vec![Piece::plain(
-        &format!("{} wrote this", words.agent()),
+        &format!("{} wrote this{except}", words.agent()),
         colors.accent,
         MARK_SIZE,
     )])
@@ -820,10 +832,45 @@ pub fn name_depth(feature: &und_core::explain::Feature, measure: &dyn Measure) -
     reach + tallest + NAME_BLOCK_GAP - und_core::layout_parts::GROUND_MARGIN
 }
 
-/// Each feature's name, lying on its strip at the far end, in white bold:
-/// its left end on the strip, its top at the far edge. The strip leaves it
-/// room (`name_depth`); a long name reaches over the far ends of the
-/// strips behind, where no block stands.
+/// Where the name of the feature of ground `g` lies on the screen: the
+/// top left of its text, and its letter size in pixels. Every look puts
+/// a feature's name here, so the keys and the typed line beside a name
+/// need nothing of their own for a look.
+pub fn name_place(
+    scene: &PartsScene,
+    view: &FrameView,
+    g: usize,
+    name: &str,
+    measure: &dyn Measure,
+) -> (Pt, f32) {
+    let (_, up) = name_steps();
+    let a = scene.grounds[g].area;
+    let (_, height) = name_size(name, measure);
+    let corner = view.at(
+        a.x + NAME_SIDE_GAP + height * up.0,
+        a.y + a.height,
+        a.z + a.depth - NAME_TOP_GAP,
+    );
+    (corner, NAME_SIZE * view.scale)
+}
+
+/// The line height of a feature's name, for its letter size.
+pub fn name_line(size: f32) -> f32 {
+    size * NAME_LINE
+}
+
+/// `true` when the person gave the feature its name.
+pub fn renamed(feature: &und_core::explain::Feature) -> bool {
+    feature.edited.iter().any(|field| field == "name")
+}
+
+/// Each feature's name, lying on its strip at the far end, in white bold,
+/// or in the accent color when the person gave it (the "yours" layer):
+/// its left end on the strip, its top at the far edge. The strip leaves
+/// it room (`name_depth`); a long name reaches over the far ends of the
+/// strips behind, where no block stands. `typed` is a name being typed in
+/// place of the name of its ground.
+#[allow(clippy::too_many_arguments, reason = "the names and where they go")]
 pub fn feature_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -831,10 +878,10 @@ pub fn feature_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, gpui::Bounds<f32>)> {
     let mut boxes = Vec::new();
-    let (_, up) = name_steps();
     for (g, ground) in scene.grounds.iter().enumerate() {
         let Some(feature) = ground.feature.and_then(|f| words.explained.features.get(f)) else {
             continue;
@@ -843,22 +890,21 @@ pub fn feature_name_ops(
         if opacity <= 0.0 {
             continue;
         }
-        let a = ground.area;
-        let name = feature.name.to_lowercase();
-        let (_, height) = name_size(&name, measure);
-        let corner = view.at(
-            a.x + NAME_SIDE_GAP + height * up.0,
-            a.y + a.height,
-            a.z + a.depth - NAME_TOP_GAP,
-        );
-        let size = NAME_SIZE * view.scale;
+        let shown = feature.name.to_lowercase();
+        // The typed line lies where the name lies.
+        let (corner, size) = name_place(scene, view, g, &shown, measure);
+        let (name, color) = match typed {
+            Some((at, text)) if at == g => (text.to_string(), colors.text),
+            _ if renamed(feature) => (shown, colors.accent),
+            _ => (shown, colors.text),
+        };
         boxes.push((
             g,
             gpui::Bounds {
                 origin: corner,
                 size: gpui::size(
                     measure.width(&name, size, FontWeight::BOLD, false),
-                    size * NAME_LINE,
+                    name_line(size),
                 ),
             },
         ));
@@ -866,8 +912,8 @@ pub fn feature_name_ops(
             text: name,
             at: corner,
             size,
-            line_height: size * NAME_LINE,
-            color: colors.text.opacity(opacity),
+            line_height: name_line(size),
+            color: color.opacity(opacity),
             weight: FontWeight::BOLD,
             mono: false,
             halo: None,

@@ -1474,6 +1474,9 @@ impl ShellWindow {
         if self.ways_in_typing(event, cx) {
             return;
         }
+        if self.parts_typing(event, cx) {
+            return;
+        }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
     }
 
