@@ -692,6 +692,10 @@ fn stub_area(scene: &PartsScene, warning: &SaidWarning) -> Box3 {
 /// Which ground of each side draws the side's name, on a picture by
 /// feature: the first of the side. `None` for grounds that do not.
 pub fn names_side(scene: &PartsScene, g: usize) -> Option<Box3> {
+    // Areas of a project with no server stand for no part: no part name.
+    if areas_only(scene) {
+        return None;
+    }
     let side: GroundSide = scene.grounds[g].side;
     let first = scene
         .grounds
@@ -725,6 +729,15 @@ pub fn names_side(scene: &PartsScene, g: usize) -> Option<Box3> {
 /// `true` when the scene is a picture by feature.
 pub fn by_feature(scene: &PartsScene) -> bool {
     scene.grounds.iter().any(|ground| ground.feature.is_some())
+}
+
+/// True for a picture by feature of a project with no server, laid out as
+/// areas (`build_feature_areas`): every ground is a feature's and there is
+/// no bridge. Such a project has no exact picture to show instead.
+pub fn areas_only(scene: &PartsScene) -> bool {
+    !scene.grounds.is_empty()
+        && scene.bridges.is_empty()
+        && scene.grounds.iter().all(|ground| ground.feature.is_some())
 }
 
 /// Projects by feature for the tests and the check pictures: a project
@@ -849,6 +862,22 @@ pub(crate) mod sample {
         picture
     }
 
+    /// A project with no server, laid out as areas: `"typescript"`,
+    /// `"rust"` or `"eight"` (`parts::sample::areas`). It has no exact
+    /// picture: `exact` is the same scene.
+    pub fn areas(name: &str) -> FeaturePicture {
+        let (_, picture) = crate::canvas::parts::sample::areas(name);
+        let features = picture.features.expect("features");
+        FeaturePicture {
+            exact: features.scene.clone(),
+            exact_words: features.words.clone(),
+            exact_said: features.said.clone(),
+            scene: features.scene,
+            words: features.words,
+            said: features.said,
+        }
+    }
+
     /// A web app of `count` files with two senders each and a server that
     /// answers them, and one feature for each file.
     pub fn many(count: usize, measure: &dyn Measure) -> FeaturePicture {
@@ -927,6 +956,19 @@ mod tests {
             };
             text.chars().count() as f32 * size * per
         }
+    }
+
+    /// The projects with no server, made once.
+    fn areas(name: &str) -> &'static FeaturePicture {
+        static PICTURES: std::sync::OnceLock<Vec<(&'static str, FeaturePicture)>> =
+            std::sync::OnceLock::new();
+        let all = PICTURES.get_or_init(|| {
+            ["typescript", "rust", "eight"]
+                .into_iter()
+                .map(|name| (name, sample::areas(name)))
+                .collect()
+        });
+        &all.iter().find(|(n, _)| *n == name).expect("a sample").1
     }
 
     fn webapp() -> &'static FeaturePicture {
@@ -1421,7 +1463,14 @@ mod tests {
     fn every_block_keeps_its_name_and_no_tag_or_name_covers_another() {
         let warned = sample::webapp("names-warned", true, &CharMeasure);
         let eight = sample::many(8, &CharMeasure);
-        for (label, picture) in [("webapp", &warned), ("eight", &eight)] {
+        let pictures = [
+            ("webapp", &warned),
+            ("eight", &eight),
+            ("typescript areas", areas("typescript")),
+            ("rust areas", areas("rust")),
+            ("eight areas", areas("eight")),
+        ];
+        for (label, picture) in pictures {
             for (view, camera) in four_views().into_iter().enumerate() {
                 let mode = ExplainedMode {
                     agent: "Claude Code",
@@ -1490,7 +1539,13 @@ mod tests {
         use crate::canvas::parts_frame::PART_NAME_CLEAR;
         let warned = sample::webapp("notes-clear", true, &CharMeasure);
         let eight = sample::many(8, &CharMeasure);
-        for (label, picture) in [("webapp", &warned), ("eight", &eight)] {
+        let pictures = [
+            ("webapp", &warned),
+            ("eight", &eight),
+            ("typescript areas", areas("typescript")),
+            ("rust areas", areas("rust")),
+        ];
+        for (label, picture) in pictures {
             for (view, camera) in four_views().into_iter().enumerate() {
                 let mode = ExplainedMode {
                     agent: "Claude Code",
@@ -1505,7 +1560,8 @@ mod tests {
                     .filter(|op| matches!(op.what(), Thing::GroundName(_)))
                     .filter_map(letters_of)
                     .collect();
-                assert!(!names.is_empty(), "{label}");
+                // Areas of a project with no server have no part names.
+                assert_eq!(names.is_empty(), label.contains(" areas"), "{label}");
                 let notes: Vec<gpui::Bounds<f32>> = frame
                     .ops
                     .iter()
@@ -1556,40 +1612,52 @@ mod tests {
                 let picture = sample::named(&names, &CharMeasure);
                 let frame = shown(&picture);
                 let label = format!("{count} features, names of {length}");
-                let names: Vec<(usize, gpui::Bounds<f32>)> = frame
-                    .ops
-                    .iter()
-                    .filter_map(|op| match op.what() {
-                        Thing::FeatureName(g) => Some((g, letters_of(op)?)),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(names.len(), count, "{label}");
-                for (g, name) in &names {
-                    for op in &frame.ops {
-                        let other = match op.what() {
-                            Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_) => true,
-                            Thing::FeatureName(h) => h != *g,
-                            _ => false,
-                        };
-                        if !other {
-                            continue;
-                        }
-                        let hit = match op {
-                            DrawOp::Polygon { points, .. } => meets(*name, points),
-                            DrawOp::Rect { bounds, .. } => name.intersects(bounds),
-                            DrawOp::Text { .. } => {
-                                letters_of(op).is_some_and(|b| name.intersects(&b))
-                            }
-                            _ => false,
-                        };
-                        assert!(
-                            !hit,
-                            "{label}: the name of ground {g} meets {:?}",
-                            op.what()
-                        );
-                    }
+                assert_feature_names_meet_nothing(&frame, count, &label);
+            }
+        }
+        // And on the areas of the projects with no server, as on the strips
+        // at the first view (turned, a name the window would cut is left
+        // out whole).
+        for name in ["typescript", "rust", "eight"] {
+            let picture = areas(name);
+            let count = picture.scene.grounds.len();
+            assert_feature_names_meet_nothing(&shown(picture), count, name);
+        }
+    }
+
+    /// No feature's name in `frame` meets a block, a bridge, a tag or
+    /// another feature's name; there are `count` of them.
+    fn assert_feature_names_meet_nothing(frame: &Frame, count: usize, label: &str) {
+        let names: Vec<(usize, gpui::Bounds<f32>)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op.what() {
+                Thing::FeatureName(g) => Some((g, letters_of(op)?)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), count, "{label}");
+        for (g, name) in &names {
+            for op in &frame.ops {
+                let other = match op.what() {
+                    Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_) => true,
+                    Thing::FeatureName(h) => h != *g,
+                    _ => false,
+                };
+                if !other {
+                    continue;
                 }
+                let hit = match op {
+                    DrawOp::Polygon { points, .. } => meets(*name, points),
+                    DrawOp::Rect { bounds, .. } => name.intersects(bounds),
+                    DrawOp::Text { .. } => letters_of(op).is_some_and(|b| name.intersects(&b)),
+                    _ => false,
+                };
+                assert!(
+                    !hit,
+                    "{label}: the name of ground {g} meets {:?}",
+                    op.what()
+                );
             }
         }
     }
@@ -1666,6 +1734,14 @@ mod tests {
             frame(&picture.exact, &picture.exact_words, on_exact, 30.0, true),
         ] {
             assert_eq!(dots_on_names(&frame, &CharMeasure), Vec::<String>::new());
+        } // And on the areas of the projects with no server.
+        for name in ["typescript", "rust", "eight"] {
+            let frame = shown(areas(name));
+            assert_eq!(
+                dots_on_names(&frame, &CharMeasure),
+                Vec::<String>::new(),
+                "{name}"
+            );
         }
     }
 

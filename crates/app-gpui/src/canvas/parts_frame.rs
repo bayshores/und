@@ -146,6 +146,9 @@ pub enum Thing {
     PanelNote,
     /// The check flag on a feature the agent is done with, by ground.
     Check(usize),
+    /// While a feature is walked, the call that leads to its stop number
+    /// `n`, as a line on the ground.
+    Call(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2222,6 +2225,77 @@ fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> 
     Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
 }
 
+/// How long a call line takes to draw itself when the reader comes to its
+/// stop, in seconds.
+const CALL_DRAW: f32 = 0.45;
+
+/// While a feature is walked: the call from each stop to the next, up to
+/// the stop the reader is at, as a thin line on ground `g` in the quiet
+/// color. Only calls between two blocks on that ground are drawn. A line
+/// leaves the side of the calling block (the side the first camera sees),
+/// runs along the ground beside the row of blocks and enters the side of
+/// the block it calls. The newest one draws itself as the reader arrives.
+fn call_line_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    following: &Following,
+    g: usize,
+    colors: &PartsColors,
+    rm: bool,
+) {
+    let stops = &following.way.stops;
+    let ground = scene.grounds[g].area;
+    let y = ground.y + ground.height;
+    let mut lane = 0;
+    for n in 1..=following.stop.min(stops.len().saturating_sub(1)) {
+        let (StopOn::Block(a), StopOn::Block(b)) = (stops[n - 1].on, stops[n].on) else {
+            continue;
+        };
+        if a.ground != g || b.ground != g || a == b {
+            continue;
+        }
+        let share = if n < following.stop || rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic((following.since / CALL_DRAW).clamp(0.0, 1.0))
+        };
+        let (from, to) = (scene.block(a).area, scene.block(b).area);
+        // Calls next to each other on the ground keep a little apart.
+        let x = from.x.min(to.x) - 7.0 - 5.0 * (lane % 3) as f32;
+        lane += 1;
+        let (from_z, to_z) = (from.z + from.depth / 2.0, to.z + to.depth / 2.0);
+        let points = [
+            view.at(from.x, y, from_z),
+            view.at(x, y, from_z),
+            view.at(x, y, to_z),
+            view.at(to.x, y, to_z),
+        ];
+        let lengths: Vec<f32> = points
+            .windows(2)
+            .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+            .collect();
+        let mut left = lengths.iter().sum::<f32>() * share;
+        for (pair, length) in points.windows(2).zip(&lengths) {
+            if left <= 0.0 {
+                break;
+            }
+            let k = (left / length.max(1e-3)).min(1.0);
+            ops.push(DrawOp::Line {
+                from: pair[0],
+                to: point(
+                    pair[0].x + (pair[1].x - pair[0].x) * k,
+                    pair[0].y + (pair[1].y - pair[0].y) * k,
+                ),
+                width: 1.5,
+                color: colors.text_quiet.opacity(0.8),
+                what: Thing::Call(n),
+            });
+            left -= length;
+        }
+    }
+}
+
 /// The middle of a block's top face on the screen.
 fn roof_middle(roof: &[Pt; 4]) -> Pt {
     point(
@@ -2246,6 +2320,10 @@ fn name_fit(roof: &[Pt; 4], width: f32) -> Option<(f32, Pt)> {
 /// way; a smaller one is left out.
 const WALK_NAME_FLOOR: f32 = 10.0;
 
+/// How far in from the window's sides a ground's or feature's name keeps
+/// while a feature is walked, or the view glides to or from its stops.
+const SIDE_ROOM: f32 = 8.0;
+
 /// How much room the numbered flags need above the stops, in pixels.
 const WALK_FLAG_ROOM: f32 = 48.0;
 /// The free room around the stops of a walked feature, in pixels.
@@ -2253,6 +2331,9 @@ const WALK_MARGIN: f32 = 36.0;
 /// The least room between the stops and the picture's left and right
 /// edges, when their names need the view that close.
 const WALK_EDGE: f32 = 4.0;
+/// The largest scale the view of a walked feature takes to frame its
+/// stops, when their names do not need more.
+const WALK_MOST_SCALE: f32 = 2.0;
 
 /// The view that frames the stops `range` of a walked feature (their
 /// blocks and the bridges between them, with a margin and room for the
@@ -2342,7 +2423,10 @@ fn stops_view(
     let width = room.0 - 2.0 * WALK_EDGE;
     let height = bottom - top - WALK_FLAG_ROOM;
     let most = (width / seen_x).min(height / seen_y).max(framed);
-    let by = names.clamp(framed, most).min(6.0);
+    // A few small stops are not blown up past `WALK_MOST_SCALE`, unless
+    // their names need it.
+    let framed = framed.min((WALK_MOST_SCALE / view.scale).max(1.0));
+    let by = names.clamp(framed, most.max(framed)).min(6.0);
     let center = point((low.x + high.x) / 2.0, (low.y + high.y) / 2.0);
     let goal = point(room.0 / 2.0, (top + WALK_FLAG_ROOM + bottom) / 2.0);
     // Then the camera's own zoom and pan, around the picture's middle.
@@ -2647,7 +2731,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if mode.walk.is_some() {
                 keys.push(ActionKey::Walk);
             }
-            keys.push(ActionKey::Exact);
+            // A project laid out as areas has no exact picture to show.
+            if !features::areas_only(scene) {
+                keys.push(ActionKey::Exact);
+            }
         }
         (Some(following), _) if following.at_last() => {
             let enter = if mode.next_request {
@@ -3038,6 +3125,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: (1.0 - settle) * GROUND_SETTLE_PX,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Ground(g));
+                if let Some(following) = following.as_ref().filter(|_| walking) {
+                    call_line_ops(&mut ops, scene, &view, following, g, colors, rm);
+                }
                 if lit_ground(g) {
                     let a = scene.grounds[g].area;
                     let y = a.y + a.height;
@@ -3264,6 +3354,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     continue;
                 }
                 let (size, width) = (BLOCK_NAME_SIZE * k, width * k);
+                // While walking, a name at or past the window's side, or
+                // down among the keys, is left out whole.
+                let left = middle.x - width / 2.0;
+                let low = middle.y + size;
+                if walking
+                    && (left < SIDE_ROOM
+                        || left + width > room.0 - SIDE_ROOM
+                        || low > room.1 - PICTURE_BOTTOM)
+                {
+                    continue;
+                }
                 let color = look.map_or(colors.text, |look| name_color(look, colors));
                 ops.push(DrawOp::Text {
                     text: name.clone(),
@@ -3332,13 +3433,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
-    // Inside the picture: between the top line and the keys, and inside
-    // the window's sides.
+    // Inside the picture: between the top line and the keys, and a little
+    // in from the window's sides, so no name touches an edge.
     let inside_picture = |area: &Bounds<f32>| {
         let top = picture_top.unwrap_or(PICTURE_TOP) - 24.0;
         let bottom = room.1 - PICTURE_BOTTOM + 24.0;
-        area.origin.x >= 0.0
-            && area.origin.x + area.size.width <= mode.fit_width.unwrap_or(room.0)
+        area.origin.x >= SIDE_ROOM
+            && area.origin.x + area.size.width <= mode.fit_width.unwrap_or(room.0) - SIDE_ROOM
             && area.origin.y >= top
             && area.origin.y + area.size.height <= bottom
     };

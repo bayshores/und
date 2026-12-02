@@ -1,0 +1,16 @@
+{
+  "key": "printing-a-circle",
+  "way": [
+    {"at": "src/app.ts#main", "line": 6, "text": "this is where the program starts. it adds two pairs of numbers into one total"},
+    {"at": "src/lib/math.ts#add", "line": 3, "text": "add puts the two numbers together and hands back the sum"},
+    {"at": "src/lib/shapes.ts#Circle.constructor", "line": 14, "text": "a new circle keeps the total as its radius"},
+    {"at": "src/lib/shapes.ts#Circle.show", "line": 23, "text": "show asks the circle to describe itself"},
+    {"at": "src/lib/shapes.ts#Shape.describe", "line": 9, "text": "describe puts the area into a short sentence"},
+    {"at": "src/lib/shapes.ts#Circle.area", "line": 19, "text": "this is where the circle works out its area from the radius"},
+    {"at": "src/lib/shapes.ts#Square.area", "line": 3, "text": "a square works out its area here"}
+  ],
+  "notes": [
+    {"at": "src/lib/shapes.ts#Circle.area", "line": 19, "kind": "warning",
+     "text": "the area here is the radius added to itself, not pi times the radius squared"}
+  ]
+}
