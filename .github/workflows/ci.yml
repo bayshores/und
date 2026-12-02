@@ -112,21 +112,6 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then export RUST_TEST_THREADS=2; fi
           cargo test
 
-      - name: Measuring aid, test time by disk wait and threads
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          for t in 4 2; do
-            for mode in full hybrid normal; do
-              s=$(date +%s.%N)
-              UND_SYNC_PROBE=$mode RUST_TEST_THREADS=$t cargo test -- --skip waits_for_the_disk --skip does_not_wait_for_the_disk > out.txt 2>&1 || echo FAILED
-              e=$(date +%s.%N)
-              progs=$(grep -E '^\s+Running|test result' out.txt | sed -E 's/.*deps.([a-z0-9_]+)-[0-9a-f]+(\.exe)?\).*/\1/; s/.*finished in ([0-9.]+)s.*/\1/' | paste -sd' ')
-              python -c "print('PROBE mode=$mode threads=$t total=%.1f' % ($e-$s))"
-              echo "PROBE   $progs"
-            done
-          done
-
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
   # (on main pushes changing Cargo.lock or release.yml, on tags, and on

@@ -180,13 +180,6 @@ pub(crate) fn set_disk_wait(conn: &Connection, wait: DiskWait) -> Result<()> {
         DiskWait::Full => "FULL",
         DiskWait::Normal => "NORMAL",
     };
-    // Measuring aid: force one level everywhere.
-    let probe = std::env::var("UND_SYNC_PROBE").unwrap_or_default();
-    let level = match probe.as_str() {
-        "full" => "FULL",
-        "normal" => "NORMAL",
-        _ => level,
-    };
     conn.pragma_update(None, "synchronous", level)?;
     Ok(())
 }
