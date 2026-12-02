@@ -13,13 +13,17 @@
 //! under a random name) that is renamed into place, so a reader never
 //! sees half of it and the rename only ever replaces the name, never what
 //! a link points at. The replacement keeps the file's permissions.
+//!
+//! Only the file and its draft are never followed. The folder is not
+//! checked, unlike a `.und` folder: the person may have reached the
+//! project folder through a link on purpose.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::und_folder::{draft_path, is_link};
+use crate::und_folder::{draft_path, is_link, read_plain, remove_old_drafts, NotRead, ReadFailed};
 
 /// The error of a file that is a link, or is not a plain file. Nothing
 /// was written.
@@ -82,50 +86,16 @@ fn name_of(path: &Path) -> String {
 /// file, so a file swapped in between is not read.
 pub fn read(path: &Path, limit: u64) -> Result<Option<String>> {
     let name = name_of(path);
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Err(LinkedFile(name).into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()))
-        }
+    match read_plain(path, limit) {
+        Ok(None) => Ok(None),
+        // Text only: a file that is not would be damaged by writing it back.
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| NotText(name).into()),
+        Err(ReadFailed::Refused(NotRead::Link | NotRead::NotPlain)) => Err(LinkedFile(name).into()),
+        Err(ReadFailed::Refused(NotRead::TooLarge)) => Err(TooLarge(name, limit).into()),
+        Err(ReadFailed::Other(error)) => Err(error),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    // A link is not followed, and a file that became a pipe must not make
-    // the open wait.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) if is_link(path) => return Err(LinkedFile(name).into()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()))
-        }
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(LinkedFile(name).into());
-    }
-    if meta.len() > limit {
-        return Err(TooLarge(name, limit).into());
-    }
-    // One byte more than the limit, in case the file grew since.
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(TooLarge(name, limit).into());
-    }
-    // Text only: a file that is not would be damaged by writing it back.
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| NotText(name).into())
 }
 
 /// Writes `text` as the whole content of the file at `path`. A link at
@@ -159,6 +129,7 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
     if !existing.file_type().is_file() {
         return Err(LinkedFile(name).into());
     }
+    remove_old_drafts(path)?;
     let draft = draft_path(path)?;
     let cleanup = |error: anyhow::Error| {
         let _ = std::fs::remove_file(&draft);
@@ -207,6 +178,49 @@ mod tests {
         assert_eq!(read(&file, 1000).unwrap().as_deref(), Some("two\n"));
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 1, "no draft is left behind");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_draft_left_a_day_ago_is_deleted_and_a_new_one_is_not() {
+        let dir = folder("drafts");
+        let file = dir.join("NOTE.md");
+        std::fs::write(&file, "one\n").unwrap();
+        let old = dir.join(".NOTE.md-0000000000000000.new");
+        let young = dir.join(".NOTE.md-1111111111111111.new");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&young, "x").unwrap();
+        let two_days = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - two_days)
+            .unwrap();
+        write(&file, "two\n").unwrap();
+        assert!(!old.exists());
+        assert!(young.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_reached_through_a_link_is_fine() {
+        let dir = folder("folder-link");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let through = dir.join("through");
+        std::os::unix::fs::symlink(&real, &through).unwrap();
+        write(&through.join("NOTE.md"), "one\n").unwrap();
+        write(&through.join("NOTE.md"), "two\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(real.join("NOTE.md")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            read(&through.join("NOTE.md"), 1000).unwrap().as_deref(),
+            Some("two\n")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

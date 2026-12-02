@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Result};
 use clap::Args;
 use serde_json::{json, Value};
-use und_core::explain::{Arrangement, Words};
+use und_core::explain::{Arrangement, Ways, Words};
 use und_core::store::Store;
 
 use super::shown;
@@ -182,7 +182,7 @@ struct Changes {
     arrangement: Option<Arrangement>,
     order: Option<Vec<String>>,
     lead: Option<String>,
-    ways: Option<bool>,
+    ways: Option<Ways>,
     words: Words,
 }
 
@@ -237,7 +237,7 @@ pub fn facts(db_path: &Path) -> Result<Value> {
         "look": changes.arrangement.map(Arrangement::as_str),
         "order": changes.order,
         "lead": changes.lead,
-        "ways": changes.ways,
+        "ways": changes.ways.map(Ways::as_str),
         "words": changes.words.as_str(),
     }))
 }
@@ -264,8 +264,8 @@ pub fn print(db_path: &Path) -> Result<()> {
         lines.push(format!("You chose {} to come first.", shown(lead)));
     }
     match changes.ways {
-        Some(true) => lines.push("You chose to draw the ways as lines.".to_string()),
-        Some(false) => lines.push("You chose not to draw the ways as lines.".to_string()),
+        Some(Ways::Lines) => lines.push("You chose to draw the ways as lines.".to_string()),
+        Some(Ways::Off) => lines.push("You chose not to draw the ways as lines.".to_string()),
         None => {}
     }
     if changes.words != Words::default() {

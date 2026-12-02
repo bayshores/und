@@ -17,7 +17,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::Connection;
@@ -199,33 +199,137 @@ pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool)> {
     Ok((conn, made_now))
 }
 
-/// The text of the file at `path` in a `.und` folder, `None` when there
-/// is none. A link is refused.
-pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
-    if let Some(dir) = path.parent() {
-        refuse_linked_folder(dir)?;
-    }
-    if is_link(path) {
-        return Err(LinkedMap.into());
+/// Why `read_plain` did not read a file.
+pub(crate) enum NotRead {
+    /// The file is a link.
+    Link,
+    /// It is not a plain file (a folder, a named pipe).
+    NotPlain,
+    /// It is larger than the limit.
+    TooLarge,
+}
+
+/// How `read_plain` failed: a file it refuses, or an error of the system.
+pub(crate) enum ReadFailed {
+    Refused(NotRead),
+    Other(anyhow::Error),
+}
+
+/// The bytes of the plain file at `path`, `None` when there is none. The
+/// one place that opens a file that may be a link someone else made: a
+/// link is not followed, anything but a plain file (a named pipe would
+/// never end) and a file larger than `limit` are refused, and the file is
+/// checked before it is opened and again on the open file. The folder of
+/// `path` is not checked here.
+pub(crate) fn read_plain(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, ReadFailed> {
+    let other = |error: std::io::Error| {
+        ReadFailed::Other(
+            anyhow::Error::new(error).context(format!("could not read {}", path.display())),
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(other(error)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ReadFailed::Refused(NotRead::Link))
+        }
+        Ok(meta) if !meta.is_file() => return Err(ReadFailed::Refused(NotRead::NotPlain)),
+        Ok(_) => {}
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     no_follow(&mut options);
-    let mut file = match options.open(path) {
+    // A plain file swapped for a named pipe after the check above does
+    // not make the open wait.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) if is_link(path) => return Err(LinkedMap.into()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", path.display()))
-        }
+        Err(_) if is_link(path) => return Err(ReadFailed::Refused(NotRead::Link)),
+        Err(error) => return Err(other(error)),
     };
-    if !file.metadata()?.is_file() {
-        return Err(LinkedMap.into());
+    let meta = file.metadata().map_err(other)?;
+    if !meta.is_file() {
+        return Err(ReadFailed::Refused(NotRead::NotPlain));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    Ok(Some(text))
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(other)?;
+    if bytes.len() as u64 > limit {
+        return Err(ReadFailed::Refused(NotRead::TooLarge));
+    }
+    Ok(Some(bytes))
+}
+
+/// The largest file `read_text` reads, in bytes: far above any pins or
+/// marks und writes.
+pub(crate) const READ_LIMIT: u64 = 8 << 20;
+
+/// The text of the file at `path` in a `.und` folder, `None` when there
+/// is none. A link is refused, and so is anything but a plain file or a
+/// file larger than `READ_LIMIT` (see `read_plain`).
+pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
+    if let Some(dir) = path.parent() {
+        refuse_linked_folder(dir)?;
+    }
+    match read_plain(path, READ_LIMIT) {
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map(Some)
+            .with_context(|| format!("could not read {}", path.display())),
+        Err(ReadFailed::Refused(NotRead::Link)) => Err(LinkedMap.into()),
+        Err(ReadFailed::Refused(NotRead::NotPlain)) => Err(anyhow!(
+            "{} is not a plain file, so und does not read it",
+            path.display()
+        )),
+        Err(ReadFailed::Refused(NotRead::TooLarge)) => bail!(
+            "{} is larger than und ever writes ({} MiB), so und does not read it",
+            path.display(),
+            READ_LIMIT >> 20
+        ),
+        Err(ReadFailed::Other(error)) => Err(error),
+    }
+}
+
+/// How old a draft left by `write_text` must be before a later write of
+/// the same file deletes it: one that is younger may still be written.
+const OLD_DRAFT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The start of the name of every draft of the file at `path`:
+/// `.<name>-`.
+fn draft_prefix(path: &Path) -> Result<String> {
+    let file_name = path
+        .file_name()
+        .context("a file with no name")?
+        .to_string_lossy();
+    Ok(format!(".{file_name}-"))
+}
+
+/// Deletes the drafts of the file at `path` that are older than a day,
+/// left by a program that ended between writing and renaming. Only plain
+/// files named like a draft of this file are touched.
+pub(crate) fn remove_old_drafts(path: &Path) -> Result<()> {
+    let dir = path.parent().context("a file in no folder")?;
+    let draft_start = draft_prefix(path)?;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `DirEntry::metadata` does not follow a link: only plain files.
+        let old = entry.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD_DRAFT))
+        });
+        if old && name.starts_with(&draft_start) && name.ends_with(".new") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// A name for a draft of the file at `path`, in the same folder, that no
@@ -235,23 +339,22 @@ pub(crate) fn draft_path(path: &Path) -> Result<std::path::PathBuf> {
     let mut name = [0u8; 8];
     getrandom::fill(&mut name).expect("the system gives random bytes");
     let hex: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
-    let file_name = path
-        .file_name()
-        .context("a file with no name")?
-        .to_string_lossy();
-    Ok(dir.join(format!(".{file_name}-{hex}.new")))
+    Ok(dir.join(format!("{}{hex}.new", draft_prefix(path)?)))
 }
 
 /// Writes `text` to the file at `path` in a `.und` folder, made when
 /// missing: under a new name of its own first, then renamed into place,
 /// so a reader never sees half of it. A link at `path` or in the folder
-/// is refused, and nothing is written.
+/// is refused, and nothing is written. Drafts of the same file older than
+/// a day (left by a program that ended between the two steps) are
+/// deleted.
 pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("a file in no folder")?;
     make_folder(dir)?;
     if is_link(path) {
         return Err(LinkedMap.into());
     }
+    remove_old_drafts(path)?;
     let draft = draft_path(path)?;
     let written = std::fs::OpenOptions::new()
         .write(true)
