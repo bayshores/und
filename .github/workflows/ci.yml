@@ -55,17 +55,28 @@ jobs:
           pnpm install --frozen-lockfile --fetch-timeout 15000 || pnpm install --frozen-lockfile
           pnpm build
       # Windows only. Cargo's downloads and the tests' temporary files go
-      # on the D: drive, next to the build, because the C: drive is much
-      # slower with many small files. And the runner's Rust also holds the
-      # 32-bit and the GNU targets, which this job never builds for;
-      # updating Rust would download them too, so they are removed first.
+      # on the drive the runner builds on, because the system drive is
+      # much slower with many small files. If both are the same drive,
+      # nothing moves and the job is only slower. And the runner's Rust
+      # also holds the 32-bit and the GNU targets, which this job never
+      # builds for; updating Rust would download them too, so they are
+      # removed first.
       - name: Prepare Rust (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          echo 'CARGO_HOME=D:\cargo' >> "$GITHUB_ENV"
-          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          build_drive=$(echo "${RUNNER_TEMP:0:2}" | tr a-z A-Z)
+          system_drive=$(echo "${SYSTEMDRIVE:-C:}" | tr a-z A-Z)
+          if [ "$build_drive" = "$system_drive" ]; then
+            echo "The runner builds on the system drive ($SYSTEMDRIVE); Cargo and the temporary files stay where they are."
+          else
+            cargo_home="${RUNNER_TEMP%\\*}\\cargo"
+            mkdir -p "$(cygpath -u "$cargo_home")"
+            echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
+            echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "Cargo's folder is $cargo_home; temporary files go to $RUNNER_TEMP."
+          fi
           extra=$(rustup target list --installed | grep -vx x86_64-pc-windows-msvc || true)
           if [ -n "$extra" ]; then rustup target remove $extra; fi
       - uses: dtolnay/rust-toolchain@stable
