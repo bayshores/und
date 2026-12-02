@@ -43,9 +43,6 @@ pub enum OutputKind {
     /// One JSON object (or an array of them) whose string field with this
     /// name is the answer.
     JsonField(&'static str),
-    /// One JSON object per line; the last one with `"type":"result"` holds
-    /// the answer in its `result` field.
-    JsonLinesResult,
 }
 
 /// A coding agent und knows how to run without a person, read only.
@@ -87,14 +84,24 @@ const COMMON_PATHS: &[&str] = &[
 /// 2026-12-02; flags change, so check them again before a release), and
 /// uses no flag the documentation does not list. Each keeps the agent read
 /// only: no edit tool, no shell tool, nothing that approves everything.
-/// Claude Code and Gemini CLI have no flag for the working folder; und
-/// starts every agent with the project as its working folder instead.
+/// Claude Code has no flag for the working folder; und starts every agent
+/// with the project as its working folder instead.
 ///
 /// Left out, and reachable as "other command" instead:
 /// - Cursor's command-line agent: its documentation pages now redirect to
 ///   another product's documentation, so its flags could not be checked.
 /// - Goose: its documentation shows no read-only mode for runs without a
 ///   person.
+/// - Gemini CLI: plan mode is read only, but the model can leave it with
+///   its `exit_plan_mode` tool, and a headless run that leaves plan mode
+///   switches to YOLO mode, which approves everything. The task holds the
+///   project's code, which could talk the model into that.
+/// - opencode: in its plan agent "shell commands remain
+///   permission-controlled", and nothing documented keeps them off in a
+///   run without a person.
+/// - Amp: it has no read-only mode. Switching its tools off takes a
+///   settings file, and a project's own `.amp/settings.json` overrides the
+///   settings file und would pass.
 pub const KNOWN: &[KnownAgent] = &[
     // https://code.claude.com/docs/en/headless
     // https://code.claude.com/docs/en/cli-reference
@@ -148,28 +155,6 @@ pub const KNOWN: &[KnownAgent] = &[
         output: OutputKind::Plain,
         overhead_tokens: 6_000,
     },
-    // https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/headless.md
-    // https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/cli-reference.md
-    // https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/plan-mode.md
-    // "Plan Mode is a read-only environment" (it may still write `.md`
-    // plan files); `-p` is appended to standard input.
-    KnownAgent {
-        id: "gemini",
-        name: "Gemini CLI",
-        binary: "gemini",
-        extra_paths: &[],
-        template: &[
-            "--approval-mode",
-            "plan",
-            "--output-format",
-            "json",
-            "-p",
-            "answer the task on standard input",
-        ],
-        stdin: true,
-        output: OutputKind::JsonField("response"),
-        overhead_tokens: 8_000,
-    },
     // https://aider.chat/docs/config/options.html
     // https://aider.chat/docs/usage/modes.html
     // `--chat-mode ask`: aider "will discuss your code and answer questions
@@ -196,34 +181,13 @@ pub const KNOWN: &[KnownAgent] = &[
         output: OutputKind::Plain,
         overhead_tokens: 2_000,
     },
-    // https://ampcode.com/docs/cli/execute-mode
-    // https://ampcode.com/docs/cli/streaming-json
-    // https://ampcode.com/docs/cli/settings
-    // `-x` reads piped input along with the prompt. Amp has no read-only
-    // flag; und writes `{und_settings}` (`--settings-file`) with
-    // `amp.tools.disable` set to every tool (see `AMP_SETTINGS`).
-    KnownAgent {
-        id: "amp",
-        name: "Amp",
-        binary: "amp",
-        extra_paths: &["~/.amp/bin"],
-        template: &[
-            "-x",
-            "answer the task on standard input",
-            "--stream-json",
-            "--settings-file",
-            "{und_settings}",
-        ],
-        stdin: true,
-        output: OutputKind::JsonLinesResult,
-        overhead_tokens: 8_000,
-    },
     // https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference
-    // `-s` "Output only the agent response"; in plan mode "any attempt to
-    // edit, patch, or run a shell command that would change a file in your
-    // workspace is blocked"; `--no-ask-user` asks no questions. `@` before
-    // a path "include[s] it as context", so the agent needs no tool to read
-    // the task.
+    // `--available-tools` "Only these tools will be available to the
+    // model": `view` "Read files or directories", `glob`, `grep`; no shell,
+    // `create`, `edit` or `apply_patch`. Plan mode on top ("blocked from
+    // editing your project files"). `-s` "Output only the agent response";
+    // `--no-ask-user` asks no questions. `@` before a path includes the
+    // file "as context", so the agent needs no tool to read the task.
     KnownAgent {
         id: "copilot",
         name: "GitHub Copilot CLI",
@@ -232,6 +196,7 @@ pub const KNOWN: &[KnownAgent] = &[
         template: &[
             "-p",
             "answer the task in the file @{task_file}",
+            "--available-tools=view,glob,grep",
             "-s",
             "--mode",
             "plan",
@@ -243,32 +208,12 @@ pub const KNOWN: &[KnownAgent] = &[
         output: OutputKind::Plain,
         overhead_tokens: 6_000,
     },
-    // https://opencode.ai/docs/cli/commands/
-    // https://opencode.ai/docs/agents/
-    // `--agent plan` "Explores and plans without editing normal project
-    // files". `run` documents no standard input, so the task file goes in
-    // with `--file` ("Attach files to the message"); the task itself never
-    // becomes an argument.
-    KnownAgent {
-        id: "opencode",
-        name: "opencode",
-        binary: "opencode",
-        extra_paths: &["~/.opencode/bin"],
-        template: &[
-            "run",
-            "--agent",
-            "plan",
-            "--file",
-            "{task_file}",
-            "answer the task in the attached file",
-        ],
-        stdin: false,
-        output: OutputKind::Plain,
-        overhead_tokens: 6_000,
-    },
     // https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/
-    // `--approval-mode plan`: "Analyze only, do not modify files or
-    // execute commands". The JSON output "is an array of message objects";
+    // https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/
+    // `--approval-mode` "Set approval mode (plan, ...)"; plan mode is
+    // "Read-only analysis only" and shell commands are "Not executed". `-p`
+    // with piped input is documented (`cat README.md | qwen --prompt ...`).
+    // The JSON output "is an array of message objects";
     // the last, `"type":"result"`, holds `result` and `usage`.
     KnownAgent {
         id: "qwen",
@@ -288,11 +233,6 @@ pub const KNOWN: &[KnownAgent] = &[
         overhead_tokens: 8_000,
     },
 ];
-
-/// The settings file und gives Amp. The task holds everything the agent
-/// needs, so every tool is switched off ("Glob patterns using * are
-/// supported", https://ampcode.com/docs/cli/settings).
-const AMP_SETTINGS: &str = r#"{"amp.tools.disable":["*"]}"#;
 
 /// The known agent with this id.
 pub fn known(id: &str) -> Option<&'static KnownAgent> {
@@ -640,8 +580,7 @@ const LEFTOVER_GRACE: Duration = Duration::from_secs(1);
 /// own environment plus `NO_COLOR=1` and `UND_TASK=1`. These placeholders
 /// in its arguments are filled in: `{task_file}` (a file that holds the
 /// task), `{project}`, `{answer_file}` (a file the program may write its
-/// answer to instead of standard output) and, for known agents only,
-/// `{und_settings}`. The two files live in a new temporary folder that is
+/// answer to instead of standard output). The two files live in a new temporary folder that is
 /// removed afterwards. The task also goes on standard input, which is then
 /// closed (for a known agent only when its `stdin` is true).
 ///
@@ -689,24 +628,15 @@ pub fn run(
     })?;
     let task_file = folder.path.join("task.txt");
     let answer_file = folder.path.join("answer.txt");
-    let settings_file = folder.path.join("settings.json");
     std::fs::write(&task_file, task).map_err(|e| RunError::TaskFolder {
         reason: lowercase_reason(&e),
     })?;
 
-    let mut values: Vec<(&str, &OsStr)> = vec![
+    let values: Vec<(&str, &OsStr)> = vec![
         ("{task_file}", task_file.as_os_str()),
         ("{project}", project.as_os_str()),
         ("{answer_file}", answer_file.as_os_str()),
     ];
-    // Only a known agent gets und's settings file; for another command
-    // `{und_settings}` stays as it is.
-    if matches!(cmd, AgentCommand::Known { .. }) && words.contains(&"{und_settings}") {
-        std::fs::write(&settings_file, AMP_SETTINGS).map_err(|e| RunError::TaskFolder {
-            reason: lowercase_reason(&e),
-        })?;
-        values.push(("{und_settings}", settings_file.as_os_str()));
-    }
     let args: Vec<OsString> = words.iter().map(|word| fill(word, &values)).collect();
 
     let mut command = Command::new(&program);
@@ -885,13 +815,13 @@ impl TaskFolder {
         ));
         // `create` fails when the folder exists, so und never writes into
         // a folder someone else prepared.
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        std::fs::DirBuilder::new().create(&path)?;
         Ok(TaskFolder { path })
     }
 }
@@ -1175,27 +1105,6 @@ fn unwrap_output(kind: OutputKind, raw: &str) -> Unwrapped {
                 None => Unwrapped::Nothing,
             }
         }
-        OutputKind::JsonLinesResult => {
-            for line in raw.lines().rev() {
-                let Ok(object) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                    continue;
-                };
-                if object.get("type").and_then(|v| v.as_str()) != Some("result") {
-                    continue;
-                }
-                if is_error(&object) {
-                    return Unwrapped::AgentError(error_text(&object, "result"));
-                }
-                return match object.get("result").and_then(|v| v.as_str()) {
-                    Some(text) => Unwrapped::Answer {
-                        text: text.to_string(),
-                        used: used_tokens(&object),
-                    },
-                    None => Unwrapped::Nothing,
-                };
-            }
-            Unwrapped::Nothing
-        }
     }
 }
 
@@ -1219,7 +1128,7 @@ fn is_error(object: &serde_json::Value) -> bool {
 }
 
 /// The first line of the agent's own error text: the answer field of an
-/// error result, or `error.message` (Gemini CLI), or `error` as text.
+/// error result, or `error.message`, or `error` as text.
 fn error_text(object: &serde_json::Value, field: &str) -> Option<String> {
     let error = object.get("error");
     let text = error
@@ -1284,10 +1193,7 @@ mod tests {
     #[test]
     fn known_agents_come_in_the_order_they_are_offered() {
         let ids: Vec<&str> = KNOWN.iter().map(|agent| agent.id).collect();
-        assert_eq!(
-            ids,
-            ["claude", "codex", "gemini", "aider", "amp", "copilot", "opencode", "qwen"]
-        );
+        assert_eq!(ids, ["claude", "codex", "aider", "copilot", "qwen"]);
     }
 
     #[test]
@@ -1393,9 +1299,9 @@ mod tests {
             unwrap_output(OutputKind::JsonField("result"), failed),
             Unwrapped::AgentError(Some(said)) if said == "error_max_turns"
         ));
-        let gemini = r#"{"error":{"message":"quota exceeded\nmore"}}"#;
+        let error = r#"{"error":{"message":"quota exceeded\nmore"}}"#;
         assert!(matches!(
-            unwrap_output(OutputKind::JsonField("response"), gemini),
+            unwrap_output(OutputKind::JsonField("response"), error),
             Unwrapped::AgentError(Some(said)) if said == "quota exceeded"
         ));
         let array = r#"[{"type":"system"},{"type":"result","result":"ok"}]"#;
@@ -1405,20 +1311,6 @@ mod tests {
         ));
         assert!(matches!(
             unwrap_output(OutputKind::JsonField("result"), "no json here"),
-            Unwrapped::Nothing
-        ));
-    }
-
-    #[test]
-    fn json_lines_give_the_last_result() {
-        let amp = "{\"type\":\"system\"}\n{\"type\":\"assistant\",\"message\":{}}\n\
-            {\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}\n";
-        assert!(matches!(
-            unwrap_output(OutputKind::JsonLinesResult, amp),
-            Unwrapped::Answer { text, .. } if text == "done"
-        ));
-        assert!(matches!(
-            unwrap_output(OutputKind::JsonLinesResult, "{\"type\":\"system\"}"),
             Unwrapped::Nothing
         ));
     }
