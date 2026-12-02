@@ -1222,6 +1222,7 @@ pub(crate) mod tests {
             },
             features,
             hidden: Vec::new(),
+            recipe_edited: Vec::new(),
         }
     }
 
