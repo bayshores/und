@@ -46,6 +46,7 @@ pub mod name_match;
 pub mod overview;
 pub mod pack;
 pub mod parts;
+pub mod path_text;
 pub mod pins;
 pub mod plain;
 pub mod project_file;
