@@ -175,6 +175,18 @@ fn face_length(windows: usize) -> f32 {
     windows * WINDOW_LENGTH + (windows + 1.0) * WINDOW_GAP
 }
 
+/// How many of a floor's `windows` go on its right face, at most `columns`
+/// a row. With more than one row, about half go on the left face, so
+/// that neither front face stands as a blank wall.
+fn on_right(windows: usize, columns: usize, rows: usize) -> usize {
+    let most = columns * rows;
+    if rows > 1 {
+        windows.div_ceil(2).min(most)
+    } else {
+        windows.min(most)
+    }
+}
+
 /// The ledge in front of the floor above `floor`, which holds its name.
 fn ledge(floor: &Floor) -> f32 {
     GROUND_MARGIN + floor.name_depth
@@ -193,7 +205,7 @@ struct Stairs {
 
 impl Stairs {
     fn of(floors: &[Floor], columns: usize, rows: usize) -> Stairs {
-        let on_right = |floor: &Floor| floor.windows.len().min(columns * rows);
+        let on_right = |floor: &Floor| on_right(floor.windows.len(), columns, rows);
         let width = floors
             .iter()
             .map(|floor| face_length(on_right(floor).min(columns)))
@@ -239,8 +251,9 @@ impl Stairs {
 
 /// Places the floors, bottom floor first, and their windows.
 ///
-/// A floor's windows go on its right face first, at most `columns` of
-/// them, and the others on its left face. `columns` is chosen so that the
+/// A floor's windows go on its right face first, at most `columns` a row
+/// (with more than one row, about half of them), and the others on its
+/// left face. `columns` is chosen so that the
 /// floor whose windows cover the least of its front faces covers as much
 /// as it can (of two equal choices, more columns): the building is only
 /// as wide as the floors' windows need, and a long left face holds
@@ -285,7 +298,7 @@ fn place_floors(floors: &[Floor]) -> PartsScene {
         let (z, depth) = stairs.floors[k];
         let width = stairs.width;
         let base = k as f32 * height;
-        let right = floor.windows.len().min(stairs.columns * rows);
+        let right = on_right(floor.windows.len(), stairs.columns, rows);
         let left = floor.windows.len() - right;
         // The rows from the top, so the windows read like lines of text.
         let window_y = |row: usize| {
