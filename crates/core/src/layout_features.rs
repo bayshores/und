@@ -1198,6 +1198,7 @@ pub(crate) mod tests {
             stale_files: Vec::new(),
             edited: Vec::new(),
             hidden: false,
+            gone: false,
         }
     }
 
@@ -1222,6 +1223,7 @@ pub(crate) mod tests {
             },
             features,
             hidden: Vec::new(),
+            gone: Vec::new(),
             recipe_edited: Vec::new(),
         }
     }

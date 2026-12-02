@@ -322,6 +322,7 @@ fn a_move_needs_its_target_and_an_edit_does_not_mix_with_a_run() {
         vec![path.as_str(), "--move", GET_JSON],
         vec![path.as_str(), "--to", UPLOAD],
         vec![path.as_str(), "--hide", UPLOAD, "--run"],
+        vec![path.as_str(), "--rename", UPLOAD, "uploads", "--update"],
         vec![path.as_str(), "--look", "islands", "--task"],
         vec![path.as_str(), "--words", "plain", "--json"],
     ] {

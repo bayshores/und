@@ -509,12 +509,13 @@ pub(super) fn request_lines(
 // ---------------------------------------------------------------------------
 
 /// The line of task A about a feature's sentence, for each `Words`.
-const PLAIN_ABOUT: &str = "one plain sentence of at most 160 characters for someone new to programming. No jargon and no file names.";
-const PROGRAMMER_ABOUT: &str = "one sentence of at most 160 characters for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
+pub(super) const PLAIN_ABOUT: &str = "one plain sentence of at most 160 characters for someone new to programming. No jargon and no file names.";
+pub(super) const PROGRAMMER_ABOUT: &str = "one sentence of at most 160 characters for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
 
 /// The words of task B about each stop's sentence, for each `Words`.
-const PLAIN_STOP: &str = "At most 240 characters, for someone new to programming, no jargon.";
-const PROGRAMMER_STOP: &str = "At most 240 characters, for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
+pub(super) const PLAIN_STOP: &str =
+    "At most 240 characters, for someone new to programming, no jargon.";
+pub(super) const PROGRAMMER_STOP: &str = "At most 240 characters, for a programmer who is new to this project: name the patterns and libraries it uses, no file names.";
 
 /// The fixed instructions of task B.
 pub const WAY_TASK: &str = r#"Walk a newcomer through one feature of a software project.
@@ -803,9 +804,10 @@ pub fn estimate(
             })
             .collect()
     } else {
-        // A hidden feature gets no task B in the job, so it has none here.
+        // A hidden feature, or one whose code is gone from the map, gets
+        // no task B in the job, so it has none here.
         let mut counts = Vec::new();
-        for feature in stored.iter().filter(|feature| !feature.hidden) {
+        for feature in stored.iter().filter(|f| !f.hidden && !f.gone) {
             counts.push(way_task(index, store, root, &feature.key)?.input_tokens);
         }
         counts
