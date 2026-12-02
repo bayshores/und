@@ -2,6 +2,7 @@
 //! neighbor districts, zero-crossing parallel orthogonal fibers (`BusRoute`),
 //! and pan/zoom camera.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
@@ -67,6 +68,9 @@ pub struct TerritoryCanvasProps<'a> {
     pub camera: CameraState,
     pub theme: &'a ThemeTokens,
     pub window_width: f32,
+    /// The painted map writes here where in the window it is
+    /// (`StackState::painted_at`).
+    pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// Maps `TerritoryCard::icon_kind` or file path to a bundled icon.
@@ -208,6 +212,7 @@ pub fn render_territory_canvas(
     let cam_pan_x = props.camera.pan_x;
     let cam_pan_y = props.camera.pan_y;
     let cam_zoom = props.camera.zoom;
+    let painted_at = props.painted_at.clone();
 
     div()
         .id("territory-canvas-viewport")
@@ -251,6 +256,7 @@ pub fn render_territory_canvas(
             canvas(
                 |_, _, _| (),
                 move |vp_bounds, _, window, _| {
+                    painted_at.set(Some(vp_bounds));
                     paint_dot_grid(vp_bounds, dot_color, cam_pan_x, cam_pan_y, cam_zoom, window);
                 },
             )

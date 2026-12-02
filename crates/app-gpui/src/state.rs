@@ -93,6 +93,11 @@ impl CameraState {
         self.zoom = zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
     }
 
+    /// Zooms by a share, as a pinch asks: 0.1 is 10% nearer.
+    pub fn zoom_by(&mut self, step: f32) {
+        self.set_zoom(self.zoom * (1.0 + step));
+    }
+
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
         self.pan_x = (self.pan_x + dx).clamp(-1600.0, 1600.0);
         self.pan_y = (self.pan_y + dy).clamp(-1600.0, 1600.0);
