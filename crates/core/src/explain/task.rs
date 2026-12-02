@@ -804,9 +804,10 @@ pub fn estimate(
             })
             .collect()
     } else {
-        // A hidden feature gets no task B in the job, so it has none here.
+        // A hidden feature, or one whose code is gone from the map, gets
+        // no task B in the job, so it has none here.
         let mut counts = Vec::new();
-        for feature in stored.iter().filter(|feature| !feature.hidden) {
+        for feature in stored.iter().filter(|f| !f.hidden && !f.gone) {
             counts.push(way_task(index, store, root, &feature.key)?.input_tokens);
         }
         counts

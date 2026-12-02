@@ -647,7 +647,7 @@ fn an_update_asks_again_only_about_what_is_out_of_date() {
 }
 
 #[test]
-fn a_feature_whose_code_is_gone_is_removed_without_an_agent() {
+fn a_feature_whose_code_is_gone_is_left_out_without_an_agent() {
     let folder = work_folder("gone");
     let project = folder.join("project");
     let path = project.to_str().unwrap();
@@ -673,11 +673,13 @@ fn a_feature_whose_code_is_gone_is_removed_without_an_agent() {
         fs::write(&file, code.replace("createScan", "makeScan")).unwrap();
     }
     // The other features point at the changed files too, and no agent
-    // is found: an error, after the gone one was removed.
+    // is found: an error, after the gone one was named.
     let said = und(&[path, "--update", "--yes"], "");
     assert!(!said.status.success());
     assert!(
-        stdout(&said).starts_with("keeping scans on the server, its code is gone, removed\n"),
+        stdout(&said).starts_with(
+            "und does not show keeping scans on the server, because its code is gone from the map.\n"
+        ),
         "{}",
         stdout(&said)
     );
@@ -686,6 +688,41 @@ fn a_feature_whose_code_is_gone_is_removed_without_an_agent() {
         "{}",
         stderr(&said)
     );
+    // Nothing was deleted: it is stored and marked, not shown.
     let value = stored(path);
-    assert_eq!(value["features"].as_array().unwrap().len(), 2);
+    let features = value["features"].as_array().unwrap();
+    assert_eq!(features.len(), 3);
+    let gone: Vec<&str> = features
+        .iter()
+        .filter(|f| f["gone"] == true)
+        .map(|f| f["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(gone, ["keeping-scans-on-the-server"]);
+}
+
+#[test]
+fn an_update_on_a_map_without_functions_asks_nothing_and_deletes_nothing() {
+    let folder = work_folder("empty-map");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    // As if another branch with none of this code were checked out.
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    let ran = folder.join("ran.txt");
+    let agent = fake_update_agent(&folder, &ran);
+    let said = und(&[path, "--update", "--yes", "--command", &agent], "");
+    assert!(said.status.success(), "{}", stderr(&said));
+    assert!(
+        stdout(&said)
+            .starts_with("The map looks different from the one the features were written for"),
+        "{}",
+        stdout(&said)
+    );
+    assert!(!ran.exists(), "no agent was asked");
+    assert_eq!(stored(path)["features"].as_array().unwrap().len(), 3);
 }

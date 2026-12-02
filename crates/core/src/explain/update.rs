@@ -199,6 +199,9 @@ fn shown_feature(store: &Store, key: &str) -> Result<Feature> {
     if feature.hidden {
         bail!("the feature {key} is hidden; show it again to update it");
     }
+    if feature.gone {
+        bail!("the code of the feature {key} is gone from the map");
+    }
     Ok(feature)
 }
 
@@ -463,32 +466,47 @@ pub fn apply_update_in_run(
     Ok(report)
 }
 
-/// The keys of the stored features none of whose functions is in the map
-/// any more. und knows that from the map alone, so such a feature is
-/// removed (`Store::remove_gone`) without asking an agent. A feature with
-/// no functions at all (a body und could not read) is not counted. A
-/// hidden feature is listed like any other: its code is gone either way.
-pub fn gone_features(index: &GraphIndex, store: &Store) -> Result<Vec<String>> {
+/// The keys of the shown features whose code is gone from the map
+/// (`Feature::gone`), in the order of the picture. Nothing is deleted:
+/// such a feature is left out of the picture and not asked about, and it
+/// comes back when its code is in the map again (another branch checked
+/// out and back, say). A hidden feature is not listed; it is not shown
+/// either way.
+pub fn gone_features(store: &Store) -> Result<Vec<String>> {
     Ok(store
         .features()?
         .into_iter()
-        .filter(|feature| {
-            !feature.body.functions.is_empty()
-                && feature
-                    .body
-                    .functions
-                    .iter()
-                    .all(|id| index.node_index(id).is_none())
-        })
+        .filter(|feature| feature.gone && !feature.hidden)
         .map(|feature| feature.key)
         .collect())
+}
+
+/// The sentence for a map that does not fit the stored features.
+pub const MAP_LOOKS_DIFFERENT: &str = "The map looks different from the one the features were written for, so und asks nothing and spends nothing. Scan the right folder again, or check that the same branch is checked out";
+
+/// True when the map does not look like the one the stored features were
+/// written for: it holds no function at all, or the code of more than half
+/// of the features is gone from it. Then an update asks nothing, since the
+/// answers would be about the wrong code.
+pub fn map_looks_different(store: &Store) -> Result<bool> {
+    let features = store.features()?;
+    if features.is_empty() {
+        return Ok(false);
+    }
+    let graph = store.load_graph()?;
+    let no_functions = !graph
+        .nodes
+        .iter()
+        .any(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class));
+    let gone = features.iter().filter(|feature| feature.gone).count();
+    Ok(no_functions || gone * 2 > features.len())
 }
 
 /// What updating the features `keys` costs, about: the update tasks'
 /// texts, 70 tokens per stop for 8 stops per answer, and
 /// `agent_overhead` per call, rounded to the nearest 100. Task A's parts
-/// are zero. A hidden feature among `keys` is not asked about, so it is
-/// not counted.
+/// are zero. A hidden feature among `keys`, or one whose code is gone, is
+/// not asked about, so it is not counted.
 pub fn update_estimate(
     index: &GraphIndex,
     store: &Store,
@@ -496,14 +514,14 @@ pub fn update_estimate(
     keys: &[String],
     agent_overhead: usize,
 ) -> Result<Estimate> {
-    let hidden: HashSet<String> = store
+    let left_out: HashSet<String> = store
         .features()?
         .into_iter()
-        .filter(|feature| feature.hidden)
+        .filter(|feature| feature.hidden || feature.gone)
         .map(|feature| feature.key)
         .collect();
     let mut texts = Vec::new();
-    for key in keys.iter().filter(|key| !hidden.contains(*key)) {
+    for key in keys.iter().filter(|key| !left_out.contains(*key)) {
         texts.push(update_task(index, store, root, key)?.input_tokens);
     }
     Ok(add_up_updates(&texts, agent_overhead))

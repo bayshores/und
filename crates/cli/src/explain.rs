@@ -13,8 +13,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use und_core::agents::{self, AgentCommand, Found, KNOWN};
 use und_core::explain::{
-    estimate, features_task, gone_features, hand_in, hand_in_text, strip_controls, update_estimate,
-    way_task, Asker, Estimate, Feature, Job, JobEvent, Refused, ANSWER_LIMIT, ESTIMATE_LEAVES_OUT,
+    estimate, features_task, gone_features, hand_in, hand_in_text, map_looks_different,
+    strip_controls, update_estimate, way_task, Asker, Estimate, Feature, Job, JobEvent, Refused,
+    ANSWER_LIMIT, ESTIMATE_LEAVES_OUT, MAP_LOOKS_DIFFERENT,
 };
 use und_core::requests::requests_in_store;
 use und_core::store::Store;
@@ -267,6 +268,7 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "agent": f.agent,
                 "stops": f.body.way.len(),
                 "hidden": f.hidden,
+                "gone": f.gone,
                 "out_of_date": f.stale_files,
             })).collect::<Vec<_>>(),
             "edits": edits::facts(db_path)?,
@@ -316,6 +318,9 @@ fn print_features(all: &[Feature]) {
     // the end names it.
     let (hidden, features): (Vec<&Feature>, Vec<&Feature>) =
         all.iter().partition(|feature| feature.hidden);
+    // So is one whose code is gone from the map; it comes back with it.
+    let (gone, features): (Vec<&Feature>, Vec<&Feature>) =
+        features.into_iter().partition(|feature| feature.gone);
     if !features.is_empty() {
         // Every name once, in the order of the features.
         let mut agents: Vec<String> = Vec::new();
@@ -361,6 +366,14 @@ fn print_features(all: &[Feature]) {
             "You hid {}, so und does not show {}.",
             names.join(", "),
             if hidden.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if !gone.is_empty() {
+        let names: Vec<String> = gone.iter().map(|f| shown(&f.name)).collect();
+        println!(
+            "\nund does not show {}, because {} code is gone from the map.",
+            names.join(", "),
+            if gone.len() == 1 { "its" } else { "their" }
         );
     }
 }
@@ -502,29 +515,36 @@ fn stop_on_ctrl_c(name: &str) -> Arc<AtomicBool> {
 const NO_AGENT: &str = "no agent that und knows was found on this computer. Name one with --command \"<program> <arguments>\", or use the copy-and-paste way: `und explain --task`";
 
 /// `und explain --update`: ask again only about the shown features whose
-/// files changed. Features whose code is gone are removed first, with no
-/// agent and before the question, since that costs nothing.
+/// files changed. Nothing is deleted and nothing is written here: a
+/// feature whose code is gone from the map is named and left out, and
+/// only the job (which holds the project's lock) stores anything.
 fn update_job(
     root: &Path,
     db_path: &Path,
     options: &Options,
     agent: Option<AgentCommand>,
 ) -> Result<()> {
-    let (mut store, index) = open(db_path)?;
+    let (store, index) = open(db_path)?;
     let features = store.features()?;
     if features.is_empty() {
         println!("Nothing is explained yet, so nothing is out of date. `und explain --run` explains the project.");
         return Ok(());
     }
-    // Known from the map alone, so removed first: no agent, no tokens.
-    let gone = gone_features(&index, &store)?;
-    store.remove_gone(&gone)?;
-    for key in &gone {
-        println!("{}, its code is gone, removed", spoken(key));
+    if map_looks_different(&store)? {
+        println!("{MAP_LOOKS_DIFFERENT}.");
+        return Ok(());
+    }
+    // Known from the map alone, so said first: no agent, no tokens.
+    let gone = gone_features(&store)?;
+    for feature in features.iter().filter(|f| gone.contains(&f.key)) {
+        println!(
+            "und does not show {}, because its code is gone from the map.",
+            shown(&feature.name)
+        );
     }
     let stale: Vec<&Feature> = features
         .iter()
-        .filter(|f| f.is_stale() && !f.hidden && !gone.contains(&f.key))
+        .filter(|f| f.is_stale() && !f.hidden && !f.gone)
         .collect();
     if stale.is_empty() {
         if gone.is_empty() {
@@ -570,17 +590,14 @@ fn update_job(
     let job = Job::update(root, options.db.as_deref(), agent, keys, estimate.total);
     let report = job
         .run(&cancel, |event| match event {
-            JobEvent::Gone(keys) => {
-                for key in keys {
-                    println!("{}, its code is gone, removed", spoken(&key));
-                }
-            }
             JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
             JobEvent::WayStored(key) => println!("{}, updated", spoken(&key)),
             JobEvent::WayFailed(key, reason) => {
                 println!("{}, failed: {}", spoken(&key), shown(&reason))
             }
-            JobEvent::FeaturesStored(_)
+            // Already said above, before the question.
+            JobEvent::Gone(_)
+            | JobEvent::FeaturesStored(_)
             | JobEvent::Tokens { .. }
             | JobEvent::Done(_)
             | JobEvent::Failed(_) => {}

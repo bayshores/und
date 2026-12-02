@@ -26,7 +26,7 @@ use anyhow::Result;
 use super::lock::RunLock;
 use super::{
     apply_features_in_run, apply_update_in_run, apply_way_in_run, features_task, gone_features,
-    update_task, way_task, Refused, Task,
+    map_looks_different, update_task, way_task, Refused, Task, MAP_LOOKS_DIFFERENT,
 };
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::requests::requests_in_store;
@@ -60,9 +60,10 @@ pub enum JobEvent {
     /// Task A's answer was checked and stored: the features' keys, in the
     /// order of the picture.
     FeaturesStored(Vec<String>),
-    /// An update removed these features, because none of their functions
-    /// is in the code any more. No agent was asked about them. Sent
-    /// before the first call, and only when there is one.
+    /// An update does not show these features and asks nothing about
+    /// them, because none of their functions is in the map now. They stay
+    /// stored and come back when their code does. Sent before the first
+    /// call, and only when there is one.
     Gone(Vec<String>),
     /// The agent started task B (or the update task) for this feature.
     Reading(String),
@@ -91,7 +92,8 @@ pub struct JobReport {
     pub features: Vec<String>,
     /// The features that got their way (in an update job: their update).
     pub ways: Vec<String>,
-    /// The features an update job removed because their code is gone.
+    /// The features an update job left out because their code is gone
+    /// from the map. Nothing of them was deleted.
     pub gone: Vec<String>,
     /// The features whose task B failed, each with the reason.
     pub failed: Vec<(String, String)>,
@@ -249,6 +251,15 @@ impl Job {
             force: false,
         })?;
         let mut store = Store::open(&scanned.db_path)?;
+        // Answers about a map that is not the one the features were
+        // written for would be about the wrong code: no run, no agent.
+        if matches!(self.kind, Kind::Update { .. }) && map_looks_different(&store)? {
+            on_event(JobEvent::Failed(MAP_LOOKS_DIFFERENT.to_string()));
+            return Ok(JobReport {
+                error: Some(MAP_LOOKS_DIFFERENT.to_string()),
+                ..JobReport::default()
+            });
+        }
         let run = store.start_explain_run(&self.agent.name(), None, self.estimate as u64)?;
         let mut report = JobReport {
             run,
@@ -391,18 +402,19 @@ impl Job {
         on_event: &mut impl FnMut(JobEvent),
     ) -> Result<()> {
         let index = GraphIndex::new(store.load_graph()?);
-        let gone = gone_features(&index, store)?;
+        // Nothing is deleted: a feature whose code is gone is only left
+        // out, and comes back when its code does.
+        let gone = gone_features(store)?;
         if !gone.is_empty() {
-            store.remove_gone(&gone)?;
             report.gone = gone.clone();
             on_event(JobEvent::Gone(gone));
         }
         // A hidden feature is never asked about: it would cost tokens for
-        // something the person does not look at.
+        // something the person does not look at. Nor is a gone one.
         report.features = store
             .features()?
             .into_iter()
-            .filter(|f| keys.contains(&f.key) && !f.hidden && (all || f.is_stale()))
+            .filter(|f| keys.contains(&f.key) && !f.hidden && !f.gone && (all || f.is_stale()))
             .map(|f| f.key)
             .collect();
         let mut tasks = VecDeque::new();
