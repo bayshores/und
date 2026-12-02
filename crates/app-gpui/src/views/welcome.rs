@@ -637,7 +637,7 @@ impl ShellWindow {
                         let recent = RecentProject {
                             path: bundle.root.clone(),
                             name: bundle.name.clone(),
-                            summary: bundle.overview.summary.clone(),
+                            summary: bundle.index.summary_in(und_core::voice::Voice::Spoken),
                             file_count: bundle.overview.files,
                             code_file_count: bundle.overview.code_files,
                             opened_at: Some(unix_now()),
@@ -4315,6 +4315,8 @@ fn recent_summary_line(project: &RecentProject) -> Option<String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    // A summary saved before the app's own words is turned into them.
+    let line = crate::state::summary_in_the_apps_voice(&line);
     if line.is_empty() {
         return None;
     }
@@ -4707,20 +4709,25 @@ mod tests {
     fn a_recent_project_shows_its_summary_in_one_line() {
         // A short summary is shown as it is.
         assert_eq!(
+            recent_summary_line(&recent("shop", "it has a web app made with React")).as_deref(),
+            Some("it has a web app made with React")
+        );
+        // One saved before the app's own words is shown in them.
+        assert_eq!(
             recent_summary_line(&recent("shop", "It holds a web app made with React.")).as_deref(),
-            Some("It holds a web app made with React.")
+            Some("it has a web app made with React")
         );
         // Line breaks and runs of spaces become single spaces.
         assert_eq!(
-            recent_summary_line(&recent("shop", "  It holds\n a   server.\n")).as_deref(),
-            Some("It holds a server.")
+            recent_summary_line(&recent("shop", "  it has\n a   server\n")).as_deref(),
+            Some("it has a server")
         );
         // A long summary is cut after a whole word, with "…" at the end.
-        let long = "It holds a web app made with React, a server made with FastAPI and machine-learning code made with PyTorch.";
+        let long = "it has a web app made with React, a server made with FastAPI and machine-learning code made with PyTorch";
         let line = recent_summary_line(&recent("shop", long)).unwrap();
         assert_eq!(
             line,
-            "It holds a web app made with React, a server made with FastAPI…"
+            "it has a web app made with React, a server made with FastAPI and…"
         );
         assert!(line.chars().count() <= WELCOME_SUMMARY_CHARS);
     }
