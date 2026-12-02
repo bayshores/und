@@ -113,24 +113,46 @@ jobs:
     name: GPUI desktop app (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # No debug info: the tests do not need it, and the saved build of
+      # GPUI and its libraries is much smaller without it.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # The system libraries GPUI builds against.
+      GPUI_PACKAGES: >-
+        libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev
+        libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
     steps:
       - uses: actions/checkout@v4
+      # Downloading the packages took 8 seconds from a fast mirror and up
+      # to 111 seconds from a slow one. The downloaded packages are kept,
+      # keyed on the runner image and the package list, so a run on the
+      # same image installs them without the network.
+      - name: Name the package cache
+        id: apt-key
+        run: |
+          list=$(echo "$GPUI_PACKAGES" | sha256sum | cut -c1-16)
+          echo "key=gpui-apt-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
+      - name: Restore the downloaded packages
+        id: apt-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/gpui-debs
+          key: ${{ steps.apt-key.outputs.key }}
       - name: Install GPUI system libraries (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libvulkan-dev \
-            pkg-config
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
+            sudo dpkg -i ~/gpui-debs/*.deb
+          else
+            rm -rf ~/gpui-debs
+            mkdir -p ~/gpui-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              -o Dir::Cache::archives="$HOME/gpui-debs" \
+              -o APT::Keep-Downloaded-Packages=true $GPUI_PACKAGES
+            sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
+          fi
+          echo "$(ls ~/gpui-debs | wc -l) packages kept, $(du -sh ~/gpui-debs | cut -f1)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
