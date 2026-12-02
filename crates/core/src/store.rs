@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
     check_name, strip_controls, Arrangement, Explained, Feature, FeatureBody, NewFeature,
@@ -958,6 +958,7 @@ impl Store {
                 stale_files: Vec::new(),
                 edited: Vec::new(),
                 hidden: false,
+                gone: false,
             })
         })?;
         let mut features = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1023,6 +1024,18 @@ impl Store {
             feature.edited.push(field);
         }
         self.apply_moves(&mut features, &by_key)?;
+        // Gone: it names functions, and none of them is in the map now.
+        let mut in_map = self.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+        for feature in &mut features {
+            let mut any = false;
+            for id in &feature.body.functions {
+                if in_map.exists(params![id])? {
+                    any = true;
+                    break;
+                }
+            }
+            feature.gone = !feature.body.functions.is_empty() && !any;
+        }
         Ok(features)
     }
 
@@ -1258,6 +1271,10 @@ impl Store {
         // hidden, the first shown feature in the order leads.
         let (hidden, features): (Vec<Feature>, Vec<Feature>) =
             features.into_iter().partition(|feature| feature.hidden);
+        // So do features whose code is gone from the map; they come back
+        // when it does.
+        let (gone, features): (Vec<Feature>, Vec<Feature>) =
+            features.into_iter().partition(|feature| feature.gone);
         let recipe = self
             .meta("explain_recipe")?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
@@ -1272,6 +1289,7 @@ impl Store {
             features,
             recipe,
             hidden,
+            gone,
             recipe_edited,
         }))
     }
@@ -1443,7 +1461,9 @@ impl Store {
     ) -> Result<()> {
         self.own()?;
         let made_at = now_ms();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             // What is stored now: key -> (name, about, place, body, agent),
             // and key -> its files with their hashes.
@@ -1555,7 +1575,9 @@ impl Store {
         files: &[(String, String)],
     ) -> Result<()> {
         self.own()?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE features SET body = ?2 WHERE key = ?1",
             params![key, body],
@@ -1587,7 +1609,9 @@ impl Store {
         run: i64,
     ) -> Result<()> {
         self.own()?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE features SET body = ?2, about = COALESCE(?3, about), run = ?4, made_at = ?5
              WHERE key = ?1",
@@ -1603,23 +1627,6 @@ impl Store {
             for (path, hash) in files {
                 insert.execute(params![key, path, hash])?;
             }
-        }
-        tx.commit()?;
-        self.mark_changed()
-    }
-
-    /// Remove features that are gone from the code (`explain::gone_features`),
-    /// with their files. The user's edits of them stay, as for any
-    /// feature an answer no longer has.
-    pub fn remove_gone(&mut self, keys: &[String]) -> Result<()> {
-        self.own()?;
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let tx = self.conn.transaction()?;
-        for key in keys {
-            tx.execute("DELETE FROM features WHERE key = ?1", params![key])?;
-            tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         }
         tx.commit()?;
         self.mark_changed()

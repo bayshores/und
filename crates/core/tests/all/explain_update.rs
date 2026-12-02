@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use und_core::explain::{
-    apply_features, apply_update, gone_features, update_estimate, update_task, Feature, Refused,
-    Task,
+    apply_features, apply_update, gone_features, map_looks_different, update_estimate, update_task,
+    Feature, Refused, Task,
 };
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -405,19 +405,21 @@ fn a_hidden_feature_is_not_asked_about() {
 }
 
 #[test]
-fn a_hidden_feature_whose_code_is_gone_is_gone() {
+fn a_hidden_feature_whose_code_is_gone_stays_hidden() {
     let project = Project::new("hidden-gone");
     project
         .store()
         .hide_feature("keeping-scans-on-the-server", true)
         .unwrap();
-    remove_keeping_scans(&project);
+    let mut code = Code::keep(&project);
+    code.remove_keeping_scans();
     let store = project.store();
-    let index = GraphIndex::new(store.load_graph().unwrap());
-    assert_eq!(
-        gone_features(&index, &store).unwrap(),
-        ["keeping-scans-on-the-server"]
-    );
+    // Not listed as gone: it is not shown either way.
+    assert!(gone_features(&store).unwrap().is_empty());
+    let explained = store.explained().unwrap().unwrap();
+    assert_eq!(explained.hidden.len(), 1);
+    assert!(explained.hidden[0].gone);
+    assert!(explained.gone.is_empty());
 }
 
 #[test]
@@ -548,64 +550,123 @@ fn a_new_name_in_an_update_is_ignored() {
 }
 
 #[test]
-fn gone_feature_found_without_agent() {
+fn a_feature_whose_code_leaves_and_comes_back_keeps_the_persons_changes() {
+    const GONE: &str = "keeping-scans-on-the-server";
     let project = Project::new("gone");
-    project
-        .db()
-        .execute(
-            "INSERT INTO feature_edits (key, field, value)
-             VALUES ('keeping-scans-on-the-server', 'name', 'the server')",
-            [],
-        )
-        .unwrap();
     {
         let store = project.store();
-        let index = GraphIndex::new(store.load_graph().unwrap());
-        assert!(gone_features(&index, &store).unwrap().is_empty());
+        store.rename_feature(GONE, Some("the server")).unwrap();
+        // Out of "uploading a video", into the end of this one.
+        store.move_function("src/api.ts#createScan", GONE).unwrap();
+        assert!(gone_features(&store).unwrap().is_empty());
     }
+    let count = |table: &str| -> i64 {
+        project
+            .db()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let before: Vec<i64> = [
+        "features",
+        "feature_files",
+        "feature_edits",
+        "function_moves",
+        "explain_runs",
+    ]
+    .iter()
+    .map(|table| count(table))
+    .collect();
 
-    remove_keeping_scans(&project);
-
-    let mut store = project.store();
-    let index = GraphIndex::new(store.load_graph().unwrap());
-    let gone = gone_features(&index, &store).unwrap();
-    assert_eq!(gone, ["keeping-scans-on-the-server"]);
-    let runs: i64 = project
-        .db()
-        .query_row("SELECT COUNT(*) FROM explain_runs", [], |row| row.get(0))
-        .unwrap();
-
-    store.remove_gone(&gone).unwrap();
-    let keys: Vec<String> = store
-        .features()
-        .unwrap()
-        .into_iter()
-        .map(|f| f.key)
-        .collect();
-    assert_eq!(keys, ["uploading-a-video", KEY]);
-    let db = project.db();
-    let files: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM feature_files WHERE key = 'keeping-scans-on-the-server'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(files, 0);
-    let edits: i64 = db
-        .query_row("SELECT COUNT(*) FROM feature_edits", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(edits, 1, "the person's edit stays");
-    let runs_after: i64 = db
-        .query_row("SELECT COUNT(*) FROM explain_runs", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(runs, runs_after, "no agent was asked");
-    // The recipe read back no longer names it.
+    let mut code = Code::keep(&project);
+    code.remove_keeping_scans();
+    let store = project.store();
+    assert_eq!(gone_features(&store).unwrap(), [GONE]);
+    assert!(
+        !map_looks_different(&store).unwrap(),
+        "one of three is gone"
+    );
     let explained = store.explained().unwrap().unwrap();
-    assert!(!explained
-        .recipe
-        .order
-        .contains(&"keeping-scans-on-the-server".to_string()));
+    let shown: Vec<&str> = explained.features.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(shown, ["uploading-a-video", KEY]);
+    assert!(!explained.recipe.order.contains(&GONE.to_string()));
+    assert_eq!(explained.gone.len(), 1);
+    assert_eq!(explained.gone[0].name, "the server");
+    // No agent is asked about it, and it costs nothing.
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    let error = update_task(&index, &store, &project.root, GONE).unwrap_err();
+    assert!(error.to_string().contains("gone from the map"), "{error}");
+    let estimate =
+        update_estimate(&index, &store, &project.root, &[GONE.to_string()], 1_000).unwrap();
+    assert_eq!(estimate.calls, 0);
+    // Hidden while its code is away.
+    store.hide_feature(GONE, true).unwrap();
+    drop(store);
+    // Nothing was deleted.
+    let during: Vec<i64> = [
+        "features",
+        "feature_files",
+        "feature_edits",
+        "function_moves",
+        "explain_runs",
+    ]
+    .iter()
+    .map(|table| count(table))
+    .collect();
+    assert_eq!(during[..2], before[..2]);
+    assert_eq!(
+        during[2],
+        before[2] + 1,
+        "the hidden flag is the one new edit"
+    );
+    assert_eq!(during[3..], before[3..]);
+
+    // The code comes back (the branch is checked out again).
+    code.restore();
+    let store = project.store();
+    let explained = store.explained().unwrap().unwrap();
+    assert!(explained.gone.is_empty());
+    let back = &explained.hidden[0];
+    assert_eq!(
+        (back.key.as_str(), back.name.as_str()),
+        (GONE, "the server")
+    );
+    assert!(back
+        .body
+        .functions
+        .contains(&"src/api.ts#createScan".to_string()));
+    store.hide_feature(GONE, false).unwrap();
+    let explained = store.explained().unwrap().unwrap();
+    let back = explained.features.iter().find(|f| f.key == GONE).unwrap();
+    assert_eq!(back.name, "the server");
+    assert!(back
+        .body
+        .functions
+        .contains(&"src/api.ts#createScan".to_string()));
+    let upload = explained
+        .features
+        .iter()
+        .find(|f| f.key == "uploading-a-video")
+        .unwrap();
+    assert!(!upload
+        .body
+        .functions
+        .contains(&"src/api.ts#createScan".to_string()));
+}
+
+#[test]
+fn a_map_where_most_features_are_gone_looks_different() {
+    let project = Project::new("most-gone");
+    assert!(!map_looks_different(&project.store()).unwrap());
+    // Every source file goes: no function is left in the map.
+    fs::remove_dir_all(project.root.join("src")).unwrap();
+    fs::remove_dir_all(project.root.join("backend")).unwrap();
+    project.scan();
+    let store = project.store();
+    assert!(map_looks_different(&store).unwrap());
+    // Nothing was deleted.
+    assert_eq!(store.features().unwrap().len(), 3);
 }
 
 #[test]
@@ -663,20 +724,74 @@ fn update_estimate_is_the_sum_of_its_parts() {
 
 /// Every function of "keeping scans on the server" goes away (renamed),
 /// and the project is scanned again.
-fn remove_keeping_scans(project: &Project) {
-    let api = project.root.join("src/api.ts");
-    let text = fs::read_to_string(&api).unwrap();
-    fs::write(&api, text.replace("createScan", "makeScan")).unwrap();
-    let main = project.root.join("src/main.tsx");
-    let text = fs::read_to_string(&main).unwrap();
-    fs::write(&main, text.replace("createScan", "makeScan")).unwrap();
-    let scans = project.root.join("backend/app/api/scans.py");
-    let text = fs::read_to_string(&scans).unwrap();
-    fs::write(
-        &scans,
-        text.replace("def create_scan", "def new_scan")
-            .replace("def upload_video", "def put_video"),
-    )
-    .unwrap();
-    project.scan();
+/// The three files whose edits take every function of "keeping scans on
+/// the server" out of the map, kept so they can be put back.
+struct Code<'a> {
+    project: &'a Project,
+    kept: Vec<(PathBuf, String)>,
+}
+
+impl<'a> Code<'a> {
+    fn keep(project: &'a Project) -> Code<'a> {
+        let kept = ["src/api.ts", "src/main.tsx", "backend/app/api/scans.py"]
+            .iter()
+            .map(|file| {
+                let path = project.root.join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                (path, text)
+            })
+            .collect();
+        Code { project, kept }
+    }
+
+    /// Renames them, so none of its functions is in the map, and scans.
+    fn remove_keeping_scans(&mut self) {
+        for (path, text) in &self.kept {
+            let changed = text
+                .replace("createScan", "makeScan")
+                .replace("def create_scan", "def new_scan")
+                .replace("def upload_video", "def put_video");
+            fs::write(path, changed).unwrap();
+        }
+        self.project.scan();
+    }
+
+    /// Puts the files back as they were, and scans.
+    fn restore(&self) {
+        for (path, text) in &self.kept {
+            fs::write(path, text).unwrap();
+        }
+        self.project.scan();
+    }
+}
+
+#[test]
+fn the_update_task_uses_the_words_the_person_chose() {
+    let project = Project::new("words");
+    project.change_api();
+    let plain = project.update_task(KEY);
+    assert!(plain.text.contains("for someone new to programming"));
+    project
+        .store()
+        .set_words(und_core::explain::Words::Programmer)
+        .unwrap();
+    let programmer = project.update_task(KEY);
+    let snapshot = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/explain/update-task-webapp-programmer.txt");
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        fs::write(&snapshot, &programmer.text).unwrap();
+    }
+    assert_eq!(
+        programmer.text,
+        fs::read_to_string(&snapshot).unwrap(),
+        "the update task in a programmer's words changed; run with UPDATE_SNAPSHOTS=1 if that was meant"
+    );
+    assert!(!programmer.text.contains("for someone new to programming"));
+    assert_eq!(
+        programmer
+            .text
+            .matches("for a programmer who is new to this project")
+            .count(),
+        2
+    );
 }

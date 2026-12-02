@@ -470,21 +470,58 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
             .map_while(Result::ok)
             .any(|line| line.contains("Ctrl-C stops it"));
         assert!(started);
-        for _ in 0..presses {
-            let sent = std::process::Command::new("kill")
-                .args(["-INT", &child.id().to_string()])
+        // Standard error is read on its own thread, so a full pipe never
+        // holds und up.
+        let (said_tx, said_rx) = std::sync::mpsc::channel::<String>();
+        let errors = BufReader::new(child.stderr.take().unwrap());
+        let reader = std::thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                let _ = said_tx.send(line);
+            }
+        });
+        let pid = child.id().to_string();
+        let press = || {
+            std::process::Command::new("kill")
+                .args(["-INT", &pid])
                 .status()
-                .unwrap();
-            assert!(sent.success());
-        }
-        let output = child.wait_with_output().unwrap();
-        let said = stderr(&output);
+                .unwrap()
+                .success()
+        };
+        assert!(press());
+        let mut said = Vec::new();
         if presses == 1 {
-            assert_eq!(output.status.code(), Some(1), "{said}");
+            while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                let stopping = line.contains("What und stored so far stays.");
+                said.push(line);
+                if stopping {
+                    break;
+                }
+            }
+        } else {
+            // Pressed again and again until und ends, straight from here
+            // and with no pause: two signals sent at the same moment can
+            // arrive as one, and once the first is taken the stop can end
+            // the run within a millisecond. Any press und gets after the
+            // first ends it with 130.
+            let pid = child.id() as libc::pid_t;
+            while child.try_wait().unwrap().is_none() {
+                // SAFETY: `kill` only sends a signal, to the und this test
+                // started and has not yet waited for, so the id is its own.
+                unsafe {
+                    libc::kill(pid, libc::SIGINT);
+                }
+            }
+        }
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        said.extend(said_rx.try_iter());
+        let said = said.join("\n");
+        if presses == 1 {
+            assert_eq!(status.code(), Some(1), "{said}");
             assert!(said.contains("What und stored so far stays."), "{said}");
             assert!(said.contains("you stopped sh"), "{said}");
         } else {
-            assert_eq!(output.status.code(), Some(130), "{said}");
+            assert_eq!(status.code(), Some(130), "{said}");
         }
     }
 }
@@ -527,4 +564,178 @@ fn hidden_features_are_named_once_and_not_listed() {
         .map(|f| f["hidden"].as_bool().unwrap())
         .collect();
     assert_eq!(flags, [false, true, false]);
+}
+
+/// A fake agent for the update task: it prints `update-<key>.json` for
+/// the feature named in the task, and appends a line to `ran` first.
+fn fake_update_agent(folder: &Path, ran: &Path) -> String {
+    let answers = answers();
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    if cfg!(windows) {
+        let mut script = format!("@echo off\r\necho ran>>\"{}\"\r\n", text(ran));
+        for key in KEYS {
+            let update = text(&answers.join(format!("update-{key}.json")));
+            script.push_str(&format!(
+                "findstr /C:\"key: {key}\" \"%~1\" >nul && (type \"{update}\" & exit /b 0)\r\n"
+            ));
+        }
+        let path = folder.join("update.cmd");
+        fs::write(&path, script).unwrap();
+        format!("\"{}\" {{task_file}}", text(&path))
+    } else {
+        let mut script = format!(
+            "task=$(cat)\necho ran >> '{}'\ncase \"$task\" in\n",
+            text(ran)
+        );
+        for key in KEYS {
+            let update = text(&answers.join(format!("update-{key}.json")));
+            script.push_str(&format!("  *\"key: {key}\"*) cat '{update}' ;;\n"));
+        }
+        script.push_str("esac\n");
+        let path = folder.join("update.sh");
+        fs::write(&path, script).unwrap();
+        format!("sh '{}'", text(&path))
+    }
+}
+
+#[test]
+fn an_update_asks_again_only_about_what_is_out_of_date() {
+    let folder = work_folder("update");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let ran = folder.join("ran.txt");
+    let command = fake_update_agent(&folder, &ran);
+
+    // Nothing explained, then nothing out of date: no agent, no tokens.
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert!(said.starts_with("Nothing is explained yet"), "{said}");
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert_eq!(said, "Nothing is out of date.\n");
+    assert!(!ran.exists());
+
+    // A new function in `src/api.ts`, which every feature points at.
+    let api = project.join("src/api.ts");
+    let code = fs::read_to_string(&api).unwrap();
+    fs::write(
+        &api,
+        format!("{code}\nexport function searchScans(text: string) {{\n  return getJson(`/scans?q=${{text}}`);\n}}\n"),
+    )
+    .unwrap();
+    let said = ok(und(&[path], ""));
+    assert!(
+        said.contains("Run `und explain --update` to ask again only about these."),
+        "{said}"
+    );
+
+    // Answering no runs nothing.
+    let said = ok(und(&[path, "--update", "--command", &command], "n\n"));
+    assert!(
+        said.contains("uploading a video is out of date, because src/api.ts changed."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Updating them takes 3 calls of the agent"),
+        "{said}"
+    );
+    assert!(said.contains("Stopped. Nothing was spent."), "{said}");
+    assert!(!ran.exists());
+
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    for key in KEYS {
+        let line = format!("{}, updated", key.replace('-', " "));
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+    }
+    assert!(said.contains("Updated 3 of 3 features."), "{said}");
+    let value = stored(path);
+    for feature in value["features"].as_array().unwrap() {
+        assert_eq!(feature["out_of_date"], serde_json::json!([]), "{value}");
+    }
+    let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
+    assert_eq!(said, "Nothing is out of date.\n");
+}
+
+#[test]
+fn a_feature_whose_code_is_gone_is_left_out_without_an_agent() {
+    let folder = work_folder("gone");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    // Every function of "keeping scans on the server" goes away, and the
+    // others are untouched in their code. No agent is found (the agent
+    // folders are empty), and none is needed.
+    let scans = project.join("backend/app/api/scans.py");
+    let code = fs::read_to_string(&scans).unwrap();
+    fs::write(
+        &scans,
+        code.replace("def create_scan", "def new_scan")
+            .replace("def upload_video", "def put_video"),
+    )
+    .unwrap();
+    for file in ["src/api.ts", "src/main.tsx"] {
+        let file = project.join(file);
+        let code = fs::read_to_string(&file).unwrap();
+        fs::write(&file, code.replace("createScan", "makeScan")).unwrap();
+    }
+    // The other features point at the changed files too, and no agent
+    // is found: an error, after the gone one was named.
+    let said = und(&[path, "--update", "--yes"], "");
+    assert!(!said.status.success());
+    assert!(
+        stdout(&said).starts_with(
+            "und does not show keeping scans on the server, because its code is gone from the map.\n"
+        ),
+        "{}",
+        stdout(&said)
+    );
+    assert!(
+        stderr(&said).contains("no agent that und knows"),
+        "{}",
+        stderr(&said)
+    );
+    // Nothing was deleted: it is stored and marked, not shown.
+    let value = stored(path);
+    let features = value["features"].as_array().unwrap();
+    assert_eq!(features.len(), 3);
+    let gone: Vec<&str> = features
+        .iter()
+        .filter(|f| f["gone"] == true)
+        .map(|f| f["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(gone, ["keeping-scans-on-the-server"]);
+}
+
+#[test]
+fn an_update_on_a_map_without_functions_asks_nothing_and_deletes_nothing() {
+    let folder = work_folder("empty-map");
+    let project = folder.join("project");
+    let path = project.to_str().unwrap();
+    let good = answers().join("good.json");
+    ok(und(
+        &[path, "--answer", "--file", good.to_str().unwrap()],
+        "",
+    ));
+    // As if another branch with none of this code were checked out.
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    let ran = folder.join("ran.txt");
+    let agent = fake_update_agent(&folder, &ran);
+    let said = und(&[path, "--update", "--yes", "--command", &agent], "");
+    assert!(said.status.success(), "{}", stderr(&said));
+    assert!(
+        stdout(&said)
+            .starts_with("The map looks different from the one the features were written for"),
+        "{}",
+        stdout(&said)
+    );
+    assert!(!ran.exists(), "no agent was asked");
+    assert_eq!(stored(path)["features"].as_array().unwrap().len(), 3);
 }

@@ -10,8 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use und_core::agents::AgentCommand;
-use und_core::explain::{Job, JobEvent, CHANGED_FILES, STOPPED_FOR_CHANGED_FILES};
+use und_core::explain::{
+    apply_features, apply_way, Job, JobEvent, RunLock, ALREADY_RUNNING, CHANGED_FILES,
+    MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
+};
 use und_core::store::Store;
+use und_core::{scan, ScanOptions};
 
 const KEYS: [&str; 3] = [
     "uploading-a-video",
@@ -54,12 +58,20 @@ fn answers() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/explain")
 }
 
+/// The most a test waits for something that should come at once, as a
+/// net against a test that would hang. Generous, so a slow runner never
+/// trips it; what a test checks is the order of events and files.
+const SAFETY_NET: Duration = Duration::from_secs(120);
+
 /// One thing a fake agent does.
 #[derive(Clone)]
 enum Step {
     /// Prints the canned answer `good.json` (task A) or `way-<key>.json`.
     Answer,
-    /// Waits 30 seconds.
+    /// Prints the canned answer to the update task, `update-<key>.json`.
+    Update,
+    /// Waits 10 minutes: far longer than `SAFETY_NET`, so a job that
+    /// waited for it instead of ending it fails the test.
     Hang,
     /// Waits until this file exists.
     WaitFor(PathBuf),
@@ -84,6 +96,7 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
             None => "good.json".to_string(),
         })
     };
+    let update = |key: Option<&str>| answers().join(format!("update-{}.json", key.unwrap_or("")));
     if cfg!(windows) {
         let mut label = 0;
         let mut render = |steps: &[Step], key: Option<&str>| {
@@ -91,7 +104,8 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
             for step in steps {
                 match step {
                     Step::Answer => lines.push(format!("type \"{}\"", text(&answer(key)))),
-                    Step::Hang => lines.push("ping -n 30 127.0.0.1 >nul".to_string()),
+                    Step::Update => lines.push(format!("type \"{}\"", text(&update(key)))),
+                    Step::Hang => lines.push("ping -n 600 127.0.0.1 >nul".to_string()),
                     Step::WaitFor(file) => {
                         label += 1;
                         lines.push(format!(":wait{label}"));
@@ -102,7 +116,15 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
                         lines.push(format!(":done{label}"));
                     }
                     Step::Append(file, word) => {
-                        lines.push(format!("echo {word}>>\"{}\"", text(file)))
+                        // Two agents appending at the same moment: on
+                        // Windows the second cannot open the file and
+                        // its line is lost, so it tries again.
+                        label += 1;
+                        lines.push(format!(":append{label}"));
+                        lines.push(format!(
+                            "(echo {word}>>\"{}\") 2>nul || (ping -n 1 127.0.0.1 >nul & goto append{label})",
+                            text(file)
+                        ));
                     }
                     #[cfg(unix)]
                     Step::RecordPid(_) => unreachable!(),
@@ -131,7 +153,8 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
             for step in steps {
                 lines.push(match step {
                     Step::Answer => format!("cat '{}'", text(&answer(key))),
-                    Step::Hang => "sleep 30".to_string(),
+                    Step::Update => format!("cat '{}'", text(&update(key))),
+                    Step::Hang => "sleep 600".to_string(),
                     Step::WaitFor(file) => {
                         format!("while [ ! -e '{}' ]; do sleep 0.02; done", text(file))
                     }
@@ -316,7 +339,7 @@ fn an_agent_that_changes_a_file_in_task_b_stops_the_job() {
         })
         .unwrap();
 
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < SAFETY_NET);
     assert!(report.files_changed && !report.stopped);
     assert_eq!(report.ways, [KEYS[0]]);
     let reason = |key: &str| {
@@ -406,7 +429,7 @@ fn at_most_two_agents_run_at_the_same_time() {
                 if readings == WAYS {
                     // Both are running: wait until both said so, then let
                     // them finish. A third agent would have started by now.
-                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let deadline = Instant::now() + SAFETY_NET;
                     while starts(&log) < WAYS && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -447,7 +470,7 @@ fn an_error_of_und_in_task_b_stops_the_agents_and_finishes_the_row() {
     ];
     let agent = fake_agent(&folder, &[Step::Answer], &ways);
     let mut job = Job::new(&project, None, agent, 0);
-    job.way_timeout = Duration::from_secs(60);
+    job.way_timeout = Duration::from_secs(600);
     let db = Store::default_path(&project);
     let mut broken = false;
     let started = Instant::now();
@@ -463,7 +486,7 @@ fn an_error_of_und_in_task_b_stops_the_agents_and_finishes_the_row() {
 
     assert!(result.is_err());
     // The hanging agent was killed, not waited for.
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < SAFETY_NET);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let (finished, outcome): (bool, String) = conn
         .query_row(
@@ -530,7 +553,7 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
         if readings < 2 {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SAFETY_NET;
         let read = || fs::read_to_string(&pids).unwrap_or_default();
         while read().lines().count() < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -572,4 +595,366 @@ fn a_feature_the_person_hid_gets_no_task_b() {
     assert_eq!(sorted(&report.ways), [KEYS[2], KEYS[0]]);
     let started = fs::read_to_string(&log).unwrap();
     assert_eq!(started.lines().count(), 2, "{started}");
+}
+
+// ---------------------------------------------------------------------------
+// The update job
+// ---------------------------------------------------------------------------
+
+/// A copy of the sample, scanned, with the features of `good.json` and a
+/// way for each stored without any agent.
+fn explained(name: &str) -> (PathBuf, PathBuf) {
+    let folder = work_folder(name);
+    let project = folder.join("project");
+    rescan(&project);
+    let mut store = Store::open(&Store::default_path(&project)).unwrap();
+    let read = |name: String| fs::read_to_string(answers().join(name)).unwrap();
+    apply_features(&mut store, &read("good.json".into()), "Claude Code").unwrap();
+    for key in KEYS {
+        apply_way(&mut store, key, &read(format!("way-{key}.json"))).unwrap();
+    }
+    (folder, project)
+}
+
+fn rescan(project: &Path) {
+    scan(&ScanOptions {
+        root: project.to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+}
+
+/// Adds a function to the end of `src/api.ts`, which every feature of
+/// the sample points at. Line numbers above it stay.
+fn add_search(project: &Path) {
+    let api = project.join("src/api.ts");
+    let text = fs::read_to_string(&api).unwrap();
+    fs::write(
+        &api,
+        format!("{text}\nexport function searchScans(text: string) {{\n  return getJson(`/scans?q=${{text}}`);\n}}\n"),
+    )
+    .unwrap();
+}
+
+fn stale(project: &Path) -> Vec<String> {
+    rescan(project);
+    let store = Store::open(&Store::default_path(project)).unwrap();
+    let features = store.features().unwrap();
+    features
+        .into_iter()
+        .filter(|f| f.is_stale())
+        .map(|f| f.key)
+        .collect()
+}
+
+fn all_keys() -> Vec<String> {
+    KEYS.iter().map(|key| key.to_string()).collect()
+}
+
+/// The words the fake agents wrote into `log`, one per line.
+fn logged(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn an_update_asks_only_the_features_that_are_out_of_date() {
+    let (folder, project) = explained("update");
+    // Only "uploading a video" points at `src/main.tsx`.
+    let main = project.join("src/main.tsx");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, format!("{text}\n// changed\n")).unwrap();
+    assert_eq!(stale(&project), [KEYS[0]]);
+
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Update]))
+        .collect();
+    let agent = fake_agent(&folder, &[], &ways);
+    let mut events = Vec::new();
+    let report = Job::update(&project, None, agent, all_keys(), 900)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(logged(&log), [KEYS[0]], "the agent got only the stale one");
+    assert_eq!(report.features, [KEYS[0]]);
+    assert_eq!(report.ways, [KEYS[0]]);
+    assert!(report.failed.is_empty() && report.gone.is_empty());
+    assert!(stale(&project).is_empty());
+    assert!(!events.iter().any(|e| matches!(e, JobEvent::Gone(_))));
+    assert!(events.contains(&JobEvent::WayStored(KEYS[0].into())));
+    assert!(matches!(events.last(), Some(JobEvent::Done(r)) if *r == report));
+    let (finished, outcome, _, _) = run_row(&project, report.run);
+    assert!(finished);
+    assert_eq!(outcome, "stored");
+}
+
+#[test]
+fn an_update_never_asks_about_a_hidden_feature() {
+    let (folder, project) = explained("update-hidden");
+    add_search(&project);
+    Store::open(&Store::default_path(&project))
+        .unwrap()
+        .hide_feature(KEYS[2], true)
+        .unwrap();
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Update]))
+        .collect();
+    let agent = fake_agent(&folder, &[], &ways);
+    let report = Job::update(&project, None, agent, all_keys(), 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.features, [KEYS[0], KEYS[1]]);
+    let mut asked = logged(&log);
+    asked.sort();
+    assert_eq!(asked, [KEYS[1], KEYS[0]]);
+    assert_eq!(stale(&project), [KEYS[2]], "the hidden one stays as it was");
+}
+
+#[test]
+fn an_agent_that_changes_a_file_in_an_update_gets_nothing_stored() {
+    let (folder, project) = explained("update-changes");
+    add_search(&project);
+    let ways = vec![
+        (
+            KEYS[0],
+            vec![
+                Step::Append(project.join("src/api.ts"), "changed"),
+                Step::Update,
+            ],
+        ),
+        (KEYS[1], vec![Step::Hang]),
+        (KEYS[2], vec![Step::Hang]),
+    ];
+    let agent = fake_agent(&folder, &[], &ways);
+    let mut job = Job::update(&project, None, agent, all_keys(), 0);
+    job.way_timeout = Duration::from_secs(600);
+    let mut events = Vec::new();
+    let started = Instant::now();
+    let report = job
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert!(started.elapsed() < SAFETY_NET);
+    assert!(report.files_changed && report.ways.is_empty());
+    let changed = events.iter().any(|e| {
+        matches!(e, JobEvent::WayFailed(key, reason) if key == KEYS[0] && reason.starts_with(CHANGED_FILES))
+    });
+    assert!(changed, "{events:?}");
+    assert_eq!(run_row(&project, report.run).1, "refused");
+    // Nothing was stored: each feature is still out of date. (The scan in
+    // `stale` sees the agent's change too, which marks them all anyway, so
+    // the stored bodies are compared instead.)
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    let uploading = store.features().unwrap().remove(0);
+    assert_eq!(uploading.body.way.len(), 3, "the old way of task B stays");
+    assert_eq!(uploading.body.way[0].text, "the app starts");
+}
+
+#[test]
+fn one_update_that_times_out_does_not_stop_the_others() {
+    let (folder, project) = explained("update-timeout");
+    add_search(&project);
+    let ways = vec![
+        (KEYS[0], vec![Step::Update]),
+        (KEYS[1], vec![Step::Update]),
+        (KEYS[2], vec![Step::Hang]),
+    ];
+    let agent = fake_agent(&folder, &[], &ways);
+    let mut job = Job::update(&project, None, agent, all_keys(), 0);
+    job.way_timeout = Duration::from_secs(10);
+    job.way_timeouts
+        .insert(KEYS[2].to_string(), Duration::from_secs(1));
+    let mut events = Vec::new();
+    let report = job
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(sorted(&report.ways), [KEYS[1], KEYS[0]]);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, KEYS[2]);
+    assert!(report.failed[0].1.contains("took longer than 1 second"));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, JobEvent::WayFailed(key, _) if key == KEYS[2])));
+    assert_eq!(stale(&project), [KEYS[2]]);
+}
+
+#[test]
+fn a_stop_after_the_first_update_keeps_it_and_ends_the_agents() {
+    let (folder, project) = explained("update-stop");
+    add_search(&project);
+    #[cfg(unix)]
+    let pids = folder.join("pids.txt");
+    let hang = || {
+        #[allow(unused_mut)]
+        let mut steps = vec![Step::Hang];
+        #[cfg(unix)]
+        steps.insert(0, Step::RecordPid(pids.clone()));
+        steps
+    };
+    let ways = vec![
+        (KEYS[0], vec![Step::Update]),
+        (KEYS[1], hang()),
+        (KEYS[2], hang()),
+    ];
+    let agent = fake_agent(&folder, &[], &ways);
+    let mut job = Job::update(&project, None, agent, all_keys(), 0);
+    job.way_timeout = Duration::from_secs(600);
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let report = job
+        .run(&cancel, |event| {
+            if event == JobEvent::WayStored(KEYS[0].into()) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+
+    assert!(started.elapsed() < SAFETY_NET);
+    assert!(report.stopped);
+    assert_eq!(report.ways, [KEYS[0]]);
+    assert_eq!(run_row(&project, report.run).1, "stopped");
+    let mut left = stale(&project);
+    left.sort();
+    assert_eq!(left, [KEYS[2], KEYS[1]], "the first update stays stored");
+    #[cfg(unix)]
+    for pid in fs::read_to_string(&pids).unwrap_or_default().lines() {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "agent {pid} still runs");
+    }
+}
+
+#[test]
+fn a_second_job_on_the_same_project_ends_at_once() {
+    let (folder, project) = explained("update-lock");
+    add_search(&project);
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Update]))
+        .collect();
+    let agent = fake_agent(&folder, &[], &ways);
+    let held = RunLock::take(&project).unwrap().unwrap();
+    let mut events = Vec::new();
+    let report = Job::update(&project, None, agent.clone(), all_keys(), 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+    assert_eq!(report.error.as_deref(), Some(ALREADY_RUNNING));
+    assert_eq!(events, [JobEvent::Failed(ALREADY_RUNNING.to_string())]);
+    assert!(!log.exists(), "no agent started");
+    // The same for a job that explains the whole project.
+    let report = Job::new(&project, None, agent.clone(), 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.error.as_deref(), Some(ALREADY_RUNNING));
+
+    // Once the lock is free, the job runs.
+    drop(held);
+    let report = Job::update(&project, None, agent, all_keys(), 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.ways.len(), 3, "{:?}", report.failed);
+}
+
+#[test]
+fn a_gone_feature_is_left_out_without_an_agent_and_kept() {
+    let (folder, project) = explained("update-gone");
+    // Every function of "keeping scans on the server" goes away.
+    let edit = |path: &str, from: &[(&str, &str)]| {
+        let file = project.join(path);
+        let mut text = fs::read_to_string(&file).unwrap();
+        for (old, new) in from {
+            text = text.replace(old, new);
+        }
+        fs::write(&file, text).unwrap();
+    };
+    edit("src/api.ts", &[("createScan", "makeScan")]);
+    edit("src/main.tsx", &[("createScan", "makeScan")]);
+    edit(
+        "backend/app/api/scans.py",
+        &[
+            ("def create_scan", "def new_scan"),
+            ("def upload_video", "def put_video"),
+        ],
+    );
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Update]))
+        .collect();
+    let agent = fake_agent(&folder, &[], &ways);
+    let mut events = Vec::new();
+    let report = Job::update(&project, None, agent, vec![KEYS[2].to_string()], 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(events[0], JobEvent::Gone(vec![KEYS[2].to_string()]));
+    assert_eq!(report.gone, [KEYS[2]]);
+    assert!(report.features.is_empty() && report.calls == 0);
+    assert!(!log.exists(), "no agent was asked");
+    assert_eq!(stored(&project).0, 3, "nothing was deleted");
+}
+
+#[test]
+fn an_update_on_a_map_without_functions_asks_nothing_and_deletes_nothing() {
+    let (folder, project) = explained("update-empty-map");
+    add_search(&project);
+    // As if another branch with none of this code were checked out.
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Update]))
+        .collect();
+    let agent = fake_agent(&folder, &[], &ways);
+    let runs = |project: &Path| -> i64 {
+        rusqlite::Connection::open(Store::default_path(project))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM explain_runs", [], |row| row.get(0))
+            .unwrap()
+    };
+    let runs_before = runs(&project);
+    let mut events = Vec::new();
+    let report = Job::update(&project, None, agent, all_keys(), 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(report.error.as_deref(), Some(MAP_LOOKS_DIFFERENT));
+    assert_eq!(events, [JobEvent::Failed(MAP_LOOKS_DIFFERENT.to_string())]);
+    assert!(report.calls == 0 && report.used == 0);
+    assert!(!log.exists(), "no agent was asked");
+    assert_eq!(runs(&project), runs_before, "no run was started");
+    assert_eq!(stored(&project).0, 3, "nothing was deleted");
+}
+
+/// The same project through a linked parent folder is the same project.
+#[cfg(unix)]
+#[test]
+fn a_job_through_another_spelling_of_the_path_still_waits_its_turn() {
+    let (folder, project) = explained("update-spelling");
+    let other = folder.join("other");
+    std::os::unix::fs::symlink(&folder, &other).unwrap();
+    let held = RunLock::take(&other.join("project")).unwrap().unwrap();
+    let agent = fake_agent(&folder, &[], &[]);
+    let report = Job::update(&project, None, agent, all_keys(), 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.error.as_deref(), Some(ALREADY_RUNNING));
+    // Nothing was put in the project for the lock.
+    assert!(!project.join(".und").join("explain.lock").exists());
+    drop(held);
 }

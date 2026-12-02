@@ -3,6 +3,11 @@
 //! through its code), each answer checked and stored as soon as it comes.
 //! The command line runs it (`und explain --run`), and the app will.
 //!
+//! An update job (`Job::update`) asks again only about features whose
+//! files changed, with the update task, one call per feature, through the
+//! same workers. It first removes the features whose code is gone, with
+//! no agent call. Only one job runs on a project at a time (`RunLock`).
+//!
 //! What a stop means: after it, no new agent starts and the running ones
 //! are killed. An answer that was already received in full is still
 //! checked and stored, because its tokens are spent. Whatever ends the
@@ -18,7 +23,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use super::{apply_features_in_run, apply_way_in_run, features_task, way_task, Refused};
+use super::lock::RunLock;
+use super::{
+    apply_features_in_run, apply_update_in_run, apply_way_in_run, features_task, gone_features,
+    map_looks_different, update_task, way_task, Refused, Task, MAP_LOOKS_DIFFERENT,
+};
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::requests::requests_in_store;
 use crate::store::{RunOutcome, Store};
@@ -38,6 +47,9 @@ pub const STOPPED_FOR_CHANGED_FILES: &str = "und stopped it, because the agent c
 /// Why a task B that never started has no way.
 const NOT_STARTED_FOR_CHANGED_FILES: &str = "und did not start it, because the agent changed files";
 const NOT_STARTED_FOR_STOP: &str = "the run was stopped before it";
+/// The sentence shown when another job is asking an agent about the same
+/// project.
+pub const ALREADY_RUNNING: &str = "und is already asking an agent about this project";
 
 /// How often the stop flag is copied to the running agents.
 const WATCH_TICK: Duration = Duration::from_millis(50);
@@ -48,11 +60,18 @@ pub enum JobEvent {
     /// Task A's answer was checked and stored: the features' keys, in the
     /// order of the picture.
     FeaturesStored(Vec<String>),
-    /// The agent started task B for this feature.
+    /// An update does not show these features and asks nothing about
+    /// them, because none of their functions is in the map now. They stay
+    /// stored and come back when their code does. Sent before the first
+    /// call, and only when there is one.
+    Gone(Vec<String>),
+    /// The agent started task B (or the update task) for this feature.
     Reading(String),
-    /// The way through this feature was stored.
+    /// The way through this feature was stored, or, in an update job, the
+    /// update of this feature.
     WayStored(String),
-    /// Task B for this feature gave no way, and why, in a sentence.
+    /// Task B (or the update task) for this feature stored nothing, and
+    /// why, in a sentence.
     WayFailed(String, String),
     /// Tokens used so far, and und's estimate before the job.
     Tokens { used: usize, estimate: usize },
@@ -68,10 +87,14 @@ pub struct JobReport {
     /// The `explain_runs` row of the job.
     pub run: i64,
     /// The keys of the stored features, in the order of the picture,
-    /// without the ones the person hid (they get no task B).
+    /// without the ones the person hid (they get no task B). In an update
+    /// job: the features asked about.
     pub features: Vec<String>,
-    /// The features that got their way.
+    /// The features that got their way (in an update job: their update).
     pub ways: Vec<String>,
+    /// The features an update job left out because their code is gone
+    /// from the map. Nothing of them was deleted.
+    pub gone: Vec<String>,
     /// The features whose task B failed, each with the reason.
     pub failed: Vec<(String, String)>,
     /// How many calls of the agent gave an answer.
@@ -89,12 +112,23 @@ pub struct JobReport {
     pub error: Option<String>,
 }
 
+/// What a job asks the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Task A, then task B for each feature.
+    Explain,
+    /// The update task for each of these features that is shown and out
+    /// of date, or, with `all`, shown (after a change of words).
+    Update { keys: Vec<String>, all: bool },
+}
+
 /// One run of the user's agent over a project.
 pub struct Job {
     root: PathBuf,
     db: Option<PathBuf>,
     agent: AgentCommand,
     estimate: usize,
+    kind: Kind,
     /// How long task A may take.
     pub features_timeout: Duration,
     /// How long each task B may take.
@@ -104,6 +138,13 @@ pub struct Job {
     /// others have plenty of time.
     #[doc(hidden)]
     pub way_timeouts: HashMap<String, Duration>,
+}
+
+/// Which answer the workers get, and so how it is checked and stored.
+#[derive(Clone, Copy)]
+enum Answer {
+    Way,
+    Update,
 }
 
 /// A worker's message to the job.
@@ -145,9 +186,41 @@ impl Job {
             db: db.map(Path::to_path_buf),
             agent,
             estimate,
+            kind: Kind::Explain,
             features_timeout: FEATURES_TIMEOUT,
             way_timeout: WAY_TIMEOUT,
             way_timeouts: HashMap::new(),
+        }
+    }
+
+    /// A job that asks again about the features `keys` that are shown and
+    /// out of date, in the order of the picture; the others are skipped.
+    /// `estimate` is `explain::update_estimate` for them.
+    pub fn update(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::Update { keys, all: false },
+            ..Job::new(root, db, agent, estimate)
+        }
+    }
+
+    /// `update` for every one of `keys` that is shown, out of date or
+    /// not: after a change of words, every shown feature is asked again.
+    pub fn update_all(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::Update { keys, all: true },
+            ..Job::new(root, db, agent, estimate)
         }
     }
 
@@ -161,6 +234,15 @@ impl Job {
         cancel: &AtomicBool,
         mut on_event: impl FnMut(JobEvent),
     ) -> Result<JobReport> {
+        // Two jobs on one project would both write its features. Held
+        // until this function returns, on every way out.
+        let Some(_lock) = RunLock::take(&self.root)? else {
+            on_event(JobEvent::Failed(ALREADY_RUNNING.to_string()));
+            return Ok(JobReport {
+                error: Some(ALREADY_RUNNING.to_string()),
+                ..JobReport::default()
+            });
+        };
         // The map as the files are now, so the tasks and the check after
         // each answer compare with the same hashes.
         let scanned = scan(&ScanOptions {
@@ -169,6 +251,15 @@ impl Job {
             force: false,
         })?;
         let mut store = Store::open(&scanned.db_path)?;
+        // Answers about a map that is not the one the features were
+        // written for would be about the wrong code: no run, no agent.
+        if matches!(self.kind, Kind::Update { .. }) && map_looks_different(&store)? {
+            on_event(JobEvent::Failed(MAP_LOOKS_DIFFERENT.to_string()));
+            return Ok(JobReport {
+                error: Some(MAP_LOOKS_DIFFERENT.to_string()),
+                ..JobReport::default()
+            });
+        }
         let run = store.start_explain_run(&self.agent.name(), None, self.estimate as u64)?;
         let mut report = JobReport {
             run,
@@ -198,7 +289,7 @@ impl Job {
         Ok(report)
     }
 
-    /// Both phases; the outcome for the run row.
+    /// Both phases, or the update; the outcome for the run row.
     fn work(
         &self,
         store: &mut Store,
@@ -206,10 +297,17 @@ impl Job {
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
     ) -> Result<RunOutcome> {
-        if let Some(outcome) = self.find_features(store, cancel, report, on_event)? {
-            return Ok(outcome);
+        match &self.kind {
+            Kind::Explain => {
+                if let Some(outcome) = self.find_features(store, cancel, report, on_event)? {
+                    return Ok(outcome);
+                }
+                self.find_ways(store, cancel, report, on_event)?;
+            }
+            Kind::Update { keys, all } => {
+                self.update_features(store, keys, *all, cancel, report, on_event)?;
+            }
         }
-        self.find_ways(store, cancel, report, on_event)?;
         Ok(if report.files_changed {
             RunOutcome::Refused
         } else if report.stopped {
@@ -275,9 +373,7 @@ impl Job {
         }
     }
 
-    /// Task B for every stored feature, in the order of the picture, at
-    /// most `WAYS_AT_ONCE` at a time. Each way is checked and stored here,
-    /// on this thread, as soon as it comes.
+    /// Task B for every stored feature, in the order of the picture.
     fn find_ways(
         &self,
         store: &mut Store,
@@ -285,19 +381,68 @@ impl Job {
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
     ) -> Result<()> {
-        // A stop that came while task A's answer was being stored: no
-        // agent starts at all.
-        if cancel.load(Ordering::Relaxed) {
-            report.stopped = true;
-            for key in report.features.clone() {
-                Self::fail(report, on_event, key, NOT_STARTED_FOR_STOP.to_string());
-            }
-            return Ok(());
-        }
         let index = GraphIndex::new(store.load_graph()?);
         let mut tasks = VecDeque::new();
         for key in &report.features {
             tasks.push_back((key.clone(), way_task(&index, store, &self.root, key)?));
+        }
+        self.ask_each(store, cancel, report, on_event, tasks, Answer::Way)
+    }
+
+    /// The update: remove the features whose code is gone, then the
+    /// update task for each of `keys` that is shown and out of date (or
+    /// shown, with `all`), in the order of the picture.
+    fn update_features(
+        &self,
+        store: &mut Store,
+        keys: &[String],
+        all: bool,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<()> {
+        let index = GraphIndex::new(store.load_graph()?);
+        // Nothing is deleted: a feature whose code is gone is only left
+        // out, and comes back when its code does.
+        let gone = gone_features(store)?;
+        if !gone.is_empty() {
+            report.gone = gone.clone();
+            on_event(JobEvent::Gone(gone));
+        }
+        // A hidden feature is never asked about: it would cost tokens for
+        // something the person does not look at. Nor is a gone one.
+        report.features = store
+            .features()?
+            .into_iter()
+            .filter(|f| keys.contains(&f.key) && !f.hidden && !f.gone && (all || f.is_stale()))
+            .map(|f| f.key)
+            .collect();
+        let mut tasks = VecDeque::new();
+        for key in &report.features {
+            tasks.push_back((key.clone(), update_task(&index, store, &self.root, key)?));
+        }
+        self.ask_each(store, cancel, report, on_event, tasks, Answer::Update)
+    }
+
+    /// One task per feature, at most `WAYS_AT_ONCE` at a time. Each answer
+    /// is checked and stored here, on this thread, as soon as it comes.
+    fn ask_each(
+        &self,
+        store: &mut Store,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+        tasks: VecDeque<(String, Task)>,
+        kind: Answer,
+    ) -> Result<()> {
+        // A stop that came before (while task A's answer was being
+        // stored, say): no agent starts at all.
+        if cancel.load(Ordering::Relaxed) {
+            report.stopped = true;
+            for (key, _) in tasks {
+                Self::fail(report, on_event, key, NOT_STARTED_FOR_STOP.to_string());
+            }
+            return Ok(());
         }
         let queue = Mutex::new(tasks);
         // `halt` kills every running agent and keeps new ones from
@@ -376,24 +521,12 @@ impl Job {
                             Self::fail(report, on_event, key, reason);
                             continue;
                         }
-                        match apply_way_in_run(store, &key, &output.text, report.run) {
-                            Ok(_) => {
-                                let has_way = store
-                                    .features()?
-                                    .iter()
-                                    .any(|f| f.key == key && !f.body.way.is_empty());
-                                if has_way {
-                                    report.ways.push(key.clone());
-                                    on_event(JobEvent::WayStored(key));
-                                } else {
-                                    let reason = "its way had fewer than 2 good stops".to_string();
-                                    Self::fail(report, on_event, key, reason);
-                                }
+                        match Self::store_answer(store, kind, &key, &output.text, report.run)? {
+                            Ok(()) => {
+                                report.ways.push(key.clone());
+                                on_event(JobEvent::WayStored(key));
                             }
-                            Err(error) => {
-                                let reason = error.downcast::<Refused>()?.to_string();
-                                Self::fail(report, on_event, key, reason);
-                            }
+                            Err(reason) => Self::fail(report, on_event, key, reason),
                         }
                     }
                 }
@@ -412,6 +545,41 @@ impl Job {
             Self::fail(report, on_event, key, reason.to_string());
         }
         Ok(())
+    }
+
+    /// Checks and stores one answer. The inner `Err` is why nothing was
+    /// stored for the feature; the outer one a problem of und itself.
+    fn store_answer(
+        store: &mut Store,
+        kind: Answer,
+        key: &str,
+        text: &str,
+        run: i64,
+    ) -> Result<Result<(), String>> {
+        if let Answer::Update = kind {
+            // The person may hide a feature while the agent reads it.
+            let shown = store.features()?.iter().any(|f| f.key == key && !f.hidden);
+            if !shown {
+                return Ok(Err("you hid it while the agent was reading it".to_string()));
+            }
+        }
+        let applied = match kind {
+            Answer::Way => apply_way_in_run(store, key, text, run),
+            Answer::Update => apply_update_in_run(store, key, text, run),
+        };
+        if let Err(error) = applied {
+            return Ok(Err(error.downcast::<Refused>()?.to_string()));
+        }
+        if let Answer::Way = kind {
+            let has_way = store
+                .features()?
+                .iter()
+                .any(|f| f.key == key && !f.body.way.is_empty());
+            if !has_way {
+                return Ok(Err("its way had fewer than 2 good stops".to_string()));
+            }
+        }
+        Ok(Ok(()))
     }
 
     fn fail(
