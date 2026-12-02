@@ -46,6 +46,23 @@ impl std::fmt::Display for NotYours {
 
 impl std::error::Error for NotYours {}
 
+/// The sentence und says when a project's `.und` folder, or a file in it,
+/// is a link to another place.
+pub const LINKED_MAP: &str = "und does not open this project's map, because its .und folder or a file in it is a link to another place. Delete the .und folder, then scan again";
+
+/// The error of opening a map through a link (`LINKED_MAP`). Nothing was
+/// written.
+#[derive(Debug)]
+pub struct LinkedMap;
+
+impl std::fmt::Display for LinkedMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(LINKED_MAP)
+    }
+}
+
+impl std::error::Error for LinkedMap {}
+
 /// One person's secret key: 32 random bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersonKey([u8; 32]);

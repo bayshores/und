@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use und_core::explain::{apply_features, RecipeEdits, ShownBy, Words};
 use und_core::store::Store;
-use und_core::trust::{NotYours, PersonKey, FOREIGN_MAP};
+use und_core::trust::{LinkedMap, NotYours, PersonKey, FOREIGN_MAP, LINKED_MAP};
 use und_core::{scan, ScanOptions};
 
 fn copy_folder(from: &Path, to: &Path) {
@@ -286,4 +286,85 @@ fn a_database_is_opened_safely() {
     .unwrap();
     drop(conn);
     assert!(store.meta("huge").is_err());
+}
+
+/// A folder for one test, with a project folder and a folder of the
+/// person's own files outside it.
+fn link_folders(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let work = std::env::temp_dir().join(format!("und-trust-link-{test}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let project = work.join("project");
+    let own = work.join("own");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&own).unwrap();
+    (work, project, own)
+}
+
+fn refused(db: &Path) -> String {
+    let error = Store::open(db).err().expect("refused");
+    assert!(error.is::<LinkedMap>(), "{error}");
+    error.to_string()
+}
+
+#[test]
+fn a_und_folder_that_is_a_file_is_refused() {
+    let (work, project, _) = link_folders("file");
+    fs::write(project.join(".und"), "not a folder").unwrap();
+    assert_eq!(refused(&Store::default_path(&project)), LINKED_MAP);
+    assert_eq!(
+        fs::read_to_string(project.join(".und")).unwrap(),
+        "not a folder"
+    );
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_in_a_und_folder_are_never_followed() {
+    use std::os::unix::fs::symlink;
+
+    // `.und` itself points at a folder of the person.
+    let (work, project, own) = link_folders("folder");
+    symlink(&own, project.join(".und")).unwrap();
+    refused(&Store::default_path(&project));
+    assert!(Store::start_fresh(&Store::default_path(&project)).is_err());
+    assert_eq!(
+        fs::read_dir(&own).unwrap().count(),
+        0,
+        "nothing written there"
+    );
+    let _ = fs::remove_dir_all(&work);
+
+    // `.gitignore` points at a file of the person, which does not exist yet
+    // or does.
+    for exists in [false, true] {
+        let (work, project, own) = link_folders(if exists { "ignore-file" } else { "ignore" });
+        let target = own.join("notes.txt");
+        if exists {
+            fs::write(&target, "my notes").unwrap();
+        }
+        fs::create_dir_all(project.join(".und")).unwrap();
+        symlink(&target, project.join(".und/.gitignore")).unwrap();
+        refused(&Store::default_path(&project));
+        assert_eq!(target.exists(), exists);
+        if exists {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "my notes");
+        }
+        assert!(!project.join(".und/graph.db").exists());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    // The database, or its `-wal` or `-shm` file, points at a file of the
+    // person.
+    for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
+        let (work, project, own) = link_folders(name);
+        let target = own.join("mine.db");
+        fs::write(&target, "my data").unwrap();
+        fs::create_dir_all(project.join(".und")).unwrap();
+        symlink(&target, project.join(".und").join(name)).unwrap();
+        refused(&Store::default_path(&project));
+        assert!(Store::start_fresh(&Store::default_path(&project)).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "my data");
+        let _ = fs::remove_dir_all(&work);
+    }
 }
