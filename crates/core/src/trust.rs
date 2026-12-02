@@ -30,8 +30,9 @@ use anyhow::{Context, Result};
 pub const FOREIGN_MAP: &str =
     "this project came with a map that someone else made, so und shows none of the words in it";
 /// The sentence und says once after it sealed an older map of the person
-/// and deleted the words `und enrich` had written into it.
-pub const DROPPED_WORDS: &str = "und deleted the summaries, lessons and tour that und enrich wrote into this older map, because it cannot tell who wrote them, and `und enrich-plan` writes them again";
+/// and deleted the words `und enrich` had written into it, or the trail,
+/// pins and marks next to it.
+pub const DROPPED_WORDS: &str = "this map was made by an older und, which did not note who made what is kept with it. So und deleted the summaries, lessons and tour of und enrich (`und enrich-plan` writes them again), and the pins, the files marked as understood and the record of what the agent did";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 

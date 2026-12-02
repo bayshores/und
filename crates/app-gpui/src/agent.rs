@@ -364,7 +364,7 @@ pub fn ask_trail(root: &Path, after: i64) -> Vec<TrailEvent> {
     if !path.is_file() {
         return Vec::new();
     }
-    let Ok(trail) = Trail::open(&path) else {
+    let Ok(Some(trail)) = Trail::of_project(root) else {
         return Vec::new();
     };
     let events = if after == 0 {
@@ -410,6 +410,52 @@ pub fn map_stamp(root: &Path) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trail that came with a map someone else made is not shown, and
+    /// neither are pins or marks that came with it.
+    #[test]
+    fn the_trail_of_a_map_from_someone_else_is_not_shown() {
+        use und_core::catchup::Understood;
+        use und_core::pins::Pins;
+        use und_core::store::Store;
+        use und_core::trail::{NewEvent, Trail};
+
+        let root =
+            std::env::temp_dir().join(format!("und-app-foreign-trail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Store::default_path(&root);
+        Store::open(&db).unwrap();
+        Trail::of_project(&root)
+            .unwrap()
+            .unwrap()
+            .record(&NewEvent {
+                session: "theirs".into(),
+                agent: "claude-code".into(),
+                kind: TrailKind::Edit,
+                path: Some("src/a.ts".into()),
+                detail: None,
+            })
+            .unwrap();
+        let mut pins = Pins::default();
+        pins.add("src/a.ts");
+        pins.save(&root).unwrap();
+        let mut understood = Understood::default();
+        understood.know("src/a.ts", "h1");
+        understood.save(&root).unwrap();
+        assert_eq!(ask_trail(&root, 0).len(), 1);
+
+        // The map is replaced by one that someone else made.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        Store::open_as(&db, &und_core::trust::PersonKey::random()).unwrap();
+        assert!(!Store::open(&db).unwrap().is_mine());
+        assert!(ask_trail(&root, 0).is_empty());
+        assert!(Pins::load(&root).unwrap().is_empty());
+        assert_eq!(Understood::load(&root).unwrap(), Understood::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn event(id: i64, at_ms: i64, kind: TrailKind, path: Option<&str>) -> TrailEvent {
         TrailEvent {

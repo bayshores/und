@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use und_core::store::DATA_DIR;
 use und_core::trail::{event_from_hook, Trail, TrailEvent, TrailKind, TrailSession};
 
 /// Adds one line of text to `out`, like `println!` does on the screen.
@@ -22,14 +21,11 @@ macro_rules! say {
     }};
 }
 
-/// The trail of a project, or `None` when und was never used on it.
-/// und does not make its folder in a project just because an agent
-/// worked there.
+/// The trail of a project, or `None` when und was never used on it or
+/// its map is not the person's own. und does not make its folder in a
+/// project just because an agent worked there.
 pub fn open(root: &Path) -> Result<Option<Trail>> {
-    if !root.join(DATA_DIR).is_dir() {
-        return Ok(None);
-    }
-    Trail::open(&Trail::default_path(root)).map(Some)
+    Trail::of_project(root)
 }
 
 /// Reads one hook event from standard input and stores it.
@@ -181,6 +177,8 @@ pub fn events_text(session: &TrailSession, events: &[TrailEvent]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use und_core::store::{Store, DATA_DIR};
+
     use super::*;
 
     fn project(name: &str, used: bool) -> PathBuf {
@@ -188,7 +186,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         if used {
-            std::fs::create_dir_all(dir.join(DATA_DIR)).unwrap();
+            // A project und was used on has a map of the person's own.
+            Store::open(&Store::default_path(&dir)).unwrap();
         }
         // The real folder, as an agent would name it.
         dir.canonicalize().unwrap()

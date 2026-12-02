@@ -1,0 +1,354 @@
+//! Every file und reads or writes in a project's `.und` folder goes
+//! through here.
+//!
+//! A `.und` folder can come with a project someone cloned or unpacked.
+//! So none of its parts is followed when it is a link: not the folder,
+//! not a file in it, not the name a file is written under first. A link
+//! is refused with `trust::LinkedMap`, and nothing is written. A file is
+//! written under a new name of its own first (`create_new`, which never
+//! follows a link) and then renamed into place inside the folder.
+//!
+//! The trail, pins and understood files also hold the id of the map
+//! they were written for. They are used only when the map next to them
+//! is the person's own (`Store::is_mine`) and has that id, so ones that
+//! came without a map, or with someone else's, are never mixed into the
+//! person's map.
+
+use std::io::{Read, Write};
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::Connection;
+
+use crate::store::{Store, DATA_DIR};
+use crate::trust::{LinkedMap, NotYours};
+
+/// The largest value read or written, in bytes: far above the facts of
+/// any source file und reads.
+const VALUE_LIMIT: i32 = 64 << 20;
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// An error when `dir` is a `.und` folder that is a link or not a plain
+/// folder, or its `.gitignore` is a link. A folder that is not there
+/// yet is fine.
+fn refuse_linked_folder(dir: &Path) -> Result<()> {
+    if dir.file_name().is_some_and(|n| n == DATA_DIR) {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if !meta.is_dir() {
+                return Err(LinkedMap.into());
+            }
+        }
+        if is_link(&dir.join(".gitignore")) {
+            return Err(LinkedMap.into());
+        }
+    }
+    Ok(())
+}
+
+/// An error when the database, its `-wal` or `-shm` file, or (in a `.und`
+/// folder) the folder or its `.gitignore` is a link, or when `.und` is not
+/// a plain folder. Nothing is written before this is checked.
+pub(crate) fn refuse_links(db_path: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = db_path.as_os_str().to_owned();
+        path.push(suffix);
+        if is_link(Path::new(&path)) {
+            return Err(LinkedMap.into());
+        }
+    }
+    match db_path.parent() {
+        Some(dir) => refuse_linked_folder(dir),
+        None => Ok(()),
+    }
+}
+
+/// Makes the folder `dir` when it is missing. A `.und` folder gets a
+/// `.gitignore` that keeps und's data out of the person's git history.
+pub(crate) fn make_folder(dir: &Path) -> Result<()> {
+    refuse_linked_folder(dir)?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("could not create the folder {}", dir.display()))?;
+    refuse_linked_folder(dir)?;
+    if dir.file_name().is_some_and(|n| n == DATA_DIR) {
+        // `create_new` never follows a link, also not one that points
+        // nowhere.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(".gitignore"))
+            .and_then(|mut file| file.write_all(b"*\n"));
+    }
+    Ok(())
+}
+
+/// The database file, opened without following a link, and whether this
+/// open made it. A file that was there, also an empty one, may come from
+/// someone else. On systems without a way to refuse a link while opening,
+/// the check of `refuse_links` before it is what there is.
+fn open_no_link(db_path: &Path) -> Result<(std::fs::File, bool)> {
+    let failed = |error: std::io::Error| -> anyhow::Error {
+        if refuse_links(db_path).is_err() {
+            LinkedMap.into()
+        } else {
+            anyhow::Error::new(error)
+                .context(format!("could not open the database {}", db_path.display()))
+        }
+    };
+    // `create_new` never follows a link, also not one that points nowhere.
+    let made = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(db_path);
+    let (file, made_now) = match made {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true);
+            no_follow(&mut options);
+            (options.open(db_path).map_err(failed)?, false)
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(LinkedMap.into());
+    }
+    Ok((file, made_now))
+}
+
+fn no_follow(options: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+/// True when `path`, not followed if it is a link, is the file `file`.
+fn same_file(file: &std::fs::File, path: &Path) -> bool {
+    let Ok(now) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if now.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .is_ok_and(|held| held.dev() == now.dev() && held.ino() == now.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not delete {}", path.display())),
+    }
+}
+
+/// Opens (or makes) the SQLite database at `db_path`, whose folder is
+/// there already, and says whether this open made the file. No part of
+/// it is followed when it is a link, and the file is opened as one that
+/// may come from someone else.
+pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool)> {
+    refuse_links(db_path)?;
+    // The database file is opened, or made, without following a link,
+    // and SQLite must then open that same file. (SQLite's own
+    // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
+    // as macOS's `/var`, so it cannot be used.)
+    let (file, made_now) = open_no_link(db_path)?;
+    // A `-wal` file next to a database with nothing in it is not this
+    // database's: SQLite would read the pages in it as the database.
+    // (A database und uses holds its first page in the file itself.)
+    if made_now || file.metadata()?.len() == 0 {
+        for suffix in ["-wal", "-shm"] {
+            let mut path = db_path.as_os_str().to_owned();
+            path.push(suffix);
+            // `refuse_links` checked these are not links.
+            remove_if_there(Path::new(&path))?;
+        }
+    }
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("could not open the database {}", db_path.display()))?;
+    if !same_file(&file, db_path) {
+        return Err(LinkedMap.into());
+    }
+    drop(file);
+    // The file may come from someone else: no writing to the schema by
+    // hand, no functions called from it, no triggers or views (und makes
+    // none), and no value larger than und ever writes.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LIMIT)?;
+    Ok((conn, made_now))
+}
+
+/// The largest file `read_text` reads, in bytes: far above any pins or
+/// marks und writes.
+pub(crate) const READ_LIMIT: u64 = 8 << 20;
+
+/// The text of the file at `path` in a `.und` folder, `None` when there
+/// is none. A link is refused, and so is anything but a plain file (a
+/// named pipe would never end) or a file larger than `READ_LIMIT`.
+pub(crate) fn read_text(path: &Path) -> Result<Option<String>> {
+    if let Some(dir) = path.parent() {
+        refuse_linked_folder(dir)?;
+    }
+    let not_plain = || {
+        anyhow!(
+            "{} is not a plain file, so und does not read it",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => return Err(LinkedMap.into()),
+        Ok(meta) if !meta.is_file() => return Err(not_plain()),
+        Ok(_) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    // A plain file swapped for a named pipe after the check above does
+    // not make the open wait.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if is_link(path) => return Err(LinkedMap.into()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_plain());
+    }
+    let mut text = String::new();
+    file.take(READ_LIMIT + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    if text.len() as u64 > READ_LIMIT {
+        bail!(
+            "{} is larger than und ever writes ({} MiB), so und does not read it",
+            path.display(),
+            READ_LIMIT >> 20
+        );
+    }
+    Ok(Some(text))
+}
+
+/// How old a draft left by `write_text` must be before a later write of
+/// the same file deletes it: one that is younger may still be written.
+const OLD_DRAFT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Writes `text` to the file at `path` in a `.und` folder, made when
+/// missing: under a new name of its own first, then renamed into place,
+/// so a reader never sees half of it. A link at `path` or in the folder
+/// is refused, and nothing is written. Drafts of the same file older than
+/// a day (left by a program that ended between the two steps) are
+/// deleted.
+pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("a file in no folder")?;
+    make_folder(dir)?;
+    if is_link(path) {
+        return Err(LinkedMap.into());
+    }
+    let mut name = [0u8; 8];
+    getrandom::fill(&mut name).expect("the system gives random bytes");
+    let hex: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .context("a file with no name")?
+        .to_string_lossy();
+    let draft_start = format!(".{file_name}-");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `DirEntry::metadata` does not follow a link: only plain files.
+        let old = entry.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD_DRAFT))
+        });
+        if old && name.starts_with(&draft_start) && name.ends_with(".new") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let draft = dir.join(format!("{draft_start}{hex}.new"));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&draft)
+        .and_then(|mut file| file.write_all(text.as_bytes()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&draft);
+        return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
+    // Checked again just before: a rename replaces a link at `path`
+    // itself, never what it points at, but a link there is refused.
+    if is_link(path) {
+        let _ = std::fs::remove_file(&draft);
+        return Err(LinkedMap.into());
+    }
+    std::fs::rename(&draft, path).map_err(|error| {
+        let _ = std::fs::remove_file(&draft);
+        anyhow::Error::new(error).context(format!("could not write {}", path.display()))
+    })
+}
+
+/// Deletes the file at `path` in a `.und` folder. A link is deleted
+/// itself, never what it points at.
+pub(crate) fn remove(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        refuse_linked_folder(dir)?;
+    }
+    remove_if_there(path)
+}
+
+/// The id of the map of the project in `root` when it is the person's
+/// own; `None` when the project has no map or someone else made it. A
+/// map that is there is opened (as a scan would), a missing one is not
+/// made.
+pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
+    let db = Store::default_path(root);
+    if std::fs::symlink_metadata(&db).is_err() {
+        return Ok(None);
+    }
+    let store = Store::open(&db)?;
+    if !store.is_mine() {
+        return Ok(None);
+    }
+    store.meta("map_id")
+}
+
+/// Like `map_if_mine`, for a write: an error when there is no map of the
+/// person's own to keep it with.
+pub(crate) fn own_map(root: &Path) -> Result<String> {
+    if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
+        bail!("this project has no map yet. Run `und scan` first");
+    }
+    map_if_mine(root)?.ok_or_else(|| NotYours.into())
+}
