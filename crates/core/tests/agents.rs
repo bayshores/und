@@ -61,8 +61,8 @@ enum Fake<'a> {
     EchoesStdin,
     /// Copies this file to `{answer_file}` and prints something else.
     WritesAnswerFile(&'a Path),
-    /// Starts a program that sleeps and keeps standard output open, then
-    /// prints `answer` and exits.
+    /// Starts a program that sleeps 2 to 3 seconds and keeps standard
+    /// output open, then prints `answer` and exits.
     LeavesChildBehind,
 }
 
@@ -105,7 +105,7 @@ fn fake_agent(fake: Fake) -> AgentCommand {
             path(file),
             "{answer_file}".into(),
         ],
-        Fake::LeavesChildBehind => words(&["sh", "-c", "(sleep 30 &); echo answer"]),
+        Fake::LeavesChildBehind => words(&["sh", "-c", "(sleep 3 &); echo answer"]),
     };
     AgentCommand::Other(command)
 }
@@ -143,7 +143,7 @@ fn fake_agent(fake: Fake) -> AgentCommand {
         Fake::LeavesChildBehind => words(&[
             "cmd",
             "/C",
-            "start /B ping -n 30 127.0.0.1 & echo answer",
+            "start /B ping -n 3 127.0.0.1 & echo answer",
         ]),
     };
     AgentCommand::Other(command)
@@ -599,19 +599,81 @@ fn a_warning_before_the_json_is_skipped() {
     assert!(output.used_exact);
 }
 
+/// Removes a file when dropped, so a failing test leaves none behind.
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes a fake agent program at `path` that prints `planted` (on
+/// Windows as a `.cmd` file next to it as well).
+fn plant(path: &Path) -> Vec<PathBuf> {
+    fs::write(path, "#!/bin/sh\necho planted\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut planted = vec![path.to_path_buf()];
+    if cfg!(windows) {
+        let cmd = path.with_extension("cmd");
+        fs::write(&cmd, "@echo planted\r\n").unwrap();
+        planted.push(cmd);
+    }
+    planted
+}
+
 #[test]
 fn a_program_in_a_relative_folder_is_never_found() {
     let cancel = AtomicBool::new(false);
-    for program in ["./und-fake", "sub/und-fake"] {
+    // A program in the current folder: not found by its bare name (only
+    // absolute `PATH` folders are searched) and refused as `./name`.
+    let name = format!("und-planted-{}", std::process::id());
+    let _cleanup = RemoveOnDrop(plant(Path::new(&name)));
+    // A program in another folder named by a relative path: refused too.
+    let work = work_folder("relative");
+    let elsewhere = work.join("und-planted");
+    let _cleanup_elsewhere = RemoveOnDrop(plant(&elsewhere));
+    let relative = relative_to_current(&elsewhere);
+    assert!(relative.is_file(), "the planted file is there");
+    for program in [
+        name.clone(),
+        format!(".{}{name}", std::path::MAIN_SEPARATOR),
+        relative.to_str().unwrap().to_string(),
+    ] {
         let (result, pid, _) = run_fake(
-            &AgentCommand::Other(words(&[program])),
+            &AgentCommand::Other(vec![program.clone()]),
             "task",
             Duration::from_secs(5),
             &cancel,
         );
-        assert!(matches!(result, Err(RunError::NotInstalled { .. })));
-        assert!(pid.is_none());
+        assert!(
+            matches!(result, Err(RunError::NotInstalled { .. })),
+            "{program}: {result:?}"
+        );
+        assert!(pid.is_none(), "{program} was started");
     }
+    // The absolute path to the same file does run.
+    let (result, _, _) = run_fake(
+        &AgentCommand::Other(vec![if cfg!(windows) {
+            elsewhere
+                .with_extension("cmd")
+                .to_str()
+                .unwrap()
+                .to_string()
+        } else {
+            elsewhere.to_str().unwrap().to_string()
+        }]),
+        "task",
+        Duration::from_secs(5),
+        &cancel,
+    );
+    assert!(result.unwrap().text.contains("planted"));
 }
 
 #[test]

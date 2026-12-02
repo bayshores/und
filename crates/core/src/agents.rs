@@ -25,7 +25,17 @@
 //!   (terminal escape codes) taken out.
 //! - On timeout or stop, the agent and every program it started are
 //!   killed, not only the agent itself.
-//! - The agent's output stays in memory and is never written to disk.
+//! - What is written to disk. und writes the task to `task.txt` only for
+//!   an agent that reads it from a file (none of the known ones; "other
+//!   command" only when it names `{task_file}`), and the agent may write
+//!   its answer to `{answer_file}`. Both live in the task folder, which is
+//!   under und's own cache folder for this user (made readable by this
+//!   user only on Unix), and is removed after the run, or at a later run
+//!   when und was stopped first. The agent's output otherwise stays in
+//!   memory. Claude Code runs with `--no-session-persistence` and Codex
+//!   with `--ephemeral`, so they keep no session files with the task in
+//!   them. Qwen Code documents no such flag for a run: it may keep its own
+//!   session records in the user's home folder, as its settings say.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -117,6 +127,12 @@ const COMMON_PATHS: &[&str] = &[
 /// - Aider: its documentation does not say that no question waits for an
 ///   answer in a run without a person, and the only documented way around
 ///   its questions, `--yes-always`, says yes to every one of them.
+/// - GitHub Copilot CLI: no documented flag turns every MCP server off
+///   (`--disable-builtin-mcps` "does not disable every plugin-provided
+///   server"), the documentation does not say that `--available-tools`
+///   limits MCP tools, and plan mode is "not an absolute guarantee" for
+///   them. A tool server the person installed could then be steered by
+///   text in the project's code.
 pub const KNOWN: &[KnownAgent] = &[
     // https://code.claude.com/docs/en/headless
     // https://code.claude.com/docs/en/cli-reference
@@ -125,7 +141,11 @@ pub const KNOWN: &[KnownAgent] = &[
     // prompt". `--strict-mcp-config`: "Skip the MCP servers configured in
     // places such as .mcp.json, ~/.claude.json, or a plugin" (none are
     // passed). `--disable-slash-commands`: "Disable all skills and
-    // commands for this session". "Non-interactive mode reads stdin".
+    // commands for this session". `--setting-sources user` loads only the
+    // user's own settings ("Comma-separated list of setting sources to
+    // load (user, project, local)"). `--no-session-persistence` keeps the
+    // session, and so the task, out of the session files. "Non-interactive
+    // mode reads stdin".
     KnownAgent {
         id: "claude",
         name: "Claude Code",
@@ -141,6 +161,9 @@ pub const KNOWN: &[KnownAgent] = &[
             "",
             "--strict-mcp-config",
             "--disable-slash-commands",
+            "--setting-sources",
+            "user",
+            "--no-session-persistence",
             "--max-turns",
             "4",
         ],
@@ -156,7 +179,14 @@ pub const KNOWN: &[KnownAgent] = &[
     // CODEX_HOME"), `--skip-git-repo-check` ("Allow running outside a Git
     // repository", as the task folder is), and `--output-last-message`
     // ("Write the assistant's final message to a file"); `-` reads the
-    // prompt from standard input. The list has no `--ask-for-approval`.
+    // prompt from standard input. `--ephemeral`: "Run without persisting
+    // session rollout files to disk". The list has no
+    // `--ask-for-approval`.
+    // What is left: in the read-only sandbox the model can still run
+    // commands that read any file the user can read (with no network), so
+    // text from such a file could end up in the answer. und's answer check
+    // drops what points at nothing in the project, and sentences are shown
+    // as the agent's words.
     KnownAgent {
         id: "codex",
         name: "Codex",
@@ -167,6 +197,7 @@ pub const KNOWN: &[KnownAgent] = &[
             "--sandbox",
             "read-only",
             "--ignore-user-config",
+            "--ephemeral",
             "--skip-git-repo-check",
             "--output-last-message",
             "{answer_file}",
@@ -176,44 +207,21 @@ pub const KNOWN: &[KnownAgent] = &[
         output: OutputKind::Plain,
         overhead_tokens: 6_000,
     },
-    // https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference
-    // `--available-tools`: "Only these tools will be available to the
-    // model"; `view` "Read files or directories" is the only one left, no
-    // shell, `create`, `edit` or `apply_patch`. `--mode=MODE` "(choices:
-    // interactive, plan, autopilot)"; plan mode is "blocked from editing
-    // your project files". `--disable-builtin-mcps`: "Disable the built-in
-    // server set for this run". `--no-custom-instructions`: "Disable
-    // loading of custom instructions from AGENTS.md and related files".
-    // `--no-ask-user`: "the agent works autonomously without asking
-    // questions". `-s`: "Output only the agent response". "Use @ followed
-    // by a file or directory path in the prompt to include it as context":
-    // `task.txt` sits in the working folder, so the path has no spaces.
-    KnownAgent {
-        id: "copilot",
-        name: "GitHub Copilot CLI",
-        binary: "copilot",
-        extra_paths: &[],
-        template: &[
-            "-p",
-            "answer the task in @task.txt",
-            "--available-tools=view",
-            "--mode",
-            "plan",
-            "--disable-builtin-mcps",
-            "--no-custom-instructions",
-            "--no-ask-user",
-            "-s",
-        ],
-        stdin: false,
-        output: OutputKind::Plain,
-        overhead_tokens: 6_000,
-    },
     // https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/
     // https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/
     // `--approval-mode` "Set approval mode (plan, ...)"; plan mode is
     // "Read-only analysis only" and shell commands are "Not executed".
     // `--safe-mode`: "Disable all customizations — context files, hooks,
-    // extensions, skills, MCP servers, ...". `-p` with piped input is
+    // extensions, skills, MCP servers, ...". "With safe mode enabled, use
+    // --exclude-tools <name,...> to remove unneeded built-in tools ...
+    // Exclusions disable those tools". The task needs no tool, so every
+    // built-in tool the documentation names is excluded, among them
+    // `exit_plan_mode`, `run_shell_command`, `monitor`, `write_file`,
+    // `edit`, `notebook_edit`, `web_fetch`, `web_search` and `agent`
+    // (https://qwenlm.github.io/qwen-code-docs/en/developers/tools/introduction/
+    // and the file-system page's "Tool name:" lines). The documentation
+    // warns that "the built-in set can change between releases"; plan mode
+    // stays on for a tool added later. `-p` with piped input is
     // documented (`cat README.md | qwen --prompt ...`). The JSON output "is
     // an array of message objects"; the last, `"type":"result"`, holds
     // `result` and `usage`.
@@ -226,6 +234,9 @@ pub const KNOWN: &[KnownAgent] = &[
             "--approval-mode",
             "plan",
             "--safe-mode",
+            "--exclude-tools",
+            "exit_plan_mode,run_shell_command,monitor,write_file,edit,notebook_edit,\
+             web_fetch,web_search,agent,todo_write,read_file,list_directory,glob,grep_search",
             "--output-format",
             "json",
             "-p",
@@ -826,7 +837,9 @@ struct TaskFolder {
 
 impl TaskFolder {
     fn new() -> std::io::Result<TaskFolder> {
-        let path = std::env::temp_dir().join(format!("und-task-{}", unguessable()));
+        let root = task_root()?;
+        remove_stale_task_folders(&root);
+        let path = root.join(format!("und-task-{}", unguessable()));
         // `create` fails when the folder exists, so und never writes into
         // a folder someone else prepared.
         #[cfg(unix)]
@@ -837,6 +850,59 @@ impl TaskFolder {
         #[cfg(not(unix))]
         std::fs::DirBuilder::new().create(&path)?;
         Ok(TaskFolder { path })
+    }
+}
+
+/// The folder that holds task folders: `und/tasks` in this user's own
+/// cache folder (`%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS,
+/// `$XDG_CACHE_HOME` or `~/.cache` elsewhere), not the shared system
+/// temporary folder, so no other user can place anything in a folder
+/// above it. On Unix it is made readable by this user only.
+fn task_root() -> std::io::Result<PathBuf> {
+    let not_found = || std::io::Error::other("there is no cache folder for this user");
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home().map(|home| home.join("Library").join("Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| home().map(|home| home.join(".cache")))
+    }
+    .filter(|dir| dir.is_absolute())
+    .ok_or_else(not_found)?;
+    let root = base.join("und").join("tasks");
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(root)
+}
+
+/// How old a task folder must be before a later run removes it: one left
+/// behind when und itself was stopped during a run.
+const STALE_TASK_FOLDER: Duration = Duration::from_secs(60 * 60);
+
+/// Removes task folders older than `STALE_TASK_FOLDER`.
+fn remove_stale_task_folders(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_task = entry.file_name().to_string_lossy().starts_with("und-task-");
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_TASK_FOLDER);
+        if is_task && old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -1294,7 +1360,7 @@ mod tests {
     #[test]
     fn known_agents_come_in_the_order_they_are_offered() {
         let ids: Vec<&str> = KNOWN.iter().map(|agent| agent.id).collect();
-        assert_eq!(ids, ["claude", "codex", "copilot", "qwen"]);
+        assert_eq!(ids, ["claude", "codex", "qwen"]);
     }
 
     #[test]
@@ -1449,6 +1515,68 @@ mod tests {
             used_tokens(&object),
             Some(usize::try_from(u64::MAX).unwrap_or(usize::MAX))
         );
+    }
+
+    #[test]
+    fn qwen_gets_no_tool_that_leaves_plan_mode_runs_or_sends() {
+        let qwen = known("qwen").unwrap();
+        let at = qwen
+            .template
+            .iter()
+            .position(|word| *word == "--exclude-tools")
+            .unwrap();
+        let excluded: Vec<&str> = qwen.template[at + 1].split(',').collect();
+        for tool in [
+            "exit_plan_mode",
+            "run_shell_command",
+            "monitor",
+            "write_file",
+            "edit",
+            "notebook_edit",
+            "web_fetch",
+            "web_search",
+            "agent",
+        ] {
+            assert!(excluded.contains(&tool), "{tool} is not excluded");
+        }
+    }
+
+    #[test]
+    fn task_folders_live_in_the_users_own_cache_folder() {
+        let folder = TaskFolder::new().unwrap();
+        let root = folder.path.parent().unwrap();
+        assert!(root.ends_with(Path::new("und").join("tasks")));
+        assert!(!root.starts_with(std::env::temp_dir()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(root).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_folders_left_from_a_crash_are_removed_later() {
+        let root = std::env::temp_dir().join(format!("und-stale-test-{}", unguessable()));
+        let old = root.join("und-task-old");
+        let new = root.join("und-task-new");
+        let other = root.join("not-a-task");
+        for dir in [&old, &new, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        for dir in [&old, &other] {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(two_hours_ago)
+                .unwrap();
+        }
+        remove_stale_task_folders(&root);
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert!(other.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
