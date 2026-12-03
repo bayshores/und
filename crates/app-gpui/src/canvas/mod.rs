@@ -12,6 +12,7 @@ pub mod parts_commands;
 #[cfg(test)]
 mod parts_commands_follow;
 pub mod parts_edit;
+pub mod parts_explain;
 pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;
