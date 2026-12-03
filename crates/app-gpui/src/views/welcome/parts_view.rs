@@ -643,6 +643,8 @@ impl ShellWindow {
             // Board B6 is drawn, but not shown yet: its keys come with the
             // update itself (#242).
             ActionKey::Update | ActionKey::Later => {}
+            // Board C2 is drawn, but not shown yet: its keys come with #282.
+            ActionKey::LightUp | ActionKey::CopySaid => {}
             // The keys next to a selected feature's name.
             ActionKey::WalkThis
             | ActionKey::Rename
