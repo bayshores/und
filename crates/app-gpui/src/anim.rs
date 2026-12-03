@@ -130,7 +130,6 @@ mod tests {
 
     #[test]
     fn with_less_motion_a_change_is_there_at_once() {
-        let _switch = crate::platform::motion_switch_lock();
         crate::platform::set_less_motion(true);
         assert!(crate::platform::reduce_motion_enabled());
         assert_eq!(ease_out_anim(380).duration, Duration::from_millis(1));

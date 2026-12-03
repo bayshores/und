@@ -198,7 +198,6 @@ fn selected(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> Option<
 
 /// Every tab, used with the keyboard alone.
 fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::with_a_change(if less_motion { "keys-less" } else { "keys" });
     let (window, cx) = open_window(&project, less_motion, cx);
@@ -388,7 +387,6 @@ fn every_tab_can_be_used_with_the_keyboard_alone_with_less_motion(cx: &mut TestA
 
 #[gpui::test]
 fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::new("quiz-click");
     let (window, cx) = open_window(&project, false, cx);
@@ -432,7 +430,6 @@ fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::with_a_change("changes-click");
     let (window, cx) = open_window(&project, false, cx);
@@ -472,7 +469,6 @@ fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::new("story-rows");
     // With "Motion: Less" the panel is in its place at once. Without it
@@ -549,7 +545,6 @@ fn shows_parts(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool
 /// opens its code, Enter follows one request stop by stop, and Q goes to
 /// the quiz.
 fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project =
         SampleProject::web_app_and_server(if less_motion { "parts-less" } else { "parts" });
@@ -669,7 +664,6 @@ fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::new("no-server");
     let (window, cx) = open_window(&project, true, cx);
@@ -708,7 +702,6 @@ fn open_again(project: &SampleProject, window: &Entity<ShellWindow>, cx: &mut Vi
 /// "what did you come for?": the keys choose and go, each way leads where
 /// it says, Esc shows the map, and a switch of tabs does not ask again.
 fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::web_app_and_server(if less_motion { "ways-less" } else { "ways" });
     let (window, cx) = open_window(&project, less_motion, cx);
@@ -953,7 +946,6 @@ fn agent_screen_shows(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) 
 
 fn choose_the_agent_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     use crate::theme::{AgentChoice, SpendRule};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let (window, cx) = open_agent_screen(two_agents(), less_motion, cx);
     assert!(agent_screen_shows(&window, cx));
@@ -1039,7 +1031,6 @@ fn the_agent_is_chosen_with_less_motion(cx: &mut TestAppContext) {
 #[gpui::test]
 fn with_no_agent_found_the_number_keys_do_nothing(cx: &mut TestAppContext) {
     use crate::theme::AgentChoice;
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let (window, cx) = open_agent_screen(Vec::new(), false, cx);
     cx.simulate_keystrokes("1");
@@ -1080,7 +1071,6 @@ fn wait_long(
 fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppContext) {
     use crate::canvas::parts_explain::{fake, Step};
     use crate::theme::{AgentChoice, SpendRule};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::fixture_webapp("explain");
     let folder = project.root.with_extension("agent");
@@ -1183,7 +1173,6 @@ fn heard_after(
 #[gpui::test]
 fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
     use crate::sound::{Heard, Moment::*};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let heard = Heard::new();
     let project = SampleProject::with_a_change("sounds-building");
@@ -1227,7 +1216,6 @@ fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
 #[gpui::test]
 fn each_key_on_the_picture_asks_for_its_sound_once(cx: &mut TestAppContext) {
     use crate::sound::{Heard, Moment::*, Request};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let heard = Heard::new();
     let project = SampleProject::web_app_and_server("sounds-picture");
@@ -1312,7 +1300,6 @@ fn button_place(
 fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
     use crate::canvas::parts_frame::ActionKey;
     use crate::sound::{Heard, Moment::*};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let heard = Heard::new();
     let project = SampleProject::web_app_and_server("click-is-key");
@@ -1412,23 +1399,32 @@ fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
 
 /// One click does the main thing of what it is on: on a bridge it shows
 /// what happens (follows its request), on a block it shows its code, with
-/// no second click on a small button, at two window sizes. A chosen thing
-/// is not needed first.
+/// no second click on a small button, at two window sizes (one test each,
+/// so the two run side by side). A chosen thing is not needed first.
 #[gpui::test]
 fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppContext) {
+    one_click_does_the_main_thing((1280.0, 800.0), "one-click", cx);
+}
+
+#[gpui::test]
+fn one_click_does_the_main_thing_in_a_wider_window(cx: &mut TestAppContext) {
+    one_click_does_the_main_thing((1424.0, 838.0), "one-click-wide", cx);
+}
+
+fn one_click_does_the_main_thing(size: (f32, f32), name: &str, cx: &mut TestAppContext) {
     use crate::canvas::parts_frame::Target;
     use crate::sound::{Heard, Moment::*};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let heard = Heard::new();
-    let project = SampleProject::web_app_and_server("one-click");
+    let project = SampleProject::web_app_and_server(name);
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "the picture shows", |window| {
         window.shows_parts() && window.parts.has_begun()
     });
-    for (width, height) in [(1280.0, 800.0), (1424.0, 838.0)] {
+    {
+        let (width, height) = size;
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
         for _ in 0..4 {
             step(cx);
@@ -1487,6 +1483,9 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
         // picture may move after a click, so the blocks are found again
         // before each one.
         for n in 0..4 {
+            // The first six blocks from the top left, each with the first
+            // point found on it. Six are all the test needs, so the search
+            // stops there: a search of the whole window took seconds.
             let scan = |window: &ShellWindow| {
                 let mut found: Vec<(und_core::layout_parts::BlockRef, gpui::Point<gpui::Pixels>)> =
                     Vec::new();
@@ -1496,6 +1495,9 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
                         if let Some(Target::Block(b)) = window.parts.target_at(at) {
                             if !found.iter().any(|(seen, _)| *seen == b) {
                                 found.push((b, at));
+                                if found.len() == 6 {
+                                    return found;
+                                }
                             }
                         }
                     }
@@ -1549,7 +1551,6 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
 #[gpui::test]
 fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppContext) {
     use crate::canvas::parts_frame::Target;
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::web_app_and_server("blocks-in-a-row");
     let (window, cx) = open_window(&project, true, cx);
