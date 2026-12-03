@@ -937,11 +937,14 @@ fn run_trail(command: TrailCommand) -> Result<()> {
         }
         TrailCommand::Clear { path } => {
             let root = mcp::project_root(&path)?;
-            let deleted = match trail::open(&root)? {
-                Some(trail) => trail.clear()?,
-                None => 0,
-            };
-            println!("Deleted {deleted} recorded events.");
+            match und_core::trail::Trail::clear_project(&root)? {
+                und_core::trail::ClearTrail::Events(deleted) => {
+                    println!("Deleted {deleted} recorded events.");
+                }
+                und_core::trail::ClearTrail::RemovedBroken => {
+                    println!("Deleted the broken agent trail.");
+                }
+            }
             Ok(())
         }
     }
