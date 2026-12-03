@@ -2,6 +2,7 @@
 //! an agent found, how their boxes look while the agent works, the
 //! feature names lying on their strips, the mark line that says which
 //! agent wrote the words, and the agent's warnings as a stub with a note.
+//! Board B6 too: which features may be out of date after the code changed.
 //!
 //! Like `parts_frame.rs`, everything here is worked out without a window,
 //! as drawing commands. The strips themselves are placed by
@@ -13,15 +14,15 @@
     allow(dead_code, reason = "shown by the screens of #204 and #205")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::FontWeight;
 use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_follow::{faces_for, Look, StopOn};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
@@ -71,12 +72,20 @@ pub struct FeatureWords {
     pub members: Vec<BTreeSet<usize>>,
     /// The same nodes in the agent's order.
     pub order: Vec<Vec<usize>>,
+    /// The map id of each function that stands as a block on the picture,
+    /// by node: the blocks a person can carry to another feature.
+    pub functions: BTreeMap<usize, String>,
 }
 
 impl FeatureWords {
     pub fn of(index: &GraphIndex, scene: &PartsScene, explained: &Explained) -> Self {
         let nodes = index.nodes();
         let blocks: Vec<(BlockRef, usize)> = blocks_of(scene).collect();
+        let functions = blocks
+            .iter()
+            .filter(|(_, node)| nodes[*node].kind == und_core::model::NodeKind::Function)
+            .map(|(_, node)| (*node, nodes[*node].id.clone()))
+            .collect();
         let code_names = blocks
             .iter()
             .filter(|(at, node)| scene.grounds[at.ground].slabs[at.slab].file != *node)
@@ -136,6 +145,7 @@ impl FeatureWords {
             code_names,
             members,
             order,
+            functions,
         }
     }
 
@@ -163,6 +173,56 @@ fn blocks_of(scene: &PartsScene) -> impl Iterator<Item = (BlockRef, usize)> + '_
     })
 }
 
+/// What changed in the code since the agent explained the project, for
+/// board B6: the features that use a changed file, with those files, and
+/// the features whose code is gone. Made from what the map says
+/// (`Feature::stale_files`, `Explained::gone`); a hidden feature is never
+/// in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutOfDate {
+    /// Each shown feature that uses a changed file: its key, and the
+    /// changed files' paths in the project.
+    pub features: Vec<(String, Vec<String>)>,
+    /// The keys of the features whose code is gone from the map.
+    pub gone: Vec<String>,
+    /// What updating them costs, in tokens (`explain::update_estimate`).
+    pub estimate: u64,
+}
+
+impl OutOfDate {
+    /// `None` when nothing the picture shows changed: no board B6.
+    pub fn of(explained: &Explained, estimate: u64) -> Option<Self> {
+        let features: Vec<(String, Vec<String>)> = explained
+            .features
+            .iter()
+            .filter(|feature| feature.is_stale() && !feature.hidden && !feature.gone)
+            .map(|feature| (feature.key.clone(), feature.stale_files.clone()))
+            .collect();
+        let gone: Vec<String> = explained
+            .gone
+            .iter()
+            .filter(|feature| !feature.hidden)
+            .map(|feature| feature.key.clone())
+            .collect();
+        if features.is_empty() && gone.is_empty() {
+            return None;
+        }
+        Some(Self {
+            features,
+            gone,
+            estimate,
+        })
+    }
+
+    /// The changed files of feature `key`, when it uses one.
+    pub fn changed(&self, key: &str) -> Option<&[String]> {
+        self.features
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, paths)| paths.as_slice())
+    }
+}
+
 /// How far an agent's run has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
@@ -176,6 +236,8 @@ pub enum Progress<'a> {
     Reading { key: &'a str, done: &'a [String] },
     /// The ways of `done` are stored, and no other is being read.
     Done(&'a [String]),
+    /// The features are shown, and the code changed since (board B6).
+    OutOfDate(&'a OutOfDate),
 }
 
 /// The picture by feature, for the frame (`PartsMode::explained`).
@@ -200,7 +262,7 @@ impl<'a> ExplainedMode<'a> {
     /// no feature's); `None` when they keep their own look.
     fn feature_look(&self, key: Option<&str>) -> Option<Look> {
         match self.progress {
-            Progress::Shown => None,
+            Progress::Shown | Progress::OutOfDate(_) => None,
             Progress::Waiting => Some(Look::Dim),
             Progress::Reading { key: reading, done } => Some(match key {
                 Some(key) if key == reading => Look::Now,
@@ -297,7 +359,7 @@ impl<'a> ExplainedMode<'a> {
     pub fn checked(&self, scene: &PartsScene) -> Vec<BlockRef> {
         let done = match self.progress {
             Progress::Reading { done, .. } | Progress::Done(done) => done,
-            Progress::Shown | Progress::Waiting => return Vec::new(),
+            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) => return Vec::new(),
         };
         done.iter()
             .filter_map(|key| self.feature_blocks(scene, key).first().copied())
@@ -317,7 +379,7 @@ impl<'a> ExplainedMode<'a> {
     pub fn last_done(&self, scene: &PartsScene) -> Option<(String, BlockRef)> {
         let done = match self.progress {
             Progress::Reading { done, .. } | Progress::Done(done) => done,
-            Progress::Shown | Progress::Waiting => return None,
+            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) => return None,
         };
         let key = done.last()?;
         let words = self.words?;
@@ -327,13 +389,94 @@ impl<'a> ExplainedMode<'a> {
     }
 
     /// The warning shown on the picture: the first in the recipe's order,
-    /// once the run is over.
+    /// once the run is over. On board B6, a warning about a file that
+    /// changed is not shown: its line may point at the wrong code.
     pub fn warning(&self) -> Option<&'a SaidWarning> {
+        let words = self.words?;
         match self.progress {
-            Progress::Shown => self.words?.warnings.first(),
+            Progress::Shown => words.warnings.first(),
+            Progress::OutOfDate(out) => words.warnings.iter().find(|warning| {
+                let key = &words.explained.features[warning.feature].key;
+                !out.changed(key)
+                    .is_some_and(|paths| paths.contains(&warning.path))
+            }),
             _ => None,
         }
     }
+
+    /// What changed, on board B6.
+    pub fn out_of_date(&self) -> Option<&'a OutOfDate> {
+        match self.progress {
+            Progress::OutOfDate(out) => Some(out),
+            _ => None,
+        }
+    }
+
+    /// On board B6, the grounds of the features that use a changed file,
+    /// in the order of the picture, with the files.
+    pub fn changed_grounds(&self, scene: &PartsScene) -> Vec<(usize, &'a [String])> {
+        let Some(out) = self.out_of_date() else {
+            return Vec::new();
+        };
+        (0..scene.grounds.len())
+            .filter_map(|g| Some((g, out.changed(self.key_of(scene, g)?)?)))
+            .collect()
+    }
+
+    /// On board B6, the grounds of the features that did not change.
+    pub fn unchanged_grounds(&self, scene: &PartsScene) -> Vec<usize> {
+        let Some(out) = self.out_of_date() else {
+            return Vec::new();
+        };
+        (0..scene.grounds.len())
+            .filter(|&g| {
+                self.key_of(scene, g)
+                    .is_some_and(|key| out.changed(key).is_none())
+            })
+            .collect()
+    }
+
+    /// The names of the features whose code is gone, on board B6.
+    pub fn gone_names(&self) -> Vec<&'a str> {
+        let (Some(out), Some(words)) = (self.out_of_date(), self.words) else {
+            return Vec::new();
+        };
+        out.gone
+            .iter()
+            .filter_map(|key| {
+                let feature = words.explained.gone.iter().find(|f| &f.key == key)?;
+                Some(feature.name.as_str())
+            })
+            .collect()
+    }
+
+    /// What of the picture is the person's own and stays through an
+    /// update: a name they gave a feature, or how they arranged it.
+    fn kept(&self) -> Kept {
+        let Some(words) = self.words else {
+            return Kept::Nothing;
+        };
+        let explained = &words.explained;
+        if explained
+            .features
+            .iter()
+            .any(|feature| feature.edited.iter().any(|field| field == "name"))
+        {
+            Kept::Renamed
+        } else if !explained.recipe_edited.is_empty() {
+            Kept::Changed
+        } else {
+            Kept::Nothing
+        }
+    }
+}
+
+/// What of the person's own an update keeps, for the note on board B6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    Nothing,
+    Renamed,
+    Changed,
 }
 
 /// How far along a look is, to pick the one furthest along.
@@ -401,6 +544,11 @@ pub fn top_line_pieces(
 ) -> Vec<Piece> {
     let agent = mode.agent;
     match (mode.progress, mode.words) {
+        (Progress::OutOfDate(_), _) => vec![
+            Piece::plain("your code changed since", colors.text, size).bold(),
+            Piece::plain(agent, colors.accent, size).bold(),
+            Piece::plain("explained it", colors.text, size).bold(),
+        ],
         (Progress::Shown, Some(words)) => {
             let summary = words.explained.summary.trim_end_matches('.');
             match summary.strip_prefix(project) {
@@ -427,8 +575,20 @@ pub fn top_line_pieces(
 /// while no words of the agent are on screen.
 pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
     let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
+    // A name the person gave is theirs, not the agent's.
+    let given = words
+        .explained
+        .features
+        .iter()
+        .filter(|feature| renamed(feature))
+        .count();
+    let except = match given {
+        0 => String::new(),
+        1 => " except the name you gave".to_string(),
+        _ => " except the names you gave".to_string(),
+    };
     Some(vec![Piece::plain(
-        &format!("{} wrote this", words.agent()),
+        &format!("{} wrote this{except}", words.agent()),
         colors.accent,
         MARK_SIZE,
     )])
@@ -487,6 +647,132 @@ pub fn done_pieces(name: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
         colors.text,
         size,
     )]
+}
+
+/// The gold note on a feature that uses a changed file: "`src/api.ts`
+/// changed, so this may be out of date", with two files "`a` and `b`
+/// changed", with more "`a` and 2 more files changed". Gold, as a fact
+/// read from the code; the paths in the code font.
+pub fn changed_pieces(paths: &[String], colors: &PartsColors, size: f32) -> Vec<Piece> {
+    let gold = |text: &str| Piece::plain(text, colors.warning, size);
+    let path = |text: &str| Piece::plain(text, colors.warning, size).mono().whole();
+    let mut pieces = Vec::new();
+    match paths {
+        [] => return pieces,
+        [one] => pieces.push(path(one)),
+        [one, two] => pieces.extend([path(one), gold("and"), path(two)]),
+        [one, rest @ ..] => {
+            pieces.extend([path(one), gold(&format!("and {} more files", rest.len()))])
+        }
+    }
+    pieces.push(gold("changed, so this may be out of date"));
+    pieces
+}
+
+/// The one note on the features that did not change.
+pub fn unchanged_pieces(mode: &ExplainedMode, colors: &PartsColors, size: f32) -> Vec<Piece> {
+    // Two sentences, each on its own row, broken where a person pauses.
+    let kept = match mode.kept() {
+        Kept::Nothing => None,
+        Kept::Renamed => Some("and anything you renamed stays"),
+        Kept::Changed => Some("and anything you changed stays"),
+    };
+    let mut pieces = vec![Piece::plain("these didn't change", colors.text, size)];
+    if let Some(kept) = kept {
+        pieces.push(Piece::plain(kept, colors.text, size).on_new_row());
+    }
+    pieces
+}
+
+/// Under the headline of board B6, the features whose code is gone: they
+/// are not on the picture, so the sentence cannot stand next to them.
+/// "uploading a video is gone from the code"; two or more "are gone".
+pub fn gone_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
+    let names: Vec<String> = mode
+        .gone_names()
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let (verb, said) = match names.as_slice() {
+        [] => return None,
+        [one] => ("is", one.clone()),
+        [first @ .., last] => ("are", format!("{} and {last}", first.join(", "))),
+    };
+    Some(vec![Piece::plain(
+        &format!("{said} {verb} gone from the code"),
+        colors.warning,
+        MARK_SIZE,
+    )])
+}
+
+/// After "update it" in the key row: "about **600** tokens".
+pub fn update_tail(out: &OutOfDate, colors: &PartsColors, size: f32) -> Vec<Piece> {
+    vec![
+        Piece::plain("about", colors.text_quiet, size),
+        Piece::plain(&thousands(out.estimate), colors.text, size)
+            .bold()
+            .whole(),
+        Piece::plain("tokens", colors.text_quiet, size),
+    ]
+}
+
+/// 3000 as "3,000".
+fn thousands(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// When the gold edge of board B6 arrives: after the picture stands, as
+/// the notes come.
+const EDGE_START: f32 = 3.2;
+const EDGE_LEN: f32 = 0.5;
+
+/// The gold edge around a feature that uses a changed file: a soft glow
+/// and a thin line along the top of its ground.
+pub fn edge_ops(
+    ops: &mut Vec<DrawOp>,
+    scene: &PartsScene,
+    view: &FrameView,
+    g: usize,
+    colors: &PartsColors,
+    t: f32,
+    reduce_motion: bool,
+) {
+    let alpha = if reduce_motion {
+        1.0
+    } else {
+        crate::anim::ease_out_cubic(crate::anim::motion::span(t, EDGE_START, EDGE_LEN))
+    };
+    if alpha <= 0.0 {
+        return;
+    }
+    let a = scene.grounds[g].area;
+    let y = a.y + a.height;
+    let ring = vec![
+        view.at(a.x, y, a.z),
+        view.at(a.x + a.width, y, a.z),
+        view.at(a.x + a.width, y, a.z + a.depth),
+        view.at(a.x, y, a.z + a.depth),
+    ];
+    ops.push(DrawOp::Ring {
+        points: ring.clone(),
+        width: 8.0,
+        color: colors.warning.opacity(0.16 * alpha),
+        what: Thing::Edge(g),
+    });
+    ops.push(DrawOp::Ring {
+        points: ring,
+        width: 2.0,
+        color: colors.warning.opacity(alpha),
+        what: Thing::Edge(g),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -555,10 +841,45 @@ pub fn name_depth(feature: &und_core::explain::Feature, measure: &dyn Measure) -
     reach + tallest + NAME_BLOCK_GAP - und_core::layout_parts::GROUND_MARGIN
 }
 
-/// Each feature's name, lying on its strip at the far end, in white bold:
-/// its left end on the strip, its top at the far edge. The strip leaves it
-/// room (`name_depth`); a long name reaches over the far ends of the
-/// strips behind, where no block stands.
+/// Where the name of the feature of ground `g` lies on the screen: the
+/// top left of its text, and its letter size in pixels. Every look puts
+/// a feature's name here, so the keys and the typed line beside a name
+/// need nothing of their own for a look.
+pub fn name_place(
+    scene: &PartsScene,
+    view: &FrameView,
+    g: usize,
+    name: &str,
+    measure: &dyn Measure,
+) -> (Pt, f32) {
+    let (_, up) = name_steps();
+    let a = scene.grounds[g].area;
+    let (_, height) = name_size(name, measure);
+    let corner = view.at(
+        a.x + NAME_SIDE_GAP + height * up.0,
+        a.y + a.height,
+        a.z + a.depth - NAME_TOP_GAP,
+    );
+    (corner, NAME_SIZE * view.scale)
+}
+
+/// The line height of a feature's name, for its letter size.
+pub fn name_line(size: f32) -> f32 {
+    size * NAME_LINE
+}
+
+/// `true` when the person gave the feature its name.
+pub fn renamed(feature: &und_core::explain::Feature) -> bool {
+    feature.edited.iter().any(|field| field == "name")
+}
+
+/// Each feature's name, lying on its strip at the far end, in white bold,
+/// or in the accent color when the person gave it (the "yours" layer):
+/// its left end on the strip, its top at the far edge. The strip leaves
+/// it room (`name_depth`); a long name reaches over the far ends of the
+/// strips behind, where no block stands. `typed` is a name being typed in
+/// place of the name of its ground.
+#[allow(clippy::too_many_arguments, reason = "the names and where they go")]
 pub fn feature_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -566,10 +887,10 @@ pub fn feature_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, gpui::Bounds<f32>)> {
     let mut boxes = Vec::new();
-    let (_, up) = name_steps();
     for (g, ground) in scene.grounds.iter().enumerate() {
         let Some(feature) = ground.feature.and_then(|f| words.explained.features.get(f)) else {
             continue;
@@ -578,22 +899,21 @@ pub fn feature_name_ops(
         if opacity <= 0.0 {
             continue;
         }
-        let a = ground.area;
-        let name = feature.name.to_lowercase();
-        let (_, height) = name_size(&name, measure);
-        let corner = view.at(
-            a.x + NAME_SIDE_GAP + height * up.0,
-            a.y + a.height,
-            a.z + a.depth - NAME_TOP_GAP,
-        );
-        let size = NAME_SIZE * view.scale;
+        let shown = feature.name.to_lowercase();
+        // The typed line lies where the name lies.
+        let (corner, size) = name_place(scene, view, g, &shown, measure);
+        let (name, color) = match typed {
+            Some((at, text)) if at == g => (text.to_string(), colors.text),
+            _ if renamed(feature) => (shown, colors.accent),
+            _ => (shown, colors.text),
+        };
         boxes.push((
             g,
             gpui::Bounds {
                 origin: corner,
                 size: gpui::size(
                     measure.width(&name, size, FontWeight::BOLD, false),
-                    size * NAME_LINE,
+                    name_line(size),
                 ),
             },
         ));
@@ -601,8 +921,8 @@ pub fn feature_name_ops(
             text: name,
             at: corner,
             size,
-            line_height: size * NAME_LINE,
-            color: colors.text.opacity(opacity),
+            line_height: name_line(size),
+            color: color.opacity(opacity),
             weight: FontWeight::BOLD,
             mono: false,
             halo: None,
@@ -678,7 +998,34 @@ fn stub_area(scene: &PartsScene, warning: &SaidWarning) -> Box3 {
     // Beside the block on its low-x side, where the strip has its lanes,
     // from the block's near end toward the gap, kept on the strip.
     let x = (block.x - BRIDGE_WIDTH * 1.5).max(ground.x + 2.0);
-    let end = (block.z - STUB_LENGTH).max(ground.z + 4.0);
+    let mut end = (block.z - STUB_LENGTH).max(ground.z + 4.0);
+    // It stops short of a block behind, so its dot, where the note's line
+    // starts, lies on no other block or name.
+    let warned = scene.grounds[warning.block.ground].slabs[warning.block.slab].area;
+    for slab in &scene.grounds[warning.block.ground].slabs {
+        let a = slab.area;
+        let (near, overlaps) = if a == warned {
+            // Its own slab: only the blocks behind the warned one.
+            let behind = slab
+                .blocks
+                .iter()
+                .map(|other| other.area)
+                .filter(|other| other.z + other.depth <= block.z + 1e-3)
+                .filter(|other| other.x < x + BRIDGE_WIDTH + 6.0 && x < other.x + other.width + 6.0)
+                .map(|other| other.z + other.depth)
+                .fold(f32::MIN, f32::max);
+            (behind, behind > f32::MIN)
+        } else {
+            (
+                a.z + a.depth,
+                a.z + a.depth <= block.z && a.x < x + BRIDGE_WIDTH + 6.0 && x < a.x + a.width + 6.0,
+            )
+        };
+        // The dot in the middle of the usual gap between two rows.
+        if overlaps && near + 22.0 > end {
+            end = near + 22.0;
+        }
+    }
     Box3 {
         x,
         y: ground.y + ground.height,
@@ -788,6 +1135,15 @@ pub(crate) mod sample {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    /// How the features of a sample are laid out.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Arrange {
+        Strips,
+        Islands,
+        /// As the app builds it (`parts_looks::feature_scene`).
+        Building,
+    }
+
     /// Scans `root` and stores `answer`; `change` may change what was
     /// stored before the picture is made.
     fn picture_of(
@@ -795,6 +1151,17 @@ pub(crate) mod sample {
         answer: &str,
         project: &str,
         measure: &dyn Measure,
+        change: impl FnOnce(&mut Explained),
+    ) -> FeaturePicture {
+        arranged(root, answer, project, measure, Arrange::Strips, change)
+    }
+
+    fn arranged(
+        root: &Path,
+        answer: &str,
+        project: &str,
+        measure: &dyn Measure,
+        arrange: Arrange,
         change: impl FnOnce(&mut Explained),
     ) -> FeaturePicture {
         let db = root.with_extension("db");
@@ -814,7 +1181,16 @@ pub(crate) mod sample {
         drop(store);
         let _ = fs::remove_file(&db);
         let depth = |feature: &und_core::explain::Feature| super::name_depth(feature, measure);
-        let scene = build_feature_strips(&index, &requests, &explained, &depth).expect("strips");
+        let scene = match arrange {
+            Arrange::Strips => build_feature_strips(&index, &requests, &explained, &depth),
+            Arrange::Islands => und_core::layout_islands::build_feature_islands(
+                &index, &requests, &explained, &depth,
+            ),
+            Arrange::Building => {
+                und_core::layout_building::build_feature_building(&index, &explained, &|_| 0.0)
+            }
+        }
+        .expect("the features fit");
         let exact = build_parts(&index, &requests).expect("the exact picture");
         FeaturePicture {
             words: PartsWords::of(&index, &scene, project),
@@ -860,6 +1236,51 @@ pub(crate) mod sample {
         });
         let _ = fs::remove_dir_all(&root);
         picture
+    }
+
+    /// `fixtures/webapp` with the canned answer `good.json`, laid out as
+    /// `arrange`, after `change` changed what the map says (say, which
+    /// files changed since).
+    pub fn webapp_with(
+        name: &str,
+        arrange: Arrange,
+        measure: &dyn Measure,
+        change: impl FnOnce(&mut Explained),
+    ) -> FeaturePicture {
+        let root = folder(name);
+        let _ = fs::remove_dir_all(&root);
+        copy_folder(&repository().join("fixtures/webapp"), &root);
+        let answer =
+            fs::read_to_string(repository().join("crates/core/tests/explain/good.json")).unwrap();
+        let picture = arranged(&root, &answer, "scan-videos", measure, arrange, change);
+        let _ = fs::remove_dir_all(&root);
+        picture
+    }
+
+    /// Marks `paths` as changed since the agent explained feature `key`.
+    pub fn changed(explained: &mut Explained, key: &str, paths: &[&str]) {
+        let feature = explained
+            .features
+            .iter_mut()
+            .find(|feature| feature.key == key)
+            .expect("the feature");
+        feature.stale_files = paths.iter().map(|path| path.to_string()).collect();
+    }
+
+    /// Takes feature `key` off the picture, as when its code is gone.
+    pub fn gone(explained: &mut Explained, key: &str) {
+        let at = explained
+            .features
+            .iter()
+            .position(|feature| feature.key == key)
+            .expect("the feature");
+        let mut feature = explained.features.remove(at);
+        feature.gone = true;
+        explained.recipe.order.retain(|k| k != key);
+        if explained.recipe.lead == key {
+            explained.recipe.lead = explained.recipe.order.first().cloned().unwrap_or_default();
+        }
+        explained.gone.push(feature);
     }
 
     /// A project with no server, laid out as areas: `"typescript"`,
@@ -941,6 +1362,7 @@ mod tests {
         build_frame, Frame, FrameInput, Measure, NoteKind, PartsMode, FIRST_CAMERA,
     };
     use crate::theme::ThemeTokens;
+    use und_core::explain::Explained;
     use und_core::layout_parts::SlabRef;
 
     struct CharMeasure;
@@ -1111,7 +1533,7 @@ mod tests {
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["show the exact picture"]
+            ["Exact picture"]
         );
     }
 
@@ -1743,6 +2165,552 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Board B6 of the webapp sample, after `change`, laid out as
+    /// `arrange`, in a window `width` wide.
+    fn changed_frame(
+        name: &str,
+        arrange: sample::Arrange,
+        width: f32,
+        change: impl FnOnce(&mut Explained),
+    ) -> (FeaturePicture, Frame) {
+        let picture = sample::webapp_with(name, arrange, &CharMeasure, change);
+        let out = OutOfDate::of(&picture.said.explained, 600).expect("something changed");
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::OutOfDate(&out),
+        };
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (width, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(mode),
+                    ..PartsMode::default()
+                },
+            },
+            &CharMeasure,
+        );
+        (picture, frame)
+    }
+
+    const UPLOAD: &str = "uploading-a-video";
+    const PAST: &str = "looking-at-past-scans";
+    const KEEP: &str = "keeping-scans-on-the-server";
+
+    fn joined(frame: &Frame, what: impl Fn(Thing) -> bool) -> String {
+        texts(frame, what).join(" ")
+    }
+
+    fn keys(frame: &Frame) -> Vec<crate::canvas::parts_frame::ActionKey> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op.what() {
+                Thing::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lines_of(frame: &Frame, kind: NoteKind) -> usize {
+        frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Note(kind) && matches!(op, DrawOp::Line { .. }))
+            .count()
+    }
+
+    #[test]
+    fn one_changed_file_gets_a_gold_edge_and_a_gold_note() {
+        use crate::canvas::parts_frame::ActionKey;
+        let (picture, frame) = changed_frame("b6-one", sample::Arrange::Strips, 1424.0, |e| {
+            sample::changed(e, UPLOAD, &["src/main.tsx"])
+        });
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        assert_eq!(
+            joined(&frame, |what| what == Thing::TopLine),
+            "your code changed since Claude Code explained it"
+        );
+        // Not "Claude Code wrote this": the headline says who explained it.
+        assert!(!drawn(&frame, Thing::Mark));
+        // The gold edge on the changed feature only.
+        let upload = ground_of(&picture, UPLOAD);
+        for g in 0..picture.scene.grounds.len() {
+            assert_eq!(drawn(&frame, Thing::Edge(g)), g == upload, "ground {g}");
+        }
+        for op in frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Edge(upload))
+        {
+            if let DrawOp::Ring { color, .. } = op {
+                let gold = colors.warning;
+                assert_eq!((color.h, color.s, color.l), (gold.h, gold.s, gold.l));
+            }
+        }
+        // Its gold note, the path in the code font.
+        let note = Thing::Note(NoteKind::Changed(0));
+        assert_eq!(
+            joined(&frame, |what| what == note),
+            "src/main.tsx changed, so this may be out of date"
+        );
+        for op in frame.ops.iter().filter(|op| op.what() == note) {
+            if let DrawOp::Text {
+                text, color, mono, ..
+            } = op
+            {
+                assert_eq!(color.opacity(1.0), colors.warning, "{text}");
+                assert_eq!(*mono, text == "src/main.tsx", "{text}");
+            }
+        }
+        // One note for the two that did not change, a line to each.
+        assert_eq!(
+            joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
+            "these didn't change"
+        );
+        assert_eq!(lines_of(&frame, NoteKind::Unchanged), 2);
+        assert_eq!(lines_of(&frame, NoteKind::Changed(0)), 1);
+        // The keys, with the cost after "update it".
+        assert_eq!(keys(&frame), [ActionKey::Update, ActionKey::Later]);
+        assert_eq!(
+            joined(&frame, |what| matches!(what, Thing::KeyWords(_))),
+            "Update it Later"
+        );
+        assert_eq!(
+            joined(&frame, |what| what == Thing::KeyTail(ActionKey::Update)),
+            "about 600 tokens"
+        );
+    }
+
+    #[test]
+    fn two_and_three_changed_files_are_said_in_one_sentence() {
+        let (_, two) = changed_frame("b6-two", sample::Arrange::Strips, 1424.0, |e| {
+            sample::changed(e, UPLOAD, &["src/main.tsx", "src/client.ts"])
+        });
+        assert_eq!(
+            joined(&two, |what| what == Thing::Note(NoteKind::Changed(0))),
+            "src/main.tsx and src/client.ts changed, so this may be out of date"
+        );
+        let (_, three) = changed_frame("b6-three", sample::Arrange::Strips, 1424.0, |e| {
+            sample::changed(e, UPLOAD, &["src/main.tsx", "src/client.ts", "src/api.ts"])
+        });
+        assert_eq!(
+            joined(&three, |what| what == Thing::Note(NoteKind::Changed(0))),
+            "src/main.tsx and 2 more files changed, so this may be out of date"
+        );
+    }
+
+    #[test]
+    fn a_feature_whose_code_is_gone_is_said_under_the_headline() {
+        let (picture, frame) = changed_frame("b6-gone", sample::Arrange::Strips, 1424.0, |e| {
+            sample::changed(e, UPLOAD, &["src/main.tsx"]);
+            sample::gone(e, KEEP);
+        });
+        assert_eq!(
+            picture
+                .scene
+                .grounds
+                .iter()
+                .filter(|g| g.feature.is_some())
+                .count(),
+            2
+        );
+        assert_eq!(
+            joined(&frame, |what| what == Thing::Gone),
+            "keeping scans on the server is gone from the code"
+        );
+        // Gone alone is enough for board B6.
+        let only_gone =
+            sample::webapp_with("b6-only-gone", sample::Arrange::Strips, &CharMeasure, |e| {
+                sample::gone(e, KEEP)
+            });
+        let out = OutOfDate::of(&only_gone.said.explained, 0).expect("board B6");
+        assert!(out.features.is_empty());
+        assert_eq!(out.gone, [KEEP]);
+    }
+
+    #[test]
+    fn a_renamed_feature_that_did_not_change_keeps_its_name() {
+        let (_, frame) = changed_frame("b6-renamed", sample::Arrange::Strips, 1424.0, |e| {
+            sample::changed(e, UPLOAD, &["src/main.tsx"]);
+            let past = e.features.iter_mut().find(|f| f.key == PAST).unwrap();
+            past.name = "browsing old scans".into();
+            past.edited.push("name".into());
+        });
+        assert_eq!(
+            joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
+            "these didn't change and anything you renamed stays"
+        );
+        // Broken where a person pauses, each part on its own row.
+        let rows: std::collections::BTreeSet<i32> = frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Note(NoteKind::Unchanged))
+            .filter_map(|op| match op {
+                DrawOp::Text { at, .. } => Some(at.y.round() as i32),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(joined(&frame, |what| matches!(what, Thing::FeatureName(_)))
+            .contains("browsing old scans"));
+    }
+
+    #[test]
+    fn with_nothing_changed_there_is_no_board_b6() {
+        let picture = webapp();
+        assert_eq!(OutOfDate::of(&picture.said.explained, 600), None);
+        assert!(!drawn(&shown(picture), Thing::Edge(0)));
+    }
+
+    #[test]
+    fn a_hidden_feature_is_never_marked() {
+        let picture =
+            sample::webapp_with("b6-hidden", sample::Arrange::Strips, &CharMeasure, |e| {
+                sample::changed(e, UPLOAD, &["src/main.tsx"]);
+                let at = e.features.iter().position(|f| f.key == UPLOAD).unwrap();
+                let mut hidden = e.features.remove(at);
+                hidden.hidden = true;
+                e.recipe.order.retain(|k| k != UPLOAD);
+                e.recipe.lead = PAST.into();
+                e.hidden.push(hidden);
+            });
+        assert_eq!(OutOfDate::of(&picture.said.explained, 600), None);
+        // Nor when a hidden feature's code is gone.
+        let mut explained = picture.said.explained.clone();
+        let mut hidden = explained.hidden.remove(0);
+        hidden.gone = true;
+        explained.gone.push(hidden);
+        assert_eq!(OutOfDate::of(&explained, 600), None);
+    }
+
+    /// `true` when `p` is inside the polygon `points`.
+    fn inside(points: &[gpui::Point<f32>], p: gpui::Point<f32>) -> bool {
+        let mut inside = false;
+        let mut j = points.len() - 1;
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[j]);
+            if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    #[test]
+    fn the_notes_of_board_b6_cover_no_block_bridge_or_other_note() {
+        let one = |e: &mut Explained| sample::changed(e, UPLOAD, &["src/main.tsx"]);
+        type Change = Box<dyn FnOnce(&mut Explained)>;
+        let cases: Vec<(&str, sample::Arrange, f32, Change)> = vec![
+            ("strips", sample::Arrange::Strips, 1424.0, Box::new(one)),
+            ("narrow", sample::Arrange::Strips, 1100.0, Box::new(one)),
+            ("islands", sample::Arrange::Islands, 1424.0, Box::new(one)),
+            ("building", sample::Arrange::Building, 1424.0, Box::new(one)),
+            (
+                "building narrow",
+                sample::Arrange::Building,
+                1100.0,
+                Box::new(one),
+            ),
+            (
+                "three",
+                sample::Arrange::Strips,
+                1424.0,
+                Box::new(|e: &mut Explained| {
+                    sample::changed(e, UPLOAD, &["src/main.tsx", "src/client.ts", "src/api.ts"]);
+                    sample::changed(e, PAST, &["src/api.ts"]);
+                }),
+            ),
+            (
+                "renamed",
+                sample::Arrange::Strips,
+                1424.0,
+                Box::new(|e: &mut Explained| {
+                    sample::changed(e, UPLOAD, &["src/main.tsx"]);
+                    let past = e.features.iter_mut().find(|f| f.key == PAST).unwrap();
+                    past.name = "browsing old scans".into();
+                    past.edited.push("name".into());
+                }),
+            ),
+        ];
+        for (name, arrange, width, change) in cases {
+            let (_, frame) = changed_frame(&format!("b6-layout-{name}"), arrange, width, change);
+            let notes: Vec<_> = frame
+                .notes
+                .iter()
+                .filter(|note| matches!(note.kind, NoteKind::Changed(_) | NoteKind::Unchanged))
+                .collect();
+            assert!(!notes.is_empty(), "{name}");
+            for (k, note) in frame.notes.iter().enumerate() {
+                let b = note.bounds;
+                for other in &frame.notes[k + 1..] {
+                    let o = other.bounds;
+                    let apart = b.origin.x + b.size.width <= o.origin.x
+                        || o.origin.x + o.size.width <= b.origin.x
+                        || b.origin.y + b.size.height <= o.origin.y
+                        || o.origin.y + o.size.height <= b.origin.y;
+                    assert!(
+                        apart,
+                        "{name}: {:?} and {:?} overlap",
+                        note.kind, other.kind
+                    );
+                }
+            }
+            // Their lines cross no block, bridge, tag or name either.
+            let names: Vec<gpui::Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        at,
+                        size,
+                        line_height,
+                        weight,
+                        mono,
+                        what: Thing::FeatureName(_) | Thing::GroundName(_),
+                        ..
+                    } => Some(gpui::Bounds {
+                        origin: *at,
+                        size: gpui::size(
+                            CharMeasure.width(text, *size, *weight, *mono),
+                            *line_height,
+                        ),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            for op in &frame.ops {
+                let DrawOp::Line { from, to, what, .. } = op else {
+                    continue;
+                };
+                if !matches!(
+                    what,
+                    Thing::Note(NoteKind::Changed(_) | NoteKind::Unchanged)
+                ) {
+                    continue;
+                }
+                let length = (to.x - from.x).hypot(to.y - from.y);
+                let steps = (length / 3.0) as usize;
+                for k in 3..steps {
+                    let share = k as f32 / steps as f32;
+                    let p = gpui::point(
+                        from.x + (to.x - from.x) * share,
+                        from.y + (to.y - from.y) * share,
+                    );
+                    for shape in &frame.ops {
+                        let DrawOp::Polygon {
+                            points, what: w, ..
+                        } = shape
+                        else {
+                            continue;
+                        };
+                        if matches!(w, Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_)) {
+                            assert!(
+                                !inside(points, p),
+                                "{name}: the line of {what:?} crosses {w:?}"
+                            );
+                        }
+                    }
+                    for b in &names {
+                        let within = p.x > b.origin.x
+                            && p.x < b.origin.x + b.size.width
+                            && p.y > b.origin.y
+                            && p.y < b.origin.y + b.size.height;
+                        assert!(!within, "{name}: the line of {what:?} crosses a name");
+                    }
+                }
+            }
+            for note in notes {
+                let b = note.bounds;
+                for op in &frame.ops {
+                    let DrawOp::Polygon { points, what, .. } = op else {
+                        continue;
+                    };
+                    if !matches!(what, Thing::Block(_) | Thing::Bridge(_) | Thing::Tag(_)) {
+                        continue;
+                    }
+                    for i in 0..=(b.size.width / 4.0) as usize {
+                        for j in 0..=(b.size.height / 4.0) as usize {
+                            let p = gpui::point(
+                                b.origin.x + i as f32 * 4.0,
+                                b.origin.y + j as f32 * 4.0,
+                            );
+                            assert!(
+                                !inside(points, p),
+                                "{name}: the note {:?} covers {what:?}",
+                                note.kind
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The picture by feature of `picture` as the app draws it at first.
+    fn first_frame(picture: &crate::canvas::parts::PartsPicture) -> Option<Frame> {
+        let f = picture.features.as_ref()?;
+        Some(frame(
+            &f.scene,
+            &f.words,
+            ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&f.said),
+                progress: Progress::Shown,
+            },
+            30.0,
+            true,
+        ))
+    }
+
+    /// The names of files drawn more than once on one ground, and the notes
+    /// whose line runs over a file's, a block's or a feature's name.
+    fn names_twice_and_lines_over_names(frame: &Frame) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for op in &frame.ops {
+            let DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                weight,
+                mono,
+                what,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            if let Thing::FileName(slab) = what {
+                if !seen.insert((slab.ground, text.clone())) {
+                    wrong.push(format!("{text} twice"));
+                }
+            }
+            if matches!(
+                what,
+                Thing::FileName(_) | Thing::BlockName(_) | Thing::FeatureName(_)
+            ) {
+                let width = CharMeasure.width(text, *size, *weight, *mono);
+                names.push((text.clone(), *at, width, *line_height));
+            }
+        }
+        for op in &frame.ops {
+            let DrawOp::Line {
+                from,
+                to,
+                what: Thing::Note(kind),
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let length = (to.x - from.x).hypot(to.y - from.y);
+            let steps = (length / 2.0) as usize;
+            // From a little past the dot: the dot may stand by its name.
+            for k in 4..steps {
+                let share = k as f32 / steps as f32;
+                let (x, y) = (
+                    from.x + (to.x - from.x) * share,
+                    from.y + (to.y - from.y) * share,
+                );
+                if let Some((name, ..)) = names.iter().find(|(_, at, w, h)| {
+                    x > at.x + 1.0 && x < at.x + w - 1.0 && y > at.y + 2.0 && y < at.y + h - 2.0
+                }) {
+                    wrong.push(format!("the line of {kind:?} over {name}"));
+                    break;
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_file_is_named_once_and_no_note_line_runs_over_a_name() {
+        use crate::canvas::parts::sample as parts_sample;
+        let keys = [UPLOAD, PAST, KEEP];
+        let mut hides: Vec<Vec<&str>> = keys.iter().map(|key| vec![*key]).collect();
+        for (k, a) in keys.iter().enumerate() {
+            for b in &keys[k + 1..] {
+                hides.push(vec![*a, *b]);
+            }
+        }
+        let mut wrong = Vec::new();
+        for hide in &hides {
+            let (_, picture) = parts_sample::explained("named-once", |root| {
+                let store =
+                    und_core::store::Store::open(&und_core::store::Store::default_path(root))
+                        .unwrap();
+                for key in hide {
+                    store.hide_feature(key, true).unwrap();
+                }
+            });
+            let frame = first_frame(&picture).expect("a picture by feature");
+            if let Ok(out) = std::env::var("UND_PARTS_OUT") {
+                let colors = PartsColors::of(&ThemeTokens::static_noir());
+                let svg = crate::canvas::parts_svg::to_svg(
+                    &frame.ops,
+                    1424.0,
+                    838.0,
+                    colors.canvas,
+                    &crate::canvas::parts_svg::fonts_folder(),
+                );
+                let name = format!("without-{}.svg", hide.join("-and-"));
+                std::fs::write(std::path::Path::new(&out).join(name), svg).unwrap();
+            }
+            for found in names_twice_and_lines_over_names(&frame) {
+                wrong.push(format!("webapp without {hide:?}: {found}"));
+            }
+        }
+        // The same on the areas of the projects with no server.
+        for name in ["typescript", "rust"] {
+            let (_, all) = parts_sample::areas(name);
+            let keys: Vec<String> = all
+                .features
+                .as_ref()
+                .unwrap()
+                .said
+                .explained
+                .features
+                .iter()
+                .map(|feature| feature.key.clone())
+                .collect();
+            let mut hides: Vec<Vec<String>> = keys.iter().map(|key| vec![key.clone()]).collect();
+            for (k, a) in keys.iter().enumerate() {
+                for b in &keys[k + 1..] {
+                    hides.push(vec![a.clone(), b.clone()]);
+                }
+            }
+            for hide in hides.iter().filter(|hide| hide.len() < keys.len()) {
+                let (_, picture) = parts_sample::areas_with(name, |store| {
+                    for key in hide {
+                        store.hide_feature(key, true).unwrap();
+                    }
+                });
+                let Some(frame) = first_frame(&picture) else {
+                    continue;
+                };
+                for found in names_twice_and_lines_over_names(&frame) {
+                    wrong.push(format!("{name} without {hide:?}: {found}"));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]

@@ -26,16 +26,28 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod lock;
+mod recipe;
 mod task;
+mod update;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, CHANGED_FILES, FEATURES_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
-    WAYS_AT_ONCE, WAY_TIMEOUT,
+    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
+    RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
+};
+pub use lock::RunLock;
+pub use recipe::{
+    apply_said_recipe, apply_said_recipe_in_run, recipe_task, SaidRecipe, RECIPE_TASK,
+    SENTENCE_LIMIT,
 };
 pub use task::{
     estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
     FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+};
+pub use update::{
+    apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,
+    update_task, MAP_LOOKS_DIFFERENT, UPDATE_TASK,
 };
 pub use way::{apply_way, apply_way_in_run};
 
@@ -116,6 +128,123 @@ pub struct Recipe {
     /// Up to 6 function ids that get a block although the exact picture
     /// leaves them out. Each is covered by some feature.
     pub show: Vec<String>,
+    /// Whether each shown feature's way is drawn as a line. A recipe
+    /// stored before this field existed reads as `Off`.
+    #[serde(default)]
+    pub ways: Ways,
+}
+
+/// How the ways through features are drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ways {
+    /// Only the way of the feature being walked.
+    #[default]
+    Off,
+    /// Each shown feature's way as a line from block to block, in the
+    /// order of its stops, also when no feature is walked.
+    Lines,
+}
+
+impl Ways {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ways::Off => "off",
+            Ways::Lines => "lines",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<Ways> {
+        [Ways::Off, Ways::Lines]
+            .into_iter()
+            .find(|ways| ways.as_str() == text)
+    }
+}
+
+/// The recipe fields the person chose (`Store::set_recipe_edits`). Each
+/// one set wins over the agent's recipe; the rest stay the agent's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeEdits {
+    pub arrangement: Option<Arrangement>,
+    /// Feature keys, from the back of the picture to the front. Keys that
+    /// are gone are dropped and new features are added at the end.
+    pub order: Option<Vec<String>>,
+    /// A key that is gone or hidden falls back to the first in the order.
+    pub lead: Option<String>,
+    /// Whether each feature's way is drawn as a line.
+    pub ways: Option<Ways>,
+}
+
+impl RecipeEdits {
+    pub fn is_empty(&self) -> bool {
+        self == &RecipeEdits::default()
+    }
+}
+
+/// Which picture the map shows first for a project. The person's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShownBy {
+    /// The picture by feature.
+    #[default]
+    WhatItDoes,
+    /// The exact picture of web app and server.
+    WhereItRuns,
+    /// The building of folders.
+    Folder,
+}
+
+impl ShownBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShownBy::WhatItDoes => "what-it-does",
+            ShownBy::WhereItRuns => "where-it-runs",
+            ShownBy::Folder => "folder",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<ShownBy> {
+        [ShownBy::WhatItDoes, ShownBy::WhereItRuns, ShownBy::Folder]
+            .into_iter()
+            .find(|shown_by| shown_by.as_str() == text)
+    }
+
+    /// The choices offered: "where it runs" only for a project with a web
+    /// app and a server (`has_parts`).
+    pub fn offered(has_parts: bool) -> &'static [ShownBy] {
+        if has_parts {
+            &[ShownBy::WhatItDoes, ShownBy::WhereItRuns, ShownBy::Folder]
+        } else {
+            &[ShownBy::WhatItDoes, ShownBy::Folder]
+        }
+    }
+}
+
+/// The words the agent is asked to write in. The person's choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Words {
+    /// For someone new to programming.
+    #[default]
+    Plain,
+    /// For a programmer who is new to this project.
+    Programmer,
+}
+
+impl Words {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Words::Plain => "plain",
+            Words::Programmer => "programmer",
+        }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<Words> {
+        [Words::Plain, Words::Programmer]
+            .into_iter()
+            .find(|words| words.as_str() == text)
+    }
 }
 
 /// One stop on the way through a feature (filled in by the second task).
@@ -195,6 +324,12 @@ pub struct Feature {
     /// The person hid it (`Store::hide_feature`). `Store::explained` keeps
     /// it out of the picture, in `Explained::hidden`.
     pub hidden: bool,
+    /// None of its functions is in the map now (say, another branch is
+    /// checked out). Worked out each time the features are read, never
+    /// stored: the feature stays as it is and comes back by itself when
+    /// its code is in the map again. `Store::explained` keeps it out of
+    /// the picture, in `Explained::gone`, and no agent is asked about it.
+    pub gone: bool,
 }
 
 impl Feature {
@@ -220,6 +355,13 @@ pub struct Explained {
     /// The features the person hid, in their stored order. They are in
     /// neither `features` nor the recipe, and can be shown again.
     pub hidden: Vec<Feature>,
+    /// The shown features whose code is gone from the map (`Feature::gone`),
+    /// in their stored order. They are in neither `features` nor the
+    /// recipe, and come back when their code does.
+    pub gone: Vec<Feature>,
+    /// The recipe fields that are the person's (`arrangement`, `order`,
+    /// `lead`, `ways`), not the agent's.
+    pub recipe_edited: Vec<String>,
 }
 
 /// A part of an answer that was not stored, and why.
@@ -1106,6 +1248,7 @@ fn finish_recipe(
         lead,
         home,
         show,
+        ways: Ways::Off,
     }
 }
 
@@ -1155,14 +1298,14 @@ fn check_recipe(
             .any(|(k, functions, _)| *k == key && functions.iter().any(|f| f == id))
     };
 
-    for field in raw.keys() {
+    for field in crate::json_order::keys(raw) {
         if !matches!(
             field.as_str(),
-            "arrangement" | "order" | "lead" | "home" | "show"
+            "arrangement" | "order" | "lead" | "home" | "show" | "ways"
         ) {
             leave_out(
                 format!("recipe {field}"),
-                "a recipe has only arrangement, order, lead, home and show",
+                "a recipe has only arrangement, order, lead, home, show and ways",
             );
         }
     }
@@ -1215,7 +1358,7 @@ fn check_recipe(
     match raw.get("home") {
         None | Some(Value::Null) => {}
         Some(Value::Object(entries)) => {
-            for (function, key) in entries {
+            for (function, key) in crate::json_order::entries(entries) {
                 let what = format!("recipe home {function}");
                 let Some(id) = resolve(function) else {
                     leave_out(what, "no function of the project has this id");
@@ -1262,7 +1405,22 @@ fn check_recipe(
         Some(_) => leave_out("recipe show".to_string(), "it is not a list of ids"),
     }
 
-    let recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    let ways = match raw.get("ways") {
+        None | Some(Value::Null) => Ways::Off,
+        Some(value) => match value.as_str().and_then(Ways::from_name) {
+            Some(ways) => ways,
+            None => {
+                leave_out(
+                    format!("recipe ways {value}"),
+                    "it is \"off\" or \"lines\"; off is used",
+                );
+                Ways::Off
+            }
+        },
+    };
+
+    let mut recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    recipe.ways = ways;
     (recipe, dropped, false)
 }
 
@@ -1759,5 +1917,22 @@ mod tests {
         assert!(default_used);
         assert_eq!(dropped.len(), 1);
         assert_eq!(recipe.order, ["b", "a"]);
+    }
+
+    #[test]
+    fn ways_are_off_or_lines() {
+        let a = vec!["f1".to_string()];
+        let features: Vec<(&str, &[String], usize)> = vec![("a", &a, 0)];
+        let resolve = |id: &str| Some(id.to_string());
+        let check = |ways: Value| {
+            let raw = serde_json::json!({ "ways": ways });
+            let (recipe, dropped, _) = check_recipe(Some(&raw), &features, &resolve);
+            (recipe.ways, dropped.len())
+        };
+        assert_eq!(check(serde_json::json!("lines")), (Ways::Lines, 0));
+        assert_eq!(check(serde_json::json!("off")), (Ways::Off, 0));
+        assert_eq!(check(serde_json::json!("everywhere")), (Ways::Off, 1));
+        assert_eq!(check(serde_json::json!(true)), (Ways::Off, 1));
+        assert_eq!(check(Value::Null), (Ways::Off, 0));
     }
 }

@@ -14,9 +14,10 @@ use gpui::{canvas, Global};
 use und_core::agents::{self, Found};
 
 use super::*;
+use crate::anim::button::{ButtonTracker, Ms};
 use crate::canvas::agent_pick::{
-    build_agent_pick, short_version, AgentHit, AgentInput, AgentKey, AgentRow, Current, Listed,
-    TypedLine, MOST_AGENTS, REFUSED_RELATIVE,
+    build_agent_pick, short_version, AgentHit, AgentInput, AgentKey, AgentRow, Cost, Current,
+    Listed, Project, TypedLine, MOST_AGENTS, REFUSED_RELATIVE,
 };
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::PartsColors;
@@ -99,6 +100,26 @@ pub(in crate::views) struct OpenLine {
     since: Instant,
 }
 
+/// The key of the button at `position` of the window.
+fn agent_key_at(memo: &Rc<RefCell<AgentMemo>>, position: Point<Pixels>) -> Option<AgentKey> {
+    let memo = memo.borrow();
+    let origin = memo.origin?;
+    let at = (
+        f32::from(position.x) - origin.x,
+        f32::from(position.y) - origin.y,
+    );
+    memo.hits
+        .iter()
+        .find(|hit| {
+            let a = hit.area;
+            at.0 >= a.origin.x
+                && at.0 < a.origin.x + a.size.width
+                && at.1 >= a.origin.y
+                && at.1 < a.origin.y + a.size.height
+        })
+        .map(|hit| hit.key)
+}
+
 /// What the last painted screen left for the mouse.
 #[derive(Default)]
 pub(in crate::views) struct AgentMemo {
@@ -110,8 +131,14 @@ pub(in crate::views) struct AgentMemo {
 pub(in crate::views) struct AgentScreen {
     shown_since: Cell<Option<Instant>>,
     press: Option<(AgentKey, Instant)>,
+    /// What the pointer does to the buttons, and its clock.
+    tracker: ButtonTracker<AgentKey>,
+    clock: Instant,
     pub(in crate::views) line: Option<OpenLine>,
     pub(in crate::views) memo: Rc<RefCell<AgentMemo>>,
+    /// What explaining the open project costs with no agent's own tokens,
+    /// and how many calls it makes: worked out off the main thread.
+    pub(in crate::views) cost: Option<(usize, usize)>,
 }
 
 impl AgentScreen {
@@ -119,8 +146,11 @@ impl AgentScreen {
         Self {
             shown_since: Cell::new(None),
             press: None,
+            tracker: ButtonTracker::new(),
+            clock: Instant::now(),
             line: None,
             memo: Rc::new(RefCell::new(AgentMemo::default())),
+            cost: None,
         }
     }
 
@@ -133,6 +163,10 @@ impl AgentScreen {
         });
         since.elapsed().as_secs_f32()
     }
+
+    fn now_ms(&self) -> Ms {
+        self.clock.elapsed().as_secs_f64() * 1000.0
+    }
 }
 
 impl ShellWindow {
@@ -142,7 +176,37 @@ impl ShellWindow {
         self.themes_open = false;
         self.themes_closing = false;
         self.agent_screen = Some(AgentScreen::new());
+        self.work_out_cost(cx);
         cx.notify();
+    }
+
+    /// What explaining the open project costs, off the main thread, from
+    /// the tasks und would write. Nothing with no open project.
+    fn work_out_cost(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let root = proj.root.clone();
+        let index = Arc::clone(&proj.index);
+        let working = cx.background_executor().spawn(async move {
+            let store =
+                und_core::store::Store::open(&und_core::store::Store::default_path(&root)).ok()?;
+            let estimate = und_core::explain::estimate(&index, &store, &root, 0).ok()?;
+            Some((
+                estimate.task_a + estimate.tasks_b + estimate.answers,
+                estimate.calls,
+            ))
+        });
+        cx.spawn(async move |this, cx| {
+            let cost = working.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(screen) = this.agent_screen.as_mut() {
+                    screen.cost = cost;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The screen, while it shows.
@@ -167,6 +231,9 @@ impl ShellWindow {
             )
         });
         let memo = screen.memo.clone();
+        let buttons = screen.tracker.beats(screen.now_ms(), reduce_motion);
+        let over_button = screen.tracker.over().is_some();
+        let buttons_move = screen.tracker.moving(screen.now_ms());
         let settings = cx.global::<ThemeStore>().settings.clone();
         let found = found_agents(cx).map(<[Found]>::to_vec);
         let listed = match &found {
@@ -178,18 +245,37 @@ impl ShellWindow {
                     .map(|agent| AgentRow {
                         name: agent.agent.name.to_string(),
                         version: agent.version.as_deref().and_then(short_version),
+                        overhead: agent.agent.overhead_tokens,
                     })
                     .collect(),
             ),
         };
         let current = current_of(&settings.agent, found.as_deref(), &settings);
         let command = match &settings.agent {
-            AgentChoice::Command(words) => Some(command_line(words)),
+            AgentChoice::Command(words) => Some((
+                command_line(words),
+                words
+                    .first()
+                    .map(|program| program_name(program))
+                    .unwrap_or_default(),
+            )),
             _ => None,
         };
+        // The open project's picture and what explaining it costs.
+        let project = self.project.as_ref();
+        let picture = project.and_then(|proj| self.parts.picture(&proj.root));
+        let project_name = project.map(|proj| {
+            proj.root.file_name().map_or_else(
+                || proj.root.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        });
+        let cost = self.agent_screen.as_ref().and_then(|screen| screen.cost);
+        let mode = theme.mode;
         let spend = settings.spend;
-        // The caret blinks while the line is open; the keys arrive at first.
-        if !reduce_motion && (line.is_some() || t < 3.0 || press.is_some()) {
+        // The keys arrive at first, the caret blinks while the line is
+        // open, and the light travels along the bridges.
+        if buttons_move || !reduce_motion {
             let handle = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = handle.update(cx, |_, cx| cx.notify());
@@ -205,7 +291,21 @@ impl ShellWindow {
                 let input = AgentInput {
                     listed: &listed,
                     current,
-                    command: command.as_deref(),
+                    command: command
+                        .as_ref()
+                        .map(|(line, program)| (line.as_str(), program.as_str())),
+                    project: picture.as_deref().map(|picture| Project {
+                        scene: &picture.scene,
+                        words: &picture.words,
+                    }),
+                    cost: cost
+                        .zip(project_name.as_deref())
+                        .map(|((tokens, calls), project)| Cost {
+                            project,
+                            tokens,
+                            calls,
+                        }),
+                    mode,
                     spend,
                     line: line.as_ref().map(|(text, refused, since)| TypedLine {
                         text,
@@ -217,6 +317,7 @@ impl ShellWindow {
                     t,
                     reduce_motion,
                     press,
+                    buttons: &buttons,
                 };
                 let frame = build_agent_pick(&input, &WindowMeasure { window });
                 paint_ops(&frame.ops, origin, window, cx);
@@ -228,7 +329,13 @@ impl ShellWindow {
         .absolute()
         .inset_0();
 
-        let on_release = cx.weak_entity();
+        let (on_down, on_move, on_release, on_leave) = (
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+        );
+        let (down_memo, move_memo) = (memo.clone(), memo.clone());
         Some(
             div()
                 .id("agent-pick")
@@ -238,26 +345,54 @@ impl ShellWindow {
                 .h_full()
                 .overflow_hidden()
                 .bg(rgb(theme.canvas_bg))
-                .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
-                    let memo = memo.borrow();
-                    let Some(origin) = memo.origin else {
-                        return;
-                    };
-                    let at = (
-                        f32::from(event.position.x) - origin.x,
-                        f32::from(event.position.y) - origin.y,
-                    );
-                    let hit = memo.hits.iter().find(|hit| {
-                        let a = hit.area;
-                        at.0 >= a.origin.x
-                            && at.0 < a.origin.x + a.size.width
-                            && at.1 >= a.origin.y
-                            && at.1 < a.origin.y + a.size.height
+                .when(over_button, |screen| screen.cursor_pointer())
+                .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                    let key = agent_key_at(&down_memo, event.position);
+                    let _ = on_down.update(cx, |this, cx| {
+                        if let Some(screen) = this.agent_screen.as_mut() {
+                            let now = screen.now_ms();
+                            screen.tracker.mouse_down(key, now, |_| true);
+                            cx.notify();
+                        }
                     });
-                    if let Some(hit) = hit.copied() {
-                        drop(memo);
-                        let _ = on_release.update(cx, |this, cx| this.press_agent_key(hit.key, cx));
+                })
+                .on_mouse_move(move |event, _window, cx| {
+                    let key = agent_key_at(&move_memo, event.position);
+                    let _ = on_move.update(cx, |this, cx| {
+                        if let Some(screen) = this.agent_screen.as_mut() {
+                            let now = screen.now_ms();
+                            let rm = platform::reduce_motion_enabled();
+                            if !screen.tracker.pointer_moved(key, now, rm).is_empty()
+                                || screen.tracker.moving(now)
+                            {
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .on_hover(move |hovered: &bool, _window, cx| {
+                    if !*hovered {
+                        let _ = on_leave.update(cx, |this, cx| {
+                            if let Some(screen) = this.agent_screen.as_mut() {
+                                let now = screen.now_ms();
+                                let rm = platform::reduce_motion_enabled();
+                                screen.tracker.pointer_moved(None, now, rm);
+                                cx.notify();
+                            }
+                        });
                     }
+                })
+                .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
+                    let key = agent_key_at(&memo, event.position);
+                    let _ = on_release.update(cx, |this, cx| {
+                        if let Some(screen) = this.agent_screen.as_mut() {
+                            let now = screen.now_ms();
+                            screen.tracker.mouse_up(key, now);
+                        }
+                        if let Some(key) = key {
+                            this.press_agent_key(key, cx);
+                        }
+                    });
                 })
                 .child(screen)
                 .into_any_element(),
@@ -331,6 +466,9 @@ impl ShellWindow {
         };
         if screen.line.take().is_none() {
             self.agent_screen = None;
+            crate::sound::play(crate::sound::Moment::View);
+        } else {
+            crate::sound::play(crate::sound::Moment::Press);
         }
         cx.notify();
         true
@@ -344,6 +482,14 @@ impl ShellWindow {
             return;
         };
         screen.press = Some((key, Instant::now()));
+        crate::sound::play(match key {
+            AgentKey::Agent(n) if found.as_ref().is_none_or(|found| n >= found.len()) => {
+                crate::sound::Moment::Cannot
+            }
+            AgentKey::Other => crate::sound::Moment::Press,
+            AgentKey::Done => crate::sound::Moment::View,
+            _ => crate::sound::Moment::Select,
+        });
         match key {
             AgentKey::Agent(n) => {
                 let Some(agent) = found.as_ref().and_then(|found| found.get(n)) else {
@@ -410,6 +556,15 @@ impl ShellWindow {
         cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Command(words)));
         cx.notify();
     }
+}
+
+/// The file name of a program: `/opt/tools/my-agent` is `my-agent`.
+fn program_name(program: &str) -> String {
+    program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_string()
 }
 
 /// What is lit for the choice `agent` among the agents `found`.

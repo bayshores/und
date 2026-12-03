@@ -12,6 +12,7 @@ mod canvas;
 mod catchup;
 mod config;
 mod platform;
+mod sound;
 mod state;
 mod syntax;
 mod theme;
@@ -156,9 +157,12 @@ fn register_menus(cx: &mut App) {
 }
 
 fn main() {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
     let args = parse_launch_args();
     let glass = platform::detect_glass_support();
     let settings = AppSettings::load();
+    sound::start(settings.sounds, settings.sound_loudness);
 
     Application::new()
         .with_assets(UndAssets)
@@ -171,11 +175,9 @@ fn main() {
             let mut store = ThemeStore::new(settings, initial_mode, glass.uses_translucency());
             if let Some(ref override_id) = args.theme_override {
                 if let Some(tokens) = ThemeTokens::builtin(override_id) {
-                    store.settings.mode_override = Some(tokens.mode);
-                    match tokens.mode {
-                        ThemeMode::Dark => store.settings.dark_theme = override_id.clone(),
-                        ThemeMode::Light => store.settings.light_theme = override_id.clone(),
-                    }
+                    store
+                        .settings
+                        .select_theme(override_id.clone(), tokens.mode);
                     store.active = tokens;
                 }
             }

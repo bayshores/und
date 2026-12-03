@@ -234,6 +234,9 @@ impl ExplainRun {
                     self.features = Some(keys);
                     polled.stored = true;
                 }
+                // Only an update sends it, and the picture leaves those
+                // features out on its own.
+                JobEvent::Gone(_) => {}
                 JobEvent::Reading(key) => self.reading.push(key),
                 JobEvent::WayStored(key) => {
                     self.reading.retain(|k| *k != key);
@@ -648,7 +651,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "tell me what this project does not now use another agent"
+            "Explain it Not now Other agent"
         );
         let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Explain));
         assert_eq!(
@@ -865,7 +868,7 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "try again show the exact picture"
+            "Try again Exact picture"
         );
         assert_eq!(
             state.explain_key("enter"),

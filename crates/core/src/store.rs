@@ -16,19 +16,58 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::{anyhow, bail, Result};
+use rusqlite::{params, Connection, TransactionBehavior};
 
-use crate::explain::{check_name, strip_controls, Explained, Feature, FeatureBody, NewFeature};
+use crate::explain::{
+    check_name, strip_controls, Arrangement, Explained, Feature, FeatureBody, NewFeature,
+    RecipeEdits, ShownBy, Ways, Words,
+};
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
+use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
+use crate::und_folder::{
+    make_folder, open_database, refuse_links, remove, set_disk_wait, switch_to_wal, DiskWait,
+    NoDiskWait,
+};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
 
+/// The keys of `meta` whose values an agent or a person wrote (`und
+/// enrich`'s tour among them). In a database someone else made they read
+/// as missing and cannot be written.
+const WORD_KEYS: [&str; 8] = [
+    "explain_summary",
+    "explain_recipe",
+    "explain_agent",
+    "recipe_edits",
+    "shown_by",
+    "explain_words",
+    "tour",
+    "words_dropped",
+];
+
+/// How long a connection waits for another und program that is writing to
+/// the same map, before it gives up with "database is busy". Set on every
+/// connection in `Store::open`, and only there.
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    /// The database was made by the person running und (`trust.rs`).
+    /// When not, what an agent or a person wrote in it reads as nothing,
+    /// and nothing of the kind is written to it.
+    mine: bool,
+    /// The `screens` table has the `label` column. When a map from before
+    /// it cannot be given the column (another program kept it busy for
+    /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
+    /// without it.
+    screens_label: bool,
+    /// The file is in WAL mode. Only then may a commit skip waiting for
+    /// the disk (`DiskWait`).
+    wal: bool,
 }
 
 /// A file's cached facts, still as JSON text.
@@ -63,20 +102,54 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        if let Some(dir) = db_path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create the folder {}", dir.display()))?;
-            // Keep our data out of the user's git history.
-            let ignore_file = dir.join(".gitignore");
-            if dir.file_name().is_some_and(|n| n == DATA_DIR) && !ignore_file.exists() {
-                let _ = std::fs::write(&ignore_file, "*\n");
-            }
+        Store::open_as(db_path, &key_for_store()?)
+    }
+
+    /// Delete the database at `db_path`, someone else's map, and make a
+    /// new, empty one of the person's own. A scan fills it.
+    pub fn start_fresh(db_path: &Path) -> Result<Store> {
+        // Without the person's key, the new map would be no one's: delete
+        // nothing.
+        let key = key_for_store()?;
+        // Through a linked `.und`, the files deleted would be elsewhere.
+        refuse_links(db_path)?;
+        // The old map's screenshots may go later, once und can prove the
+        // map is gone everywhere (`screen_sweep`).
+        crate::screen_sweep::note_fresh(db_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db_path.as_os_str().to_owned();
+            path.push(suffix);
+            remove(Path::new(&path))?;
         }
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("could not open the database {}", db_path.display()))?;
+        Store::open_as(db_path, &key)
+    }
+
+    /// True when the person running und made this database. When false,
+    /// the features, summaries, lessons, names and choices in it read as
+    /// none, and `trust::NotYours` is the error of every write of them.
+    pub fn is_mine(&self) -> bool {
+        self.mine
+    }
+
+    /// `Store::open` as the person with `key`.
+    pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
+        // A `.und` folder that came with a project could point und, through
+        // a link, at any file of the person.
+        if let Some(dir) = db_path.parent() {
+            make_folder(dir)?;
+        }
+        let (conn, made_now) = open_database(db_path)?;
+        // Before the first statement: switching to WAL is a write too.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        set_disk_wait(&conn, DiskWait::Full)?;
+        let wal = switch_to_wal(&conn)?;
+        // Making the tables and the upgrades below can be done again: in
+        // WAL mode they do not wait for the disk. See `DiskWait`.
+        if wal {
+            set_disk_wait(&conn, DiskWait::Normal)?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS files (
                  path TEXT PRIMARY KEY,
                  hash TEXT NOT NULL,
@@ -95,7 +168,8 @@ impl Store {
                  exported INTEGER NOT NULL,
                  signature TEXT,
                  doc TEXT,
-                 loc INTEGER
+                 loc INTEGER,
+                 body_hash TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
@@ -150,6 +224,16 @@ impl Store {
                  used_exact INTEGER NOT NULL DEFAULT 0,
                  outcome TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS screens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 image_hash TEXT NOT NULL,
+                 function TEXT NOT NULL,
+                 file TEXT NOT NULL,
+                 file_hash TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 label TEXT,
+                 added_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS feature_edits (
                  key TEXT NOT NULL,
                  field TEXT NOT NULL,
@@ -163,9 +247,12 @@ impl Store {
              );",
         )?;
 
-        let store = Store {
+        let mut store = Store {
             conn,
             path: db_path.to_path_buf(),
+            mine: false,
+            screens_label: true,
+            wal,
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -182,13 +269,148 @@ impl Store {
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
         }
 
+        // Upgrade older databases that predate `nodes.body_hash`. The
+        // column is empty until the next scan, which writes every node
+        // again; an empty hash means "not known", never "changed".
+        let has_body_hash = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "body_hash")
+        };
+        if !has_body_hash {
+            store
+                .conn
+                .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
+        }
+
+        // Upgrade a `screens` table from before `screens.label`.
+        store.screens_label = store.give_screens_a_label()?;
+
         // Facts made by an older extractor are no longer trusted.
         let current = EXTRACTOR_VERSION.to_string();
         if store.meta("extractor_version")?.as_deref() != Some(current.as_str()) {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
+        // From here on, every commit waits until it is on the disk, except
+        // the scan's own (`save_scan`): the words, edits, screenshots and
+        // choices in this file cannot be made again by a scan.
+        set_disk_wait(&store.conn, DiskWait::Full)?;
+        store.mine = store.whose(key, made_now)?;
         Ok(store)
+    }
+
+    /// Whether the database is the person's with `key`: its seal fits. A
+    /// database made before seals existed is sealed now when it holds
+    /// nothing an agent or a person wrote in the explain tables, as every
+    /// database of und 0.1.0; one that holds such words is not.
+    fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
+        match (self.meta("map_id")?, self.meta("map_seal")?) {
+            (Some(id), Some(seal)) => Ok(is_map_id(&id) && key.seal(&id) == seal),
+            (None, None) => {
+                let words: i64 = self.conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM features) + (SELECT COUNT(*) FROM feature_edits)
+                          + (SELECT COUNT(*) FROM function_moves)
+                          + (SELECT COUNT(*) FROM explain_runs)
+                          + (SELECT COUNT(*) FROM meta WHERE key IN ('explain_summary',
+                             'explain_recipe', 'explain_agent', 'recipe_edits', 'shown_by',
+                             'explain_words'))",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if words > 0 {
+                    return Ok(false);
+                }
+                if !made_now {
+                    self.drop_unknown_words()?;
+                }
+                let id = new_map_id();
+                self.set_meta("map_seal", &key.seal(&id))?;
+                self.set_meta("map_id", &id)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Before a database of unknown origin is sealed: keep the exact map,
+    /// and drop what a scan does not check. The file cache is emptied (the
+    /// next scan reads every file again), and the words of `und enrich`
+    /// (summaries, lessons, names, tour) are deleted. So are the trail, the
+    /// pins and the marks next to it in `.und` (`trail.db`, `pins.json`,
+    /// `understood.json`): they hold no map id, so nothing tells whose
+    /// they are. When any of these was there, `take_dropped_words` says so
+    /// once. (Next to a database und makes new, the folder is left as it
+    /// is: und may have written a trail a moment before.)
+    fn drop_unknown_words(&mut self) -> Result<()> {
+        const BESIDE: [&str; 5] = [
+            "trail.db",
+            "trail.db-wal",
+            "trail.db-shm",
+            "pins.json",
+            "understood.json",
+        ];
+        let beside: Vec<PathBuf> = match self
+            .path
+            .parent()
+            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
+        {
+            Some(dir) => BESIDE.iter().map(|name| dir.join(name)).collect(),
+            None => Vec::new(),
+        };
+        let files_there = beside
+            .iter()
+            .any(|path| std::fs::symlink_metadata(path).is_ok());
+        let words: i64 = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
+                  + (SELECT COUNT(*) FROM group_names)
+                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')
+                  + (SELECT COUNT(*) FROM screens)",
+            [],
+            |row| row.get(0),
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
+             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';
+             DELETE FROM screens;",
+        )?;
+        if words > 0 || files_there {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        for path in &beside {
+            // A link is removed itself; what it points at stays.
+            remove(path)?;
+        }
+        Ok(())
+    }
+
+    /// True once after und sealed an older database and deleted the words
+    /// `und enrich` had written into it; then `trust::DROPPED_WORDS` is
+    /// the sentence to show.
+    pub fn take_dropped_words(&self) -> Result<bool> {
+        if !self.mine || self.meta("words_dropped")?.is_none() {
+            return Ok(false);
+        }
+        self.remove_meta("words_dropped")?;
+        Ok(true)
+    }
+
+    /// An error unless the database is the person's own.
+    fn own(&self) -> Result<()> {
+        if self.mine {
+            Ok(())
+        } else {
+            Err(NotYours.into())
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -196,6 +418,9 @@ impl Store {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        if !self.mine && WORD_KEYS.contains(&key) {
+            return Ok(None);
+        }
         let mut statement = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
         let mut rows = statement.query(params![key])?;
         Ok(match rows.next()? {
@@ -205,6 +430,9 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -214,6 +442,9 @@ impl Store {
     }
 
     pub fn remove_meta(&self, key: &str) -> Result<()> {
+        if WORD_KEYS.contains(&key) {
+            self.own()?;
+        }
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
         Ok(())
@@ -240,6 +471,9 @@ impl Store {
 
     /// Every cached file: path -> (hash, facts).
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -259,14 +493,37 @@ impl Store {
     }
 
     /// Save the result of a scan in one transaction: either all of it is
-    /// written or none of it.
+    /// written or none of it. The transaction takes the write lock at its
+    /// start (immediate), so another und program that is writing makes
+    /// this one wait for the busy timeout, instead of failing halfway.
+    ///
+    /// The next scan makes all of it again, so in WAL mode this commit
+    /// does not wait for the disk (`DiskWait::Normal`).
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        if !self.wal {
+            return Self::write_scan(&mut self.conn, changed, removed, graph);
+        }
+        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+        let saved = Self::write_scan(no_wait.conn(), changed, removed, graph);
+        let back = no_wait.end();
+        saved?;
+        back
+    }
+
+    fn write_scan(
+        conn: &mut Connection,
+        changed: &[FileToSave],
+        removed: &[String],
+        graph: &Graph,
+    ) -> Result<()> {
+        #[cfg(test)]
+        tests::in_write_scan(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
@@ -295,8 +552,8 @@ impl Store {
             tx.execute("DELETE FROM edges", [])?;
             let mut insert_node = tx.prepare(
                 "INSERT INTO nodes (id, kind, subkind, name, path, start_line, end_line,
-                                    parent, exported, signature, doc, loc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                    parent, exported, signature, doc, loc, body_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for node in &graph.nodes {
                 insert_node.execute(params![
@@ -312,6 +569,7 @@ impl Store {
                     node.signature,
                     node.doc,
                     node.loc,
+                    node.body_hash,
                 ])?;
             }
             let mut insert_edge = tx.prepare(
@@ -370,7 +628,7 @@ impl Store {
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
-                    signature, doc, loc
+                    signature, doc, loc, body_hash
              FROM nodes {where_clause}"
         );
         let mut statement = self.conn.prepare(&sql)?;
@@ -390,6 +648,7 @@ impl Store {
                 doc: row.get(10)?,
                 summary: None,
                 loc: row.get(11)?,
+                body_hash: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -421,6 +680,119 @@ impl Store {
     }
 
     /// Source file path -> the hash of its content at the last scan.
+    /// The file of the function or class `id` on the map, and the hash
+    /// that file has now. `None` when the map has no such function.
+    pub(crate) fn function_file(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT n.path, f.hash FROM nodes n JOIN files f ON f.path = n.path
+             WHERE n.id = ?1 AND n.kind IN ('function', 'class')",
+        )?;
+        let mut rows = statement.query(params![id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    }
+
+    /// Adds `screens.label` to a table from before it. `false` when the
+    /// table has no such column and cannot be given one now: then it is
+    /// read without it.
+    fn give_screens_a_label(&self) -> Result<bool> {
+        let has_label = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(screens)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "label")
+        };
+        Ok(has_label
+            || self
+                .conn
+                .execute("ALTER TABLE screens ADD COLUMN label TEXT", [])
+                .is_ok())
+    }
+
+    /// Stores a screenshot's row (`screens::add`); its number.
+    pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
+        self.own()?;
+        self.conn.execute(
+            "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                screen.image_hash,
+                screen.function,
+                screen.file,
+                screen.file_hash,
+                screen.source.as_str(),
+                screen.label,
+                screen.added_at
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.mark_changed()?;
+        Ok(id)
+    }
+
+    /// Every screenshot row, oldest first; none in a map someone else
+    /// made. Rows with a source und does not know are left out.
+    pub(crate) fn screen_rows(&self) -> Result<Vec<crate::screens::Screen>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(if self.screens_label {
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at
+                 FROM screens ORDER BY id"
+        } else {
+            "SELECT id, image_hash, function, file, file_hash, source, NULL, added_at
+                 FROM screens ORDER BY id"
+        })?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut screens = Vec::new();
+        for row in rows {
+            let ((id, image_hash, function, file), file_hash, source, label, added_at) = row?;
+            let Some(source) = crate::screens::Source::from_name(&source) else {
+                continue;
+            };
+            screens.push(crate::screens::Screen {
+                id,
+                image_hash,
+                function,
+                file,
+                file_hash,
+                source,
+                label: label.as_deref().and_then(crate::screens::label),
+                added_at,
+                image: PathBuf::new(),
+            });
+        }
+        Ok(screens)
+    }
+
+    /// Deletes the screenshot row `id`; `false` when there was none.
+    pub(crate) fn remove_screen(&self, id: i64) -> Result<bool> {
+        self.own()?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM screens WHERE id = ?1", params![id])?;
+        if removed > 0 {
+            self.mark_changed()?;
+        }
+        Ok(removed > 0)
+    }
+
     pub fn file_hashes(&self) -> Result<HashMap<String, String>> {
         let mut statement = self.conn.prepare("SELECT path, hash FROM files")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -430,6 +802,9 @@ impl Store {
     /// File path -> its AI-written description. Only descriptions written
     /// for the file as it is now: a changed file has none.
     pub fn summaries(&self) -> Result<HashMap<String, String>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT s.path, s.summary FROM summaries s
              JOIN files f ON f.path = s.path AND f.hash = s.hash",
@@ -440,6 +815,9 @@ impl Store {
 
     /// Group key -> the name an AI gave that group of files.
     pub fn group_names(&self) -> Result<BTreeMap<String, GroupName>> {
+        if !self.mine {
+            return Ok(BTreeMap::new());
+        }
         let mut statement = self
             .conn
             .prepare("SELECT key, name, about FROM group_names")?;
@@ -462,7 +840,10 @@ impl Store {
         names: &[(String, GroupName)],
         current: &BTreeSet<String>,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO group_names (key, name, about) VALUES (?1, ?2, ?3)
@@ -486,7 +867,10 @@ impl Store {
 
     /// Save descriptions as (path, hash of the file they describe, text).
     pub fn save_summaries(&mut self, summaries: &[(String, String, String)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO summaries (path, hash, summary) VALUES (?1, ?2, ?3)
@@ -502,6 +886,7 @@ impl Store {
 
     /// Save the lesson for one file (JSON), tied to the file's content.
     pub fn save_lesson(&self, path: &str, hash: &str, lesson: &str) -> Result<()> {
+        self.own()?;
         self.conn.execute(
             "INSERT INTO lessons (path, hash, lesson) VALUES (?1, ?2, ?3)
              ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, lesson = excluded.lesson",
@@ -513,6 +898,9 @@ impl Store {
     /// The lesson for a file (JSON), if one was written for the file as
     /// it is now.
     pub fn lesson(&self, path: &str) -> Result<Option<String>> {
+        if !self.mine {
+            return Ok(None);
+        }
         let mut statement = self.conn.prepare(
             "SELECT l.lesson FROM lessons l
              JOIN files f ON f.path = l.path AND f.hash = l.hash WHERE l.path = ?1",
@@ -526,6 +914,9 @@ impl Store {
 
     /// File path -> its lesson (JSON), for files unchanged since it was written.
     pub fn lessons(&self) -> Result<HashMap<String, String>> {
+        if !self.mine {
+            return Ok(HashMap::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT l.path, l.lesson FROM lessons l
              JOIN files f ON f.path = l.path AND f.hash = l.hash",
@@ -548,6 +939,7 @@ impl Store {
         agent_version: Option<&str>,
         estimate: u64,
     ) -> Result<i64> {
+        self.own()?;
         self.conn.execute(
             "INSERT INTO explain_runs (agent, agent_version, started_at, estimate, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -588,6 +980,9 @@ impl Store {
 
     /// The tokens agents used on this project so far, over all runs.
     pub fn explain_tokens_used(&self) -> Result<u64> {
+        if !self.mine {
+            return Ok(0);
+        }
         let used: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(used), 0) FROM explain_runs",
             [],
@@ -602,6 +997,9 @@ impl Store {
     /// checked in `stale_files`. A feature stays when a file changes; it
     /// is only marked.
     pub fn features(&self) -> Result<Vec<Feature>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
         let mut statement = self.conn.prepare(
             "SELECT key, name, about, place, body, agent, made_at, run FROM features
              ORDER BY place, key",
@@ -623,6 +1021,7 @@ impl Store {
                 stale_files: Vec::new(),
                 edited: Vec::new(),
                 hidden: false,
+                gone: false,
             })
         })?;
         let mut features = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -688,6 +1087,18 @@ impl Store {
             feature.edited.push(field);
         }
         self.apply_moves(&mut features, &by_key)?;
+        // Gone: it names functions, and none of them is in the map now.
+        let mut in_map = self.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+        for feature in &mut features {
+            let mut any = false;
+            for id in &feature.body.functions {
+                if in_map.exists(params![id])? {
+                    any = true;
+                    break;
+                }
+            }
+            feature.gone = !feature.body.functions.is_empty() && !any;
+        }
         Ok(features)
     }
 
@@ -731,8 +1142,12 @@ impl Store {
             if !feature.body.functions.contains(&function) {
                 feature.body.functions.push(function);
             }
+            // A file the target was itself checked with as it is now (an
+            // update of the target saw the moved function) is not out of
+            // date because the move is older.
+            let checked_now = feature.files.contains(&path) && !feature.stale_files.contains(&path);
             insert_sorted(&mut feature.files, &path);
-            if now.as_deref() != Some(hash.as_str()) {
+            if now.as_deref() != Some(hash.as_str()) && !checked_now {
                 insert_sorted(&mut feature.stale_files, &path);
             }
         }
@@ -778,6 +1193,7 @@ impl Store {
     /// agent's is shown again. The name follows the rules of an agent's
     /// name and must differ from every other shown feature's.
     pub fn rename_feature(&self, key: &str, name: Option<&str>) -> Result<()> {
+        self.own()?;
         self.stored_feature(key)?;
         let name = name.map(clean_person_text).unwrap_or_default();
         if name.is_empty() {
@@ -805,6 +1221,7 @@ impl Store {
     /// Hide a feature from the picture, or show it again. A hidden
     /// feature stays stored and is listed in `Explained::hidden`.
     pub fn hide_feature(&self, key: &str, hidden: bool) -> Result<()> {
+        self.own()?;
         if hidden {
             self.stored_feature(key)?;
             self.conn.execute(
@@ -825,6 +1242,7 @@ impl Store {
     /// agent said. Moving it back to the only feature the agent put it in
     /// removes the move.
     pub fn move_function(&self, function: &str, to_key: &str) -> Result<()> {
+        self.own()?;
         let path: Option<String> = self
             .conn
             .prepare("SELECT path FROM nodes WHERE id = ?1 AND kind = 'function'")?
@@ -872,6 +1290,23 @@ impl Store {
         self.mark_changed()
     }
 
+    /// The moves the person made: (function id, key of the feature it was
+    /// moved to), by function id. A move whose function or feature is gone
+    /// is left out, as `features` leaves it out.
+    pub fn function_moves(&self) -> Result<Vec<(String, String)>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT m.function, m.feature FROM function_moves m
+             JOIN nodes n ON n.id = m.function AND n.kind = 'function'
+             JOIN features f ON f.key = m.feature
+             ORDER BY m.function",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// An error unless the agent's answer stored a feature with `key`.
     fn stored_feature(&self, key: &str) -> Result<()> {
         let found: i64 = self.conn.query_row(
@@ -899,10 +1334,14 @@ impl Store {
         // hidden, the first shown feature in the order leads.
         let (hidden, features): (Vec<Feature>, Vec<Feature>) =
             features.into_iter().partition(|feature| feature.hidden);
+        // So do features whose code is gone from the map; they come back
+        // when it does.
+        let (gone, features): (Vec<Feature>, Vec<Feature>) =
+            features.into_iter().partition(|feature| feature.gone);
         let recipe = self
             .meta("explain_recipe")?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        let recipe = crate::explain::stored_recipe(recipe.as_ref(), &features);
+        let (recipe, recipe_edited) = self.recipe_with_edits(recipe, &features)?;
         let agent = match self.meta("explain_agent")? {
             Some(agent) => agent,
             None => first_agent,
@@ -913,7 +1352,170 @@ impl Store {
             features,
             recipe,
             hidden,
+            gone,
+            recipe_edited,
         }))
+    }
+
+    /// The agent's stored recipe with the person's fields put over it one
+    /// by one, then checked and completed against the shown features.
+    /// Returns the recipe and the names of the fields that are the
+    /// person's: a `lead` that is gone or hidden is not.
+    fn recipe_with_edits(
+        &self,
+        agent: Option<serde_json::Value>,
+        features: &[Feature],
+    ) -> Result<(crate::explain::Recipe, Vec<String>)> {
+        let edits = self.recipe_edits()?;
+        if edits.is_empty() {
+            let recipe = crate::explain::stored_recipe(agent.as_ref(), features);
+            return Ok((recipe, Vec::new()));
+        }
+        // A recipe und cannot read counts as none: the person's fields
+        // then go over und's default.
+        let mut raw = match agent {
+            Some(serde_json::Value::Object(raw)) => raw,
+            _ => serde_json::Map::new(),
+        };
+        let mut edited = Vec::new();
+        if let Some(arrangement) = edits.arrangement {
+            raw.insert("arrangement".into(), arrangement.as_str().into());
+            edited.push("arrangement".to_string());
+        }
+        if let Some(order) = &edits.order {
+            raw.insert("order".into(), order.clone().into());
+            edited.push("order".to_string());
+        }
+        if let Some(lead) = &edits.lead {
+            if features.iter().any(|feature| &feature.key == lead) {
+                raw.insert("lead".into(), lead.as_str().into());
+                edited.push("lead".to_string());
+            } else {
+                raw.remove("lead");
+            }
+        }
+        if let Some(ways) = edits.ways {
+            raw.insert("ways".into(), ways.as_str().into());
+            edited.push("ways".to_string());
+        }
+        let raw = serde_json::Value::Object(raw);
+        let recipe = crate::explain::stored_recipe(Some(&raw), features);
+        Ok((recipe, edited))
+    }
+
+    /// The recipe fields the person chose for this project. A value that
+    /// is not one und knows counts as not chosen: a `.und` folder can come
+    /// with a project someone else made.
+    pub fn recipe_edits(&self) -> Result<RecipeEdits> {
+        if !self.mine {
+            return Ok(RecipeEdits::default());
+        }
+        let Some(text) = self.meta("recipe_edits")? else {
+            return Ok(RecipeEdits::default());
+        };
+        let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(&text) else {
+            return Ok(RecipeEdits::default());
+        };
+        let key = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .map(clean_person_text)
+                .filter(|key| !key.is_empty())
+        };
+        Ok(RecipeEdits {
+            arrangement: raw
+                .get("arrangement")
+                .and_then(|value| serde_json::from_value::<Arrangement>(value.clone()).ok()),
+            order: raw.get("order").and_then(|value| {
+                value
+                    .as_array()
+                    .map(|keys| keys.iter().filter_map(key).collect())
+            }),
+            lead: raw.get("lead").and_then(key),
+            // Stored as "off" or "lines"; the first version stored a bool.
+            ways: match raw.get("ways") {
+                Some(serde_json::Value::String(name)) => Ways::from_name(name),
+                Some(serde_json::Value::Bool(lines)) => {
+                    Some(if *lines { Ways::Lines } else { Ways::Off })
+                }
+                _ => None,
+            },
+        })
+    }
+
+    /// Store the recipe fields the person chose; a field left `None` is the
+    /// agent's again. The agent's own recipe is not changed.
+    pub fn set_recipe_edits(&self, edits: &RecipeEdits) -> Result<()> {
+        self.own()?;
+        if edits.is_empty() {
+            self.remove_meta("recipe_edits")?;
+            return self.mark_changed();
+        }
+        let mut raw = serde_json::Map::new();
+        if let Some(arrangement) = edits.arrangement {
+            raw.insert("arrangement".into(), arrangement.as_str().into());
+        }
+        if let Some(order) = &edits.order {
+            raw.insert("order".into(), order.clone().into());
+        }
+        if let Some(lead) = &edits.lead {
+            raw.insert("lead".into(), lead.as_str().into());
+        }
+        if let Some(ways) = edits.ways {
+            raw.insert("ways".into(), ways.as_str().into());
+        }
+        let raw = crate::json_order::sorted(serde_json::Value::Object(raw));
+        self.set_meta("recipe_edits", &raw.to_string())?;
+        self.mark_changed()
+    }
+
+    /// Which picture the map shows first. Not chosen (or a value und does
+    /// not know): the picture by feature when features are stored, else
+    /// the building of folders. Whether "where it runs" can be shown is
+    /// the caller's to check (`ShownBy::offered`).
+    pub fn shown_by(&self) -> Result<ShownBy> {
+        if !self.mine {
+            return Ok(ShownBy::Folder);
+        }
+        if let Some(shown_by) = self
+            .meta("shown_by")?
+            .and_then(|text| ShownBy::from_name(&text))
+        {
+            return Ok(shown_by);
+        }
+        let features: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM features", [], |row| row.get(0))?;
+        Ok(if features > 0 {
+            ShownBy::WhatItDoes
+        } else {
+            ShownBy::Folder
+        })
+    }
+
+    pub fn set_shown_by(&self, shown_by: ShownBy) -> Result<()> {
+        self.own()?;
+        self.set_meta("shown_by", shown_by.as_str())?;
+        self.mark_changed()
+    }
+
+    /// The words the agent is asked to write in; `Plain` unless the person
+    /// chose otherwise.
+    pub fn words(&self) -> Result<Words> {
+        if !self.mine {
+            return Ok(Words::Plain);
+        }
+        Ok(self
+            .meta("explain_words")?
+            .and_then(|text| Words::from_name(&text))
+            .unwrap_or_default())
+    }
+
+    /// Choose the words for the next questions to the agent. The stored
+    /// features keep the words they were written in.
+    pub fn set_words(&self, words: Words) -> Result<()> {
+        self.own()?;
+        self.set_meta("explain_words", words.as_str())
     }
 
     /// Replace the stored features with a checked answer, in one
@@ -929,8 +1531,11 @@ impl Store {
         recipe_json: &str,
         features: &[NewFeature],
     ) -> Result<()> {
+        self.own()?;
         let made_at = now_ms();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             // What is stored now: key -> (name, about, place, body, agent),
             // and key -> its files with their hashes.
@@ -1041,7 +1646,10 @@ impl Store {
         body: &str,
         files: &[(String, String)],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE features SET body = ?2 WHERE key = ?1",
             params![key, body],
@@ -1050,6 +1658,44 @@ impl Store {
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)",
             )?;
+            for (path, hash) in files {
+                insert.execute(params![key, path, hash])?;
+            }
+        }
+        tx.commit()?;
+        self.mark_changed()
+    }
+
+    /// Store a checked update of one feature, in one transaction: its
+    /// body, the agent's sentence when the answer had a good one, the run
+    /// and the time, and its files with the hashes they have now (the
+    /// old ones are dropped, so the feature is no longer out of date).
+    /// Its key, name and place stay as they are, and so do the user's
+    /// edits.
+    pub(crate) fn save_update(
+        &mut self,
+        key: &str,
+        about: Option<&str>,
+        body: &str,
+        files: &[(String, String)],
+        run: i64,
+    ) -> Result<()> {
+        self.own()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE features SET body = ?2, about = COALESCE(?3, about), run = ?4, made_at = ?5
+             WHERE key = ?1",
+            params![key, body, about, run, now_ms()],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("no feature has the key {key}");
+        }
+        tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
+        {
+            let mut insert =
+                tx.prepare("INSERT INTO feature_files (key, path, hash) VALUES (?1, ?2, ?3)")?;
             for (path, hash) in files {
                 insert.execute(params![key, path, hash])?;
             }
@@ -1201,6 +1847,193 @@ fn escape_like(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A map from before `screens.label` that cannot be written (here a
+    /// connection that may only read) is read without the column.
+    #[test]
+    fn screens_without_the_label_are_read_when_it_cannot_be_added() {
+        let db = std::env::temp_dir().join(format!("und-store-label-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE screens (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, image_hash TEXT NOT NULL,
+                     function TEXT NOT NULL, file TEXT NOT NULL, file_hash TEXT NOT NULL,
+                     source TEXT NOT NULL, added_at INTEGER NOT NULL);
+                 INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
+                 VALUES ('ab', 'src/a.ts#f', 'src/a.ts', 'cd', 'agent', 1);",
+            )
+            .unwrap();
+        drop(writer);
+        let reader =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut store = Store {
+            conn: reader,
+            path: db.clone(),
+            mine: true,
+            screens_label: true,
+            wal: false,
+        };
+        store.screens_label = store.give_screens_a_label().unwrap();
+        assert!(!store.screens_label);
+        let rows = store.screen_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, None);
+        assert_eq!(rows[0].function, "src/a.ts#f");
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn every_connection_waits_for_the_busy_timeout_of_the_store() {
+        let db = std::env::temp_dir().join(format!("und-store-busy-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let store = Store::open(&db).unwrap();
+        let waits: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(waits, BUSY_TIMEOUT.as_millis() as i64);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    use std::cell::Cell;
+
+    use crate::und_folder::{disk_wait, NO_WAL};
+
+    thread_local! {
+        /// The disk wait `write_scan` ran with, on this thread.
+        static SEEN: Cell<Option<DiskWait>> = const { Cell::new(None) };
+        /// How the next `write_scan` on this thread ends: 0 as it should,
+        /// 1 with an error, 2 with a panic.
+        static SCAN_ENDS: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Called at the start of `write_scan`.
+    pub(super) fn in_write_scan(conn: &Connection) -> Result<()> {
+        SEEN.set(Some(disk_wait(conn)?));
+        match SCAN_ENDS.replace(0) {
+            1 => bail!("a scan that fails"),
+            2 => panic!("a scan that panics"),
+            _ => Ok(()),
+        }
+    }
+
+    fn fresh_db(name: &str) -> PathBuf {
+        let db = std::env::temp_dir().join(format!("und-store-{name}-{}.db", std::process::id()));
+        remove_db(&db);
+        db
+    }
+
+    fn remove_db(db: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    /// The scan runs without the disk wait, and every other write waits
+    /// again right after it: on a new database and on one opened again.
+    #[test]
+    fn only_the_scan_does_not_wait_for_the_disk() {
+        let db = fresh_db("wait");
+        for _ in 0..2 {
+            let mut store = Store::open(&db).unwrap();
+            assert!(store.wal);
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+            SEEN.set(None);
+            store.save_scan(&[], &[], &Graph::default()).unwrap();
+            assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        }
+        remove_db(&db);
+    }
+
+    /// A scan that fails or panics leaves the wait on for what comes next.
+    #[test]
+    fn a_failed_scan_leaves_the_disk_wait_on() {
+        let db = fresh_db("wait-fail");
+        let mut store = Store::open(&db).unwrap();
+        SCAN_ENDS.set(1);
+        assert!(store.save_scan(&[], &[], &Graph::default()).is_err());
+        assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SCAN_ENDS.set(2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.save_scan(&[], &[], &Graph::default())
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// The writes of what a scan cannot make again wait for the disk, also
+    /// right after a scan.
+    #[test]
+    fn words_screens_and_features_wait_for_the_disk() {
+        let db = fresh_db("wait-words");
+        let mut store = Store::open(&db).unwrap();
+        assert!(store.is_mine());
+        let graph = Graph::default();
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.set_meta("shown_by", "feature").unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        let screen = crate::screens::Screen {
+            id: 0,
+            image_hash: "ab".to_string(),
+            function: "src/a.ts#f".to_string(),
+            file: "src/a.ts".to_string(),
+            file_hash: "cd".to_string(),
+            source: crate::screens::Source::Person,
+            label: None,
+            added_at: 1,
+            image: PathBuf::new(),
+        };
+        store.add_screen(&screen).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.save_features(1, "agent", "about", "{}", &[]).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// Where SQLite cannot use WAL, nothing skips the disk wait: a commit
+    /// that does not wait could break the whole file there.
+    #[test]
+    fn without_wal_every_commit_waits_for_the_disk() {
+        let db = fresh_db("no-wal");
+        NO_WAL.set(true);
+        let mut store = Store::open(&db).unwrap();
+        NO_WAL.set(false);
+        assert!(!store.wal);
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SEEN.set(None);
+        store.save_scan(&[], &[], &Graph::default()).unwrap();
+        assert_eq!(SEEN.get(), Some(DiskWait::Full));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// SQLite keeps another mode, without an error, when WAL is not
+    /// possible (here a database in memory): `switch_to_wal` says so.
+    #[test]
+    fn switch_to_wal_reads_the_mode_sqlite_kept() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!switch_to_wal(&conn).unwrap());
+    }
+
     #[test]
     fn the_print_of_the_files_changes_with_a_file_and_only_then() {
         let db = std::env::temp_dir().join(format!("und-store-print-{}.db", std::process::id()));
@@ -1274,6 +2107,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(42),
+                    body_hash: None,
                 },
                 Node {
                     id: "src/Button.tsx".to_string(),
@@ -1289,6 +2123,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(15),
+                    body_hash: None,
                 },
             ],
             edges: vec![Edge {

@@ -1,0 +1,25 @@
+{
+  "key": "looking-at-past-scans",
+  "about": "the app shows a gallery of your photos",
+  "functions": [
+    "src/gallery.ts#showPhotos",
+    "src/gallery.ts#loadThumbnails",
+    "src/api.ts#listScans"
+  ],
+  "requests": [
+    "GET /photos"
+  ],
+  "way": [
+    {
+      "at": "src/gallery.ts#showPhotos",
+      "line": 3,
+      "text": "this is where the gallery opens"
+    },
+    {
+      "at": "src/api.ts#listScans",
+      "line": 21,
+      "text": "this asks for the scans"
+    }
+  ],
+  "notes": []
+}

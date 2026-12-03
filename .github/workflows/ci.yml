@@ -37,10 +37,22 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      # The built web page depends only on the files in `ui/`. A run whose
+      # `ui/` matches an earlier run takes that run's page and skips
+      # pnpm, Node and the build. The install alone waited 26 to 53
+      # seconds on the npm registry in some runs.
+      - name: Restore the built web UI
+        id: ui-cache
+        uses: actions/cache@v4
+        with:
+          path: ui/dist
+          key: ui-dist-${{ runner.os }}-${{ hashFiles('ui/**') }}
+      - if: steps.ui-cache.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@v4
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - if: steps.ui-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
@@ -49,6 +61,7 @@ jobs:
       # now gives up after 15 seconds, and a failed install is tried once
       # more with the default settings.
       - name: Build the web UI
+        if: steps.ui-cache.outputs.cache-hit != 'true'
         working-directory: ui
         shell: bash
         run: |
@@ -88,8 +101,16 @@ jobs:
         run: cargo fmt --all --check
       - name: Lints
         run: cargo clippy --all-targets -- -D warnings
+      # On Windows, the core tests got slower with more test threads: 25 s
+      # with one, 20 s with two, 38 to 42 s with four (the default on
+      # the runner) and 52 s with eight. Each test's database syncs to
+      # disk on every write, and on the runner those syncs slow each
+      # other down. Two threads run fastest there.
       - name: Tests
-        run: cargo test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then export RUST_TEST_THREADS=2; fi
+          cargo test
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
@@ -100,24 +121,79 @@ jobs:
     name: GPUI desktop app (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # No debug info: the tests do not need it, and the saved build of
+      # GPUI and its libraries is much smaller without it.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # The system libraries GPUI builds against, and ALSA for the app's
+      # sounds (rodio's cpal).
+      GPUI_PACKAGES: >-
+        libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev
+        libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+        pkg-config
     steps:
       - uses: actions/checkout@v4
+      # Downloading the packages took 8 seconds from a fast mirror and up
+      # to 111 seconds from a slow one. The downloaded packages are kept,
+      # keyed on the package list and the runner image, so a run on the
+      # same image installs them without the network. After an image
+      # update, a run starts from the newest kept packages of the same
+      # list, and apt downloads only what changed.
+      - name: Name the package cache
+        id: apt-key
+        run: |
+          list=$(echo "$GPUI_PACKAGES" | sha256sum | cut -c1-16)
+          echo "prefix=gpui-apt-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
+          echo "key=gpui-apt-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - name: Restore the downloaded packages
+        id: apt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/gpui-debs
+          key: ${{ steps.apt-key.outputs.key }}
+          restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libvulkan-dev \
-            pkg-config
+          installed=no
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
+            # The kept packages can include newer versions of packages the
+            # image already has (apt upgraded them for a library). apt, not
+            # dpkg, installs them in the order their dependencies need.
+            # (Not --no-download: apt counts copying a local file as one.)
+            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
+              installed=yes
+            else
+              echo "::warning::The kept packages did not install; downloading them instead."
+            fi
+          fi
+          if [ "$installed" = no ]; then
+            # apt takes a kept package when its version is still the one
+            # to install, and downloads the others.
+            mkdir -p ~/gpui-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              -o Dir::Cache::archives="$HOME/gpui-debs" \
+              -o APT::Keep-Downloaded-Packages=true $GPUI_PACKAGES
+            sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
+            # Keep only the versions now installed, so a later run on this
+            # image never gets two versions of one package.
+            for deb in ~/gpui-debs/*.deb; do
+              name=$(dpkg-deb -f "$deb" Package)
+              if [ "$(dpkg-deb -f "$deb" Version)" != "$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null)" ]; then
+                sudo rm -f "$deb"
+              fi
+            done
+          fi
+          echo "$(ls ~/gpui-debs | wc -l) packages kept, $(du -sh ~/gpui-debs | cut -f1)"
+      # Saved right away, not at the end of the job: a newer push cancels
+      # the run, and a cancelled job saves nothing at its end.
+      - name: Save the downloaded packages
+        if: steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/gpui-debs
+          key: ${{ steps.apt-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

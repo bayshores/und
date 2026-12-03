@@ -81,12 +81,43 @@ pub fn apply_way_in_run(
         run,
         ..ExplainReport::default()
     };
+    let checked = check_way(&facts, stops, answer.get("notes"), &mut report);
+    let files: Vec<(String, String)> = checked
+        .files
+        .into_iter()
+        .filter_map(|path| Some((path.clone(), hashes.get(&path)?.clone())))
+        .collect();
+
+    let mut body = feature.body;
+    body.way = checked.way;
+    body.notes = checked.notes;
+    store.save_way(key, &serde_json::to_string(&body)?, &files)?;
+    report.stored = vec![key.to_string()];
+    Ok(report)
+}
+
+/// A way and notes that passed the checks, with the files they point at.
+pub(super) struct CheckedWay {
+    pub way: Vec<Stop>,
+    pub notes: Vec<Note>,
+    pub files: BTreeSet<String>,
+}
+
+/// Check the stops of a way and its notes (`None` or `null` for none).
+/// Bad ones are dropped into `report` with a reason; a way left with
+/// fewer than 2 stops is dropped as a whole.
+pub(super) fn check_way(
+    facts: &Facts,
+    stops: &[Value],
+    notes_value: Option<&Value>,
+    report: &mut ExplainReport,
+) -> CheckedWay {
     let mut files: BTreeSet<String> = BTreeSet::new();
     let mut way: Vec<Stop> = Vec::new();
     for (number, entry) in stops.iter().enumerate() {
         let label = format!("stop {}", number + 1);
         report.references += 1;
-        match check_point(&facts, entry) {
+        match check_point(facts, entry) {
             Ok(_) if way.len() >= STOPS_KEPT => report.dropped.push(Dropped {
                 what: label,
                 reason: format!("at most {STOPS_KEPT} stops are kept"),
@@ -118,7 +149,7 @@ pub fn apply_way_in_run(
     }
 
     let mut notes: Vec<Note> = Vec::new();
-    let raw_notes = match answer.get("notes") {
+    let raw_notes = match notes_value {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(notes)) => notes.as_slice(),
         Some(_) => {
@@ -137,7 +168,7 @@ pub fn apply_way_in_run(
             Some("fact") => Ok(NoteKind::Fact),
             _ => Err("its kind is \"warning\" or \"fact\"".to_string()),
         };
-        match (check_point(&facts, entry), kind) {
+        match (check_point(facts, entry), kind) {
             (Ok(_), Ok(_)) if notes.len() >= NOTES_KEPT => report.dropped.push(Dropped {
                 what: label,
                 reason: format!("at most {NOTES_KEPT} notes are kept"),
@@ -173,17 +204,7 @@ pub fn apply_way_in_run(
         .filter_map(|id| facts.file_of(id))
         .collect();
     files.retain(|file| kept.contains(file));
-    let files: Vec<(String, String)> = files
-        .into_iter()
-        .filter_map(|path| Some((path.clone(), hashes.get(&path)?.clone())))
-        .collect();
-
-    let mut body = feature.body;
-    body.way = way;
-    body.notes = notes;
-    store.save_way(key, &serde_json::to_string(&body)?, &files)?;
-    report.stored = vec![key.to_string()];
-    Ok(report)
+    CheckedWay { way, notes, files }
 }
 
 /// A stop or a note's place and text: (function id, line, text, file),

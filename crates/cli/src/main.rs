@@ -13,10 +13,12 @@ use und_core::{scan, ScanOptions, ScanReport};
 
 mod agents_note;
 mod answers;
+mod closed_pipe;
 mod explain;
 mod mcp;
 mod pins;
 mod prompt;
+mod screens;
 #[cfg(test)]
 mod testing;
 mod trail;
@@ -55,6 +57,10 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
+        /// Delete the map that came with the project and make your own.
+        /// Use it when someone else made the map.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Read the project, then show its map in your web browser.
     Serve {
@@ -136,8 +142,12 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Run the agent. Shows the cost and asks first, unless --yes.
-        #[arg(long, conflicts_with_all = ["task", "answer", "agents"])]
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents"])]
         run: bool,
+        /// Ask the agent again only about the features that are out of
+        /// date. Shows the cost and asks first, unless --yes.
+        #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents", "json"])]
+        update: bool,
         /// The agent to run: `claude` (Claude Code) or `codex` (Codex).
         /// Defaults to the first one found on this computer.
         #[arg(long, conflicts_with = "command")]
@@ -149,8 +159,8 @@ enum Command {
         /// standard input and prints its answer.
         #[arg(long)]
         command: Option<String>,
-        /// With --run: do not ask before spending tokens.
-        #[arg(long, requires = "run")]
+        /// With --run or --update: do not ask before spending tokens.
+        #[arg(long, requires = "spend")]
         yes: bool,
         /// Print the task for any AI (the copy-and-paste way): the list of
         /// functions, or with --feature the code of one feature.
@@ -167,6 +177,8 @@ enum Command {
         /// With --answer: read the answer from this file.
         #[arg(long, requires = "answer")]
         file: Option<PathBuf>,
+        #[command(flatten)]
+        edits: Box<explain::Edits>,
         /// List the agents und knows, and which are on this computer.
         #[arg(long)]
         agents: bool,
@@ -295,6 +307,12 @@ enum Command {
         #[command(subcommand)]
         command: TrailCommand,
     },
+    /// Screenshots of your app, each showing one function. und takes
+    /// none itself; they are kept in your settings folder.
+    Screenshot {
+        #[command(subcommand)]
+        command: ScreenshotCommand,
+    },
     /// Ask the map a question.
     Query {
         /// What to ask.
@@ -340,6 +358,36 @@ enum PinCommand {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScreenshotCommand {
+    /// Add a PNG, JPEG or WebP image as a screenshot of one function. und
+    /// keeps a clean copy in your settings folder, never in the project.
+    Add {
+        /// The image file.
+        image: PathBuf,
+        /// The function or class it shows: a name (`createScan`) or a full
+        /// id as `und query` prints it (`src/api.ts#createScan`).
+        #[arg(long)]
+        at: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Show the screenshots of this project, with their numbers.
+    List {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Take a screenshot away, by the number `und screenshot list` shows.
+    Remove {
+        id: i64,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -393,6 +441,12 @@ enum ExportFormat {
 }
 
 fn main() -> ExitCode {
+    // Judge each project's map with the person's own key (`trust`).
+    und_core::trust::use_person_settings();
+    closed_pipe::end_quietly(command)
+}
+
+fn command() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Scan {
@@ -401,7 +455,8 @@ fn main() -> ExitCode {
             force,
             files,
             unlinked,
-        } => run_scan(path, db, force, files, unlinked),
+            fresh,
+        } => run_scan(path, db, force, files, unlinked, fresh),
         Command::Query {
             what,
             name,
@@ -416,6 +471,7 @@ fn main() -> ExitCode {
             json,
         } => run_pack(&task, &path, db, tokens, json),
         Command::Pin { command } => run_pin(command),
+        Command::Screenshot { command } => run_screenshot(command),
         Command::PromptPack { path, always } => {
             if always || prompt::is_on(std::env::var(prompt::SWITCH).ok().as_deref()) {
                 // A hook must never stop the agent: say why on standard
@@ -455,6 +511,7 @@ fn main() -> ExitCode {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,
@@ -462,12 +519,14 @@ fn main() -> ExitCode {
             feature,
             answer,
             file,
+            edits,
             agents,
             json,
         } => explain::run(explain::Options {
             path,
             db,
             run,
+            update,
             agent,
             command,
             yes,
@@ -477,6 +536,7 @@ fn main() -> ExitCode {
             file,
             agents,
             json,
+            edits,
         }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
         Command::Rehearse {
@@ -514,7 +574,11 @@ fn run_scan(
     force: bool,
     list_files: bool,
     list_unlinked: bool,
+    fresh: bool,
 ) -> Result<()> {
+    if fresh {
+        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+    }
     let report = scan(&ScanOptions {
         root: path,
         db_path: db,
@@ -544,6 +608,14 @@ fn run_scan(
         println!();
     }
     print_report(&report);
+    let store = Store::open(&report.db_path)?;
+    if !store.is_mine() {
+        println!("\n{}", und_core::trust::NotYours);
+    }
+    if store.take_dropped_words()? {
+        println!("\n{}", und_core::trust::DROPPED_WORDS);
+    }
+    screens::sweep_after_scan();
     Ok(())
 }
 
@@ -676,6 +748,10 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
         );
     }
     let store = Store::open(&db_path)?;
+    // Not scanned here: what a foreign map holds is not shown.
+    if !store.is_mine() {
+        return Err(und_core::trust::NotYours.into());
+    }
     print!("{}", query_text(what, &store, name)?);
     Ok(())
 }
@@ -704,6 +780,16 @@ fn run_pin(command: PinCommand) -> Result<()> {
         }
         PinCommand::Remove { files, path } => pins::remove(&mcp::project_root(&path)?, &files)?,
         PinCommand::List { path, db } => pins::list(&mcp::project_root(&path)?, db.as_deref())?,
+    };
+    print!("{said}");
+    Ok(())
+}
+
+fn run_screenshot(command: ScreenshotCommand) -> Result<()> {
+    let said = match command {
+        ScreenshotCommand::Add { image, at, path } => screens::add(&image, &at, &path)?,
+        ScreenshotCommand::List { path } => screens::list(&path)?,
+        ScreenshotCommand::Remove { id, path } => screens::remove(id, &path)?,
     };
     print!("{said}");
     Ok(())
@@ -764,7 +850,7 @@ fn run_trail(command: TrailCommand) -> Result<()> {
 fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     let file = agents_note::target(path);
     let shown = file.display();
-    if agents_note::has_note(&file) {
+    if agents_note::has_note(&file)? {
         println!("{shown} already has the note about und's map. Nothing to do.");
         return Ok(());
     }
@@ -1139,8 +1225,18 @@ fn run_export(
     let store = Store::open(&report.db_path)?;
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
+    // A file in the project folder under the format's own name may have
+    // come with the project as a link: it is never written through. A
+    // place the person named with --out is theirs, and written as given:
+    // they typed the path, so a link there is followed.
+    let default_place = out.is_none();
     let write = |file: &PathBuf, text: &str| {
-        std::fs::write(file, text).with_context(|| format!("could not write {}", file.display()))
+        if default_place {
+            und_core::project_file::write(file, text)
+        } else {
+            std::fs::write(file, text)
+                .with_context(|| format!("could not write {}", file.display()))
+        }
     };
 
     match format {

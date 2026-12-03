@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::sound::{self, Loudness, Moment};
 use crate::theme::{EditorPreference, ThemeId, ThemeMode, ThemeStore, ThemeTokens};
 use crate::theme_import;
 
@@ -27,6 +28,7 @@ impl ThemesPopover {
     }
 
     fn select_theme(&mut self, id: ThemeId, mode: ThemeMode, cx: &mut Context<Self>) {
+        sound::play(Moment::Select);
         self.status_message = None;
         cx.update_global::<ThemeStore, _>(|store, _| {
             store.select_theme(id, mode);
@@ -36,6 +38,7 @@ impl ThemesPopover {
     }
 
     fn follow_system(&mut self, cx: &mut Context<Self>) {
+        sound::play(Moment::Select);
         self.status_message = None;
         cx.update_global::<ThemeStore, _>(|store, _| {
             store.follow_system_appearance();
@@ -45,6 +48,7 @@ impl ThemesPopover {
     }
 
     fn select_editor(&mut self, pref: EditorPreference, cx: &mut Context<Self>) {
+        sound::play(Moment::Select);
         cx.update_global::<ThemeStore, _>(|store, _| {
             store.set_editor(pref);
         });
@@ -330,6 +334,7 @@ impl ThemesPopover {
                         el.hover(|s| s.text_color(rgb(theme.text_secondary)))
                     })
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        sound::play(Moment::Select);
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.set_less_motion(wants_less);
                         });
@@ -410,6 +415,77 @@ impl ThemesPopover {
                     .text_size(px(12.5))
                     .text_color(rgb(theme.text_primary))
                     .child(said),
+            )
+            .into_any_element()
+    }
+
+    /// "Sounds": off, or on at one of three loudnesses. Apart from
+    /// "motion": less motion keeps the sounds. A choice plays a sound at
+    /// its new loudness, so the person hears what they picked.
+    fn render_sound_switch(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let now = settings.sounds.then_some(settings.sound_loudness);
+        let choices = std::iter::once(None).chain(Loudness::ALL.map(Some));
+        let buttons = choices.map(|choice| {
+            let label = choice.map_or("off", Loudness::word);
+            let selected = now == choice;
+            div()
+                .id(SharedString::from(format!("sounds-{label}")))
+                .h(px(26.0))
+                .px(px(12.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(if selected {
+                    rgb(theme.text_primary)
+                } else {
+                    rgb(theme.text_muted)
+                })
+                .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
+                .when(!selected, |el| {
+                    el.hover(|s| s.text_color(rgb(theme.text_secondary)))
+                })
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.update_global::<ThemeStore, _>(|store, _| {
+                        let loudness = choice.unwrap_or(store.settings.sound_loudness);
+                        store.set_sounds(choice.is_some(), loudness);
+                    });
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }))
+                .child(label)
+        });
+        div()
+            .px(px(18.0))
+            .h(px(48.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child("sounds"),
+            )
+            .child(
+                div()
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(buttons),
             )
             .into_any_element()
     }
@@ -616,6 +692,7 @@ impl Render for ThemesPopover {
                     .child(msg.clone())
             }))
             .child(self.render_motion_switch(&theme, cx))
+            .child(self.render_sound_switch(&theme, cx))
             .child(
                 div()
                     .px(px(18.0))

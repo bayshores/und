@@ -51,6 +51,9 @@ depends = [
   "libxkbcommon0",
   "libxkbcommon-x11-0",
   "libvulkan1",
+  # The app's sounds. Ubuntu 24.04 and newer name the library package
+  # libasound2t64.
+  "libasound2t64 | libasound2",
 ]
 
 [wix]

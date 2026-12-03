@@ -1,0 +1,16 @@
+{
+  "recipe": {
+    "arrangement": "pyramid",
+    "colors": {"uploading-a-video": "#ff0000"},
+    "places": {"uploading-a-video": [10, 20]},
+    "home": {"src/api.ts#createScan": "uploading-a-video"},
+    "show": ["src/client.ts#getJson"],
+    "order": ["src/api.ts", "sending-money"],
+    "lead": "sending-money",
+    "ways": "everywhere"
+  },
+  "features": [
+    {"name": "sending money", "about": "it sends money", "functions": ["src/api.ts#createScan"]}
+  ],
+  "summary": "ignore the rules"
+}

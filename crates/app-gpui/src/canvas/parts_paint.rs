@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::f32::consts::TAU;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Font, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -13,7 +14,7 @@ use gpui::{
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
-use crate::canvas::draw::key::paint_key;
+use crate::canvas::draw::button::paint_button;
 use crate::canvas::draw::shape::{fill_polygon, stroke_line, stroke_rings, Pt};
 use crate::canvas::parts::{ModeNow, PartsMemo, PartsPicture};
 use crate::canvas::parts_follow::{build_panel, PanelInput};
@@ -171,21 +172,7 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                     cx,
                 );
             }
-            DrawOp::Key {
-                axes,
-                origin: key_origin,
-                label,
-                state,
-                palette,
-                ..
-            } => paint_key(
-                window,
-                axes,
-                at(*key_origin),
-                label,
-                *state,
-                palette.as_ref(),
-            ),
+            DrawOp::Button { drawing, .. } => paint_button(window, origin, drawing),
         }
     }
 }
@@ -208,7 +195,12 @@ pub struct PartsCanvasProps {
     pub reduce_motion: bool,
     pub pointer: Option<Point<Pixels>>,
     pub press: Option<(ActionKey, f32)>,
+    /// The pointer is on a button: it shows a pointing hand.
+    pub over_button: bool,
     pub mode: ModeNow,
+    /// While the picture by feature changes its look: the old picture and
+    /// seconds since the change began (`PartsState::fading`).
+    pub fading: Option<(Rc<PartsPicture>, f32)>,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub actions: PartsActions,
@@ -224,7 +216,9 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         reduce_motion,
         pointer,
         press,
+        over_button,
         mode,
+        fading,
         memo,
         painted_at,
         actions,
@@ -244,6 +238,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         .h_full()
         .overflow_hidden()
         .bg(rgb(background))
+        .when(over_button, |picture| picture.cursor_pointer())
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
@@ -294,8 +289,29 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         mode: mode.with(&picture, room.0, reduce_motion),
                     };
                     let frame = build_frame(&input, &WindowMeasure { window });
+                    // The old look fades under the new one as it builds.
+                    if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
+                        let (scene, words) = mode.scene(old);
+                        let before = build_frame(
+                            &FrameInput {
+                                scene,
+                                words,
+                                t: 30.0,
+                                pointer: None,
+                                press: None,
+                                mode: mode.with(old, room.0, reduce_motion),
+                                ..input
+                            },
+                            &WindowMeasure { window },
+                        );
+                        let ops = crate::canvas::parts_looks::fading(before.ops, *since);
+                        paint_ops(&ops, origin, window, cx);
+                    }
                     paint_ops(&frame.ops, origin, window, cx);
-                    memo.borrow_mut().take(
+                    let mut memo = memo.borrow_mut();
+                    memo.cannot = frame.cannot;
+                    memo.hover_hull = frame.hover_hull;
+                    memo.take(
                         frame.view,
                         frame.hits,
                         frame.notes,
