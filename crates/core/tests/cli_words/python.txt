@@ -1,11 +1,11 @@
-summary: It holds code in  and code in shop/.
+summary: It holds top-level code and code in shop/.
 
 {
   "source": "generated",
   "steps": [
     {
       "title": "What this project is",
-      "text": "A tiny Python project. The tests scan it and check how much of it gets linked. It holds code in  and code in shop/.",
+      "text": "A tiny Python project. The tests scan it and check how much of it gets linked. It holds top-level code and code in shop/.",
       "node": null,
       "view": "root",
       "page": "about"
@@ -38,7 +38,7 @@ summary: It holds code in  and code in shop/.
       "view": "layer:test"
     }
   ],
-  "explain": "A tiny Python project. It holds code in  and code in shop/. The top-level code starts in main.py. Much of the code relies on cart.py and pay.py. 1 test file checks it."
+  "explain": "A tiny Python project. It holds top-level code and code in shop/. The top-level code starts in main.py. Much of the code relies on cart.py and pay.py. 1 test file checks it."
 }
 
 [

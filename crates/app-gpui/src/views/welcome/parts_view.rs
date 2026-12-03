@@ -42,7 +42,7 @@ impl ShellWindow {
             // its blocks land, and "ready" with the last one.
             let (scene, _) = self.parts.mode_now().scene(&picture);
             let blocks = crate::canvas::parts_frame::rising_count(scene);
-            sound::picture_builds(Instant::now(), blocks, reduce_motion);
+            sound::picture_builds(Instant::now(), blocks, reduce_motion); // real clock: the sound player plays in real time
         }
         // Ask for the next frame only while something moves; the idle
         // motion stops while the window is not the active one.

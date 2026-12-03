@@ -882,3 +882,48 @@ fn starts_here_is_unified_between_overview_and_map() {
     let scripts_view = index.view("layer:scripts").unwrap();
     assert!(scripts_view.nodes.iter().all(|n| !n.starts));
 }
+
+/// Each view looks only at the links of its own nodes. That gives the
+/// same views as looking at every link of the map, for every view of
+/// every fixture.
+#[test]
+fn every_view_is_the_same_as_when_it_read_every_link() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let mut views = 0;
+    for entry in std::fs::read_dir(&fixtures).unwrap() {
+        let root = entry.unwrap().path();
+        if !root.is_dir() {
+            continue;
+        }
+        let db = std::env::temp_dir().join(format!(
+            "und-views-{}-{}.db",
+            root.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        let report = crate::scan(&crate::ScanOptions {
+            root: root.clone(),
+            db_path: Some(db.clone()),
+            force: true,
+        })
+        .unwrap();
+        let graph = crate::store::Store::open(&report.db_path)
+            .unwrap()
+            .load_graph()
+            .unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let index = GraphIndex::new(graph);
+        for (id, view) in index.all_views() {
+            let before = index.view_reading_every_link(&id).unwrap();
+            assert_eq!(
+                serde_json::to_value(&view).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "{}: {id}",
+                root.display()
+            );
+            views += 1;
+        }
+    }
+    assert!(views > 100, "{views} views");
+}
