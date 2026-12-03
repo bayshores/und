@@ -223,10 +223,35 @@ fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
         };
         let mut cursor = arguments.walk();
         let args: Vec<Node> = arguments.named_children(&mut cursor).collect();
+        let name_words = words(name);
+        let lower = name.to_lowercase();
+        let handler = args.get(1..).unwrap_or(&[]).iter().any(|arg| {
+            matches!(
+                arg.kind(),
+                "arrow_function" | "function_expression" | "function"
+            )
+        });
+        let server = receiver.is_some_and(|receiver| SERVER_NAMES.contains(&receiver));
+        let route_method = METHODS.contains(&lower.as_str()) || lower == "all";
+        let is_route = route_method && (handler || (server && args.len() >= 2));
         let positional_path = args
             .first()
             .and_then(|first| javascript_text(*first, bytes))
-            .and_then(|raw| normal_path(&raw));
+            .and_then(|raw| {
+                if let Some(path) = normal_path(&raw) {
+                    Some(path)
+                } else if is_route
+                    && server
+                    && !raw.is_empty()
+                    && !raw.starts_with('/')
+                    && !raw.contains("://")
+                    && !raw.chars().any(char::is_whitespace)
+                {
+                    normal_path(&format!("/{raw}"))
+                } else {
+                    None
+                }
+            });
         let (path, from_object, options_arg) = if let Some(path) = positional_path {
             (path, false, args.get(1).copied())
         } else if let Some(path) = args
@@ -244,17 +269,7 @@ fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
         } else {
             continue;
         };
-        let name_words = words(name);
-        let lower = name.to_lowercase();
-        let handler = args[1..].iter().any(|arg| {
-            matches!(
-                arg.kind(),
-                "arrow_function" | "function_expression" | "function"
-            )
-        });
-        let server = receiver.is_some_and(|receiver| SERVER_NAMES.contains(&receiver));
-        let route_method = METHODS.contains(&lower.as_str()) || lower == "all";
-        if !from_object && route_method && (handler || (server && args.len() >= 2)) {
+        if !from_object && is_route {
             found.push(RawHttp {
                 found: HttpUse {
                     method: (lower != "all").then(|| lower.to_uppercase()),
@@ -1210,6 +1225,26 @@ func register(mux *http.ServeMux, r chi.Router, g *gin.Engine) {
                 (Some("POST"), "/v1/items/*", Some("createItem")),
             ]
         );
+    }
+
+    #[test]
+    fn javascript_koa_routes_without_leading_slash_are_found() {
+        let source = r#"
+router.post("documents.list", auth(), async (ctx) => {
+    ctx.body = [];
+});
+$.get("data/items.json", function(d){});
+cache.get("session", (e,v)=>{});
+chrome.storage.local.get("settings", cb);
+export function helper() {
+    return api.get("not-a-path");
+}
+"#;
+        assert_eq!(
+            routes(Grammar::TypeScript, source),
+            [(Some("POST".to_string()), "/documents.list".to_string())]
+        );
+        assert!(requests(source).is_empty());
     }
 
     #[test]

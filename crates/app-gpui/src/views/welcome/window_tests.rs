@@ -3783,3 +3783,347 @@ fn the_keyboard_reads_the_code_in_the_tray(cx: &mut TestAppContext) {
         window.parts.block_code_at().is_none()
     });
 }
+
+/// The line under way 2 says what the Changes tab will show, on the very
+/// first open, and that tab then shows it (issue #405): here one file
+/// changed since the last commit, not "nothing changed since you last
+/// looked".
+#[gpui::test]
+fn way_two_tells_what_changed_since_the_last_commit_on_a_first_open(cx: &mut TestAppContext) {
+    use crate::canvas::ways_in::WayTwo;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("way-two-git");
+    let (window, cx) = open_window(&project, true, cx);
+    assert!(asks(&window, cx));
+    wait_for(&window, cx, "way 2 knows what changed", |window| {
+        window.ways_changed().is_some()
+    });
+    let (way, files) = window.read_with(cx, |window, _| window.ways_changed().unwrap());
+    assert_eq!(
+        way,
+        WayTwo::Changed {
+            files: 1,
+            since_last_commit: true
+        }
+    );
+    assert_eq!(files, ["src/format.ts"]);
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "way 2 opens the changes", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+    let listed = window.read_with(cx, |window, _| {
+        let changes = &window.project.as_ref().unwrap().changes;
+        changes.impact.as_ref().map(|impact| {
+            impact
+                .changed
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(listed, Some(vec!["src/format.ts".to_string()]));
+}
+
+/// In a folder that does not use Git, the line under way 2 says so in
+/// one plain sentence, and the Changes tab shows the same state, not a
+/// count of changes.
+#[gpui::test]
+fn way_two_says_a_folder_without_git_has_no_changes_to_show(cx: &mut TestAppContext) {
+    use crate::canvas::ways_in::WayTwo;
+    use crate::views::changes::{classify_changes_state, ChangesViewKind};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("way-two-no-git");
+    let (window, cx) = open_window(&project, true, cx);
+    assert!(asks(&window, cx));
+    wait_for(&window, cx, "way 2 knows what changed", |window| {
+        window.ways_changed().is_some()
+    });
+    let way = window.read_with(cx, |window, _| window.ways_changed().unwrap().0);
+    assert_eq!(way, WayTwo::NoGit);
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "way 2 opens the changes", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+    let kind = window.read_with(cx, |window, _| {
+        classify_changes_state(&window.project.as_ref().unwrap().changes)
+    });
+    assert_eq!(kind, ChangesViewKind::NotGitRepo);
+}
+
+/// After "not now", the exact picture keeps a way back to the person's
+/// agent where its other buttons are: "What it does", by a click or by
+/// its key, brings the offer back in the same visit (issue #427). With no
+/// agent chosen, there is no such button.
+#[gpui::test]
+fn not_now_keeps_a_way_back_to_the_agent(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("offer-again");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+    let offered = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone()) == Some(Step::Offer)
+        })
+    };
+    // The button of "What it does", in window coordinates, once drawn.
+    let way_back = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin?;
+            memo.hits
+                .iter()
+                .find(|hit| hit.target == Target::Key(ActionKey::ByFeature))
+                .map(|hit| {
+                    gpui::point(
+                        gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                        gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                    )
+                })
+        })
+    };
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // "Not now": the exact picture, with "What it does" among its buttons.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the way back is drawn", |window| {
+        window.parts.explain.is_none()
+            && window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::ByFeature))
+    });
+    let place = way_back(&window, cx).expect("the button is drawn");
+    cx.simulate_click(place, Modifiers::none());
+    wait_for(&window, cx, "a click brings the offer back", |window| {
+        window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // Its key does the same.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "not now again", |window| {
+        window.parts.explain.is_none()
+    });
+    cx.simulate_keystrokes("e");
+    wait_for(&window, cx, "the key brings the offer back", |window| {
+        window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // With no agent chosen there is nothing to offer, and no button.
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(way_back(&window, cx), None);
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.explain.is_none()));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Everything on the picture that a click does something to answers the
+/// pointer: the hand shows and it lights up. A word lights the thing it
+/// names but shows no hand, and a block whose code already shows (a click
+/// on it does nothing) gets neither. At two sizes of the window (#313).
+#[gpui::test]
+fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    use und_core::layout_parts::{BlockRef, PartsItem};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("hand");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    // Points at `at` (inside the picture) and lets a frame be drawn.
+    let point_at = |cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        for _ in 0..3 {
+            step(cx);
+        }
+    };
+    // Where each thing can be pointed at: the middle of each hit, and the
+    // middle of each block's roof and each bridge.
+    let places = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("painted");
+            let to_window =
+                |x: f32, y: f32| gpui::point(gpui::px(origin.x + x), gpui::px(origin.y + y));
+            let mut places: Vec<gpui::Point<gpui::Pixels>> = memo
+                .hits
+                .iter()
+                .map(|hit| {
+                    to_window(
+                        hit.area.origin.x + hit.area.size.width / 2.0,
+                        hit.area.origin.y + hit.area.size.height / 2.0,
+                    )
+                })
+                .collect();
+            let view = memo.view.expect("a view");
+            let picture = window
+                .parts
+                .picture(&window.project.as_ref().unwrap().root)
+                .unwrap();
+            let scene = &picture.scene;
+            let mut items: Vec<PartsItem> = Vec::new();
+            for (g, ground) in scene.grounds.iter().enumerate() {
+                for (s, slab) in ground.slabs.iter().enumerate() {
+                    for b in 0..slab.blocks.len() {
+                        items.push(PartsItem::Block(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: b,
+                        }));
+                    }
+                }
+            }
+            items.extend((0..scene.bridges.len()).map(PartsItem::Bridge));
+            for item in items {
+                let a = scene.area(item);
+                let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+                places.push(to_window(p.x, p.y));
+            }
+            places
+        })
+    };
+    let expect = |target: Target| match target {
+        Target::Word(_) => (false, true),
+        _ => (true, true),
+    };
+    for size in [(1100.0, 720.0), (1600.0, 960.0)] {
+        cx.simulate_resize(gpui::size(gpui::px(size.0), gpui::px(size.1)));
+        for _ in 0..10 {
+            step(cx);
+        }
+        let mut seen: Vec<Target> = Vec::new();
+        for at in places(&window, cx) {
+            point_at(cx, at);
+            let (target, hand, lit) = window.read_with(cx, |window, _| {
+                (
+                    window.parts.target_at(at),
+                    window.parts.over_button(),
+                    window.parts.memo.borrow().pointed,
+                )
+            });
+            let Some(target) = target else {
+                continue;
+            };
+            if seen.contains(&target) {
+                continue;
+            }
+            seen.push(target);
+            let (wants_hand, wants_light) = expect(target);
+            assert_eq!(hand, wants_hand, "{size:?}: the hand over {target:?}");
+            assert_eq!(
+                lit == Some(target),
+                wants_light,
+                "{size:?}: the light on {target:?} (lit {lit:?})"
+            );
+        }
+        for kind in ["block", "bridge", "key"] {
+            assert!(
+                seen.iter().any(|t| match kind {
+                    "block" => matches!(t, Target::Block(_)),
+                    "bridge" => matches!(t, Target::Bridge(_)),
+                    _ => matches!(t, Target::Key(_)),
+                }),
+                "{size:?}: some {kind} was pointed at: {seen:?}"
+            );
+        }
+    }
+
+    // A block whose code shows: a click there does nothing, so it gets
+    // no hand and no light; empty canvas gets no hand.
+    let block = window.read_with(cx, |window, _| {
+        let picture = window
+            .parts
+            .picture(&window.project.as_ref().unwrap().root)
+            .unwrap();
+        let scene = &picture.scene;
+        (0..scene.grounds.len())
+            .flat_map(|g| {
+                (0..scene.grounds[g].slabs.len()).flat_map(move |s| {
+                    (0..scene.grounds[g].slabs[s].blocks.len()).map(move |b| BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut checked = false;
+    for at in block {
+        window.update(cx, |window, cx| window.open_parts_block(at, cx));
+        wait_for(&window, cx, "the code shows", |window| {
+            window.parts.block_code_at() == Some(at)
+        });
+        for _ in 0..20 {
+            step(cx);
+        }
+        let place = window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.unwrap();
+            let view = memo.view.unwrap();
+            let picture = window
+                .parts
+                .picture(&window.project.as_ref().unwrap().root)
+                .unwrap();
+            let scene = &picture.scene;
+            let a = scene.area(PartsItem::Block(at));
+            let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+            gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y))
+        });
+        point_at(cx, place);
+        let (target, hand, lit) = window.read_with(cx, |window, _| {
+            (
+                window.parts.target_at(place),
+                window.parts.over_button(),
+                window.parts.memo.borrow().pointed,
+            )
+        });
+        if target != Some(Target::Block(at)) {
+            continue;
+        }
+        assert!(!hand, "no hand over the block whose code shows");
+        assert_ne!(lit, Some(Target::Block(at)), "it does not light up");
+        checked = true;
+        break;
+    }
+    assert!(checked, "a block with its code showing was pointed at");
+    point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
+    assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
+}

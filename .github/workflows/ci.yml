@@ -8,11 +8,17 @@ name: CI
 # main accepts a pull request only after the job "CI result" has passed;
 # with only such files, the jobs that compile are skipped and the run
 # takes a few seconds.
+#
+# A draft pull request runs one small job and compiles nothing. The full
+# checks start when it is marked ready (`ready_for_review`). With many
+# drafts open, a run for every push to each of them made the Mac jobs
+# wait up to 23 minutes for a free runner.
 on:
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "bench/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -27,6 +33,8 @@ jobs:
   # Keep the pattern below the same as `paths-ignore` above.
   changes:
     name: Find what changed
+    # Skipped for a draft, and the jobs that need it are skipped with it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -271,8 +279,13 @@ jobs:
   # after every other job, also when they were skipped, and fails when one
   # of them failed or was stopped. A required check must report on every
   # pull request, and the jobs above do not run for text files.
+  #
+  # For a draft it runs under another name. A draft must never show a
+  # passing "CI result": GitHub could merge the pull request on that old
+  # result in the moment after it is marked ready, before the full run
+  # has started.
   result:
-    name: CI result
+    name: ${{ github.event.pull_request.draft && 'Draft, the checks wait for ready' || 'CI result' }}
     needs: [changes, test, gpui-check]
     if: always()
     runs-on: ubuntu-latest

@@ -33,6 +33,11 @@ impl ShellWindow {
             return None;
         }
         self.refresh_offer(cx);
+        // "What it does" on the exact picture brings the offer back when
+        // an agent is chosen and found (issue #427).
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        self.parts.can_offer =
+            crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
@@ -179,7 +184,7 @@ impl ShellWindow {
     /// Shows the code of a block in the tray at the bottom: its own
     /// lines, read from its file. A second click on the same block leaves
     /// it as it is.
-    fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
+    pub(super) fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
         if self.parts.block_code_at() == Some(block) {
             return;
         }
@@ -839,6 +844,13 @@ impl ShellWindow {
                     cx.notify();
                 } else {
                     sound::play(Moment::Cannot);
+                }
+            }
+            // With no features stored yet, "What it does" brings the offer
+            // of the person's agent back (issue #427).
+            ActionKey::ByFeature if self.parts.offers_again() => {
+                if self.begin_explain(cx) {
+                    cx.notify();
                 }
             }
             ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
