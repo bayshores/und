@@ -103,6 +103,29 @@ impl Way {
         }
     }
 
+    /// Where the numbered flag of stop `n` stands. A stop whose file has
+    /// no place on the picture (a command-line tool draws its commands, not
+    /// the files their code calls) borrows the place of the nearest stop
+    /// before it that has one, or after it when none does: its flag then
+    /// stands beside that stop's flag, and the flags count 1, 2, 3 with no
+    /// number missing (#508). `Nowhere` only when no stop
+    /// of the way stands on the picture.
+    pub fn flag_on(&self, n: usize) -> StopOn {
+        let Some(stop) = self.stops.get(n) else {
+            return StopOn::Nowhere;
+        };
+        if stop.on != StopOn::Nowhere {
+            return stop.on;
+        }
+        let before = self.stops[..n].iter().rev();
+        let after = self.stops.iter().skip(n + 1);
+        before
+            .chain(after)
+            .map(|stop| stop.on)
+            .find(|on| *on != StopOn::Nowhere)
+            .unwrap_or(StopOn::Nowhere)
+    }
+
     /// The key on the last stop that follows the next way of its kind.
     pub fn next_key(&self) -> crate::canvas::parts_frame::ActionKey {
         match self.source {

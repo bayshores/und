@@ -5544,7 +5544,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // The numbered flags on the stops of a followed request. A flag whose
-    // disc would cover a name, or another flag, stands on a longer pole.
+    // disc would cover a name, a command's sign, or another flag, stands
+    // on a longer pole.
     if let Some(following) = &following {
         use crate::canvas::parts_follow::{FLAG_POLE, FLAG_RADIUS};
         let names: Vec<Bounds<f32>> = ops
@@ -5556,6 +5557,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         | Thing::FileName(_)
                         | Thing::FeatureName(_)
                         | Thing::GroundName(_)
+                        | Thing::Sign(_)
                 )
             })
             .filter_map(|op| op_bounds(op, measure))
@@ -5568,31 +5570,59 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 size: size(2.0 * r, 2.0 * r),
             }
         };
-        for (number, stop) in following.way.stops.iter().enumerate() {
-            let area = match stop.on {
+        // The disc last drawn on each place, for the flags that share it.
+        let mut last_on: Vec<(StopOn, Bounds<f32>)> = Vec::new();
+        for number in 0..following.way.stops.len() {
+            // A stop with no place of its own borrows a neighbor's, so no
+            // number is missing.
+            let on = following.way.flag_on(number);
+            let area = match on {
                 StopOn::Block(at) => scene.block(at).area,
                 StopOn::Slab(at) => scene.slab(at).area,
                 StopOn::Nowhere => continue,
             };
             // On a command's block with a sign, the flag stands on the
             // sign, as its post goes on.
-            let on_sign = match stop.on {
+            let on_sign = match on {
                 StopOn::Block(at) if at.ground == 0 => sign_tops.get(at.slab).copied().flatten(),
                 _ => None,
             };
             let roof = on_sign.unwrap_or_else(|| flag_foot(&view, &area));
-            let pole = (0..6)
-                .map(|k| FLAG_POLE + 12.0 * k as f32)
-                .find(|&pole| {
-                    let disc = disc_at(roof, pole);
-                    !names
+            // No disc rises into the top line, and none covers another.
+            let fits = |disc: &Bounds<f32>, clear_of: &[&[Bounds<f32>]]| {
+                disc.origin.y >= line_origin.y + line_h
+                    && !clear_of
                         .iter()
-                        .chain(discs.iter())
-                        .any(|other| overlaps(&disc, other, 0.0))
+                        .flat_map(|list| list.iter())
+                        .any(|other| overlaps(disc, other, 0.0))
+            };
+            // A flag that shares its place stands right beside the flag
+            // before it there, on no pole of its own: 1 2 3 in a row.
+            let beside = last_on
+                .iter()
+                .rev()
+                .find(|(place, _)| *place == on)
+                .map(|(_, disc)| {
+                    let foot = point(
+                        disc.origin.x + disc.size.width * 1.5,
+                        disc.origin.y + disc.size.height / 2.0 + FLAG_RADIUS,
+                    );
+                    (foot, 0.0)
                 })
-                .unwrap_or(FLAG_POLE);
-            discs.push(disc_at(roof, pole));
-            flag_ops(&mut ops, following, number, roof, pole, colors, measure, rm);
+                .filter(|&(foot, pole)| fits(&disc_at(foot, pole), &[&names, &discs]));
+            // Else a longer pole: up to five flags fit above one another.
+            let poles = || (0..10).map(|k| (roof, FLAG_POLE + 12.0 * k as f32));
+            // Clear of names, signs and flags; else clear of the other
+            // flags at least, so no number hides another.
+            let (foot, pole) = beside
+                .or_else(|| {
+                    poles().find(|&(foot, pole)| fits(&disc_at(foot, pole), &[&names, &discs]))
+                })
+                .or_else(|| poles().find(|&(foot, pole)| fits(&disc_at(foot, pole), &[&discs])))
+                .unwrap_or((roof, FLAG_POLE));
+            discs.push(disc_at(foot, pole));
+            last_on.push((on, disc_at(foot, pole)));
+            flag_ops(&mut ops, following, number, foot, pole, colors, measure, rm);
         }
     }
     // The numbered flags on the found places.

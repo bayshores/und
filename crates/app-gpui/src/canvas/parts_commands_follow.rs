@@ -161,11 +161,8 @@ fn following_a_command_lights_its_stops_in_order_and_reads_their_code() {
         let frame = frame_now(&state, &root, 30.0, true, &measure);
         // The stops light in order: passed ones green, this one white,
         // the ones ahead only outlined.
-        for (n, stop) in way.stops.iter().enumerate() {
-            let Some((fill, ring)) = flag_of(&frame, n) else {
-                assert_eq!(stop.on, StopOn::Nowhere, "stop {n} has a flag");
-                continue;
-            };
+        for n in 0..way.stops.len() {
+            let (fill, ring) = flag_of(&frame, n).expect("every stop has a flag");
             match n.cmp(&at) {
                 std::cmp::Ordering::Less => assert_eq!((fill, ring), (colors.success, false)),
                 std::cmp::Ordering::Equal => assert_eq!((fill, ring), (colors.white, false)),
@@ -867,4 +864,81 @@ fn with_no_command_to_follow_there_is_no_button_to_follow_one() {
     };
     assert!(keys_with(true).contains(&ActionKey::FollowCommand));
     assert!(!keys_with(false).contains(&ActionKey::FollowCommand));
+}
+
+/// On und's own picture the middle stop of "und agents-note" is a function
+/// in a file the picture does not draw (#508): every stop of every way of
+/// a tool still has its numbered flag, inside the window, and nothing drawn
+/// after the flag covers its disc.
+#[test]
+fn every_stop_of_a_followed_command_has_a_visible_flag() {
+    use crate::canvas::parts_frame::op_bounds;
+    // `op_bounds` with discs too.
+    let bounds_of = |op: &DrawOp, measure: &FontMeasure| match op {
+        DrawOp::Ellipse { center, rx, ry, .. } => Some(gpui::Bounds {
+            origin: gpui::point(center.x - rx, center.y - ry),
+            size: gpui::size(2.0 * rx, 2.0 * ry),
+        }),
+        _ => op_bounds(op, measure),
+    };
+    let measure = FontMeasure::new(&fonts_folder());
+    let mut missing_place = 0;
+    for name in ["und", "cli-rust", "cli-go", "cli-python", "cli-typescript"] {
+        let root = folder(name);
+        let picture = picture_of(&root, name);
+        for (bridge, way) in picture.ways.iter().enumerate() {
+            let Some(way) = way else { continue };
+            missing_place += way
+                .stops
+                .iter()
+                .filter(|stop| stop.on == StopOn::Nowhere)
+                .count();
+            let mut state = opened(picture.clone(), &root);
+            assert!(state.start_following(bridge));
+            for at in 0..way.stops.len() {
+                if at > 0 {
+                    state.step(1);
+                }
+                settle(&mut state);
+                let frame = frame_now(&state, &root, 30.0, true, &measure);
+                for n in 0..way.stops.len() {
+                    let disc = frame
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(op, DrawOp::Ellipse { what, .. } if *what == Thing::Flag(n))
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{name} {:?} at stop {at}: no flag {}", way.title, n + 1)
+                        });
+                    let bounds = bounds_of(&frame.ops[disc], &measure).unwrap();
+                    assert!(
+                        bounds.origin.x >= 0.0
+                            && bounds.origin.y >= 0.0
+                            && bounds.origin.x + bounds.size.width <= WINDOW.0
+                            && bounds.origin.y + bounds.size.height <= WINDOW.1,
+                        "{name} {:?} at stop {at}: flag {} is off the window",
+                        way.title,
+                        n + 1
+                    );
+                    for op in &frame.ops[disc + 1..] {
+                        if op.what() == Thing::Flag(n) || matches!(op, DrawOp::Line { .. }) {
+                            continue;
+                        }
+                        if let Some(other) = bounds_of(op, &measure) {
+                            assert!(
+                                !meet(&bounds, &other),
+                                "{name} {:?} at stop {at}: {:?} covers flag {}",
+                                way.title,
+                                op.what(),
+                                n + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The case of #508 is still among the projects checked.
+    assert!(missing_place > 0, "a stop with no place of its own");
 }
