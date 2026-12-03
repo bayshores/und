@@ -147,10 +147,12 @@ impl Drop for SampleProject {
 }
 
 /// Lets the window's own work run: timers, the reading of the project,
-/// and a redraw.
+/// and a redraw. GPUI's clock and the picture's (`crate::clock`) move on
+/// by one frame together.
 fn step(cx: &mut VisualTestContext) {
     cx.update(|window, _| window.refresh());
     cx.executor().advance_clock(Duration::from_millis(40));
+    crate::clock::advance(Duration::from_millis(40));
     cx.run_until_parked();
 }
 
@@ -166,7 +168,8 @@ fn wait_for(
             return;
         }
         step(cx);
-        // The camera's glide and Git run on the real clock.
+        // Git and the reading of the project run on their own threads, on
+        // the real clock; the picture's motion does not wait for it.
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("never happened: {what}");
@@ -262,7 +265,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     assert!(
         notice
             .as_deref()
-            .is_some_and(|notice| notice.starts_with(&format!("opened {second}:1"))),
+            .is_some_and(|notice| notice.starts_with(&format!("opened {second} at line 1"))),
         "{notice:?}"
     );
 
@@ -679,6 +682,152 @@ fn a_web_app_with_a_server_opens_on_the_parts_picture(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
+}
+
+/// Writes `text` into the project's file `path` and waits until the map
+/// is read again, as after a save in an editor.
+fn save_and_read_again(
+    project: &SampleProject,
+    path: &str,
+    text: &str,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    std::fs::write(project.path().join(path), text).unwrap();
+    let before = window.read_with(cx, |window, _| window.map_print.clone());
+    wait_for(window, cx, "no other reading of the map", |window| {
+        !window.map_reloading
+    });
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(window, cx, "the map is read again", |window| {
+        !window.map_reloading && window.map_print != before
+    });
+    step(cx);
+}
+
+/// A saved file that leaves the followed request as it was keeps the
+/// walk at its stop, and the chosen block; a save that changes the
+/// request's stops starts the walk again from the stop still there, and
+/// says so (#410).
+#[gpui::test]
+fn a_saved_file_keeps_the_walk_and_the_chosen_block(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keep-walk");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let changed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().walk_changed)
+    };
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the second stop", |window| {
+        window.parts.reading() == Some(("src/api.ts".to_string(), 4))
+    });
+
+    // A comment in a server file that is not on the walk.
+    let main = "from fastapi import FastAPI\n\nfrom .scans import router\n\n# The app.\napp = FastAPI()\napp.include_router(router)\n";
+    save_and_read_again(&project, "backend/app/main.py", main, &window, cx);
+    assert_eq!(
+        reading(&window, cx),
+        Some(("src/api.ts".to_string(), 4)),
+        "the walk stays at its stop"
+    );
+    assert_eq!(changed(&window, cx), None, "nothing to say");
+
+    // The request no longer goes through the helper: the walk starts
+    // again from the stop that is still there, and says so.
+    let api = crate::canvas::parts::sample::FILES
+        .iter()
+        .find(|(path, _)| *path == "src/api.ts")
+        .unwrap()
+        .1
+        .replace(
+            "return postJson('/scans');",
+            "return fetch('/scans', { method: 'POST' });",
+        );
+    save_and_read_again(&project, "src/api.ts", &api, &window, cx);
+    assert_eq!(reading(&window, cx), Some(("src/api.ts".to_string(), 4)));
+    assert_eq!(
+        changed(&window, cx),
+        Some(crate::canvas::parts::WALK_CHANGED_FROM_HERE),
+        "the walk says it changed"
+    );
+    // The next step goes on along the new way, and the sentence goes.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the server's stop", |window| {
+        window.parts.reading() == Some(("backend/app/scans.py".to_string(), 6))
+    });
+    assert_eq!(changed(&window, cx), None);
+
+    // A chosen block stays chosen.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc stops following", |window| {
+        window.parts.reading().is_none()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = window.read_with(cx, |window, _| window.parts.selected);
+    assert!(chosen.is_some());
+    let main = format!("{main}# More.\n");
+    save_and_read_again(&project, "backend/app/main.py", &main, &window, cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.selected),
+        chosen,
+        "the chosen block stays"
+    );
+}
+
+/// Esc on the picture with nothing left to leave there does nothing: the
+/// building behind it keeps its selected file, and no sound says that
+/// something changed.
+#[gpui::test]
+fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContext) {
+    use crate::sound::Heard;
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("esc-building");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts()
+    });
+    // A file selected on the building, then back to the picture.
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = selected(&window, cx).expect("an arrow key selects a file");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the picture again", |window| {
+        window.shows_parts()
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    heard.take();
+
+    cx.simulate_keystrokes("escape");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [], "nothing to leave, nothing heard");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    assert_eq!(
+        selected(&window, cx).as_deref(),
+        Some(chosen.as_str()),
+        "the building keeps its selected file"
+    );
 }
 
 #[gpui::test]
@@ -1613,11 +1762,14 @@ fn one_click_does_the_main_thing(size: (f32, f32), name: &str, cx: &mut TestAppC
                 window.project.as_mut().unwrap().selected_file_id = None;
                 window.parts.clear_block_code();
             });
-            // The sheet that shows a file slides in and out and moves the
-            // picture: let it finish before the picture is looked at.
-            for _ in 0..40 {
+            // The tray that shows a file slides out and moves the picture:
+            // let it finish before the picture is looked at.
+            step(cx);
+            wait_for(&window, cx, "the picture stands still again", |window| {
+                !window.parts.keeps_moving(true, true) && !window.parts.tray_leaving()
+            });
+            for _ in 0..3 {
                 step(cx);
-                std::thread::sleep(Duration::from_millis(10));
             }
             let (block, place) = window.read_with(cx, |window, _| scan(window))[n];
             let file = window.read_with(cx, |window, _| {
@@ -1922,4 +2074,330 @@ fn a_refused_hide_or_move_says_why(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_refused_hide_or_move_says_why_with_less_motion(cx: &mut TestAppContext) {
     refused_hide_and_move(true, cx);
+}
+
+/// A map that cannot be read as a map (a file that is not a database, and
+/// one cut short) is said in plain words, with a button that makes a new
+/// map; the project then opens.
+#[gpui::test]
+fn a_broken_map_is_said_plainly_and_a_new_one_opens(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    for (name, cut_short) in [("broken-not-db", false), ("broken-cut", true)] {
+        let project = SampleProject::new(name);
+        let db = und_core::store::Store::default_path(project.path());
+        und_core::scan(&und_core::ScanOptions {
+            root: project.path().to_path_buf(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        if cut_short {
+            let bytes = std::fs::read(&db).unwrap();
+            std::fs::write(&db, &bytes[..bytes.len() / 3]).unwrap();
+        } else {
+            std::fs::write(&db, "these are not the bytes of a map").unwrap();
+        }
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the broken map is said", |window| {
+            window.broken_map.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert_eq!(
+                window.error_message.as_deref(),
+                Some(BROKEN_MAP_TEXT),
+                "{name}"
+            );
+            assert!(window.project.is_none());
+        });
+        window.update(cx, |window, cx| window.make_new_map(cx));
+        wait_for(&window, cx, "the project opens with a new map", |window| {
+            window.project.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert!(window.broken_map.is_none() && window.error_message.is_none());
+        });
+    }
+}
+
+/// Another project opened over an open one (from the Projects list, with
+/// Open Folder, or by a drop): while it is read, a strip above the open
+/// project says which project is being read and how far along it is.
+#[gpui::test]
+fn another_project_read_over_an_open_one_shows_its_progress(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("over-first");
+    let second = SampleProject::new("over-second");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    assert!(cx.debug_bounds("scan-over-project").is_none());
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    // Drawn at once, before the reading has begun.
+    let shown = window.read_with(cx, |window, _| {
+        window
+            .scanning
+            .as_ref()
+            .map(|scan| scan.folder_name.clone())
+    });
+    assert_eq!(
+        shown.as_deref(),
+        second.path().file_name().and_then(|name| name.to_str())
+    );
+    assert!(
+        cx.debug_bounds("scan-over-project").is_some(),
+        "the strip with the progress is drawn over the open project"
+    );
+    assert_eq!(
+        window.read_with(cx, |window, _| window
+            .project
+            .as_ref()
+            .unwrap()
+            .root
+            .clone()),
+        first.path().canonicalize().unwrap(),
+        "the open project stays while the other one is read"
+    );
+
+    let second_root = second.path().canonicalize().unwrap();
+    wait_for(&window, cx, "the second project opens", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.root == second_root)
+    });
+    // (The test window keeps the place of everything it ever drew, so
+    // what is gone is checked in the window's own state.)
+    assert!(window.read_with(cx, |window, _| {
+        window.scanning.is_none() && window.error_message.is_none()
+    }));
+}
+
+/// Another project that cannot be read: the open project stays, and a
+/// sentence the person can see says which project could not be read and
+/// why. Esc takes the sentence away.
+#[gpui::test]
+fn another_project_that_cannot_be_read_says_why_over_the_open_one(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("broken-first");
+    let second = SampleProject::new("broken-second");
+    let db = und_core::store::Store::default_path(second.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, "these few words are not a database\n").unwrap();
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    let first_root = first.path().canonicalize().unwrap();
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    wait_for(&window, cx, "the reading ends", |window| {
+        window.scanning.is_none()
+    });
+    step(cx);
+    let (root, message) = window.read_with(cx, |window, _| {
+        (
+            window.project.as_ref().map(|proj| proj.root.clone()),
+            window.error_message.clone(),
+        )
+    });
+    assert_eq!(root, Some(first_root), "the open project stays");
+    let name = second.path().file_name().unwrap().to_str().unwrap();
+    let message = message.expect("the window keeps a sentence");
+    assert!(
+        message.starts_with(&format!("couldn't read {name}. ")),
+        "{message}"
+    );
+    assert!(
+        cx.debug_bounds("scan-error-over-project").is_some(),
+        "the sentence is drawn over the open project"
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.error_message.is_none()));
+    assert!(window.read_with(cx, |window, _| window.project.is_some()));
+}
+
+/// Runs the window until the element `selector` has been drawn.
+fn wait_until_drawn(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    for _ in 0..400 {
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        step(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = window;
+    panic!("never drawn: {selector}");
+}
+
+/// What the Changes tab shows once its reading is done.
+fn changes_kind(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) -> crate::views::changes::ChangesViewKind {
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(window, cx, "the changes are read", |window| {
+        let changes = &window.project.as_ref().unwrap().changes;
+        !changes.loading && (changes.impact.is_some() || changes.error.is_some())
+    });
+    window.read_with(cx, |window, _| {
+        crate::views::changes::classify_changes_state(&window.project.as_ref().unwrap().changes)
+    })
+}
+
+/// The folder of the open project is renamed: the window says so, Enter
+/// on a file does not claim to open it, the Changes tab does not ask for
+/// `git init`, and the button leads back to the projects.
+#[gpui::test]
+fn a_renamed_project_folder_is_said_and_the_button_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("folder-renamed");
+    let moved = project.root.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&moved);
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The question away, and a file of the building selected.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("right");
+    assert!(selected(&window, cx).is_some());
+
+    std::fs::rename(&project.root, &moved).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+
+    // Enter on the file: no "opened" for a file that is not there.
+    cx.simulate_keystrokes("enter");
+    let notice = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().notice_message.clone()
+    });
+    let notice = notice.expect("Enter says something");
+    assert!(!notice.starts_with("opened"), "{notice}");
+    assert!(notice.contains("moved or deleted"), "{notice}");
+
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    // A click on "Back to projects".
+    cx.simulate_keystrokes("secondary-1");
+    let button = wait_until_drawn(&window, cx, "folder-gone-back-btn");
+    cx.simulate_click(button.center(), Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+    let _ = std::fs::remove_dir_all(&moved);
+}
+
+/// The folder of the open project is deleted: the window says so, the
+/// Changes tab does not ask for `git init`, and Esc goes back to the
+/// projects.
+#[gpui::test]
+fn a_deleted_project_folder_is_said_and_esc_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("folder-deleted");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+
+    std::fs::remove_dir_all(&project.root).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+}
+
+/// While a block is carried, a click on "put it back" and on "put it
+/// here" does what `Esc` and `Enter` do.
+#[gpui::test]
+fn a_click_on_the_buttons_of_a_carried_block_puts_it_down(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake;
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("carry-clicks");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the picture by feature shows", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    let edit = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.edit.clone())
+    };
+    // The first block of the first feature, lifted and carried over the
+    // next feature.
+    cx.simulate_keystrokes("tab right space down");
+    step(cx);
+    let lifted = edit(&window, cx);
+    let (from, block) = (lifted.selected.clone().unwrap(), lifted.block.clone());
+    let over = lifted.carry.clone().expect("the block is carried");
+    assert_ne!(over, from, "the block hovers over the next feature");
+
+    // "put it back": the block stands where it stood, still selected.
+    let back = button_place(&window, cx, ActionKey::PutBack);
+    cx.simulate_click(back, Modifiers::none());
+    wait_for(&window, cx, "a click puts the block back", |window| {
+        !window.parts.edit.carrying()
+    });
+    let after = edit(&window, cx);
+    assert_eq!(after.selected.as_deref(), Some(from.as_str()));
+    assert_eq!(after.block, block);
+
+    // "put it here": the function moves to the feature it hovers over.
+    cx.simulate_keystrokes("space down");
+    step(cx);
+    assert_eq!(edit(&window, cx).carry.as_deref(), Some(over.as_str()));
+    let here = button_place(&window, cx, ActionKey::PutHere);
+    cx.simulate_click(here, Modifiers::none());
+    wait_for(&window, cx, "a click puts the block here", |window| {
+        !window.parts.edit.carrying()
+    });
+    let moved = edit(&window, cx);
+    assert_eq!(moved.selected.as_deref(), Some(over.as_str()));
+    let in_new_feature = window.read_with(cx, |window, _| {
+        let features = window.parts.features().unwrap();
+        let shown = crate::canvas::parts_edit::shown(&features.scene, &features.said);
+        let block = block.clone().unwrap();
+        shown
+            .iter()
+            .find(|feature| feature.key == over)
+            .is_some_and(|feature| feature.blocks.contains(&block))
+    });
+    assert!(in_new_feature, "the function stands in the new feature");
+    let _ = std::fs::remove_dir_all(&folder);
 }

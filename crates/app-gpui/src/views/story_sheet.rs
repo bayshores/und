@@ -105,7 +105,7 @@ impl StorySheet {
                     cb(window, cx);
                 }
             }))
-            .child("just show me the map");
+            .child("Just show me the map");
 
         if is_first_step {
             jump_btn = jump_btn
@@ -171,9 +171,9 @@ impl StorySheet {
             .collect();
 
         let copy_label = if state.copied_feedback {
-            "copied"
+            "Copied"
         } else {
-            "copy this"
+            "Copy this"
         };
 
         div()
@@ -427,7 +427,7 @@ impl StorySheet {
         // The last stop leads on: to the quiz first, to the Map second.
         let next = main_pill(
             "story-next-btn",
-            if is_last { "quiz me" } else { "next" },
+            if is_last { "Quiz me" } else { "Next" },
             theme,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -443,7 +443,7 @@ impl StorySheet {
             }
         }));
         let explore = is_last.then(|| {
-            quiet_pill("story-explore-map-btn", "go to the map", theme).on_click(
+            quiet_pill("story-explore-map-btn", "Go to the map", theme).on_click(
                 move |_: &ClickEvent, window, cx| {
                     if let Some(cb) = &on_jump {
                         cb(window, cx);
@@ -454,9 +454,9 @@ impl StorySheet {
 
         // Leaving the story is "Jump to Map", at the top of the panel.
         let back = if is_first {
-            idle_pill("story-prev-btn", "back", theme)
+            idle_pill("story-prev-btn", "Back", theme)
         } else {
-            quiet_pill("story-prev-btn", "back", theme).on_click(cx.listener(
+            quiet_pill("story-prev-btn", "Back", theme).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.story.update(cx, |s, cx| {
                         s.prev_step();
