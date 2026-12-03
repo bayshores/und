@@ -59,6 +59,62 @@ pub struct FileFacts {
     /// named). They are left out of `commands`, never guessed.
     #[serde(default)]
     pub commands_left_out: u32,
+    /// Go only: the cobra commands of the file, before they are joined
+    /// with the other files of the same package. A command of `add.go` is
+    /// often added to the program's command in `root.go`, so the names of
+    /// the commands of a Go file are only known with its whole package.
+    /// `commands::by_file` makes them. See `extract/commands/go.rs`.
+    #[serde(default)]
+    pub cobra: Option<CobraFacts>,
+}
+
+/// The `cobra.Command{..}` values of one Go file and how they are put
+/// together, as far as the file shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CobraFacts {
+    pub literals: Vec<CobraLiteral>,
+    /// Each `parent.AddCommand(child)`.
+    pub adds: Vec<CobraAdd>,
+    /// The file calls `.Execute()` on a command: it runs the program.
+    pub runs: bool,
+}
+
+/// One `cobra.Command{..}` of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CobraLiteral {
+    /// The names other files of the package can use for it: a variable
+    /// at the top of the file (`var addCmd = &cobra.Command{..}`), or a
+    /// function that gives back only this command (`newAddCmd`).
+    pub names: Vec<String>,
+    /// The first word of `Use`, or `None` when it is not plain text.
+    pub word: Option<String>,
+    /// Where the command starts, counted from 1.
+    pub line: u32,
+    /// The code `Run` or `RunE` names, or `None` when there is none the
+    /// code shows.
+    pub handler: Option<CommandHandler>,
+}
+
+/// `parent.AddCommand(child)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CobraAdd {
+    /// `None` when the code does not show which command it is
+    /// (`cmd.Root().AddCommand(..)`).
+    pub parent: Option<CobraRef>,
+    pub child: CobraRef,
+}
+
+/// A command named in `AddCommand`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CobraRef {
+    /// A literal of this file: its index into `CobraFacts::literals`.
+    Here(usize),
+    /// A name this file does not define: a variable or function of
+    /// another file of the package, or of no file at all.
+    Name(String),
+    /// A name this file gives to more than one command.
+    Unknown,
 }
 
 /// One command of a command-line tool, and the code that runs it.
@@ -77,10 +133,18 @@ pub struct CliCommand {
 #[serde(rename_all = "snake_case")]
 pub enum CommandHandler {
     /// A definition of this file: its index into `FileFacts::defs`. The
-    /// function itself (`@app.command() def scan()`), or the function
-    /// whose code runs the command right where it picks it (a `match`
-    /// arm with a block of code in it).
+    /// function itself: `@app.command() def scan()`.
     Def(usize),
+    /// Code written right where the command is picked: a `match` arm
+    /// with a block of code in it, or a function written in place
+    /// (`.action(async () => { .. })`, `RunE: func(..) error { .. }`).
+    /// Lines `first_line` to `last_line` of definition `def`, or of the
+    /// top of the file when `def` is `None`.
+    Inline {
+        def: Option<usize>,
+        first_line: u32,
+        last_line: u32,
+    },
     /// A function the code names: `run_scan(path)` in a `match` arm,
     /// `explain::run(..)`, or `set_defaults(func=handlers.scan)`. It may
     /// be in another file; `commands::handler_id` finds it.

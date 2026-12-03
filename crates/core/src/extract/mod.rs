@@ -20,11 +20,14 @@ use anyhow::{anyhow, Result};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 use crate::lang::Grammar;
-use crate::model::{CliCommand, CommandHandler, Def, DefKind, FileFacts, Ref, RefKind, VarType};
+use crate::model::{
+    CliCommand, CobraFacts, CobraLiteral, CommandHandler, Def, DefKind, FileFacts, Ref, RefKind,
+    VarType,
+};
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 10;
+pub const EXTRACTOR_VERSION: u32 = 14;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -388,33 +391,52 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
         }
     }
     // The commands of a command-line tool, and the code that runs each.
+    let tie = |raw: commands::RawHandler| match raw {
+        commands::RawHandler::At(byte) => innermost_def(byte).map(CommandHandler::Def),
+        commands::RawHandler::Inline { byte, first, last } => Some(CommandHandler::Inline {
+            def: innermost_def(byte),
+            first_line: first,
+            last_line: last,
+        }),
+        commands::RawHandler::Named {
+            name,
+            qualifier,
+            line,
+            byte,
+        } => Some(CommandHandler::Named {
+            name,
+            qualifier,
+            line,
+            in_def: innermost_def(byte),
+        }),
+    };
     let found = commands::find(grammar, tree.root_node(), bytes);
     facts.commands_left_out = found.left_out;
     for raw in found.commands {
-        let handler = match raw.handler {
-            commands::RawHandler::At(byte) => match innermost_def(byte) {
-                Some(def) => CommandHandler::Def(def),
-                None => {
-                    facts.commands_left_out += 1;
-                    continue;
-                }
-            },
-            commands::RawHandler::Named {
-                name,
-                qualifier,
-                line,
-                byte,
-            } => CommandHandler::Named {
-                name,
-                qualifier,
-                line,
-                in_def: innermost_def(byte),
-            },
+        let Some(handler) = tie(raw.handler) else {
+            facts.commands_left_out += 1;
+            continue;
         };
         facts.commands.push(CliCommand {
             name: raw.name,
             line: raw.line,
             handler,
+        });
+    }
+    if grammar == Grammar::Go {
+        facts.cobra = commands::cobra(tree.root_node(), bytes).map(|raw| CobraFacts {
+            literals: raw
+                .literals
+                .into_iter()
+                .map(|literal| CobraLiteral {
+                    names: literal.names,
+                    word: literal.word,
+                    line: literal.line,
+                    handler: literal.handler.and_then(&tie),
+                })
+                .collect(),
+            adds: raw.adds,
+            runs: raw.runs,
         });
     }
     // Data kept in memory, and the functions that read or change it.

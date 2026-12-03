@@ -9,6 +9,13 @@
 //! - Python: argparse (`add_parser("scan")` with
 //!   `set_defaults(func=...)`), click (`@cli.command()`) and typer
 //!   (`@app.command()`).
+//! - TypeScript and JavaScript: commander (`program.command("scan")` with
+//!   `.action(..)`) and yargs (`.command("scan", "..", builder, handler)`),
+//!   in `commands/script.rs`.
+//! - Go: cobra (`&cobra.Command{Use: "scan", RunE: ..}` given to
+//!   `AddCommand`), in `commands/go.rs`. A file only records its part;
+//!   the commands are put together for each package, because they are
+//!   often spread over its files (`FileFacts::cobra`).
 //!
 //! Only the commands that the code shows exactly are kept. A command whose
 //! name is made at run time, or whose handler is not named anywhere in the
@@ -16,6 +23,11 @@
 //!
 //! Only commands that run something are listed: for `und pin add` that is
 //! `pin add`, not `pin`, which only picks one of its own commands.
+
+mod go;
+mod script;
+
+pub(crate) use go::find as cobra;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -34,6 +46,8 @@ pub(crate) struct RawCommand {
 pub(crate) enum RawHandler {
     /// The definition around this byte runs the command.
     At(usize),
+    /// Code at these lines, inside the definition around `byte`, runs it.
+    Inline { byte: usize, first: u32, last: u32 },
     /// A function named in the code runs the command.
     Named {
         name: String,
@@ -54,7 +68,9 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Found {
     let mut found = match grammar {
         Grammar::Rust => rust(root, bytes),
         Grammar::Python => python(root, bytes),
-        Grammar::TypeScript | Grammar::Tsx | Grammar::Go => Found::default(),
+        Grammar::TypeScript | Grammar::Tsx => script::find(root, bytes),
+        // Put together for the whole package: see `cobra`.
+        Grammar::Go => Found::default(),
     };
     found
         .commands
@@ -619,14 +635,18 @@ fn derive_arms<'a>(all: &[Node<'a>], bytes: &[u8]) -> HashMap<(String, String), 
 }
 
 /// The code that runs a command, from the arm (or `if` block) that picks
-/// it: the function it calls when it calls one, or else the definition
-/// the arm sits in.
+/// it: the function it calls when it calls one, or else the arm's own
+/// lines.
 fn arm_handler(arm: Node, bytes: &[u8]) -> RawHandler {
     let value = arm
         .child_by_field_name("value")
         .or_else(|| arm.child_by_field_name("consequence"))
         .unwrap_or(arm);
-    rust_call(value, bytes).unwrap_or(RawHandler::At(arm.start_byte()))
+    rust_call(value, bytes).unwrap_or(RawHandler::Inline {
+        byte: arm.start_byte(),
+        first: line_of(arm.start_position().row),
+        last: line_of(arm.end_position().row),
+    })
 }
 
 /// The one function an expression runs: `run_scan(path)`,

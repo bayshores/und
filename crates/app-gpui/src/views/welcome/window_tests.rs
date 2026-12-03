@@ -861,6 +861,16 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
 
     // A click on a way goes it too.
     open_again(&project, &window, cx);
+    // The buttons arrive a moment after the screen; a click needs one.
+    wait_for(&window, cx, "the buttons of the screen arrive", |window| {
+        window.ways_in.as_ref().is_some_and(|ways| {
+            ways.memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.key == WayKey::Choice(1))
+        })
+    });
     let place = window.read_with(cx, |window, _| {
         let memo = window.ways_in.as_ref().unwrap().memo.borrow();
         let origin = memo.origin?;
@@ -888,4 +898,451 @@ fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
     use_the_three_ways_in(true, cx);
+}
+
+/// Runs the window a little, so that a key's delayed action is done,
+/// and gives the sounds asked for since the last look.
+fn heard_after(
+    keys: &str,
+    heard: &crate::sound::Heard,
+    cx: &mut VisualTestContext,
+) -> Vec<crate::sound::Moment> {
+    cx.simulate_keystrokes(keys);
+    for _ in 0..4 {
+        step(cx);
+    }
+    heard.take()
+}
+
+/// Each thing a person does on the building asks for its sound once,
+/// and nothing plays while they do nothing.
+#[gpui::test]
+fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
+    use crate::sound::{Heard, Moment::*};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::with_a_change("sounds-building");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    assert_eq!(heard.take(), [Ready], "the building is there at once");
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(
+        heard.take().is_empty(),
+        "nothing plays while nothing happens"
+    );
+
+    // The question, and "just show me the map".
+    assert!(asks(&window, cx));
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    assert!(!asks(&window, cx));
+    // Choosing a file, and another view of the building.
+    assert_eq!(heard_after("right", &heard, cx), [Select]);
+    assert_eq!(heard_after("f", &heard, cx), [View]);
+    assert_eq!(heard_after("f", &heard, cx), [View]);
+    assert_eq!(heard_after("r", &heard, cx), [View]);
+    // Enter opens the file in the editor: an action.
+    assert_eq!(heard_after("enter", &heard, cx), [Press]);
+    // Another tab.
+    assert_eq!(heard_after("secondary-2", &heard, cx), [View]);
+    // The Story: a step, back, and back again from the first stop.
+    assert_eq!(heard_after("right", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("left", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("left", &heard, cx), [Cannot]);
+    // A tab that is already shown changes nothing.
+    assert_eq!(heard_after("secondary-2", &heard, cx), []);
+    assert_eq!(heard_after("secondary-1", &heard, cx), [View]);
+    drop(window);
+}
+
+/// Each thing a person does on the picture asks for its sound once: the
+/// picture builds itself with taps and "ready", a block is chosen, an
+/// action pressed, a request walked to its end.
+#[gpui::test]
+fn each_key_on_the_picture_asks_for_its_sound_once(cx: &mut TestAppContext) {
+    use crate::sound::{Heard, Moment::*, Request};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("sounds-picture");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    step(cx);
+    // The build: taps while the blocks land, "ready" with the last one,
+    // asked for once, when the picture first shows.
+    let builds: Vec<Vec<_>> = heard
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Later(due) => Some(due.into_iter().map(|due| due.moment).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert_eq!(builds[0].last(), Some(&Ready));
+    assert!(builds[0].iter().filter(|m| **m == BuildTap).count() >= 2);
+
+    // A block, and its code opened with Enter (one sound, as the key
+    // goes down, not again when the action runs).
+    assert_eq!(heard_after("right", &heard, cx), [Select]);
+    assert_eq!(heard_after("enter", &heard, cx), [Press]);
+    assert_eq!(heard_after("escape", &heard, cx), [Select]);
+    // Enter follows the first request; the arrow keys walk it.
+    assert_eq!(heard_after("enter", &heard, cx), [View]);
+    wait_for(&window, cx, "following", |window| {
+        window.parts.reading().is_some()
+    });
+    for _ in 0..3 {
+        assert_eq!(heard_after("right", &heard, cx), [WalkStep]);
+    }
+    assert_eq!(heard_after("left", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    drop(window);
+}
+
+/// Where, in the window, the button of `key` is drawn now: the middle of
+/// its click box in the last painted picture.
+fn button_place(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    key: crate::canvas::parts_frame::ActionKey,
+) -> gpui::Point<gpui::Pixels> {
+    use crate::canvas::parts_frame::Target;
+    // The button is there once a frame has drawn it.
+    wait_for(window, cx, "the button is drawn", |window| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    });
+    window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let origin = memo.origin.expect("the picture was painted");
+        let hit = memo
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Key(key))
+            .unwrap_or_else(|| panic!("the button {key:?} is on the picture"));
+        gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        )
+    })
+}
+
+/// A click on a button does what its key does, with the same sound: the
+/// main button follows the request as Enter does, the next and back
+/// buttons walk it as the arrow keys do, and a button that cannot be
+/// pressed (back at the first stop) answers "cannot" as its key does.
+#[gpui::test]
+fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::sound::{Heard, Moment::*};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("click-is-key");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    // The buttons arrive a moment after the picture; a click needs one.
+    wait_for(&window, cx, "the buttons arrive", |window| {
+        window.parts.memo.borrow().hits.iter().any(|hit| {
+            matches!(
+                hit.target,
+                crate::canvas::parts_frame::Target::Key(ActionKey::Main)
+            )
+        })
+    });
+    heard.take();
+
+    // A click at the middle of each button on the picture lands on that
+    // button, which `press_action` then treats as its key.
+    let keys: Vec<ActionKey> = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                crate::canvas::parts_frame::Target::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(!keys.is_empty(), "the picture has buttons");
+    for key in keys {
+        let place = button_place(&window, cx, key);
+        let found = window.read_with(cx, |window, _| window.parts.target_at(place));
+        assert_eq!(found, Some(crate::canvas::parts_frame::Target::Key(key)));
+    }
+
+    // Enter follows the first request; so does a click on the main button.
+    let follow = button_place(&window, cx, ActionKey::Main);
+    cx.simulate_click(follow, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [View]);
+    wait_for(&window, cx, "following", |window| {
+        window.parts.reading().is_some()
+    });
+    for _ in 0..6 {
+        step(cx);
+    }
+    heard.take();
+
+    // Back at the first stop cannot be done: a click shakes it and says so.
+    let back = button_place(&window, cx, ActionKey::Back);
+    cx.simulate_click(back, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [Cannot]);
+    assert!(window.read_with(cx, |w, _| w.parts.reading().is_some()));
+
+    // Next walks one stop, as the right arrow does.
+    let stop = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let first = stop(&window, cx);
+    let next = button_place(&window, cx, ActionKey::Next);
+    cx.simulate_click(next, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    let second = stop(&window, cx);
+    assert_ne!(first, second, "the click went on to the next stop");
+
+    // The same stop by the key, from the first stop.
+    let back = button_place(&window, cx, ActionKey::Back);
+    cx.simulate_click(back, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    assert_eq!(stop(&window, cx), first, "back goes to the stop before");
+    cx.simulate_keystrokes("right");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    assert_eq!(stop(&window, cx), second, "the key goes to the same stop");
+    drop(window);
+}
+
+/// One click does the main thing of what it is on: on a bridge it shows
+/// what happens (follows its request), on a block it shows its code, with
+/// no second click on a small button, at two window sizes. A chosen thing
+/// is not needed first.
+#[gpui::test]
+fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    use crate::sound::{Heard, Moment::*};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("one-click");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for (width, height) in [(1280.0, 800.0), (1424.0, 838.0)] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        for _ in 0..4 {
+            step(cx);
+        }
+        wait_for(&window, cx, "the buttons arrive", |window| {
+            window.parts.memo.borrow().hits.iter().any(|hit| {
+                matches!(
+                    hit.target,
+                    Target::Key(crate::canvas::parts_frame::ActionKey::Main)
+                )
+            })
+        });
+        // The middle of each bridge's tag, in window coordinates.
+        let bridges: Vec<(usize, gpui::Point<gpui::Pixels>)> = window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("painted");
+            memo.hits
+                .iter()
+                .filter_map(|hit| match hit.target {
+                    Target::Bridge(b) => Some((
+                        b,
+                        gpui::point(
+                            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert!(bridges.len() >= 4, "{} bridges at {width}", bridges.len());
+        for (b, place) in bridges {
+            heard.take();
+            cx.simulate_click(place, Modifiers::none());
+            for _ in 0..4 {
+                step(cx);
+            }
+            assert_eq!(heard.take(), [View], "bridge {b} at {width}");
+            assert!(
+                window.read_with(cx, |window, _| window.parts.reading().is_some()),
+                "one click on bridge {b} follows its request at {width}"
+            );
+            cx.simulate_keystrokes("escape");
+            wait_for(&window, cx, "out of following", |window| {
+                window.parts.reading().is_none()
+            });
+            for _ in 0..4 {
+                step(cx);
+            }
+        }
+        // Each block that can be pointed at: one click shows its code. The
+        // picture may move after a click, so the blocks are found again
+        // before each one.
+        for n in 0..4 {
+            let scan = |window: &ShellWindow| {
+                let mut found: Vec<(und_core::layout_parts::BlockRef, gpui::Point<gpui::Pixels>)> =
+                    Vec::new();
+                for y in (0..height as i32).step_by(6) {
+                    for x in (0..width as i32).step_by(6) {
+                        let at = gpui::point(gpui::px(x as f32), gpui::px(y as f32));
+                        if let Some(Target::Block(b)) = window.parts.target_at(at) {
+                            if !found.iter().any(|(seen, _)| *seen == b) {
+                                found.push((b, at));
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            wait_for(&window, cx, "the picture stands still", |window| {
+                !window.parts.keeps_moving(true, true)
+            });
+            for _ in 0..3 {
+                step(cx);
+            }
+            let blocks = window.read_with(cx, |window, _| scan(window));
+            assert!(blocks.len() >= 6, "{} blocks at {width}", blocks.len());
+            // Nothing is shown first, so the click is what shows a file.
+            window.update(cx, |window, _| {
+                window.project.as_mut().unwrap().selected_file_id = None;
+            });
+            // The sheet that shows a file slides in and out and moves the
+            // picture: let it finish before the picture is looked at.
+            for _ in 0..40 {
+                step(cx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (block, place) = window.read_with(cx, |window, _| scan(window))[n];
+            let file = window.read_with(cx, |window, _| {
+                let root = window.project.as_ref().unwrap().root.clone();
+                let picture = window.parts.picture(&root).unwrap();
+                picture.words.file_ids[block.ground][block.slab].clone()
+            });
+            // The point is on that block, and one click shows a file's code.
+            let before = window.read_with(cx, |window, _| window.parts.target_at(place));
+            assert_eq!(before, Some(Target::Block(block)), "block {n} at {width}");
+            cx.simulate_click(place, Modifiers::none());
+            for _ in 0..4 {
+                step(cx);
+            }
+            assert_eq!(
+                selected(&window, cx).as_deref(),
+                Some(file.as_str()),
+                "one click on block {block:?} shows its own file at {width}"
+            );
+        }
+    }
+    drop(window);
+}
+
+/// Clicks on one block after another, as a person does, with nothing
+/// cleared between them: each click shows the file of the block that was
+/// clicked, however soon it follows the one before.
+#[gpui::test]
+fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("blocks-in-a-row");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    let scan = |window: &ShellWindow| {
+        let mut found: Vec<(und_core::layout_parts::BlockRef, gpui::Point<gpui::Pixels>)> =
+            Vec::new();
+        for y in (0..800).step_by(6) {
+            for x in (0..1280).step_by(6) {
+                let at = gpui::point(gpui::px(x as f32), gpui::px(y as f32));
+                if let Some(Target::Block(b)) = window.parts.target_at(at) {
+                    if !found.iter().any(|(seen, _)| *seen == b) {
+                        found.push((b, at));
+                    }
+                }
+            }
+        }
+        found
+    };
+    let mut clicked = 0;
+    for round in 0..12 {
+        // What is where now, as the last frame drew it.
+        let blocks = window.read_with(cx, |window, _| scan(window));
+        let (block, place) = blocks[round % blocks.len()];
+        let file = window.read_with(cx, |window, _| {
+            let root = window.project.as_ref().unwrap().root.clone();
+            let picture = window.parts.picture(&root).unwrap();
+            picture.words.file_ids[block.ground][block.slab].clone()
+        });
+        if round % 2 == 1 {
+            // Pressed, then the sheet that shows a file slides out and moves
+            // the picture, then let go: the click is on what was pressed.
+            cx.simulate_mouse_down(place, gpui::MouseButton::Left, Modifiers::none());
+            window.update(cx, |window, _| {
+                window.project.as_mut().unwrap().selected_file_id = None;
+            });
+            for _ in 0..8 {
+                step(cx);
+            }
+            cx.simulate_mouse_up(place, gpui::MouseButton::Left, Modifiers::none());
+        } else {
+            cx.simulate_click(place, Modifiers::none());
+        }
+        for _ in 0..2 {
+            step(cx);
+        }
+        let shown = selected(&window, cx);
+        assert_eq!(
+            shown.as_deref(),
+            Some(file.as_str()),
+            "click {round} on block {block:?} at {place:?}"
+        );
+        clicked += 1;
+    }
+    assert_eq!(clicked, 12);
+    drop(window);
 }

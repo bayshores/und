@@ -14,15 +14,15 @@
     allow(dead_code, reason = "shown by the screens of #204 and #205")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::FontWeight;
 use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_follow::{faces_for, Look, StopOn};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
@@ -72,12 +72,20 @@ pub struct FeatureWords {
     pub members: Vec<BTreeSet<usize>>,
     /// The same nodes in the agent's order.
     pub order: Vec<Vec<usize>>,
+    /// The map id of each function that stands as a block on the picture,
+    /// by node: the blocks a person can carry to another feature.
+    pub functions: BTreeMap<usize, String>,
 }
 
 impl FeatureWords {
     pub fn of(index: &GraphIndex, scene: &PartsScene, explained: &Explained) -> Self {
         let nodes = index.nodes();
         let blocks: Vec<(BlockRef, usize)> = blocks_of(scene).collect();
+        let functions = blocks
+            .iter()
+            .filter(|(_, node)| nodes[*node].kind == und_core::model::NodeKind::Function)
+            .map(|(_, node)| (*node, nodes[*node].id.clone()))
+            .collect();
         let code_names = blocks
             .iter()
             .filter(|(at, node)| scene.grounds[at.ground].slabs[at.slab].file != *node)
@@ -137,12 +145,8 @@ impl FeatureWords {
             code_names,
             members,
             order,
+            functions,
         }
-    }
-
-    /// The agent's name, for the mark line.
-    pub fn agent(&self) -> &str {
-        &self.explained.agent
     }
 }
 
@@ -562,29 +566,6 @@ pub fn top_line_pieces(
     }
 }
 
-/// The mark line under the agent's words: "Claude Code wrote this". `None`
-/// while no words of the agent are on screen.
-pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
-    let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
-    // A name the person gave is theirs, not the agent's.
-    let given = words
-        .explained
-        .features
-        .iter()
-        .filter(|feature| renamed(feature))
-        .count();
-    let except = match given {
-        0 => String::new(),
-        1 => " except the name you gave".to_string(),
-        _ => " except the names you gave".to_string(),
-    };
-    Some(vec![Piece::plain(
-        &format!("{} wrote this{except}", words.agent()),
-        colors.accent,
-        MARK_SIZE,
-    )])
-}
-
 /// The note of a warning: the agent's words in the warning color, names
 /// of code in the code font and bold, and the place under it in the
 /// accent color.
@@ -989,7 +970,34 @@ fn stub_area(scene: &PartsScene, warning: &SaidWarning) -> Box3 {
     // Beside the block on its low-x side, where the strip has its lanes,
     // from the block's near end toward the gap, kept on the strip.
     let x = (block.x - BRIDGE_WIDTH * 1.5).max(ground.x + 2.0);
-    let end = (block.z - STUB_LENGTH).max(ground.z + 4.0);
+    let mut end = (block.z - STUB_LENGTH).max(ground.z + 4.0);
+    // It stops short of a block behind, so its dot, where the note's line
+    // starts, lies on no other block or name.
+    let warned = scene.grounds[warning.block.ground].slabs[warning.block.slab].area;
+    for slab in &scene.grounds[warning.block.ground].slabs {
+        let a = slab.area;
+        let (near, overlaps) = if a == warned {
+            // Its own slab: only the blocks behind the warned one.
+            let behind = slab
+                .blocks
+                .iter()
+                .map(|other| other.area)
+                .filter(|other| other.z + other.depth <= block.z + 1e-3)
+                .filter(|other| other.x < x + BRIDGE_WIDTH + 6.0 && x < other.x + other.width + 6.0)
+                .map(|other| other.z + other.depth)
+                .fold(f32::MIN, f32::max);
+            (behind, behind > f32::MIN)
+        } else {
+            (
+                a.z + a.depth,
+                a.z + a.depth <= block.z && a.x < x + BRIDGE_WIDTH + 6.0 && x < a.x + a.width + 6.0,
+            )
+        };
+        // The dot in the middle of the usual gap between two rows.
+        if overlaps && near + 22.0 > end {
+            end = near + 22.0;
+        }
+    }
     Box3 {
         x,
         y: ground.y + ground.height,
@@ -1487,17 +1495,14 @@ mod tests {
         // The part names, once each.
         let names = texts(&frame, |what| matches!(what, Thing::GroundName(_)));
         assert_eq!(names, ["web app", "server"]);
-        // The headline is the agent's, and the mark says who wrote it.
+        // The headline is the agent's; who wrote it shows only on hover.
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
-        assert_eq!(
-            texts(&frame, |what| what == Thing::Mark).join(" "),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["show the exact picture"]
+            ["Exact picture"]
         );
     }
 
@@ -2071,13 +2076,17 @@ mod tests {
                 }
             }
             let (width, height) = (1424.0, 838.0);
+            // The headline, and the free row under it where the mark
+            // line stood.
             let mark_bottom = frame
                 .ops
                 .iter()
-                .filter(|op| op.what() == Thing::Mark)
+                .filter(|op| op.what() == Thing::TopLine)
                 .filter_map(letters_of)
                 .map(|b| b.origin.y + b.size.height)
-                .fold(0.0, f32::max);
+                .fold(0.0, f32::max)
+                + 4.0
+                + crate::canvas::parts_frame::MARK_HEIGHT;
             let room_w = width - 2.0 * 48.0;
             let room_h = height - 95.0 - (mark_bottom + 28.0);
             let fills_w = (high_x - low_x) / room_w;
@@ -2250,7 +2259,7 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::Update, ActionKey::Later]);
         assert_eq!(
             joined(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "update it later"
+            "Update it Later"
         );
         assert_eq!(
             joined(&frame, |what| what == Thing::KeyTail(ActionKey::Update)),
@@ -2523,6 +2532,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The picture by feature of `picture` as the app draws it at first.
+    fn first_frame(picture: &crate::canvas::parts::PartsPicture) -> Option<Frame> {
+        let f = picture.features.as_ref()?;
+        Some(frame(
+            &f.scene,
+            &f.words,
+            ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&f.said),
+                progress: Progress::Shown,
+            },
+            30.0,
+            true,
+        ))
+    }
+
+    /// The names of files drawn more than once on one ground, and the notes
+    /// whose line runs over a file's, a block's or a feature's name.
+    fn names_twice_and_lines_over_names(frame: &Frame) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for op in &frame.ops {
+            let DrawOp::Text {
+                text,
+                at,
+                size,
+                line_height,
+                weight,
+                mono,
+                what,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            if let Thing::FileName(slab) = what {
+                if !seen.insert((slab.ground, text.clone())) {
+                    wrong.push(format!("{text} twice"));
+                }
+            }
+            if matches!(
+                what,
+                Thing::FileName(_) | Thing::BlockName(_) | Thing::FeatureName(_)
+            ) {
+                let width = CharMeasure.width(text, *size, *weight, *mono);
+                names.push((text.clone(), *at, width, *line_height));
+            }
+        }
+        for op in &frame.ops {
+            let DrawOp::Line {
+                from,
+                to,
+                what: Thing::Note(kind),
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let length = (to.x - from.x).hypot(to.y - from.y);
+            let steps = (length / 2.0) as usize;
+            // From a little past the dot: the dot may stand by its name.
+            for k in 4..steps {
+                let share = k as f32 / steps as f32;
+                let (x, y) = (
+                    from.x + (to.x - from.x) * share,
+                    from.y + (to.y - from.y) * share,
+                );
+                if let Some((name, ..)) = names.iter().find(|(_, at, w, h)| {
+                    x > at.x + 1.0 && x < at.x + w - 1.0 && y > at.y + 2.0 && y < at.y + h - 2.0
+                }) {
+                    wrong.push(format!("the line of {kind:?} over {name}"));
+                    break;
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_file_is_named_once_and_no_note_line_runs_over_a_name() {
+        use crate::canvas::parts::sample as parts_sample;
+        let keys = [UPLOAD, PAST, KEEP];
+        let mut hides: Vec<Vec<&str>> = keys.iter().map(|key| vec![*key]).collect();
+        for (k, a) in keys.iter().enumerate() {
+            for b in &keys[k + 1..] {
+                hides.push(vec![*a, *b]);
+            }
+        }
+        let mut wrong = Vec::new();
+        for hide in &hides {
+            let (_, picture) = parts_sample::explained("named-once", |root| {
+                let store =
+                    und_core::store::Store::open(&und_core::store::Store::default_path(root))
+                        .unwrap();
+                for key in hide {
+                    store.hide_feature(key, true).unwrap();
+                }
+            });
+            let frame = first_frame(&picture).expect("a picture by feature");
+            if let Ok(out) = std::env::var("UND_PARTS_OUT") {
+                let colors = PartsColors::of(&ThemeTokens::static_noir());
+                let svg = crate::canvas::parts_svg::to_svg(
+                    &frame.ops,
+                    1424.0,
+                    838.0,
+                    colors.canvas,
+                    &crate::canvas::parts_svg::fonts_folder(),
+                );
+                let name = format!("without-{}.svg", hide.join("-and-"));
+                std::fs::write(std::path::Path::new(&out).join(name), svg).unwrap();
+            }
+            for found in names_twice_and_lines_over_names(&frame) {
+                wrong.push(format!("webapp without {hide:?}: {found}"));
+            }
+        }
+        // The same on the areas of the projects with no server.
+        for name in ["typescript", "rust"] {
+            let (_, all) = parts_sample::areas(name);
+            let keys: Vec<String> = all
+                .features
+                .as_ref()
+                .unwrap()
+                .said
+                .explained
+                .features
+                .iter()
+                .map(|feature| feature.key.clone())
+                .collect();
+            let mut hides: Vec<Vec<String>> = keys.iter().map(|key| vec![key.clone()]).collect();
+            for (k, a) in keys.iter().enumerate() {
+                for b in &keys[k + 1..] {
+                    hides.push(vec![a.clone(), b.clone()]);
+                }
+            }
+            for hide in hides.iter().filter(|hide| hide.len() < keys.len()) {
+                let (_, picture) = parts_sample::areas_with(name, |store| {
+                    for key in hide {
+                        store.hide_feature(key, true).unwrap();
+                    }
+                });
+                let Some(frame) = first_frame(&picture) else {
+                    continue;
+                };
+                for found in names_twice_and_lines_over_names(&frame) {
+                    wrong.push(format!("{name} without {hide:?}: {found}"));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]

@@ -8,16 +8,13 @@ use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions};
 
 /// Scan one sample project and hand its store, index and folder to `check`.
-/// Tests run at the same time, so each gives its own `test` name and gets
-/// its own database file.
-fn with_fixture(test: &str, language: &str, check: impl Fn(&Store, &GraphIndex, &PathBuf)) {
+/// Tests run at the same time; each gets its own database file, named
+/// after the test (`own_path`).
+fn with_fixture(language: &str, check: impl Fn(&Store, &GraphIndex, &PathBuf)) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(language);
-    let db_path = std::env::temp_dir().join(format!(
-        "und-export-{test}-{language}-{}.db",
-        std::process::id()
-    ));
+    let db_path = crate::own_file::own_path(&format!("{language}.db"));
     scan(&ScanOptions {
         root: root.clone(),
         db_path: Some(db_path.clone()),
@@ -36,7 +33,7 @@ fn with_fixture(test: &str, language: &str, check: impl Fn(&Store, &GraphIndex, 
 #[test]
 fn the_picture_is_valid_svg_and_names_every_layer() {
     for language in ["typescript", "python", "rust", "go"] {
-        with_fixture("svg", language, |_, index, _| {
+        with_fixture(language, |_, index, _| {
             // A name with every character that needs escaping.
             let svg = index.svg("a <b> & \"c\"");
             let parsed = roxmltree::Document::parse(&svg)
@@ -65,7 +62,7 @@ fn the_picture_is_valid_svg_and_names_every_layer() {
 
 #[test]
 fn the_mermaid_diagram_has_a_box_for_every_layer_and_a_line_for_every_arrow() {
-    with_fixture("mermaid", "typescript", |_, index, _| {
+    with_fixture("typescript", |_, index, _| {
         let text = index.mermaid();
         let top = index.view("root").unwrap();
         let mut lines = text.lines();
@@ -94,10 +91,37 @@ fn the_mermaid_diagram_has_a_box_for_every_layer_and_a_line_for_every_arrow() {
     });
 }
 
+/// `true` when every object in `text` has its keys sorted. Read with
+/// serde_json's `preserve_order` (as in a build with the app), a `Value`
+/// keeps the text's order, so sorting it again changes the text when the
+/// keys were not sorted.
+fn keys_sorted(text: &str) -> bool {
+    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+    serde_json::to_string_pretty(&und_core::json_order::sorted(value)).unwrap() == text
+}
+
+#[test]
+fn the_export_is_the_same_text_in_every_build() {
+    with_fixture("typescript", |store, index, _| {
+        let tour = index.tour(store.meta("tour").unwrap().as_deref());
+        let graph = index.ua_json("sample", None, &tour);
+        let text = serde_json::to_string_pretty(&graph).unwrap();
+        assert!(keys_sorted(&text));
+        // `und export --format bundle`: its project and lessons.
+        let bundle = index.bundle(store, "sample", &|_: &str| None).unwrap();
+        assert!(keys_sorted(
+            &serde_json::to_string_pretty(&bundle.project).unwrap()
+        ));
+        for lesson in bundle.lessons.values() {
+            assert!(keys_sorted(&serde_json::to_string_pretty(lesson).unwrap()));
+        }
+    });
+}
+
 #[test]
 fn the_understand_anything_graph_has_its_required_parts_and_no_loose_ends() {
     for language in ["typescript", "python", "rust", "go"] {
-        with_fixture("ua", language, |store, index, _| {
+        with_fixture(language, |store, index, _| {
             let tour = index.tour(store.meta("tour").unwrap().as_deref());
             let graph = index.ua_json("sample", None, &tour);
             assert_eq!(graph["version"], "1.0.0");
@@ -146,7 +170,7 @@ fn the_understand_anything_graph_has_its_required_parts_and_no_loose_ends() {
 
 #[test]
 fn the_offline_bundle_holds_every_view_and_never_the_folder_it_came_from() {
-    with_fixture("bundle", "rust", |store, index, root| {
+    with_fixture("rust", |store, index, root| {
         let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
         let bundle = index.bundle(store, "sample", &read).unwrap();
         // Every box that can be opened leads to a view in the bundle.

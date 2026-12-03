@@ -447,9 +447,26 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
         .filter_map(|op| {
             let stays = matches!(
                 op,
-                DrawOp::Key { .. }
+                DrawOp::Button { .. }
+                    | DrawOp::Polygon {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Line {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Rect {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
                     | DrawOp::Text {
-                        what: Thing::TopLine | Thing::Mark | Thing::LeftOut | Thing::KeyWords(_),
+                        what: Thing::TopLine
+                            | Thing::Mark
+                            | Thing::LeftOut
+                            | Thing::KeyWords(_)
+                            | Thing::KeyHint(_)
+                            | Thing::PointerHint,
                         ..
                     }
             );
@@ -542,7 +559,7 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     halo: halo.map(|h| h.opacity(k)),
                     what,
                 },
-                key @ DrawOp::Key { .. } => key,
+                button @ DrawOp::Button { .. } => button,
             })
         })
         .collect()
@@ -793,7 +810,8 @@ mod tests {
     use super::*;
     use crate::canvas::parts_features::{ExplainedMode, Progress};
     use crate::canvas::parts_frame::{
-        build_frame, Frame, FrameInput, NoteKind, PartsMode, FIRST_CAMERA,
+        box_meets_outline, build_frame, ActionKey, Frame, FrameInput, NoteKind, PartsMode, Target,
+        FIRST_CAMERA,
     };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
@@ -1105,6 +1123,34 @@ mod tests {
     }
 
     #[test]
+    fn the_buttons_of_every_look_are_where_they_are_drawn_and_none_overlap() {
+        use crate::canvas::parts_buttons::button_faults;
+        let mut buttons = 0;
+        let mut faults = Vec::new();
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    buttons += frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, DrawOp::Button { .. }))
+                        .count();
+                    faults.extend(button_faults(
+                        &frame.hits,
+                        &frame.ops,
+                        size,
+                        colors().canvas,
+                        &format!("{project:?} in {look} at {}", size.0),
+                    ));
+                }
+            }
+        }
+        assert!(buttons >= 20, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    #[test]
     fn floor_names_stand_in_one_column_beside_the_building() {
         for (project, picture) in all("building") {
             for size in SIZES {
@@ -1135,7 +1181,10 @@ mod tests {
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        DrawOp::Polygon { points, .. } => {
+                        // (Not the glass of the buttons.)
+                        DrawOp::Polygon { points, what, .. }
+                            if !matches!(what, Thing::KeyLens(_)) =>
+                        {
                             points.iter().map(|p| p.x).reduce(f32::min)
                         }
                         _ => None,
@@ -1404,6 +1453,136 @@ mod tests {
         }
     }
 
+    /// The frame of `picture` with the feature of ground `g` selected.
+    fn selected_frame(picture: &InLook, g: usize, size: (f32, f32)) -> Frame {
+        let colors = colors();
+        let features = &picture.features;
+        build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.can_follow,
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    edit: Some(crate::canvas::parts_frame::EditView {
+                        ground: g,
+                        typing: None,
+                        refused: None,
+                        block: None,
+                        lift: 0.0,
+                        carrying: false,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            measure(),
+        )
+    }
+
+    #[test]
+    fn the_keys_of_a_selected_feature_cover_nothing_on_any_look() {
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                let scene = &picture.features.scene;
+                let building = is_building(scene);
+                for size in [(1424.0, 838.0), (1100.0, 720.0)] {
+                    for (g, ground) in scene.grounds.iter().enumerate() {
+                        if ground.feature.is_none() {
+                            continue;
+                        }
+                        let frame = selected_frame(picture, g, size);
+                        let mut keys: Vec<Bounds<f32>> = text_boxes(&frame)
+                            .into_iter()
+                            .filter(|(_, what, _)| {
+                                matches!(
+                                    what,
+                                    Thing::KeyWords(
+                                        ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide
+                                    )
+                                )
+                            })
+                            .map(|(_, _, area)| area)
+                            .collect();
+                        // Each key with its words: the band its hit covers,
+                        // without the room the hit adds above and below.
+                        keys.extend(
+                            frame
+                                .hits
+                                .iter()
+                                .filter(|hit| {
+                                    matches!(
+                                        hit.target,
+                                        Target::Key(
+                                            ActionKey::WalkThis
+                                                | ActionKey::Rename
+                                                | ActionKey::Hide
+                                        )
+                                    )
+                                })
+                                .map(|hit| Bounds {
+                                    origin: point(hit.area.origin.x, hit.area.origin.y + 15.0),
+                                    size: gpui::size(hit.area.size.width, 30.0),
+                                }),
+                        );
+                        assert!(!keys.is_empty(), "{look} {project:?}: no keys");
+                        let words: Vec<(String, Thing, Bounds<f32>)> = text_boxes(&frame)
+                            .into_iter()
+                            .filter(|(_, what, _)| match what {
+                                Thing::BlockName(_)
+                                | Thing::FileName(_)
+                                | Thing::GroundName(_)
+                                | Thing::Tag(_)
+                                | Thing::Note(_)
+                                | Thing::TopLine
+                                | Thing::Mark => true,
+                                Thing::FeatureName(other) => *other != g,
+                                _ => false,
+                            })
+                            .collect();
+                        for key in &keys {
+                            for (text, what, area) in &words {
+                                assert!(
+                                    !meet(key, area),
+                                    "{look} {project:?} at {size:?}, feature {g}: a key covers {what:?} {text}"
+                                );
+                            }
+                            for op in &frame.ops {
+                                let DrawOp::Polygon {
+                                    points, fill, what, ..
+                                } = op
+                                else {
+                                    continue;
+                                };
+                                let hard = match what {
+                                    Thing::Block(_) | Thing::Bridge(_) | Thing::Stub(_) => true,
+                                    Thing::Ground(_) | Thing::Slab(_) => building,
+                                    _ => false,
+                                };
+                                if hard && fill.a > 0.05 && box_meets_outline(key, points) {
+                                    panic!(
+                                        "{look} {project:?} at {size:?}, feature {g}: a key covers {what:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn with_less_motion_the_first_frame_is_the_settled_one() {
         for look in ["islands", "building"] {
@@ -1475,7 +1654,12 @@ mod tests {
         let later = fading(frame.ops.clone(), LOOK_FADE + 0.1);
         assert!(later.iter().all(|op| matches!(
             op.what(),
-            Thing::TopLine | Thing::Mark | Thing::Key(_) | Thing::KeyWords(_)
+            Thing::TopLine
+                | Thing::Mark
+                | Thing::Key(_)
+                | Thing::KeyWords(_)
+                | Thing::KeyLens(_)
+                | Thing::KeyHint(_)
         )));
         assert!(!later.is_empty());
         assert!(fading(frame.ops, LOOK_CHANGE).is_empty());
@@ -1514,6 +1698,31 @@ mod tests {
                     let name = format!("{}-{look}-{}.svg", project.name(), size.0);
                     std::fs::write(folder.join(name), svg).unwrap();
                 }
+                // The web app sample with "looking at past scans" selected,
+                // its keys where there is room.
+                for size in SIZES
+                    .into_iter()
+                    .filter(|size| *project == Project::Webapp && size.0 <= 1424.0)
+                {
+                    let features = &picture.features;
+                    let g = features.scene.grounds.iter().position(|ground| {
+                        ground.feature.is_some_and(|f| {
+                            features.said.explained.features[f].key == "looking-at-past-scans"
+                        })
+                    });
+                    if let Some(g) = g {
+                        let frame = selected_frame(picture, g, size);
+                        let svg = crate::canvas::parts_svg::to_svg(
+                            &frame.ops,
+                            size.0,
+                            size.1,
+                            colors.canvas,
+                            &fonts,
+                        );
+                        let name = format!("{}-{look}-{}-selected.svg", project.name(), size.0);
+                        std::fs::write(folder.join(name), svg).unwrap();
+                    }
+                }
             }
         }
     }
@@ -1543,7 +1752,7 @@ mod tests {
         let looks = ["strips", "islands", "building"];
         const FPS: f32 = 30.0;
         // Each look shows this long; a change takes `CHANGE` of it.
-        const HOLD: f32 = 5.0;
+        const HOLD: f32 = 8.0;
         const CHANGE: f32 = LOOK_CHANGE;
         // The camera comes round in this long.
         const SWING_TIME: f32 = 1.2;
