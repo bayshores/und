@@ -660,6 +660,105 @@ fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
 }
 
+/// Writes `text` into the project's file `path` and waits until the map
+/// is read again, as after a save in an editor.
+fn save_and_read_again(
+    project: &SampleProject,
+    path: &str,
+    text: &str,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    std::fs::write(project.path().join(path), text).unwrap();
+    let before = window.read_with(cx, |window, _| window.map_print.clone());
+    wait_for(window, cx, "no other reading of the map", |window| {
+        !window.map_reloading
+    });
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(window, cx, "the map is read again", |window| {
+        !window.map_reloading && window.map_print != before
+    });
+    step(cx);
+}
+
+/// A saved file that leaves the followed request as it was keeps the
+/// walk at its stop, and the chosen block; a save that changes the
+/// request's stops starts the walk again from the stop still there, and
+/// says so (#410).
+#[gpui::test]
+fn a_saved_file_keeps_the_walk_and_the_chosen_block(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keep-walk");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let changed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().walk_changed)
+    };
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the second stop", |window| {
+        window.parts.reading() == Some(("src/api.ts".to_string(), 4))
+    });
+
+    // A comment in a server file that is not on the walk.
+    let main = "from fastapi import FastAPI\n\nfrom .scans import router\n\n# The app.\napp = FastAPI()\napp.include_router(router)\n";
+    save_and_read_again(&project, "backend/app/main.py", main, &window, cx);
+    assert_eq!(
+        reading(&window, cx),
+        Some(("src/api.ts".to_string(), 4)),
+        "the walk stays at its stop"
+    );
+    assert_eq!(changed(&window, cx), None, "nothing to say");
+
+    // The request no longer goes through the helper: the walk starts
+    // again from the stop that is still there, and says so.
+    let api = crate::canvas::parts::sample::FILES
+        .iter()
+        .find(|(path, _)| *path == "src/api.ts")
+        .unwrap()
+        .1
+        .replace(
+            "return postJson('/scans');",
+            "return fetch('/scans', { method: 'POST' });",
+        );
+    save_and_read_again(&project, "src/api.ts", &api, &window, cx);
+    assert_eq!(reading(&window, cx), Some(("src/api.ts".to_string(), 4)));
+    assert_eq!(
+        changed(&window, cx),
+        Some(crate::canvas::parts::WALK_CHANGED_FROM_HERE),
+        "the walk says it changed"
+    );
+    // The next step goes on along the new way, and the sentence goes.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the server's stop", |window| {
+        window.parts.reading() == Some(("backend/app/scans.py".to_string(), 6))
+    });
+    assert_eq!(changed(&window, cx), None);
+
+    // A chosen block stays chosen.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc stops following", |window| {
+        window.parts.reading().is_none()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = window.read_with(cx, |window, _| window.parts.selected);
+    assert!(chosen.is_some());
+    let main = format!("{main}# More.\n");
+    save_and_read_again(&project, "backend/app/main.py", &main, &window, cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.selected),
+        chosen,
+        "the chosen block stays"
+    );
+}
+
 #[gpui::test]
 fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     let _config = TestConfigFolder::new();
