@@ -242,6 +242,9 @@ impl StorySheet {
                     .gap(px(10.0))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
+                            if s.step_number() != idx + 1 {
+                                crate::sound::play(crate::sound::Moment::WalkStep);
+                            }
                             s.go_to_step(idx);
                             cx.notify();
                         });

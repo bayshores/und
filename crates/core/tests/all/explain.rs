@@ -36,7 +36,7 @@ impl Project {
         let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(fixture);
-        let work = std::env::temp_dir().join(format!("und-explain-{test}-{}", std::process::id()));
+        let work = crate::own_file::own_path(&format!("explain-{test}"));
         let _ = fs::remove_dir_all(&work);
         let root = work.join("project");
         copy_folder(&from, &root);
@@ -650,7 +650,7 @@ fn tokens_used_add_up_over_runs() {
 fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
     // `graph-v0.1.0.db` was written by und 0.1.0 scanning
     // `fixtures/typescript`, before the feature tables existed.
-    let work = std::env::temp_dir().join(format!("und-explain-old-{}", std::process::id()));
+    let work = crate::own_file::own_path("explain-old");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).unwrap();
     let db = work.join("graph.db");

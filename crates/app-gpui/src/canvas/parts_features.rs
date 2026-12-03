@@ -14,15 +14,15 @@
     allow(dead_code, reason = "shown by the screens of #204 and #205")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::FontWeight;
 use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_follow::{faces_for, Look, StopOn};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
@@ -72,12 +72,20 @@ pub struct FeatureWords {
     pub members: Vec<BTreeSet<usize>>,
     /// The same nodes in the agent's order.
     pub order: Vec<Vec<usize>>,
+    /// The map id of each function that stands as a block on the picture,
+    /// by node: the blocks a person can carry to another feature.
+    pub functions: BTreeMap<usize, String>,
 }
 
 impl FeatureWords {
     pub fn of(index: &GraphIndex, scene: &PartsScene, explained: &Explained) -> Self {
         let nodes = index.nodes();
         let blocks: Vec<(BlockRef, usize)> = blocks_of(scene).collect();
+        let functions = blocks
+            .iter()
+            .filter(|(_, node)| nodes[*node].kind == und_core::model::NodeKind::Function)
+            .map(|(_, node)| (*node, nodes[*node].id.clone()))
+            .collect();
         let code_names = blocks
             .iter()
             .filter(|(at, node)| scene.grounds[at.ground].slabs[at.slab].file != *node)
@@ -137,12 +145,8 @@ impl FeatureWords {
             code_names,
             members,
             order,
+            functions,
         }
-    }
-
-    /// The agent's name, for the mark line.
-    pub fn agent(&self) -> &str {
-        &self.explained.agent
     }
 }
 
@@ -596,29 +600,6 @@ pub fn top_line_pieces(
             .bold(),
         ],
     }
-}
-
-/// The mark line under the agent's words: "Claude Code wrote this". `None`
-/// while no words of the agent are on screen.
-pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
-    let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
-    // A name the person gave is theirs, not the agent's.
-    let given = words
-        .explained
-        .features
-        .iter()
-        .filter(|feature| renamed(feature))
-        .count();
-    let except = match given {
-        0 => String::new(),
-        1 => " except the name you gave".to_string(),
-        _ => " except the names you gave".to_string(),
-    };
-    Some(vec![Piece::plain(
-        &format!("{} wrote this{except}", words.agent()),
-        colors.accent,
-        MARK_SIZE,
-    )])
 }
 
 /// The note of a warning: the agent's words in the warning color, names
@@ -1550,17 +1531,14 @@ mod tests {
         // The part names, once each.
         let names = texts(&frame, |what| matches!(what, Thing::GroundName(_)));
         assert_eq!(names, ["web app", "server"]);
-        // The headline is the agent's, and the mark says who wrote it.
+        // The headline is the agent's; who wrote it shows only on hover.
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
-        assert_eq!(
-            texts(&frame, |what| what == Thing::Mark).join(" "),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["show the exact picture"]
+            ["Exact picture"]
         );
     }
 
@@ -2134,13 +2112,17 @@ mod tests {
                 }
             }
             let (width, height) = (1424.0, 838.0);
+            // The headline, and the free row under it where the mark
+            // line stood.
             let mark_bottom = frame
                 .ops
                 .iter()
-                .filter(|op| op.what() == Thing::Mark)
+                .filter(|op| op.what() == Thing::TopLine)
                 .filter_map(letters_of)
                 .map(|b| b.origin.y + b.size.height)
-                .fold(0.0, f32::max);
+                .fold(0.0, f32::max)
+                + 4.0
+                + crate::canvas::parts_frame::MARK_HEIGHT;
             let room_w = width - 2.0 * 48.0;
             let room_h = height - 95.0 - (mark_bottom + 28.0);
             let fills_w = (high_x - low_x) / room_w;
@@ -2313,7 +2295,7 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::Update, ActionKey::Later]);
         assert_eq!(
             joined(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "update it later"
+            "Update it Later"
         );
         assert_eq!(
             joined(&frame, |what| what == Thing::KeyTail(ActionKey::Update)),

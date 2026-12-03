@@ -562,7 +562,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 words,
-                [format!("light up {}", lower_start(&lead.name))],
+                [format!("Light up {}", lower_start(&lead.name))],
                 "{look}"
             );
             let tail = texts(&frame, |w| w == Thing::KeyTail(ActionKey::LightUp)).join(" ");
@@ -885,6 +885,11 @@ mod tests {
                     }
                     assert!(!text.contains(':'), "{look}: {text}");
                     assert!(!text.contains('%'), "{look}: {text}");
+                    // Button labels start with a capital, like every
+                    // button of the app; the rest is lowercase.
+                    if matches!(what, Thing::KeyWords(_)) {
+                        continue;
+                    }
                     let first = text.chars().next().unwrap_or('a');
                     assert!(!first.is_uppercase() || text == "Claude", "{look}: {text}");
                 }

@@ -679,7 +679,7 @@ fn or_list(items: &[&str]) -> String {
 /// one line: no terminal escape codes or other control signs. A `.und`
 /// folder can come with a cloned project, so stored text is not trusted
 /// either. Every print of such text in this file goes through here.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     strip_controls(text).replace('\n', " ")
 }
 

@@ -207,21 +207,32 @@ impl StoryState {
     }
 
     /// Advances to the next Story stop. Returns `false` if already on the final stop.
+    /// The last stop sounds as the end of the walk.
     pub fn next_step(&mut self) -> bool {
+        use crate::sound::{play, Moment};
         if self.current_step + 1 < self.stops.len() {
             self.go_to_step(self.current_step + 1);
+            play(if self.current_step + 1 == self.stops.len() {
+                Moment::WalkDone
+            } else {
+                Moment::WalkStep
+            });
             true
         } else {
+            play(Moment::Cannot);
             false
         }
     }
 
     /// Moves back to the previous Story stop. Returns `false` if already on Step 1.
     pub fn prev_step(&mut self) -> bool {
+        use crate::sound::{play, Moment};
         if self.current_step > 0 {
             self.go_to_step(self.current_step - 1);
+            play(Moment::WalkStep);
             true
         } else {
+            play(Moment::Cannot);
             false
         }
     }

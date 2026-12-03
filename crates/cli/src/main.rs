@@ -18,6 +18,7 @@ mod explain;
 mod mcp;
 mod pins;
 mod prompt;
+mod screens;
 #[cfg(test)]
 mod testing;
 mod trail;
@@ -306,6 +307,12 @@ enum Command {
         #[command(subcommand)]
         command: TrailCommand,
     },
+    /// Screenshots of your app, each showing one function. und takes
+    /// none itself; they are kept in your settings folder.
+    Screenshot {
+        #[command(subcommand)]
+        command: ScreenshotCommand,
+    },
     /// Ask the map a question.
     Query {
         /// What to ask.
@@ -351,6 +358,36 @@ enum PinCommand {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScreenshotCommand {
+    /// Add a PNG, JPEG or WebP image as a screenshot of one function. und
+    /// keeps a clean copy in your settings folder, never in the project.
+    Add {
+        /// The image file.
+        image: PathBuf,
+        /// The function or class it shows: a name (`createScan`) or a full
+        /// id as `und query` prints it (`src/api.ts#createScan`).
+        #[arg(long)]
+        at: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Show the screenshots of this project, with their numbers.
+    List {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Take a screenshot away, by the number `und screenshot list` shows.
+    Remove {
+        id: i64,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -434,6 +471,7 @@ fn command() -> ExitCode {
             json,
         } => run_pack(&task, &path, db, tokens, json),
         Command::Pin { command } => run_pin(command),
+        Command::Screenshot { command } => run_screenshot(command),
         Command::PromptPack { path, always } => {
             if always || prompt::is_on(std::env::var(prompt::SWITCH).ok().as_deref()) {
                 // A hook must never stop the agent: say why on standard
@@ -577,6 +615,7 @@ fn run_scan(
     if store.take_dropped_words()? {
         println!("\n{}", und_core::trust::DROPPED_WORDS);
     }
+    screens::sweep_after_scan();
     Ok(())
 }
 
@@ -741,6 +780,16 @@ fn run_pin(command: PinCommand) -> Result<()> {
         }
         PinCommand::Remove { files, path } => pins::remove(&mcp::project_root(&path)?, &files)?,
         PinCommand::List { path, db } => pins::list(&mcp::project_root(&path)?, db.as_deref())?,
+    };
+    print!("{said}");
+    Ok(())
+}
+
+fn run_screenshot(command: ScreenshotCommand) -> Result<()> {
+    let said = match command {
+        ScreenshotCommand::Add { image, at, path } => screens::add(&image, &at, &path)?,
+        ScreenshotCommand::List { path } => screens::list(&path)?,
+        ScreenshotCommand::Remove { id, path } => screens::remove(id, &path)?,
     };
     print!("{said}");
     Ok(())
