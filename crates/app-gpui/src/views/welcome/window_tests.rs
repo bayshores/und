@@ -1399,22 +1399,32 @@ fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
 
 /// One click does the main thing of what it is on: on a bridge it shows
 /// what happens (follows its request), on a block it shows its code, with
-/// no second click on a small button, at two window sizes. A chosen thing
-/// is not needed first.
+/// no second click on a small button, at two window sizes (one test each,
+/// so the two run side by side). A chosen thing is not needed first.
 #[gpui::test]
 fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppContext) {
+    one_click_does_the_main_thing((1280.0, 800.0), "one-click", cx);
+}
+
+#[gpui::test]
+fn one_click_does_the_main_thing_in_a_wider_window(cx: &mut TestAppContext) {
+    one_click_does_the_main_thing((1424.0, 838.0), "one-click-wide", cx);
+}
+
+fn one_click_does_the_main_thing(size: (f32, f32), name: &str, cx: &mut TestAppContext) {
     use crate::canvas::parts_frame::Target;
     use crate::sound::{Heard, Moment::*};
     let _config = TestConfigFolder::new();
     let heard = Heard::new();
-    let project = SampleProject::web_app_and_server("one-click");
+    let project = SampleProject::web_app_and_server(name);
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "the picture shows", |window| {
         window.shows_parts() && window.parts.has_begun()
     });
-    for (width, height) in [(1280.0, 800.0), (1424.0, 838.0)] {
+    {
+        let (width, height) = size;
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
         for _ in 0..4 {
             step(cx);
