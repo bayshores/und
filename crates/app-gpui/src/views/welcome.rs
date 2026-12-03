@@ -2374,7 +2374,6 @@ impl ShellWindow {
         }
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
-        let parts_panel = self.parts_panel_element(theme);
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
@@ -2681,10 +2680,10 @@ impl ShellWindow {
         });
 
         let panel = code_sheet_animated.or_else(|| {
-            // The new picture takes the whole tab, as on its board, but
-            // for the reading panel while a request is followed.
+            // The new picture takes the whole tab, as on its board; a
+            // followed way's code is in its tray (`parts_tray`).
             if shows_parts {
-                return parts_panel;
+                return None;
             }
             let weak_pick = cx.weak_entity();
             let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());

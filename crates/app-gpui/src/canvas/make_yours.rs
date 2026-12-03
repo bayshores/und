@@ -108,6 +108,8 @@ const KEY_STEP: f32 = 0.12;
 const LINES_START: f32 = 1.4;
 const LINE_STEP: f32 = 0.14;
 const LINE_LEN: f32 = 0.3;
+/// How much of its tint the button of the chosen look shows.
+const CHOSEN_TINT: f32 = 0.5;
 /// The time a picture takes to light when its look is chosen.
 const CHOOSE_LEN: f32 = 0.25;
 
@@ -830,6 +832,12 @@ fn word_button(
         Some((down, since)) if down == label => key_press_beat(since, input.reduce_motion),
         _ => Default::default(),
     };
+    // The look that is chosen is a lit button, clearly lighter than the
+    // two others (it says which one is on, as well as being the main one).
+    let mut button_colors = input.colors.buttons;
+    if matches!(label, "1" | "2" | "3") {
+        button_colors.tint_main = CHOSEN_TINT;
+    }
     let look = ButtonLook {
         label,
         words,
@@ -840,7 +848,7 @@ fn word_button(
         can: true,
         beat,
         reduce_motion: input.reduce_motion,
-        colors: &input.colors.buttons,
+        colors: &button_colors,
         what: Thing::TopLine,
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
@@ -1284,8 +1292,11 @@ mod tests {
             Project::Typescript => &TYPESCRIPT,
             _ => &WEBAPP,
         };
+        // The names of the looks as the sample writes them (not the words
+        // on the buttons, which start with a capital).
         cell.get_or_init(|| Scenes {
-            looks: LOOK_WORDS.map(|look| Some(in_look(project, look).features)),
+            looks: ["strips", "islands", "building"]
+                .map(|look| Some(in_look(project, look).features)),
         })
     }
 
@@ -1537,6 +1548,92 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn each_preview_shows_its_own_look_and_exactly_one_button_is_the_main_one() {
+        for (name, screen, project) in cases() {
+            let frame = settled(&screen, project);
+            // The three pictures are three shapes of the same project: they
+            // differ in their outline and in what they are made of.
+            let shapes: Vec<(f32, usize)> = (0..3)
+                .map(|column| {
+                    let bounds = frame.pictures[column].expect("a preview");
+                    let polygons = frame
+                        .ops
+                        .iter()
+                        .zip(&frame.parts)
+                        .filter(|(op, part)| {
+                            **part == Part::Picture(column) && matches!(op, DrawOp::Polygon { .. })
+                        })
+                        .count();
+                    (bounds.size.width / bounds.size.height, polygons)
+                })
+                .collect();
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let aspect = (shapes[a].0 - shapes[b].0).abs() / shapes[a].0.max(shapes[b].0);
+                assert!(
+                    aspect > 0.05 || shapes[a].1 != shapes[b].1,
+                    "{name}: previews {a} and {b} are the same picture: {shapes:?}"
+                );
+            }
+            // The words of the pictures' polygons (their points) differ too.
+            let outline = |column: usize| -> Vec<(i32, i32)> {
+                frame
+                    .ops
+                    .iter()
+                    .zip(&frame.parts)
+                    .filter(|(_, part)| **part == Part::Picture(column))
+                    .filter_map(|(op, _)| match op {
+                        DrawOp::Polygon { points, .. } => Some(points[0]),
+                        _ => None,
+                    })
+                    .map(|p| (p.x.round() as i32, p.y.round() as i32))
+                    .collect()
+            };
+            // (Each is drawn at its own place, so compare shapes by the
+            // offsets of the polygons from the first.)
+            let offsets = |column: usize| -> Vec<(i32, i32)> {
+                let points = outline(column);
+                let first = points[0];
+                points
+                    .iter()
+                    .map(|p| (p.0 - first.0, p.1 - first.1))
+                    .collect()
+            };
+            assert_ne!(offsets(0), offsets(1), "{name}: strips and islands differ");
+            assert_ne!(
+                offsets(1),
+                offsets(2),
+                "{name}: islands and building differ"
+            );
+            assert_ne!(offsets(0), offsets(2), "{name}: strips and building differ");
+            // Exactly one look button is the light main one: the current.
+            let mains: Vec<usize> = keys(&frame)
+                .into_iter()
+                .filter_map(|(_, _, main, part)| match part {
+                    Part::LookKey(column) if main => Some(column),
+                    _ => None,
+                })
+                .collect();
+            let current = LOOKS.iter().position(|look| *look == screen.look).unwrap();
+            assert_eq!(mains, [current], "{name}");
+            // And it is clearly lighter than the other two.
+            let tints: Vec<f32> = frame
+                .ops
+                .iter()
+                .zip(&frame.parts)
+                .filter_map(|(op, part)| match (op, part) {
+                    (DrawOp::Button { drawing, .. }, Part::LookKey(_)) => Some(drawing.face.top.a),
+                    _ => None,
+                })
+                .collect();
+            for (column, tint) in tints.iter().enumerate() {
+                if column != current {
+                    assert!(tints[current] > tint * 2.5, "{name}: {tints:?}");
+                }
+            }
+        }
     }
 
     #[test]
