@@ -225,6 +225,11 @@ impl ShellWindow {
             self.press_action(action, cx);
             return true;
         }
+        // After "Start fresh", Esc keeps the map.
+        if self.parts.fresh_asked {
+            self.press_action(ActionKey::KeepMap, cx);
+            return true;
+        }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
             sound::play(Moment::View);
             cx.notify();
@@ -284,6 +289,31 @@ impl ShellWindow {
                 self.press_action(action, cx);
             }
             return true;
+        }
+        // While a block's code shows in the tray, the keys read it: the
+        // chosen block stays the one whose code shows. Esc closes the tray
+        // and gives the arrow keys back to the picture.
+        if self.parts.block_code_at().is_some() {
+            let moved = match key {
+                "down" => Some(self.parts.scroll_block_code(1)),
+                "up" => Some(self.parts.scroll_block_code(-1)),
+                "pagedown" => Some(self.parts.scroll_block_code_by_page(true)),
+                "pageup" => Some(self.parts.scroll_block_code_by_page(false)),
+                // Space is a page down, and with Shift a page up.
+                "space" => Some(self.parts.scroll_block_code_by_page(!back)),
+                "home" => Some(self.parts.scroll_block_code_to_end(false)),
+                "end" => Some(self.parts.scroll_block_code_to_end(true)),
+                // The choice does not leave the block whose code shows.
+                "left" | "right" | "tab" => Some(false),
+                _ => None,
+            };
+            if let Some(moved) = moved {
+                // Quietly: the code only moves.
+                if moved {
+                    cx.notify();
+                }
+                return true;
+            }
         }
         // On the picture by feature, `Tab` selects a feature; its keys
         // stand next to its name.
@@ -452,6 +482,20 @@ impl ShellWindow {
                 } else {
                     sound::play(Moment::Cannot);
                 }
+            }
+            // On a map someone else made, F starts fresh (its button
+            // stands in the row).
+            "f" if self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign) =>
+            {
+                let action = if self.parts.fresh_asked {
+                    ActionKey::SureFresh
+                } else {
+                    ActionKey::StartFresh
+                };
+                self.press_action(action, cx);
             }
             // The building's outline and folder keys have nothing to do
             // here.
@@ -842,7 +886,39 @@ impl ShellWindow {
                 self.parts.switch(&root);
                 cx.notify();
             }
+            // Asks first: only the yes moves the map aside.
+            ActionKey::StartFresh => {
+                self.parts.fresh_asked = true;
+                cx.notify();
+            }
+            ActionKey::KeepMap => {
+                self.parts.fresh_asked = false;
+                cx.notify();
+            }
+            ActionKey::SureFresh => {
+                if std::mem::take(&mut self.parts.fresh_asked) {
+                    self.start_fresh(&root, cx);
+                }
+            }
         }
+    }
+
+    /// Moves the map someone else made aside and scans the project into a new
+    /// one of the person's own (`Store::start_fresh`); the picture is then
+    /// read again from it.
+    fn start_fresh(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let db = und_core::store::Store::default_path(root);
+        match und_core::store::Store::start_fresh(&db) {
+            Ok(store) => {
+                drop(store);
+                // The files are the same, so the map would read as
+                // unchanged: it is read again in any case.
+                self.map_print.clear();
+                self.reload_map(true, cx);
+            }
+            Err(_) => sound::play(Moment::Error),
+        }
+        cx.notify();
     }
 
     /// The zoom keys and "Fit" on the picture. `false` when it does not

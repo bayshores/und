@@ -352,7 +352,7 @@ fn scan_inner(
         .clone()
         .unwrap_or_else(|| Store::default_path(&root));
     let mut store = Store::open(&db_path)?;
-    if !options.force && !need_unlinked && store.is_mine() {
+    if !options.force && !need_unlinked && store.can_fast_rescan() {
         if let Some(report) = try_fast_unchanged_scan(
             &root,
             &found,
@@ -374,7 +374,7 @@ fn scan_inner(
     let empty = std::collections::HashMap::new();
     let empty_other: std::collections::HashMap<String, CachedOtherFile> =
         std::collections::HashMap::new();
-    let (cached, cached_other, prev_scan_started_ns) = if options.force || !store.is_mine() {
+    let (cached, cached_other, prev_scan_started_ns) = if options.force || !store.files_are_mine() {
         (&empty, &empty_other, None)
     } else {
         let prev = store
@@ -676,6 +676,7 @@ fn scan_inner(
         return Err(ScanStopped.into());
     }
     progress(ScanProgress::Saving);
+    let before = store.home_places()?;
     store.save_scan_cached(
         &ScanCacheSave {
             changed: &to_save,
@@ -688,6 +689,7 @@ fn scan_inner(
         },
         &graph,
     )?;
+    store.settle_home(&root, &before)?;
 
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     Ok(ScanReport {

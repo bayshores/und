@@ -23,7 +23,7 @@ use rusqlite::limits::Limit;
 use rusqlite::Connection;
 
 use crate::store::{Store, DATA_DIR};
-use crate::trust::{LinkedMap, NotYours};
+use crate::trust::LinkedMap;
 
 /// The largest value read or written, in bytes: far above the facts of
 /// any source file und reads.
@@ -530,5 +530,8 @@ pub(crate) fn own_map(root: &Path) -> Result<String> {
     if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
         bail!("this project has no map yet. run `und scan` first");
     }
-    map_if_mine(root)?.ok_or_else(|| NotYours.into())
+    if let Some(id) = map_if_mine(root)? {
+        return Ok(id);
+    }
+    Err(Store::open(&Store::default_path(root))?.refusal())
 }

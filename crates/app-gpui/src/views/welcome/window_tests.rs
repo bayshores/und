@@ -1866,6 +1866,305 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// The notice of a newer version and the "updates" rows of the Themes
+/// panel draw in every state without trouble, and "Not now" takes the
+/// notice away.
+#[gpui::test]
+fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
+    use crate::updates::center::{Phase, UpdateCenter};
+    use crate::updates::fetch::fake::Fake;
+    use crate::updates::install::Platform;
+    use crate::updates::release::{Asset, Release};
+    use crate::updates::verify::fake::FakeMac;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let project = SampleProject::web_app_and_server("update-notice");
+    let (window, cx) = open_window(&project, true, cx);
+    let release = Release {
+        version: semver::Version::new(9, 9, 9),
+        tag: "v9.9.9".to_string(),
+        prerelease: false,
+        notes: "## What is new\n- Updates from settings".to_string(),
+        assets: Vec::<Asset>::new(),
+        page: String::new(),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(UpdateCenter::with(
+            Platform::Windows,
+            Fake::with(&[]),
+            std::sync::Arc::new(FakeMac::good("T")),
+            std::sync::Arc::new(|_| Ok(())),
+        ));
+    });
+    window.update_in(cx, |window, _, cx| window.toggle_themes(cx));
+    for phase in [
+        Phase::Idle,
+        Phase::Checking,
+        Phase::UpToDate,
+        Phase::Available(release.clone()),
+        Phase::Installing("9.9.9".to_string()),
+        Phase::Command(
+            "9.9.9".to_string(),
+            "sudo apt install ./und-gpui_9.9.9_amd64.deb".to_string(),
+        ),
+        Phase::Failed(
+            "und could not reach GitHub, so check your internet and try again.".to_string(),
+        ),
+        Phase::InstallFailed(
+            "the file did not match its checksum, so it was deleted and never opened.".to_string(),
+        ),
+    ] {
+        cx.update(|_, cx| {
+            cx.global_mut::<UpdateCenter>().phase = phase;
+        });
+        step(cx);
+    }
+    // "Not now" keeps the version out of the notice and remembers it.
+    cx.update(|_, cx| {
+        cx.global_mut::<UpdateCenter>().phase = Phase::Available(release);
+        crate::updates::center::not_now(cx);
+    });
+    step(cx);
+    cx.update(|_, cx| {
+        assert!(cx.global::<UpdateCenter>().dismissed);
+        assert_eq!(
+            cx.global::<ThemeStore>().settings.skipped_update.as_deref(),
+            Some("9.9.9")
+        );
+    });
+}
+
+/// No update starts while the app scans: from the moment a scan is asked
+/// for, the updates see that something works (`updates::is_busy`).
+#[gpui::test]
+fn no_update_starts_while_the_app_scans(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("update-busy");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The map is scanned again after a change.
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    assert!(crate::updates::is_busy(), "a scan again of the map counts");
+    wait_for(&window, cx, "the scan ends", |window| !window.map_reloading);
+    // A project opened from the welcome screen.
+    let path = project.path().to_path_buf();
+    let (welcome, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    welcome.update(cx, |window, cx| window.start_scan(path, cx));
+    assert!(crate::updates::is_busy(), "the first scan counts");
+    wait_for(&welcome, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
+}
+
+/// Seals the project's map with another key, as if someone else had made
+/// it (#401).
+fn make_foreign(project: &SampleProject) {
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    store.set_meta("map_seal", "00").unwrap();
+}
+
+/// How many maps were moved aside in the project's `.und` folder.
+fn set_aside(project: &SampleProject) -> usize {
+    std::fs::read_dir(project.root.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count()
+}
+
+fn map_is_mine(project: &SampleProject) -> bool {
+    und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+        .unwrap()
+        .is_mine()
+}
+
+/// A project whose map someone else made (#401): the exact picture shows
+/// as for any project, one sentence says why the other person's words are
+/// left out, and its button and F start fresh with a map of one's own,
+/// each only after a yes, moving the old map aside.
+#[gpui::test]
+fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("someone-elses-map");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    make_foreign(&project);
+    assert!(!map_is_mine(&project));
+
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    let foreign = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let root = window.project.as_ref().unwrap().root.clone();
+            window
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign)
+        })
+    };
+    assert!(foreign(&window, cx), "the picture knows whose map it is");
+
+    // A click on "Start fresh" only asks; the yes moves the map aside.
+    let button = button_place(&window, cx, ActionKey::StartFresh);
+    cx.simulate_click(button, Modifiers::none());
+    let yes = button_place(&window, cx, ActionKey::SureFresh);
+    assert!(!map_is_mine(&project), "one click changes nothing");
+    assert_eq!(set_aside(&project), 0);
+    cx.simulate_click(yes, Modifiers::none());
+    wait_for(&window, cx, "the map is one's own", |_| {
+        map_is_mine(&project)
+    });
+    assert_eq!(set_aside(&project), 1, "the old map is kept aside");
+    wait_for(&window, cx, "the picture is read again", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
+    assert!(shows_parts(&window, cx));
+    step(cx);
+    let has_button =
+        |window: &ShellWindow| {
+            window.parts.memo.borrow().hits.iter().any(|hit| {
+                hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::StartFresh)
+            })
+        };
+    wait_for(&window, cx, "the button is gone", |window| {
+        !has_button(window)
+    });
+
+    // Someone else's again; this time F starts fresh.
+    make_foreign(&project);
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows again", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    assert!(foreign(&window, cx));
+    cx.simulate_keystrokes("f");
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(!map_is_mine(&project), "one F changes nothing");
+    // Esc keeps the map; then F asks again and a second F is the yes.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.parts.fresh_asked));
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F asks", |window| window.parts.fresh_asked);
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F starts fresh", |_| map_is_mine(&project));
+    assert_eq!(set_aside(&project), 2);
+    wait_for(&window, cx, "the picture is read again after F", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
+}
+
+/// A `.und` folder copied from one of the person's projects into another
+/// (#398): the second opens on its own exact picture, way 1 shows none of
+/// the first one's features, one sentence names the folder the map was
+/// made for, and "Start fresh here" asks once, then keeps the old map
+/// aside and makes a map of this folder's own.
+#[gpui::test]
+fn a_map_copied_from_another_project_shows_none_of_it(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    let _config = TestConfigFolder::new();
+    // The first project, explained with the canned answer.
+    let first = SampleProject::fixture_webapp("copied-map-first");
+    und_core::scan(&und_core::ScanOptions {
+        root: first.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let answer = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json"),
+    )
+    .unwrap();
+    let db = und_core::store::Store::default_path(&first.root);
+    let mut store = und_core::store::Store::open(&db).unwrap();
+    und_core::explain::apply_features(&mut store, &answer, "Claude Code").unwrap();
+    drop(store);
+
+    // Another web app with a server, with the first one's `.und` folder.
+    let second = SampleProject {
+        root: std::env::temp_dir().join(format!(
+            "und-window-test-copied-map-second-{}",
+            std::process::id()
+        )),
+    };
+    crate::canvas::parts::sample::write_files(
+        &second.root,
+        crate::canvas::parts::sample::FETCH_FILES,
+    );
+    crate::canvas::parts::sample::copy_folder(&first.root.join(".und"), &second.root.join(".und"));
+
+    let (window, cx) = open_window(&second, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 leaves the question", |window| {
+        window.ways_in.is_none()
+    });
+    step(cx);
+    assert!(shows_parts(&window, cx), "the exact picture of the second");
+    assert!(!window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    let from = window.read_with(cx, |window, _| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .and_then(|picture| picture.from_folder.clone())
+    });
+    let first_path = first.root.canonicalize().unwrap();
+    assert_eq!(
+        from.as_deref(),
+        first_path.to_str(),
+        "the sentence names it"
+    );
+
+    // One click only asks; the yes keeps the old map aside.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    let button = button_place(&window, cx, ActionKey::StartFresh);
+    cx.simulate_click(button, Modifiers::none());
+    let yes = button_place(&window, cx, ActionKey::SureFresh);
+    assert!(!map_is_mine(&second), "one click changes nothing");
+    cx.simulate_click(yes, Modifiers::none());
+    wait_for(&window, cx, "the map is this folder's own", |_| {
+        map_is_mine(&second)
+    });
+    assert_eq!(set_aside(&second), 1, "the old map is kept aside");
+    // The first project keeps everything.
+    let store = und_core::store::Store::open(&db).unwrap();
+    assert!(store.is_mine());
+    assert_eq!(store.features().unwrap().len(), 3);
+}
+
 /// A project whose `.und` folder is read-only says so in one sentence,
 /// with no SQLite words. Unix only: there a folder can be made read-only
 /// for its owner.
@@ -3121,4 +3420,366 @@ fn the_welcome_screen_s_open_and_stop_are_glass_buttons(cx: &mut TestAppContext)
         "Stop ends the reading"
     );
     hold.store(false, Ordering::Relaxed);
+}
+
+/// Where the keyboard stands in the settings panel.
+fn panel_cursor(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) -> Option<crate::views::themes_popover::Pick> {
+    window.read_with(cx, |window, cx| {
+        window.themes_popover.read(cx).cursor().cloned()
+    })
+}
+
+/// Presses `key` until the keyboard stands on `goal`. Fails when it
+/// never does.
+fn press_until(
+    key: &str,
+    goal: crate::views::themes_popover::Pick,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    for _ in 0..80 {
+        if panel_cursor(window, cx).as_ref() == Some(&goal) {
+            return;
+        }
+        cx.simulate_keystrokes(key);
+        step(cx);
+    }
+    panic!(
+        "{key} never reached {goal:?}, it stands on {:?}",
+        panel_cursor(window, cx)
+    );
+}
+
+/// Goes down to the row of `goal` with the arrow keys, then sideways to it.
+fn reach(
+    goal: crate::views::themes_popover::Pick,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    for _ in 0..80 {
+        let at = panel_cursor(window, cx);
+        if at.as_ref().map(std::mem::discriminant) == Some(std::mem::discriminant(&goal)) {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+        step(cx);
+    }
+    press_until("right", goal, window, cx);
+}
+
+fn settings_open(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
+    window.read_with(cx, |window, _| window.themes_open && !window.themes_closing)
+}
+
+/// The settings panel can be opened with a key, every choice in it can be
+/// made with keys alone, and Esc closes it.
+#[gpui::test]
+fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    use crate::sound::Loudness;
+    use crate::theme::ThemeId;
+    use crate::views::themes_popover::Pick;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("settings-keys");
+    let (window, cx) = open_window(&project, false, cx);
+    cx.update(|_, cx| cx.set_global(agent_view::FoundAgents(Some(Vec::new()))));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(!settings_open(&window, cx));
+
+    // A key opens the panel, and Esc closes it.
+    cx.simulate_keystrokes("secondary-,");
+    step(cx);
+    assert!(settings_open(&window, cx), "a key opens the settings");
+    assert_eq!(panel_cursor(&window, cx), None);
+    cx.simulate_keystrokes("escape");
+    for _ in 0..6 {
+        step(cx);
+    }
+    assert!(
+        !window.read_with(cx, |window, _| window.themes_open),
+        "Esc closes it"
+    );
+    cx.simulate_keystrokes("secondary-,");
+    step(cx);
+    assert!(settings_open(&window, cx));
+
+    // The ring of the keys shows from the first key, stays while keys are
+    // used, and goes when the mouse moves over the panel.
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some());
+    step(cx);
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "it stays while no mouse moves"
+    );
+    let size = cx.update(|window, _| window.viewport_size());
+    let over_panel = |dx: f32| gpui::point(size.width - gpui::px(200.0 + dx), gpui::px(150.0));
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        panel_cursor(&window, cx),
+        None,
+        "a moving mouse takes the ring away"
+    );
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some(), "a key brings it back");
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "the same place is no move"
+    );
+    cx.simulate_mouse_move(over_panel(30.0), None, Modifiers::none());
+    assert_eq!(panel_cursor(&window, cx), None);
+
+    // Motion: Less, then Full again, kept in the settings file.
+    reach(Pick::Motion(true), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let saved = |_: &mut VisualTestContext| AppSettings::load();
+    assert!(saved(cx).less_motion, "less motion is kept in the file");
+    assert!(cx.update(|_, cx| cx.global::<ThemeStore>().settings.less_motion));
+    press_until("left", Pick::Motion(false), &window, cx);
+    cx.simulate_keystrokes("space");
+    step(cx);
+    assert!(!saved(cx).less_motion, "full motion is kept in the file");
+
+    // Sounds: off, then loud.
+    reach(Pick::Sound(None), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(!now.sounds, "off is kept in the file");
+    press_until("right", Pick::Sound(Some(Loudness::Loud)), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(now.sounds && now.sound_loudness == Loudness::Loud);
+
+    // Updates: look now, how they go by themselves, and pre-releases.
+    cx.update(|_, cx| {
+        cx.set_global(crate::updates::center::UpdateCenter::with(
+            crate::updates::install::Platform::Windows,
+            crate::updates::fetch::fake::Fake::with(&[]),
+            std::sync::Arc::new(crate::updates::verify::fake::FakeMac::good("TEAM123456")),
+            std::sync::Arc::new(|_| Ok(())),
+        ));
+    });
+    step(cx);
+    reach(Pick::CheckNow, &window, cx);
+    cx.simulate_keystrokes("enter");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert!(saved(cx).last_update_check.is_some(), "Check now looked");
+    reach(Pick::Auto(0), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(!saved(cx).auto_check_updates, "automatic updates are off");
+    cx.simulate_keystrokes("right");
+    assert_eq!(panel_cursor(&window, cx), Some(Pick::Auto(1)));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(
+        now.auto_check_updates && !now.auto_install_updates,
+        "ask first"
+    );
+    // Not a Mac: there is no choice to install by itself.
+    cx.simulate_keystrokes("right");
+    assert!(!matches!(panel_cursor(&window, cx), Some(Pick::Auto(2))));
+    reach(Pick::Prereleases(true), &window, cx);
+    cx.simulate_keystrokes("space");
+    step(cx);
+    assert!(saved(cx).include_prereleases);
+
+    // A theme, with Tab, and light or dark.
+    press_until("shift-tab", Pick::Mode(Some(ThemeMode::Light)), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).mode_override, Some(ThemeMode::Light));
+    let first_dark = ThemeId::builtin_dark()[0].clone();
+    press_until(
+        "tab",
+        Pick::Theme(first_dark.clone(), ThemeMode::Dark),
+        &window,
+        cx,
+    );
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).dark_theme, first_dark);
+
+    // Tab walks through every choice once, and comes round again.
+    let start = panel_cursor(&window, cx);
+    let mut seen = Vec::new();
+    for _ in 0..80 {
+        cx.simulate_keystrokes("tab");
+        let at = panel_cursor(&window, cx);
+        if at == start {
+            break;
+        }
+        seen.push(at);
+    }
+    assert!(seen.len() > 20, "{} choices", seen.len());
+    assert!(seen.contains(&Some(Pick::Import)) && seen.contains(&Some(Pick::Agent)));
+    assert!(seen.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
+
+    // The last choice opens the screen of the agent.
+    reach(Pick::Agent, &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    // And a key opens that screen without the panel.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(!agent_screen_shows(&window, cx));
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(
+        agent_screen_shows(&window, cx),
+        "a key opens the agent screen"
+    );
+}
+
+/// The code in the tray of a block can be read with the keyboard: the arrow
+/// keys, Page Up, Page Down, Space, Home and End scroll it, and the arrow
+/// keys never choose another block while the tray shows this one's code.
+#[gpui::test]
+fn the_keyboard_reads_the_code_in_the_tray(cx: &mut TestAppContext) {
+    use crate::canvas::parts_tray::BlockCode;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-keys");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter opens the chosen block", |window| {
+        window.parts.block_code_path().is_some()
+    });
+    // A block with a long code, so that there is something to scroll.
+    let text: String = (1..=150).map(|n| format!("let line{n} = {n};\n")).collect();
+    window.update(cx, |window, _| {
+        let at = window.parts.block_code_at().expect("the tray shows");
+        window
+            .parts
+            .open_block_code(BlockCode::of(at, "src/main.tsx", &text, None, None));
+    });
+    step(cx);
+    let chosen = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            (
+                window.parts.selected,
+                window.parts.block_code_at(),
+                window.parts.block_code_path(),
+            )
+        })
+    };
+    let scrolled = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.block_code_scroll().unwrap())
+    };
+    let before = chosen(&window, cx);
+    assert!(before.1.is_some());
+    assert_eq!(scrolled(&window, cx), 0);
+
+    // Down and up move the code a row.
+    cx.simulate_keystrokes("down");
+    assert_eq!(scrolled(&window, cx), 1);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("up");
+    assert_eq!(scrolled(&window, cx), 1);
+    // Page Down and Space move it a page, Page Up and Shift-Space back.
+    cx.simulate_keystrokes("pagedown");
+    let page = scrolled(&window, cx) - 1;
+    assert!(page >= 2, "a page is more than a row: {page}");
+    cx.simulate_keystrokes("space");
+    assert_eq!(scrolled(&window, cx), 1 + 2 * page);
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(scrolled(&window, cx), 1 + page);
+    cx.simulate_keystrokes("shift-space");
+    assert_eq!(scrolled(&window, cx), 1);
+    // End and Home go to the last and the first row.
+    cx.simulate_keystrokes("end");
+    let last = scrolled(&window, cx);
+    assert!(last > 100, "{last}");
+    cx.simulate_keystrokes("down");
+    assert_eq!(scrolled(&window, cx), last, "never past the end");
+    cx.simulate_keystrokes("home");
+    assert_eq!(scrolled(&window, cx), 0);
+    cx.simulate_keystrokes("up");
+    assert_eq!(scrolled(&window, cx), 0, "never before the start");
+
+    // The mouse does the same, and more plainly: the wheel over the tray,
+    // and the bar on its right edge, which is taken and dragged or
+    // pressed on at a place.
+    let (thumb, track_bottom) = window
+        .read_with(cx, |window, _| window.parts.tray_thumb_for_tests())
+        .expect("code longer than the tray has a bar");
+    cx.simulate_mouse_move(thumb, None, Modifiers::none());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: thumb,
+        // As in GPUI's own lists, a negative delta goes on toward the end.
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-40.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    step(cx);
+    assert_eq!(scrolled(&window, cx), 1, "the wheel scrolls the code");
+    // Drag the thumb down: the code follows, to the end at the end.
+    cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, Modifiers::none());
+    let halfway = gpui::point(thumb.x, thumb.y + gpui::px(40.0));
+    cx.simulate_mouse_move(halfway, Some(gpui::MouseButton::Left), Modifiers::none());
+    let part = scrolled(&window, cx);
+    assert!(part > 1, "dragging the thumb down scrolls down: {part}");
+    let bottom = gpui::point(thumb.x, gpui::px(track_bottom + 60.0));
+    cx.simulate_mouse_move(bottom, Some(gpui::MouseButton::Left), Modifiers::none());
+    let end = scrolled(&window, cx);
+    assert!(end > part && end > 100, "to the end: {end}");
+    let above = gpui::point(thumb.x, thumb.y - gpui::px(20.0));
+    cx.simulate_mouse_move(above, Some(gpui::MouseButton::Left), Modifiers::none());
+    assert_eq!(scrolled(&window, cx), 0, "up to the start");
+    cx.simulate_mouse_up(above, gpui::MouseButton::Left, Modifiers::none());
+    step(cx);
+    let now = chosen(&window, cx);
+    assert_eq!(now.0, before.0, "dragging the bar chose nothing");
+    assert!(now.1.is_some(), "and the tray stayed");
+    // Pressing the track away from the thumb takes the thumb there.
+    let (thumb, track_bottom) = window
+        .read_with(cx, |window, _| window.parts.tray_thumb_for_tests())
+        .unwrap();
+    let near_end = gpui::point(thumb.x, gpui::px(track_bottom - 4.0));
+    cx.simulate_mouse_down(near_end, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(near_end, gpui::MouseButton::Left, Modifiers::none());
+    assert!(
+        scrolled(&window, cx) > 100,
+        "a press far down on the track goes far down"
+    );
+    cx.simulate_keystrokes("home");
+
+    // The other keys do not choose another block: what is chosen and the
+    // code in the tray stay the same.
+    for key in ["left", "right", "tab", "shift-tab", "down", "up"] {
+        cx.simulate_keystrokes(key);
+        step(cx);
+        let now = chosen(&window, cx);
+        assert_eq!(now.0, before.0, "{key} left the chosen block");
+        assert_eq!(now.2, before.2, "{key} changed the code in the tray");
+    }
+    // Esc closes the tray; then the arrow keys choose blocks again.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    wait_for(&window, cx, "the tray closes", |window| {
+        window.parts.block_code_at().is_none()
+    });
 }

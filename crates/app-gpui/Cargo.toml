@@ -20,19 +20,23 @@ notify = "9"
 plist = "1"
 # Plays the app's sounds (#312). Only playback: no decoders, no files.
 rodio = { version = "0.23", default-features = false, features = ["playback"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tree-sitter = "0.27"
 tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 und-core.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # The window's tests open it in memory and press keys and click in it,
 # with no screen (`views/welcome/window_tests.rs`).
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+tiny_http = "0.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -26,6 +26,7 @@ mod explain_tasks;
 mod explain_update;
 mod export;
 mod fixtures;
+mod home;
 mod impact;
 mod lights;
 mod own_file;

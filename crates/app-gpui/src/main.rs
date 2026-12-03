@@ -19,6 +19,7 @@ mod state;
 mod syntax;
 mod theme;
 mod theme_import;
+mod updates;
 mod views;
 mod watch;
 
@@ -47,6 +48,7 @@ actions!(
         TabQuiz,
         TabChanges,
         ChooseAgent,
+        OpenSettings,
     ]
 );
 
@@ -117,6 +119,8 @@ fn register_menus(cx: &mut App) {
         KeyBinding::new("secondary-n", OpenNewWindow, None),
         KeyBinding::new("secondary-o", OpenFolder, None),
         KeyBinding::new("secondary-k", OpenSearch, None),
+        KeyBinding::new("secondary-,", OpenSettings, None),
+        KeyBinding::new("secondary-shift-a", ChooseAgent, None),
         KeyBinding::new("escape", CloseOverlay, None),
         KeyBinding::new("secondary-=", ZoomIn, None),
         KeyBinding::new("secondary--", ZoomOut, None),
@@ -133,7 +137,12 @@ fn register_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "und".into(),
-            items: vec![MenuItem::action("Quit und", Quit)],
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Choose Agent…", ChooseAgent),
+                MenuItem::separator(),
+                MenuItem::action("Quit und", Quit),
+            ],
         },
         Menu {
             name: "File".into(),
@@ -187,6 +196,7 @@ fn main() {
 
             register_menus(cx);
             quit::stop_agents_on_quit(cx);
+            updates::center::start(cx);
             // `UND_NO_ACTIVATE=1`: open without taking the keyboard from the
             // app in front. For window captures made by a script.
             if std::env::var_os("UND_NO_ACTIVATE").is_none() {

@@ -333,6 +333,14 @@ pub enum ActionKey {
     /// On a command-line tool's picture with more commands than fit, the
     /// right arrow: the next page of commands.
     OtherCommands,
+    /// On the picture of a map someone else made, F: asks first, with
+    /// `SureFresh` and `KeepMap` in its place.
+    StartFresh,
+    /// After "Start fresh", F: moves the map aside and scans the project
+    /// into a new one of the person's own.
+    SureFresh,
+    /// After "Start fresh", Esc: keeps the map as it is.
+    KeepMap,
 }
 
 /// How many slabs and blocks rise when the picture builds itself, one
@@ -348,7 +356,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 37] = [
+    pub const ALL: [ActionKey; 40] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -386,6 +394,9 @@ impl ActionKey {
         ActionKey::PutBack,
         ActionKey::FollowCommand,
         ActionKey::OtherCommands,
+        ActionKey::StartFresh,
+        ActionKey::SureFresh,
+        ActionKey::KeepMap,
     ];
 
     /// Its sound, played as its button goes down: what the action is
@@ -444,6 +455,8 @@ impl ActionKey {
             ActionKey::Hide => "H",
             ActionKey::ShowAgain => "U",
             ActionKey::Exact | ActionKey::ByFeature => "E",
+            ActionKey::StartFresh | ActionKey::SureFresh => "F",
+            ActionKey::KeepMap => "Esc",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
@@ -494,6 +507,9 @@ impl ActionKey {
             ActionKey::Stop => "Stop",
             ActionKey::TryAgain => "Try again",
             ActionKey::ShowExact => "Not now",
+            ActionKey::StartFresh => "Start fresh",
+            ActionKey::SureFresh => "Yes, start fresh",
+            ActionKey::KeepMap => "Keep this map",
         }
     }
 
@@ -1218,6 +1234,14 @@ pub struct FrameInput<'a> {
 pub struct PartsMode<'a> {
     /// A request can be followed: the main key is shown.
     pub can_follow: bool,
+    /// Someone else made the map: a sentence says so under the headline,
+    /// and the row offers to start fresh.
+    pub foreign: bool,
+    /// "Start fresh" was pressed once: the row asks for a yes.
+    pub fresh_asked: bool,
+    /// The person's own map, made for the project in this other folder:
+    /// the sentence names it, and the button says "Start fresh here".
+    pub from_folder: Option<&'a str>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The request being followed.
@@ -3742,9 +3766,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .collect();
         (!pieces.is_empty()).then_some(pieces)
     });
+    // A map someone else made: one sentence says so (`trust::FOREIGN_MAP`),
+    // and the row offers to start fresh.
+    let foreign = mode.foreign && following.is_none() && found.is_none() && mode.run.is_none();
+    let foreign_note = foreign.then(|| {
+        let said = match mode.from_folder {
+            Some(folder) => und_core::trust::from_elsewhere(folder),
+            None => und_core::trust::FOREIGN_MAP.to_string(),
+        };
+        vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
+    });
     let mark = mark
         .or(said_mark)
-        .or_else(|| commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE)))
+        .or_else(|| {
+            let left_out = commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE));
+            match (foreign_note, left_out) {
+                (Some(mut note), Some(left_out)) => {
+                    note.extend(left_out.into_iter().enumerate().map(|(n, piece)| {
+                        if n == 0 {
+                            piece.on_new_row()
+                        } else {
+                            piece
+                        }
+                    }));
+                    Some(note)
+                }
+                (note, left_out) => note.or(left_out),
+            }
+        })
         .map(|pieces| {
             let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
             let origin = point(LEFT, line_origin.y + line_h + 4.0);
@@ -3888,6 +3937,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
+    if foreign && mode.fresh_asked {
+        // The yes stands alone, so it is not pressed by habit.
+        keys.clear();
+        keys.extend([ActionKey::SureFresh, ActionKey::KeepMap]);
+    } else if foreign {
+        keys.push(ActionKey::StartFresh);
+    }
     if bare {
         keys.clear();
     }
@@ -3944,6 +4000,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         ActionKey::LightUp if next_light.is_some() => next_light
             .map(|(name, _)| format!("Light up {name}"))
             .unwrap_or_default(),
+        ActionKey::StartFresh if mode.from_folder.is_some() => "Start fresh here".to_string(),
         ActionKey::OtherCommands if commands.is_some() => {
             commands.map(CommandWords::next_words).unwrap_or_default()
         }
@@ -8024,6 +8081,82 @@ mod tests {
         );
     }
 
+    /// A map someone else made: one sentence under the headline says so,
+    /// and the row has the button that starts fresh, next to the usual
+    /// ones, which asks for a yes first (#401). The person's own map has
+    /// neither.
+    #[test]
+    fn a_map_someone_else_made_says_so_and_offers_to_start_fresh() {
+        let picture = picture();
+        let colors = colors();
+        let frame_from = |foreign: bool, fresh_asked: bool, from_folder: Option<&str>| {
+            let input = FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    foreign,
+                    fresh_asked,
+                    from_folder,
+                    ..PartsMode::default()
+                },
+            };
+            build_frame(&input, &CharMeasure)
+        };
+        let frame_for = |foreign: bool, fresh_asked: bool| frame_from(foreign, fresh_asked, None);
+        let keys = |frame: &Frame| -> Vec<ActionKey> {
+            frame
+                .hits
+                .iter()
+                .filter_map(|hit| match hit.target {
+                    Target::Key(key) => Some(key),
+                    _ => None,
+                })
+                .collect()
+        };
+        let theirs = frame_for(true, false);
+        let said = texts(&theirs, |_| true).join(" ");
+        assert!(said.contains(und_core::trust::FOREIGN_MAP), "{said}");
+        assert_eq!(
+            keys(&theirs),
+            [
+                ActionKey::Main,
+                ActionKey::Quiz,
+                ActionKey::Building,
+                ActionKey::StartFresh
+            ]
+        );
+        assert_eq!(ActionKey::StartFresh.label(), "F");
+        assert_eq!(ActionKey::StartFresh.words(), "Start fresh");
+
+        // Once pressed, it asks: only the yes and the way back are left.
+        let asked = frame_for(true, true);
+        assert_eq!(keys(&asked), [ActionKey::SureFresh, ActionKey::KeepMap]);
+        assert_eq!(ActionKey::SureFresh.words(), "Yes, start fresh");
+
+        // The person's own map of another folder names that folder.
+        let copied = frame_from(true, false, Some("/work/first"));
+        let said = texts(&copied, |_| true).join(" ");
+        assert!(
+            said.contains(&und_core::trust::from_elsewhere("/work/first")),
+            "{said}"
+        );
+        assert!(said.contains("Start fresh here"), "{said}");
+
+        let mine = frame_for(false, false);
+        let said = texts(&mine, |_| true).join(" ");
+        assert!(!said.contains("someone else"), "{said}");
+        assert!(!keys(&mine).contains(&ActionKey::StartFresh));
+    }
+
     #[test]
     fn the_three_notes_say_what_the_board_says() {
         let picture = picture();
@@ -8467,6 +8600,9 @@ mod tests {
             follow: [None; 3],
             mode: PartsMode {
                 can_follow: true,
+                foreign: false,
+                fresh_asked: false,
+                from_folder: None,
                 selected: None,
                 following: Some(Following {
                     way: picture.ways[bridge].as_ref().unwrap(),

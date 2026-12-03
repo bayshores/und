@@ -64,12 +64,12 @@ use crate::views::outline_sheet::{
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::StorySheet;
-use crate::views::themes_popover::ThemesPopover;
+use crate::views::themes_popover::{PanelKey, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
 use crate::{
-    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory,
-    ZoomFit, ZoomIn, ZoomOut,
+    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, OpenSettings, TabChanges, TabMap, TabQuiz,
+    TabStory, ZoomFit, ZoomIn, ZoomOut,
 };
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
@@ -418,6 +418,8 @@ impl ShellWindow {
             return;
         }
         sound::play(Moment::Press);
+        self.themes_popover
+            .update(cx, |panel, _| panel.forget_cursor());
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -611,6 +613,153 @@ impl ShellWindow {
         }
     }
 
+    /// The notice of a newer version: one sentence, what is new, and two
+    /// buttons. It stays out of the way (bottom right), and "Not now" ends it
+    /// for that version.
+    fn render_update_notice(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::updates::center::{Phase, UpdateCenter};
+        let shadow_color = match theme.mode {
+            ThemeMode::Light => hsla(0.6, 0.12, 0.08, 0.12),
+            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.45),
+        };
+        let center = cx.try_global::<UpdateCenter>()?;
+        if center.dismissed {
+            return None;
+        }
+        let (sentence, news, buttons) = match &center.phase {
+            Phase::Available(release) => {
+                let mut news = crate::updates::release::whats_new(&release.notes, 4);
+                if !center.installs_by_itself() {
+                    news.push(
+                        "und checks the file against the release's list of checksums before it installs it."
+                            .to_string(),
+                    );
+                }
+                (
+                    format!("und {} is ready to install.", release.version),
+                    news,
+                    true,
+                )
+            }
+            Phase::Installing(version) => (
+                format!("und is downloading and checking {version}."),
+                Vec::new(),
+                false,
+            ),
+            Phase::InstallFailed(said) => (said.clone(), Vec::new(), false),
+            _ => return None,
+        };
+        let failed = matches!(center.phase, Phase::InstallFailed(_));
+        let pill = |id: &'static str, label: &'static str, main: bool| {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(13.0))
+                .font_weight(if main {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .when(main, |el| {
+                    el.bg(rgb(theme.text_primary))
+                        .text_color(rgb(theme.popover_bg))
+                })
+                .when(!main, |el| {
+                    el.bg(rgba(theme.control_active_bg))
+                        .text_color(rgb(theme.text_primary))
+                })
+                .child(label)
+        };
+        Some(
+            div()
+                .id("update-notice")
+                .absolute()
+                .bottom(px(20.0))
+                .right(px(20.0))
+                .w(px(380.0))
+                .rounded(px(16.0))
+                .bg(rgb(theme.popover_bg))
+                .border_1()
+                .border_color(rgba(theme.border_strong))
+                .shadow(vec![BoxShadow {
+                    color: shadow_color,
+                    offset: point(px(0.0), px(14.0)),
+                    blur_radius: px(32.0),
+                    spread_radius: px(0.0),
+                }])
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("update-notice-sentence")
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(14.0))
+                        .text_color(if failed {
+                            rgb(theme.accent_danger)
+                        } else {
+                            rgb(theme.text_primary)
+                        })
+                        .child(sentence),
+                )
+                .children(news.into_iter().map(|line| {
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(line)
+                }))
+                .when(buttons, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                pill("update-install", "Install and restart", true).on_click(
+                                    cx.listener(|_, _, _, cx| {
+                                        crate::sound::play(crate::sound::Moment::Select);
+                                        crate::updates::center::install_now(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill("update-not-now", "Not now", false).on_click(cx.listener(
+                                    |_, _, _, cx| {
+                                        crate::sound::play(crate::sound::Moment::Select);
+                                        crate::updates::center::not_now(cx);
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .when(failed, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .child(pill("update-close", "Close", false).on_click(cx.listener(
+                                |_, _, _, cx| {
+                                    crate::updates::center::not_now(cx);
+                                },
+                            ))),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     pub fn start_scan(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
         if self.scanning.is_some() {
             return;
@@ -642,12 +791,14 @@ impl ShellWindow {
         let progress_writer = Arc::clone(&shared_progress);
         let bg_folder = folder.clone();
 
+        let working = crate::updates::busy();
         #[cfg(test)]
         let (hold, executor) = (
             Arc::clone(&self.hold_scans),
             cx.background_executor().clone(),
         );
         let scan_task = cx.background_executor().spawn(async move {
+            let _working = working;
             #[cfg(test)]
             while hold.load(Ordering::Relaxed) {
                 executor.timer(Duration::from_millis(10)).await;
@@ -1034,7 +1185,10 @@ impl ShellWindow {
         self.map_reloading = true;
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
+        // No update starts while the map is scanned again.
+        let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
+            let _working = working;
             let read = || -> anyhow::Result<MapReload> {
                 let db_path = if scan_first {
                     scan(&ScanOptions {
@@ -1652,8 +1806,10 @@ impl ShellWindow {
             return;
         }
         // The settings panel covers what is behind it: no key goes there,
-        // not even into a typed line. Esc closes the panel (`CloseOverlay`).
+        // not even into a typed line; the panel's own keys do
+        // (`press_key`). Esc closes the panel (`CloseOverlay`).
         if self.themes_open {
+            self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
             return;
         }
         if self.agent_typing(event, cx) {
@@ -1673,6 +1829,13 @@ impl ShellWindow {
     /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
     fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.themes_open {
+            // The keys move among the choices of the panel and pick one.
+            if !self.themes_closing {
+                if let Some(panel_key) = PanelKey::from_key(key, back) {
+                    self.themes_popover
+                        .update(cx, |panel, cx| panel.key(panel_key, window, cx));
+                }
+            }
             return;
         }
         if self.agent_key(key, cx) {
@@ -3605,6 +3768,8 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The first window drawn: an update that waits hears that this app runs.
+        crate::updates::center::window_drawn(cx);
         // The picture that gets painted below says again where it is. A
         // screen without one leaves this empty, and a pinch does nothing.
         self.stack.painted_at.set(None);
@@ -3816,6 +3981,9 @@ impl Render for ShellWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                 this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.toggle_themes(cx);
             }))
             .on_action(cx.listener(|this, _: &ChooseAgent, _, cx| {
                 this.open_agent_screen(cx);
@@ -4121,6 +4289,10 @@ impl Render for ShellWindow {
                             ),
                     ),
             );
+        }
+
+        if let Some(notice) = self.render_update_notice(&theme, cx) {
+            root = root.child(notice);
         }
 
         // Rex-style Themes popover overlay with smooth open + close transitions.

@@ -12,9 +12,14 @@
 //! person's key. A database is this person's when its seal fits their key.
 //! A copied database carries its id and seal, but not the key.
 //!
-//! A known limit: the seal binds the id only, so a database the person
-//! made and then published (with its seal) reads as theirs again when it
-//! comes back, also after someone else changed it. This is rare: und
+//! After the person's first scan, the seal binds the project folder too
+//! (`home.rs`), so the person's own map copied into another of their
+//! projects is not shown there as that project's.
+//!
+//! A known limit: the seal binds the id and the folder only, so a
+//! database the person made and then published (with its seal) reads as
+//! theirs again when it comes back to the same folder, also after someone
+//! else changed it. This is rare: und
 //! writes `.und/.gitignore` holding `*`, so a `.und` folder is not
 //! committed unless someone forces it.
 
@@ -30,10 +35,57 @@ use anyhow::{Context, Result};
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
 pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+/// The sentence und says about the person's own map that was made for
+/// the project in `folder`, another folder than this one: a `.und` folder
+/// copied from one project into another (`Store::made_for_folder`).
+/// `folder` is empty when it is not known (a map sealed before maps had
+/// a home). Control characters in it are written out, so a folder name
+/// cannot steer the terminal.
+pub fn from_elsewhere(folder: &str) -> String {
+    let made_for = if folder.is_empty() {
+        "another project".to_string()
+    } else {
+        let shown: String = folder
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_default().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        format!("the project in {shown}")
+    };
+    format!("this map was made for {made_for}, so und shows none of its features, screenshots, trail or pins here")
+}
+
+/// The error of a write into the person's own map that was made for
+/// another folder (`from_elsewhere`). Nothing was written or deleted.
+#[derive(Debug)]
+pub struct FromElsewhere {
+    pub folder: String,
+}
+
+impl std::fmt::Display for FromElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. run `{FRESH_COMMAND}` to start a map of this folder's own; the old map is kept aside",
+            from_elsewhere(&self.folder)
+        )
+    }
+}
+
+impl std::error::Error for FromElsewhere {}
+
 /// The refusal of a change to a map someone else made, and what to do.
 pub const NOT_YOURS: &str =
     "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own";
-/// The command that deletes such a map and makes the person's own.
+/// The sentence the app says over the picture of a map someone else made.
+pub const FOREIGN_MAP: &str =
+    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
+/// The command that moves such a map aside and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
 /// The file name of the key inside the settings folder.
@@ -335,6 +387,23 @@ impl PersonKey {
             .to_hex()
             .to_string()
     }
+
+    /// The seal of a database id bound to the project folder `home`
+    /// (`home::Home::text`): a copy in another folder does not fit it.
+    pub(crate) fn seal_home(&self, id: &str, home: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und map {id}\n{home}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// The seal of the file cache of the database with `id`, written by
+    /// a scan of this person into a map someone else made: the cached
+    /// facts are then this person's own, though the map is not.
+    pub(crate) fn seal_files(&self, id: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und files {id}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
 }
 
 /// The key in `path`: `None` when there is no file, an error when the file
@@ -474,6 +543,14 @@ mod tests {
         if std::env::var_os(SETTINGS_VARIABLE).is_none() {
             assert_eq!(key_for_store().unwrap(), key_for_store().unwrap());
         }
+    }
+
+    #[test]
+    fn the_old_folder_cannot_steer_the_terminal() {
+        let said = from_elsewhere("/work/\u{1b}[31mred");
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert!(said.contains("/work/\\u{1b}[31mred"), "{said}");
+        assert!(from_elsewhere("").starts_with("this map was made for another project,"));
     }
 
     #[test]

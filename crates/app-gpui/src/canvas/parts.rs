@@ -56,6 +56,12 @@ pub struct PartsPicture {
     /// A command-line tool's picture: every page of its commands. The
     /// scene, words and ways above are those of the page shown.
     pub commands: Option<CommandsPicture>,
+    /// Someone else made the project's map (`Store::is_mine` is false):
+    /// the picture says so and offers to start fresh.
+    pub foreign: bool,
+    /// The person's own map, made for the project in this other folder
+    /// (`Store::made_for_folder`); `foreign` is set too.
+    pub from_folder: Option<String>,
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -220,6 +226,8 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: None,
+            foreign: false,
+            from_folder: None,
         })
     }
 
@@ -240,6 +248,8 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: Some(commands),
+            foreign: false,
+            from_folder: None,
         })
     }
 
@@ -256,6 +266,8 @@ impl PartsPicture {
             requests: self.requests.clone(),
             features: self.features.clone(),
             commands: Some(commands),
+            foreign: self.foreign,
+            from_folder: self.from_folder.clone(),
         })
     }
 
@@ -296,6 +308,8 @@ impl PartsPicture {
             picture.features =
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
         }
+        picture.foreign = !store.is_mine();
+        picture.from_folder = store.made_for_folder().map(str::to_string);
         Some(picture)
     }
 
@@ -321,6 +335,8 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
+            foreign: false,
+            from_folder: None,
         })
     }
 
@@ -421,6 +437,8 @@ pub struct ModeNow {
     pub block_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize, f32, bool)>,
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
+    /// "Start fresh" was pressed once: the row asks "Yes, start fresh".
+    pub fresh_asked: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -516,6 +534,9 @@ impl ModeNow {
         };
         PartsMode {
             can_follow: picture.first_way().is_some(),
+            foreign: picture.foreign,
+            from_folder: picture.from_folder.as_deref(),
+            fresh_asked: self.fresh_asked,
             selected: self.selected,
             following,
             walk_changed: self.walk_changed.filter(|_| following.is_some()),
@@ -964,6 +985,9 @@ pub struct PartsState {
         Instant,
         bool,
     )>,
+    /// The scroll bar of the block's code in the tray is held: how far
+    /// below the top of the thumb the hand holds it.
+    tray_grab: Option<f32>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The requests are followed one after the other (way 1 of the first
@@ -1003,6 +1027,9 @@ pub struct PartsState {
     /// each feature it can hover over, by feature key (the one it came
     /// from with the picture before it was lifted).
     carry_pictures: Vec<(String, Rc<PartsPicture>)>,
+    /// "Start fresh" was pressed once on a map someone else made: the row
+    /// asks for a yes before the map is moved aside.
+    pub fresh_asked: bool,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -1048,6 +1075,7 @@ impl PartsState {
             walk_left: None,
             tray_left: None,
             block_code: None,
+            tray_grab: None,
             selected: None,
             tour: false,
             found: None,
@@ -1062,6 +1090,7 @@ impl PartsState {
             lifted: None,
             landed: None,
             carry_pictures: Vec::new(),
+            fresh_asked: false,
         }
     }
 
@@ -1103,6 +1132,7 @@ impl PartsState {
         self.lifted = None;
         self.landed = None;
         self.carry_pictures.clear();
+        self.fresh_asked = false;
         self.memo.borrow_mut().reset();
     }
 
@@ -1184,6 +1214,7 @@ impl PartsState {
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
         self.by_feature = self.by_feature.filter(|_| explained);
+        self.fresh_asked = false;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
         // another block may stand there now.
@@ -1904,6 +1935,21 @@ impl PartsState {
         true
     }
 
+    /// Page Down, Page Up and Space while the tray shows: the code
+    /// scrolls a page (all its rows but one). `false` when nothing moved.
+    pub fn scroll_block_code_by_page(&mut self, down: bool) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let page = crate::canvas::parts_tray::block_rows(room)
+            .saturating_sub(1)
+            .max(1) as i32;
+        self.scroll_block_code(if down { page } else { -page })
+    }
+
+    /// Home and End over the tray: to the first or the last row.
+    pub fn scroll_block_code_to_end(&mut self, bottom: bool) -> bool {
+        self.scroll_block_code(if bottom { i32::MAX / 2 } else { i32::MIN / 2 })
+    }
+
     /// The file whose block's code shows in the tray, for the tests.
     #[cfg(test)]
     pub fn block_code_path(&self) -> Option<String> {
@@ -2275,6 +2321,7 @@ impl PartsState {
             hover_feature,
             hover_morph,
             glass,
+            fresh_asked: self.fresh_asked,
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
@@ -2597,7 +2644,91 @@ impl PartsState {
         }
     }
 
+    /// The scroll bar of the block's code in the tray, if the code is
+    /// longer than the tray: where the picture starts on the window, the
+    /// bar's track and what the code shows (as the tray draws them).
+    fn tray_bar(&self) -> Option<(Pt, Bounds<f32>, crate::canvas::parts_tray::ScrollView)> {
+        use crate::canvas::parts_tray as tray;
+        let memo = self.memo.borrow();
+        let (origin, bounds) = (memo.origin?, memo.tray?);
+        let room = memo.room.unwrap_or((1424.0, 838.0));
+        let (code, scroll, _, closing) = self.block_code.as_ref()?;
+        let rows = tray::block_rows(room);
+        if *closing || code.code.len() <= rows {
+            return None;
+        }
+        let well = tray::places(bounds, tray::NO_BUTTONS).well;
+        let track = tray::bar_track(well, rows.max(tray::LEAST_ROWS));
+        let view = tray::ScrollView {
+            total: code.code.len(),
+            shown: rows,
+            at: (*scroll).min(code.code.len() - rows),
+        };
+        Some((origin, track, view))
+    }
+
+    /// The bar, where `position` is on it, with the height on it in the
+    /// tray's own coordinates.
+    fn tray_bar_at(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(Bounds<f32>, crate::canvas::parts_tray::ScrollView, f32)> {
+        let (origin, track, view) = self.tray_bar()?;
+        let y = f32::from(position.y) - origin.y;
+        let x = f32::from(position.x) - origin.x;
+        // A wider place than the bar itself, so it is easy to take.
+        let on = x >= track.origin.x - 8.0
+            && x <= track.origin.x + track.size.width + 8.0
+            && y >= track.origin.y
+            && y <= track.origin.y + track.size.height;
+        on.then_some((track, view, y))
+    }
+
+    /// Where the thumb of the tray's scroll bar is on the window, its
+    /// middle and the bottom end of its track, for the tests.
+    #[cfg(test)]
+    pub fn tray_thumb_for_tests(&self) -> Option<(Point<Pixels>, f32)> {
+        let (origin, track, view) = self.tray_bar()?;
+        let thumb = crate::canvas::parts_tray::bar_thumb(track, view);
+        Some((
+            gpui::point(
+                gpui::px(origin.x + thumb.origin.x + thumb.size.width / 2.0),
+                gpui::px(origin.y + thumb.origin.y + thumb.size.height / 2.0),
+            ),
+            origin.y + track.origin.y + track.size.height,
+        ))
+    }
+
+    /// Scrolls the code in the tray so that its first row is `row`.
+    fn set_block_code_scroll(&mut self, row: usize) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let Some((code, scroll, _, false)) = &mut self.block_code else {
+            return false;
+        };
+        let most = crate::canvas::parts_tray::block_scroll_most(code, room);
+        let next = row.min(most);
+        let moved = next != *scroll;
+        *scroll = next;
+        moved
+    }
+
     pub fn press_at(&mut self, position: Point<Pixels>) {
+        // On the scroll bar of the code in the tray: the thumb is taken
+        // where it is, or jumps to the place pressed.
+        if let Some((track, view, y)) = self.tray_bar_at(position) {
+            let thumb = crate::canvas::parts_tray::bar_thumb(track, view);
+            let grab = if y >= thumb.origin.y && y <= thumb.origin.y + thumb.size.height {
+                y - thumb.origin.y
+            } else {
+                thumb.size.height / 2.0
+            };
+            self.tray_grab = Some(grab);
+            self.drag = None;
+            self.pressed_on = None;
+            let row = crate::canvas::parts_tray::row_at_thumb_top(track, view, y - grab);
+            self.set_block_code_scroll(row);
+            return;
+        }
         self.drag = Some((position, position, false));
         self.pressed_on = self.target_at(position);
         // A button goes down under the mouse button; one that cannot do
@@ -2613,7 +2744,17 @@ impl PartsState {
     /// `true` when the picture changed.
     pub fn pointer_moved(&mut self, position: Point<Pixels>, pressed: bool) -> bool {
         self.pointer = Some(position);
+        // The thumb of the tray's scroll bar follows the hand.
+        if let (Some(grab), true) = (self.tray_grab, pressed) {
+            let Some((origin, track, view)) = self.tray_bar() else {
+                return false;
+            };
+            let y = f32::from(position.y) - origin.y;
+            let row = crate::canvas::parts_tray::row_at_thumb_top(track, view, y - grab);
+            return self.set_block_code_scroll(row);
+        }
         if !pressed {
+            self.tray_grab = None;
             self.drag = None;
             let under = self.target_at(position);
             let changed = under != self.pointed;
@@ -2678,6 +2819,9 @@ impl PartsState {
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
+        if self.tray_grab.take().is_some() {
+            return PartsClick::Drag;
+        }
         let (over, now) = (self.button_at(position), self.now_ms());
         self.buttons.mouse_up(over, now);
         match self.drag.take() {
