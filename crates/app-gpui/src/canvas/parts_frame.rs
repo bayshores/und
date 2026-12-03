@@ -73,8 +73,9 @@ const PICTURE_TOP: f32 = 120.0;
 pub(crate) const PICTURE_BOTTOM: f32 = 95.0;
 const PICTURE_SIDE: f32 = 48.0;
 /// The side margin the picture by feature may shrink to, so that the
-/// blocks' names fit on a narrow window.
-const NAME_ROOM_SIDE: f32 = 12.0;
+/// blocks' names fit on a narrow window; a feature's name keeps this
+/// far from the window's edges.
+const NAME_ROOM_SIDE: f32 = 24.0;
 /// The room left at each end of a block's name on its top face.
 const NAME_END_ROOM: f32 = 6.0;
 /// A note keeps this far from the edges and from other text.
@@ -171,7 +172,7 @@ pub enum Thing {
     /// The line under the headline: the features whose code is gone, or
     /// what a command-line picture left out.
     Mark,
-    /// "3 requests are not drawn", under the mark (`parts_looks`).
+    /// "3 requests are not shown here", under the mark (`parts_looks`).
     LeftOut,
     /// The check flag on a feature the agent is done with, by ground.
     Check(usize),
@@ -303,7 +304,7 @@ pub enum ActionKey {
     Stop,
     /// After a failed run, Enter: runs the agent again.
     TryAgain,
-    /// After a failed run, Esc: the exact picture.
+    /// After a failed run, Esc: "Not now", the exact picture as it shows.
     ShowExact,
     /// Next to a selected feature's name, Enter: walks that feature.
     WalkThis,
@@ -462,7 +463,7 @@ impl ActionKey {
             ActionKey::NextRequest => "Next request",
             ActionKey::NextCommand => "Next command",
             ActionKey::OpenFound => "Show code",
-            ActionKey::Pin => "Pin for agent",
+            ActionKey::Pin => "Pin for my agent",
             ActionKey::Unpin => "Unpin",
             ActionKey::Update => "Update it",
             ActionKey::Later => "Later",
@@ -476,7 +477,7 @@ impl ActionKey {
             ActionKey::KeepName => "Keep this name",
             ActionKey::Move => "Move",
             ActionKey::PutHere => "Put it here",
-            ActionKey::PutBack => "Put back",
+            ActionKey::PutBack => "Put it back",
             ActionKey::FollowCommand => "See what happens",
             ActionKey::OtherCommands => "Other commands",
             ActionKey::LightUp => "Light it up",
@@ -486,7 +487,7 @@ impl ActionKey {
             ActionKey::OtherAgent => "Other agent",
             ActionKey::Stop => "Stop",
             ActionKey::TryAgain => "Try again",
-            ActionKey::ShowExact => "Exact picture",
+            ActionKey::ShowExact => "Not now",
         }
     }
 
@@ -3654,6 +3655,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .and_then(|following| following.way.bridge())
         .and_then(|b| scene.bridges.get(b))
         .map(|bridge| bridge.from_slab.slab);
+    // While a block's code is in the tray the picture is smaller too: its
+    // signs keep apart the same way, the block's own sign lit.
+    let code_shows = mode.tray.block.is_some_and(|(_, _, _, closing)| !closing);
+    let coded_slab = mode
+        .tray
+        .block
+        .filter(|(code, _, _, closing)| !closing && code.at.ground == 0)
+        .map(|(code, _, _, _)| code.at.slab);
+    let lit_slab = followed_slab.or(coded_slab);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -5192,7 +5202,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // The followed command's sign is kept first.
         let mut kept: Vec<Bounds<f32>> = Vec::new();
         let mut left_out = vec![false; said.signs.len()];
-        if let Some(followed) = followed_slab {
+        if following.is_some() || code_shows {
             let places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
             let names: Vec<Bounds<f32>> = ops
                 .iter()
@@ -5204,8 +5214,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 .filter_map(|op| op_bounds(op, measure))
                 .collect();
-            let order =
-                std::iter::once(followed).chain((0..places.len()).filter(|&slab| slab != followed));
+            let order = lit_slab
+                .into_iter()
+                .chain((0..places.len()).filter(|&slab| Some(slab) != lit_slab));
             for slab in order {
                 let Some(Some(place)) = places.get(slab) else {
                     continue;
@@ -5215,7 +5226,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .iter()
                     .chain(names.iter())
                     .any(|other| overlaps(&b, other, 2.0));
-                if covers && slab != followed {
+                if covers && Some(slab) != lit_slab {
                     left_out[slab] = true;
                 } else {
                     kept.push(b);
@@ -5232,8 +5243,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 block: 0,
             }));
             let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
-            match followed_slab {
-                Some(followed) if followed != slab => alpha * SIGN_DIM,
+            match lit_slab {
+                Some(lit) if lit != slab => alpha * SIGN_DIM,
                 _ => alpha,
             }
         };
@@ -5252,7 +5263,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // A click on a sign follows its command, as Enter does; on a
         // command that leads nowhere it opens its code.
         for (slab, place) in places.iter().enumerate() {
-            let Some(place) = place.filter(|_| following.is_none()) else {
+            // A sign left out is not there to click.
+            let Some(place) = place.filter(|_| following.is_none() && !left_out[slab]) else {
                 continue;
             };
             let from = BlockRef {
@@ -5302,7 +5314,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } else {
         scene.bridges.len()
     };
-    for (b, bridge) in scene.bridges.iter().enumerate().take(tagged) {
+    // On a crowded picture a tag that would cover another tag or a name
+    // is left out; it shows while its bridge is pointed at or chosen. The
+    // lit bridges' tags are placed first.
+    let names_here: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.what(),
+                Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+            )
+        })
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+    let mut kept_tags: Vec<Bounds<f32>> = Vec::new();
+    let mut tag_order: Vec<usize> = (0..scene.bridges.len().min(tagged)).collect();
+    tag_order.sort_by_key(|&b| !lit_bridge(b));
+    for b in tag_order {
+        let bridge = &scene.bridges[b];
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
             1.0
@@ -5328,6 +5357,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             origin,
             size: size(width, TAG_HEIGHT),
         };
+        let crowded = kept_tags
+            .iter()
+            .chain(names_here.iter())
+            .any(|other| overlaps(&bounds, other, 0.0));
+        if crowded && !lit {
+            continue;
+        }
+        kept_tags.push(bounds);
         // A click on a tag follows its request.
         hits.push(Hit {
             target: Target::Bridge(b),
@@ -5379,8 +5416,31 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
-    // The numbered flags on the stops of a followed request.
+    // The numbered flags on the stops of a followed request. A flag whose
+    // disc would cover a name, or another flag, stands on a longer pole.
     if let Some(following) = &following {
+        use crate::canvas::parts_follow::{FLAG_POLE, FLAG_RADIUS};
+        let names: Vec<Bounds<f32>> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.what(),
+                    Thing::BlockName(_)
+                        | Thing::FileName(_)
+                        | Thing::FeatureName(_)
+                        | Thing::GroundName(_)
+                )
+            })
+            .filter_map(|op| op_bounds(op, measure))
+            .collect();
+        let mut discs: Vec<Bounds<f32>> = Vec::new();
+        let disc_at = |roof: Pt, pole: f32| {
+            let r = FLAG_RADIUS + 2.0;
+            Bounds {
+                origin: point(roof.x - r, roof.y - pole - FLAG_RADIUS - r),
+                size: size(2.0 * r, 2.0 * r),
+            }
+        };
         for (number, stop) in following.way.stops.iter().enumerate() {
             let area = match stop.on {
                 StopOn::Block(at) => scene.block(at).area,
@@ -5394,7 +5454,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => None,
             };
             let roof = on_sign.unwrap_or_else(|| flag_foot(&view, &area));
-            flag_ops(&mut ops, following, number, roof, colors, measure, rm);
+            let pole = (0..6)
+                .map(|k| FLAG_POLE + 12.0 * k as f32)
+                .find(|&pole| {
+                    let disc = disc_at(roof, pole);
+                    !names
+                        .iter()
+                        .chain(discs.iter())
+                        .any(|other| overlaps(&disc, other, 0.0))
+                })
+                .unwrap_or(FLAG_POLE);
+            discs.push(disc_at(roof, pole));
+            flag_ops(&mut ops, following, number, roof, pole, colors, measure, rm);
         }
     }
     // The numbered flags on the found places.
@@ -5707,9 +5778,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut unseen: Vec<ActionKey> = Vec::new();
     for (number, place) in key_places.iter().enumerate() {
         let mut drop = key_drop(t, number, rm);
-        // In the tray, the buttons come with its code.
+        // In the tray, the buttons come with its code; after a walk the
+        // key row waits until the tray has flowed back.
         if following.is_some() {
             drop.opacity *= tray_code;
+        } else if let Some(tray) = tray.as_ref().filter(|tray| tray.leaving) {
+            if matches!(tray.from, TrayFrom::Way(_)) {
+                let gone = if rm {
+                    parts_tray::LESS_FADE
+                } else {
+                    parts_tray::MORPH_OUT
+                };
+                drop.opacity *= ((tray.since - gone) / 0.12).clamp(0.0, 1.0);
+            }
         }
         if drop.opacity <= 0.0 {
             unseen.push(place.plan.key);
@@ -6291,9 +6372,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut lines = Vec::new();
     if let (Some(_), Some(target)) = (pointer, under) {
         let says = match target {
-            Target::Block(_) if following.is_none() && explained.is_none() => Some("Show code"),
-            Target::Bridge(_) if following.is_none() && mode.can_follow => Some("See what happens"),
-            Target::Feature(_) if edit.is_some() || hovering => Some("How it works"),
+            Target::Block(_) if following.is_none() && explained.is_none() => {
+                Some("click to see its code")
+            }
+            Target::Bridge(_) if following.is_none() && mode.can_follow => {
+                Some("click to see what happens")
+            }
+            Target::Feature(_) if edit.is_some() || hovering => Some("click to see how it works"),
             _ => None,
         };
         lines.extend(says.map(str::to_string));
@@ -7675,6 +7760,145 @@ mod tests {
         }
     }
 
+    /// A web app with many requests to long routes in a few files, and its
+    /// server, as on a big project: the tags have to share little room.
+    fn crowded() -> PartsPicture {
+        static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
+        PICTURE
+            .get_or_init(|| {
+                let names: [&str; 14] = [
+                    "documents.export", "documents.users", "documents.move",
+                    "groups.add_user", "groups.deleteAll", "groups.memberships",
+                    "collections.import", "collections.export", "collections.duplicate",
+                    "comments.add_reaction", "accessRequests.approve", "accessRequests.dismiss",
+                    "shares.revoke", "stars.create",
+                ];
+                // Four files of requests and four of routes, as a big app
+                // keeps them.
+                let groups = ["documents", "groups", "collections", "comments"];
+                let mut owned: Vec<(String, String)> = Vec::new();
+                let mut main = String::new();
+                let mut calls = Vec::new();
+                for (g, group) in groups.iter().enumerate() {
+                    let mut api = String::from("import { postJson } from './client';\n\n");
+                    let mut server = String::from(
+                        "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n",
+                    );
+                    for n in 0..4 {
+                        let name = &names[(g * 4 + n) % names.len()];
+                        let route = format!("/api/{group}.{}", name.split('.').nth(1).unwrap());
+                        api.push_str(&format!(
+                            "export function {group}{n}() {{\n  return postJson('{route}');\n}}\n\n"
+                        ));
+                        server.push_str(&format!(
+                            "@router.post(\"{route}\")\ndef {group}_{n}():\n    return {{}}\n\n"
+                        ));
+                        main.push_str(&format!("import {{ {group}{n} }} from './api/{group}';\n"));
+                        calls.push(format!("{group}{n}"));
+                    }
+                    owned.push((format!("src/api/{group}.ts"), api));
+                    owned.push((format!("backend/app/{group}.py"), server));
+                }
+                main.push_str("\nexport async function start() {\n");
+                for call in &calls {
+                    main.push_str(&format!("  await {call}();\n"));
+                }
+                main.push_str("}\n\nstart();\n");
+                let mut app = String::from("from fastapi import FastAPI\n\n");
+                for group in groups {
+                    app.push_str(&format!("from .{group} import router as {group}\n"));
+                }
+                app.push_str("\napp = FastAPI()\n");
+                for group in groups {
+                    app.push_str(&format!("app.include_router({group})\n"));
+                }
+                let mut files: Vec<(&str, &str)> = vec![
+                    ("package.json", "{ \"name\": \"big-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n"),
+                    ("src/main.tsx", main.as_str()),
+                    ("src/client.ts", "export async function postJson(path: string, body?: unknown) {\n  const answer = await fetch(path, { method: 'POST', body: JSON.stringify(body) });\n  return answer.json();\n}\n"),
+                    ("backend/pyproject.toml", "[project]\nname = \"big-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n"),
+                    ("backend/app/__init__.py", ""),
+                    ("backend/app/main.py", app.as_str()),
+                ];
+                for (path, text) in &owned {
+                    files.push((path.as_str(), text.as_str()));
+                }
+                sample::picture_of("crowded", &[&files]).1
+            })
+            .clone()
+    }
+
+    #[test]
+    fn on_a_crowded_picture_no_tag_covers_a_tag_or_a_name() {
+        let picture = crowded();
+        assert!(
+            picture.scene.bridges.len() >= 12,
+            "{} bridges",
+            picture.scene.bridges.len()
+        );
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let tags: Vec<Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Rect {
+                        bounds,
+                        what: Thing::Tag(_),
+                        ..
+                    } => Some(*bounds),
+                    _ => None,
+                })
+                .collect();
+            assert!(!tags.is_empty(), "{room:?}: some tags");
+            let names: Vec<(String, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.what(),
+                        Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+                    )
+                })
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                        op_bounds(op, &measure).map(|b| (text.clone(), b))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (i, a) in tags.iter().enumerate() {
+                for b in &tags[i + 1..] {
+                    assert!(!overlaps(a, b, 0.0), "{room:?}: two tags meet: {a:?} {b:?}");
+                }
+                for (text, b) in &names {
+                    assert!(!overlaps(a, b, 0.0), "{room:?}: a tag on {text}");
+                }
+            }
+        }
+    }
+
     fn idle(picture: &PartsPicture) -> Frame {
         frame_of(picture, FIRST_CAMERA, (1424.0, 838.0), 30.0, true, None)
     }
@@ -8777,8 +9001,8 @@ mod tests {
                         continue;
                     }
                     let want = match target {
-                        Target::Block(_) => "Show code",
-                        _ => "See what happens",
+                        Target::Block(_) => "click to see its code",
+                        _ => "click to see what happens",
                     };
                     let Some((said, bounds)) = hint_of(&frame) else {
                         faults.push(format!("{target:?} at {room:?}: no hint"));

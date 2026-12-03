@@ -190,7 +190,7 @@ impl StackState {
             cursor: None,
             frame: Rc::new(Cell::new(None)),
             painted_at: Rc::new(Cell::new(None)),
-            started: Instant::now(),
+            started: crate::clock::now(),
             log,
             looks_at: None,
             look_pending: false,
@@ -269,7 +269,7 @@ impl StackState {
             Some(_) => self.opened.clear(),
             None => {}
         }
-        let started = Instant::now();
+        let started = Instant::now(); // real clock: how long the layout took
         let most = self.settings.max_blocks;
         let mut scene = match (self.settings.stress_faces, self.opened.last()) {
             (Some(faces), _) => stress_scene(faces),
@@ -309,7 +309,7 @@ impl StackState {
                 } else {
                     ""
                 },
-                started.elapsed().as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0, // real clock: how long the layout took
                 bands.join(", "),
                 scene.no_start,
                 100.0 * scene.no_start as f32 / scene.files.max(1) as f32,
@@ -387,8 +387,9 @@ impl StackState {
     }
 
     fn glide_running(&self) -> bool {
-        self.glide
-            .is_some_and(|(_, began)| began.elapsed() < Duration::from_millis(CAMERA_GLIDE_MS))
+        self.glide.is_some_and(|(_, began)| {
+            crate::clock::since(began) < Duration::from_millis(CAMERA_GLIDE_MS)
+        })
     }
 
     /// `true` when the picture must be drawn again right away.
@@ -406,7 +407,7 @@ impl StackState {
         // Turn the short way round, also after many turns by hand.
         from.turn = target.turn + (from.turn - target.turn + 180.0).rem_euclid(360.0) - 180.0;
         self.camera = target;
-        self.glide = glides.then(|| (from, Instant::now()));
+        self.glide = glides.then(|| (from, crate::clock::now()));
     }
 
     /// The camera without the turn it makes by itself.
@@ -415,7 +416,7 @@ impl StackState {
         let Some((from, began)) = self.glide.filter(|_| self.glide_running()) else {
             return to;
         };
-        let part = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        let part = crate::clock::since(began).as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
         let t = ease_out_cubic(part.clamp(0.0, 1.0));
         StackCamera {
             turn: lerp(from.turn, to.turn, t),
@@ -432,7 +433,7 @@ impl StackState {
         let spins = self.settings.spin && (self.settings.frame_log || !reduce_motion);
         let mut camera = self.resting_camera();
         if spins {
-            camera.turn += self.started.elapsed().as_secs_f32() * SPIN_SPEED;
+            camera.turn += crate::clock::since(self.started).as_secs_f32() * SPIN_SPEED;
         }
         camera
     }
@@ -709,7 +710,7 @@ impl FrameLog {
 
     /// Notes one frame. `true` when the wanted number of frames is reached.
     fn record(&mut self, began: Instant, shapes: usize, faces: usize) -> bool {
-        let paint = began.elapsed();
+        let paint = began.elapsed(); // real clock: how long a paint took
         let between = self.last_paint.map(|last| began.duration_since(last));
         self.last_paint = Some(began);
         self.seen += 1;
@@ -1067,7 +1068,10 @@ pub fn legend_entries(marks: &StackMarks) -> Vec<LegendEntry> {
         }
     }
     if !marks.way.is_empty() {
-        add(LegendSample::UsesLine, "the way here from the start");
+        add(
+            LegendSample::UsesLine,
+            "the path from where the program starts to here",
+        );
     }
     // The signs in one fixed order, whatever block comes first.
     let mut signs: Vec<(u8, &'static str, FlagSign)> = marks
@@ -1251,7 +1255,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
                     painted_at.set(Some(bounds));
-                    let began = Instant::now();
+                    let began = Instant::now(); // real clock: how long a paint took
                     let (shapes, faces) = paint_stack(
                         &scene, camera, bounds, &colors, &marks, &frame, labels, window, cx,
                     );
@@ -1343,7 +1347,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                         div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
-                            .child("back"),
+                            .child("Back"),
                     )
                     .child(
                         div()
@@ -1413,9 +1417,9 @@ fn render_legend(
                         .child("what the colors mean"),
                 )
                 .child(div().text_color(rgb(theme.text_muted)).child(if open {
-                    "hide"
+                    "Hide"
                 } else {
-                    "show"
+                    "Show"
                 })),
         )
         .into_any_element()
@@ -1504,7 +1508,7 @@ pub fn render_view_switch(flat: bool, theme: &ThemeTokens, on_pick: PickAction) 
         .border_1()
         .border_color(rgba(theme.border_subtle))
         .child(option("3D", false))
-        .child(option("flat", true))
+        .child(option("Flat", true))
         .into_any_element()
 }
 
@@ -2710,7 +2714,10 @@ mod tests {
         };
         assert_eq!(
             legend_words(&story),
-            ["the way here from the start", "on this page of the story"]
+            [
+                "the path from where the program starts to here",
+                "on this page of the story"
+            ]
         );
     }
 
