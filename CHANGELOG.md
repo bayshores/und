@@ -16,12 +16,17 @@ coding agent can explain what the project is for. The buttons are new, too.
   request one function at a time, from the click to the server. The code of
   each step sits in a glass tray at the bottom, with the Back and Next
   buttons. The arrow keys work too.
+- Click a block, or press "Show code" on a chosen block, and its code grows
+  out of the block into the same tray, with the lines numbered and the
+  file's place in the corner. Long code scrolls inside the tray. Press Esc or
+  click empty space, and it flows back into the block.
 - A command-line tool is drawn as a row of white signs, one for each command
   you can type. Click a sign to follow that command into the library code it
   uses, in plain words.
 - A project with no server is drawn as areas, one for each job it does.
 - Point at a block, a bridge or a name and a few words by the pointer say
-  what a click does. The keys still work too. Every action can also be
+  what a click does. Point at the sentence of a step, and a hint says who
+  wrote it and when. The keys still work too. Every action can also be
   clicked.
 
 **What the project does, explained by your agent**
