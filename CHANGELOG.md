@@ -18,8 +18,9 @@ coding agent can explain what the project is for. The buttons are new, too.
   buttons. The arrow keys work too.
 - Click a block, or press "Show code" on a chosen block, and its code grows
   out of the block into the same tray, with the lines numbered and the
-  file's place in the corner. Long code scrolls inside the tray. Press Esc or
-  click empty space, and it flows back into the block.
+  file's place in the corner. The block is lit and tied to the tray. Long
+  code scrolls inside the tray. Press Esc or click empty space, and it flows
+  back into the block.
 - A command-line tool is drawn as a row of white signs, one for each command
   you can type. Click a sign to follow that command into the library code it
   uses, in plain words.
@@ -112,8 +113,9 @@ coding agent can explain what the project is for. The buttons are new, too.
 
 - One command installs `und` on a Mac or Linux, and one on Windows (see the
   README).
-- A release is also published to a Homebrew tap and to crates.io, and the
-  Claude Code plugin downloads exactly the published release.
+- A release also updates a Homebrew tap (`brew install bayshores/und/und`)
+  and crates.io (`cargo binstall und-cli`), and the Claude Code plugin
+  downloads exactly the published release.
 
 **Fixed**
 
