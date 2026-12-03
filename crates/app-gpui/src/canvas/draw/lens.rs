@@ -17,7 +17,7 @@ use super::shape::Pt;
 use crate::canvas::parts_frame::{mix, DrawOp, Thing};
 
 /// How much larger the glass shows what is under it.
-pub const ZOOM: f32 = 1.08;
+pub const ZOOM: f32 = 1.14;
 /// How much brighter, toward white (0 to 1).
 pub const BRIGHTER: f32 = 0.16;
 

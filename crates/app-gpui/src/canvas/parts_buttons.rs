@@ -205,6 +205,26 @@ pub fn button_commands(
     let center = drawing.center;
     let ink: Hsla = drawing.ink;
     let top = drawing.ring.bounds.origin.y;
+    // A soft, diffuse shadow under the glass: layers of dark, each larger
+    // and fainter, a little lower than the button. It shows over the
+    // picture and hardly at all over empty canvas.
+    let face = drawing.ring.bounds;
+    for i in 0..5 {
+        let grow = 1.5 * i as f32;
+        ops.push(DrawOp::Rect {
+            bounds: gpui::Bounds {
+                origin: point(face.origin.x - grow, face.origin.y + 3.0 - grow),
+                size: gpui::size(face.size.width + 2.0 * grow, face.size.height + 2.0 * grow),
+            },
+            radius: face.size.height / 2.0 + grow,
+            fill: Hsla {
+                a: 0.075 * (1.0 - i as f32 / 5.0) * opacity,
+                ..look.colors.shadow
+            },
+            border: None,
+            what: look.lens_what,
+        });
+    }
     // The glass first: the picture under the button, drawn again inside
     // its shape a little larger and brighter.
     let lens = lens_ops(

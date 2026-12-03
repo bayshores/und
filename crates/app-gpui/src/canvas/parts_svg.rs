@@ -215,6 +215,9 @@ fn write_button(svg: &mut String, drawing: &ButtonDrawing) {
     // One gradient name for each button on the page.
     let n = svg.len();
     write_round(svg, &drawing.face, &format!("bf{n}"));
+    for (i, shape) in drawing.glow.iter().enumerate() {
+        write_round(svg, shape, &format!("bg{n}{i}"));
+    }
     for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
         let _ = writeln!(
             svg,

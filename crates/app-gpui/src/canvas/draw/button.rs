@@ -36,7 +36,7 @@ pub const WORDS_PAD: f32 = 16.0;
 /// The gap between two buttons of a row.
 pub const GAP: f32 = 10.0;
 /// The width of the rim, in px.
-const RIM: f32 = 1.3;
+const RIM: f32 = 1.0;
 /// How much a pressed button squashes: wider by this share, lower by it.
 pub const SQUASH: f32 = 0.05;
 /// A hit box reaches this far above and below the button.
@@ -82,8 +82,8 @@ impl ButtonColors {
             ThemeMode::Dark => ButtonColors {
                 canvas,
                 tint: white,
-                tint_plain: 0.15,
-                tint_main: 0.32,
+                tint_plain: 0.06,
+                tint_main: 0.17,
                 ink: mix(text, white, 0.35),
                 main_ink: white,
                 dim: mix(quiet, canvas, 0.5),
@@ -146,6 +146,9 @@ pub struct ButtonDrawing {
     pub ring: RoundShape,
     pub face: RoundShape,
     pub rim: Vec<(Vec<Pt>, Hsla)>,
+    /// Light that spreads from the middle while the button is pressed:
+    /// shapes inside the face, each smaller than the one before.
+    pub glow: Vec<RoundShape>,
     /// The soft highlight inside the top and the shade inside the bottom.
     pub glints: Vec<(Vec<Pt>, Hsla)>,
     /// The corners of the shape, for cutting the lens to it.
@@ -181,6 +184,9 @@ impl ButtonDrawing {
     pub fn moved(mut self, by: Pt) -> Self {
         self.ring = self.ring.moved(by);
         self.face = self.face.moved(by);
+        for shape in &mut self.glow {
+            *shape = shape.moved(by);
+        }
         for (piece, _) in self.rim.iter_mut().chain(self.glints.iter_mut()) {
             shift(piece, by);
         }
@@ -247,7 +253,7 @@ fn outline_of(bounds: Bounds<f32>) -> Vec<(Pt, f32)> {
 /// (bottom right), and a little all round.
 fn rim_light(theta: f32) -> f32 {
     let toward = theta.cos() * LIGHT.0 + theta.sin() * LIGHT.1;
-    0.16 + 0.74 * toward.max(0.0).powf(1.5) + 0.24 * (-toward).max(0.0).powf(2.5)
+    0.10 + 0.70 * toward.max(0.0).powf(1.6) + 0.26 * (-toward).max(0.0).powf(2.2)
 }
 
 fn rim_pieces(
@@ -393,6 +399,38 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         top: tint(1.25),
         bottom: tint(0.8),
     };
+    // Pressed, it lights up from within: seven shapes, each smaller and
+    // a little brighter than the one around it, so the light thickens
+    // toward the middle.
+    let glow: Vec<RoundShape> = if can && sunk > 0.0 {
+        (0..7)
+            .map(|i| {
+                let inset = 2.0 + 2.6 * i as f32;
+                let inner = Bounds {
+                    origin: point(bounds.origin.x + inset, bounds.origin.y + inset),
+                    size: size(
+                        (bounds.size.width - 2.0 * inset).max(1.0),
+                        (bounds.size.height - 2.0 * inset).max(1.0),
+                    ),
+                };
+                let color = faded(
+                    Hsla {
+                        a: 0.035 * sunk,
+                        ..colors.light
+                    },
+                    opacity,
+                );
+                RoundShape {
+                    bounds: inner,
+                    radius: inner.size.height / 2.0,
+                    top: color,
+                    bottom: color,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let strength = if can {
         1.0 + 0.25 * lit + 0.25 * sunk
     } else {
@@ -400,9 +438,9 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     };
     let rim = rim_pieces(&outline, colors.light, opacity, strength);
     let glint_alpha = if can {
-        0.20 + 0.08 * lit + 0.08 * sunk
+        0.11 + 0.05 * lit + 0.05 * sunk
     } else {
-        0.05
+        0.03
     };
     let glints = vec![
         (
@@ -419,7 +457,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
             crescent(&outline, false, RIM + 0.6, 2.2),
             faded(
                 Hsla {
-                    a: 0.20,
+                    a: 0.12,
                     ..colors.shadow
                 },
                 opacity,
@@ -445,6 +483,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         },
         face,
         rim,
+        glow,
         glints,
         outline: points,
         marks,
@@ -482,6 +521,16 @@ pub fn paint_button(window: &mut Window, origin: Pt, drawing: &ButtonDrawing) {
             size: size(px(shape.bounds.size.width), px(shape.bounds.size.height)),
         };
         window.paint_quad(fill(bounds, background_of(shape)).corner_radii(px(shape.radius)));
+    }
+    for shape in &drawing.glow {
+        let bounds = Bounds {
+            origin: point(
+                px(shape.bounds.origin.x + origin.x),
+                px(shape.bounds.origin.y + origin.y),
+            ),
+            size: size(px(shape.bounds.size.width), px(shape.bounds.size.height)),
+        };
+        window.paint_quad(fill(bounds, shape.top).corner_radii(px(shape.radius)));
     }
     for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
         let moved: Vec<Pt> = piece
