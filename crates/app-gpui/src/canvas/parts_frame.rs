@@ -5243,9 +5243,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .or(pointed);
     if let (Some(at), Some(target)) = (pointer, under) {
         let says = match target {
-            Target::Block(_) if following.is_none() && explained.is_none() => Some("show code"),
-            Target::Bridge(_) if following.is_none() && mode.can_follow => Some("see what happens"),
-            Target::Feature(_) if edit.is_some() || hovering => Some("how it works"),
+            Target::Block(_) if following.is_none() && explained.is_none() => Some("Show code"),
+            Target::Bridge(_) if following.is_none() && mode.can_follow => Some("See what happens"),
+            Target::Feature(_) if edit.is_some() || hovering => Some("How it works"),
             _ => None,
         };
         if let Some(says) = says {
@@ -7362,8 +7362,8 @@ mod tests {
                         continue;
                     }
                     let want = match target {
-                        Target::Block(_) => "show code",
-                        _ => "see what happens",
+                        Target::Block(_) => "Show code",
+                        _ => "See what happens",
                     };
                     let Some((said, bounds)) = hint_of(&frame) else {
                         faults.push(format!("{target:?} at {room:?}: no hint"));

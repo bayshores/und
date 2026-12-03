@@ -527,6 +527,45 @@ mod tests {
         assert_eq!(hinted.len(), ActionKey::ALL.len() - 2);
     }
 
+    /// A label starts with a capital letter, or with a name written as
+    /// the code writes it.
+    fn starts_properly(label: &str) -> bool {
+        label.chars().next().is_some_and(char::is_uppercase)
+    }
+
+    #[test]
+    fn every_button_label_starts_with_a_capital_letter() {
+        for key in ActionKey::ALL {
+            let words = key.words();
+            assert!(starts_properly(words), "{key:?}: {words:?}");
+            // A label is a few plain words, not a sentence.
+            assert!(words.split(' ').count() <= 4, "{key:?}: {words:?}");
+        }
+        // The first screen's buttons, and the commands picture's paging.
+        for words in crate::canvas::ways_in::CHOICES {
+            assert!(starts_properly(words), "{words:?}");
+        }
+        for words in [
+            crate::canvas::ways_in::GO_WORDS,
+            crate::canvas::ways_in::MAP_WORDS,
+        ] {
+            assert!(starts_properly(words), "{words:?}");
+        }
+        for (page, pages) in [(0, 2), (1, 2)] {
+            let said = crate::canvas::parts_commands::CommandWords {
+                program: "und".to_string(),
+                signs: Vec::new(),
+                left_out: 3,
+                page,
+                pages,
+                next_count: 3,
+                shared: None,
+                odd: None,
+            };
+            assert!(starts_properly(&said.next_words()), "{}", said.next_words());
+        }
+    }
+
     #[test]
     fn the_hit_box_of_a_plan_is_its_shape_plus_four_pixels() {
         let plan = ButtonPlan::plain(ActionKey::Walk, &Fixed);

@@ -1496,7 +1496,7 @@ mod frames {
                 checked += 1;
                 // The hint by the pointer.
                 let hint = text_of(&frame, Thing::PointerHint);
-                if hint.first().map(|h| h.0.as_str()) != Some("how it works") {
+                if hint.first().map(|h| h.0.as_str()) != Some("How it works") {
                     faults.push(format!("{what}: hint {:?}", hint.first().map(|h| &h.0)));
                 }
                 // Rename and hide beside the name, not "how it works": a

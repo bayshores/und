@@ -40,6 +40,9 @@ pub const CHOICES: [&str; 3] = [
     "What changed while I was away?",
     "I want to change something",
 ];
+/// The words of the two buttons of the bottom row.
+pub const GO_WORDS: &str = "Go";
+pub const MAP_WORDS: &str = "Just show me the map";
 pub const QUESTION: &str = "what did you come for?";
 /// Said under the typed words when no name in the code matches them.
 pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
@@ -897,7 +900,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
 
     // The bottom row: Enter "Go", Esc "Just show me the map".
     let mut x = LEFT;
-    for (number, (key, words)) in [(WayKey::Go, "Go"), (WayKey::Map, "Just show me the map")]
+    for (number, (key, words)) in [(WayKey::Go, GO_WORDS), (WayKey::Map, MAP_WORDS)]
         .into_iter()
         .enumerate()
     {
