@@ -290,6 +290,31 @@ impl ShellWindow {
             }
             return true;
         }
+        // While a block's code shows in the tray, the keys read it: the
+        // chosen block stays the one whose code shows. Esc closes the tray
+        // and gives the arrow keys back to the picture.
+        if self.parts.block_code_at().is_some() {
+            let moved = match key {
+                "down" => Some(self.parts.scroll_block_code(1)),
+                "up" => Some(self.parts.scroll_block_code(-1)),
+                "pagedown" => Some(self.parts.scroll_block_code_by_page(true)),
+                "pageup" => Some(self.parts.scroll_block_code_by_page(false)),
+                // Space is a page down, and with Shift a page up.
+                "space" => Some(self.parts.scroll_block_code_by_page(!back)),
+                "home" => Some(self.parts.scroll_block_code_to_end(false)),
+                "end" => Some(self.parts.scroll_block_code_to_end(true)),
+                // The choice does not leave the block whose code shows.
+                "left" | "right" | "tab" => Some(false),
+                _ => None,
+            };
+            if let Some(moved) = moved {
+                // Quietly: the code only moves.
+                if moved {
+                    cx.notify();
+                }
+                return true;
+            }
+        }
         // On the picture by feature, `Tab` selects a feature; its keys
         // stand next to its name.
         let edit_key = match key {
