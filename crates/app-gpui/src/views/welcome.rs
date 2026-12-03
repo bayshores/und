@@ -721,7 +721,13 @@ impl ShellWindow {
                     }
                     Err(err) => {
                         sound::play(Moment::Error);
-                        view.error_message = Some(format!("couldn't read this project. {err}"));
+                        // Over an open project "this project" would be
+                        // the open one, so the sentence names the other.
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {err}")
+                        } else {
+                            format!("couldn't read this project. {err}")
+                        });
                     }
                 }
                 cx.notify();
@@ -1564,6 +1570,13 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        // First away: the sentence that another project could not be read.
+        let error_shows = self.project.is_some() && self.agent_screen.is_none();
+        if error_shows && self.error_message.take().is_some() {
+            sound::play(Moment::View);
+            cx.notify();
+            return;
+        }
         if self.agent_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
@@ -1993,6 +2006,56 @@ impl ShellWindow {
         true
     }
 
+    /// While another project is read over the open one, or could not be
+    /// read: the same words, bar and sentence as on the Welcome screen,
+    /// in a strip above the open project, which stays as it is.
+    fn render_scan_over_project(&self, theme: &ThemeTokens) -> Option<AnyElement> {
+        if self.scanning.is_none() && self.error_message.is_none() {
+            return None;
+        }
+        let strip = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(rgba(theme.border_subtle));
+        let strip = match (&self.scanning, &self.error_message) {
+            (Some(scan), _) => strip
+                .debug_selector(|| "scan-over-project".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme.text_primary))
+                                .child(format!("opening {}", scan.folder_name)),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(scan.stage_label.clone()),
+                        ),
+                )
+                .child(scan_progress_bar(theme, scan.fraction)),
+            (None, Some(message)) => strip
+                .debug_selector(|| "scan-error-over-project".to_string())
+                .child(scan_error_line(theme, message)),
+            (None, None) => return None,
+        };
+        Some(strip.into_any_element())
+    }
+
     fn render_welcome(
         &mut self,
         theme: &ThemeTokens,
@@ -2114,28 +2177,16 @@ impl ShellWindow {
                             .child(hint),
                     ),
             )
-            .children(self.scanning.as_ref().map(|scan| {
-                div()
-                    .w_full()
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(rgba(theme.border_subtle))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(scan.fraction.clamp(0.04, 1.0)))
-                            .rounded_full()
-                            .bg(rgb(theme.accent_primary)),
-                    )
-            }))
-            .children(self.error_message.as_ref().map(|msg| {
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.accent_danger))
-                    .child(msg.clone())
-            }));
+            .children(
+                self.scanning
+                    .as_ref()
+                    .map(|scan| scan_progress_bar(theme, scan.fraction)),
+            )
+            .children(
+                self.error_message
+                    .as_ref()
+                    .map(|msg| scan_error_line(theme, msg)),
+            );
 
         let now = unix_now();
         let selected = self.welcome_selected;
@@ -3447,6 +3498,7 @@ impl Render for ShellWindow {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .children(self.render_scan_over_project(&theme))
                 .child(
                     div()
                         .flex_1()
@@ -3828,6 +3880,32 @@ impl Render for ShellWindow {
 
         root
     }
+}
+
+/// The thin bar that fills while a project is read.
+fn scan_progress_bar(theme: &ThemeTokens, fraction: f32) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(2.0))
+        .rounded_full()
+        .bg(rgba(theme.border_subtle))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction.clamp(0.04, 1.0)))
+                .rounded_full()
+                .bg(rgb(theme.accent_primary)),
+        )
+}
+
+/// The sentence that says why a project could not be read.
+fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
+    div()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(13.0))
+        .text_color(rgb(theme.accent_danger))
+        .child(message.to_string())
 }
 
 /// The Stack of the Map tab, with the selected file and its connections
