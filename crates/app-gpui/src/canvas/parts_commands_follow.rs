@@ -722,3 +722,40 @@ fn zooming_in_is_kept_when_a_ground_name_would_leave_the_window() {
     let grown = span(&zoomed) / span(&one);
     assert!((grown - 1.6).abs() < 0.02, "the picture grew {grown} times");
 }
+
+/// A command-line tool none of whose commands can be followed offers no
+/// "See what happens": the button would do nothing.
+#[test]
+fn with_no_command_to_follow_there_is_no_button_to_follow_one() {
+    use crate::canvas::parts_frame::PartsMode;
+    let measure = FontMeasure::new(&fonts_folder());
+    let colors = colors();
+    let root = folder("cli-rust");
+    let picture = picture_of(&root, "cli-rust");
+    let commands = picture.commands.as_ref().unwrap();
+    let keys_with = |can_follow: bool| {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: WINDOW,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow,
+                    commands: Some(&commands.pages[commands.page].said),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        keys(&frame)
+    };
+    assert!(keys_with(true).contains(&ActionKey::FollowCommand));
+    assert!(!keys_with(false).contains(&ActionKey::FollowCommand));
+}
