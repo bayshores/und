@@ -363,6 +363,8 @@ mod round5_marks;
 mod round6;
 #[cfg(test)]
 mod round7;
+#[cfg(test)]
+mod round8;
 
 #[cfg(test)]
 mod tests {
