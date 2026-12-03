@@ -1681,7 +1681,12 @@ impl PartsState {
             return Some(hit.target);
         }
         let (_, picture) = self.picture.as_ref()?;
-        match memo.view?.item_at(&picture.scene, at)? {
+        // The scene that is drawn: the picture by feature's while it shows.
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        match memo.view?.item_at(scene, at)? {
             und_core::layout_parts::PartsItem::Block(block) => Some(Target::Block(block)),
             und_core::layout_parts::PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
             _ => None,
@@ -2432,6 +2437,70 @@ mod feature_screens {
             Some(FeatureKey::Press(action)) => state.run_feature_action(action),
             Some(FeatureKey::Walk(feature)) => state.start_walk(feature),
             Some(FeatureKey::Nothing) | None => false,
+        }
+    }
+
+    /// Every point of the picture by feature, at both window sizes, finds
+    /// a block of the scene drawn or nothing, and a click there never
+    /// fails.
+    #[test]
+    fn a_point_on_the_picture_by_feature_finds_a_block_of_that_picture() {
+        let (_, picture) = picture();
+        let features = picture.features.as_ref().unwrap();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        for room in [(1280.0_f32, 800.0_f32), (1424.0, 838.0)] {
+            let mut state = state();
+            assert!(state.show_by_feature());
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(picture);
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(picture, room.0, true),
+                },
+                &measure,
+            );
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                point(0.0, 0.0),
+                true,
+                room,
+                0.0,
+            );
+            let mut blocks = 0;
+            for y in (0..room.1 as u32).step_by(4) {
+                for x in (0..room.0 as u32).step_by(4) {
+                    let at = point(gpui::px(x as f32), gpui::px(y as f32));
+                    let target = state.target_at(at);
+                    if let Some(Target::Block(block)) = target {
+                        blocks += 1;
+                        assert!(
+                            features
+                                .scene
+                                .grounds
+                                .get(block.ground)
+                                .and_then(|ground| ground.slabs.get(block.slab))
+                                .and_then(|slab| slab.blocks.get(block.block))
+                                .is_some(),
+                            "{x},{y} in {room:?}: {block:?} is not on the picture by feature"
+                        );
+                    }
+                    state.click_feature(target);
+                }
+            }
+            assert!(blocks > 0, "some points are on blocks");
         }
     }
 
