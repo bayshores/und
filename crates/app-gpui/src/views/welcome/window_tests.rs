@@ -105,6 +105,17 @@ impl SampleProject {
         Self { root }
     }
 
+    /// A copy of `fixtures/typescript`, a building-only TypeScript project
+    /// (`PartsPicture::from_store` returns `None`).
+    fn fixture_typescript(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/typescript"), &root);
+        Self { root }
+    }
+
     /// `fixture_webapp`, scanned, with the canned features of `good.json`
     /// stored as if an agent explained it: way 1 shows the picture by
     /// feature with its three features at once.
@@ -2008,6 +2019,10 @@ fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppCo
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     assert!(asks(&window, cx));
+    assert!(
+        cx.debug_bounds("foreign-map-banner").is_none(),
+        "the banner waits until the ways-in screen leaves"
+    );
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "the exact picture shows", |window| {
         window.shows_parts() && window.parts.has_begun()
@@ -2163,6 +2178,173 @@ fn a_map_copied_from_another_project_shows_none_of_it(cx: &mut TestAppContext) {
     let store = und_core::store::Store::open(&db).unwrap();
     assert!(store.is_mine());
     assert_eq!(store.features().unwrap().len(), 3);
+}
+
+/// A building-only project (`fixtures/typescript`, where `PartsPicture` is
+/// `None`) whose map someone else made (#226): the strip above the workspace
+/// shows `trust::FOREIGN_MAP` with a clickable glass "Start fresh" button,
+/// one click only asks for confirmation ("Yes, start fresh" / "Keep map"),
+/// and confirming moves the old map aside, reseals the new map, and clears
+/// the strip.
+#[gpui::test]
+fn a_building_only_foreign_map_shows_the_banner_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::draw::button::HEIGHT;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_typescript("building-foreign-map");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    make_foreign(&project);
+    assert!(!map_is_mine(&project));
+
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    assert!(
+        cx.debug_bounds("foreign-map-banner").is_none(),
+        "the banner waits until the ways-in screen leaves"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the building shows", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(
+        !shows_parts(&window, cx),
+        "fixtures/typescript is building-only"
+    );
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.foreign, "ProjectState knows the map is foreign");
+        assert!(proj.from_folder.is_none());
+        assert_eq!(
+            foreign_map_sentence(proj.from_folder.as_deref()),
+            und_core::trust::FOREIGN_MAP
+        );
+        assert_eq!(
+            foreign_start_fresh_label(proj.from_folder.as_deref()),
+            "Start fresh"
+        );
+    });
+
+    wait_until_drawn(&window, cx, "foreign-map-banner");
+    let start_bounds = wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
+    assert_eq!(f32::from(start_bounds.size.height), HEIGHT);
+    ends_the_strip(cx, "foreign-start-fresh-btn", "foreign-map-banner");
+
+    // Clicking "Start fresh" only asks; nothing changes yet.
+    click_on(cx, "foreign-start-fresh-btn");
+    step(cx);
+    assert!(!map_is_mine(&project), "one click changes nothing");
+    assert_eq!(set_aside(&project), 0);
+    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-keep-map-btn");
+
+    // Clicking "Keep map" cancels confirmation and keeps the foreign map.
+    click_on(cx, "foreign-keep-map-btn");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(!map_is_mine(&project));
+    assert_eq!(set_aside(&project), 0);
+    wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
+
+    // Escape also cancels confirmation.
+    click_on(cx, "foreign-start-fresh-btn");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(!map_is_mine(&project));
+
+    // Confirming reseals the map, moves the old one aside, and clears the banner.
+    click_on(cx, "foreign-start-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    click_on(cx, "foreign-confirm-fresh-btn");
+    wait_for(&window, cx, "the map is one's own", |_| {
+        map_is_mine(&project)
+    });
+    assert_eq!(set_aside(&project), 1, "the old map is kept aside");
+    wait_for(&window, cx, "ProjectState clears foreign", |window| {
+        window.project.as_ref().is_some_and(|proj| !proj.foreign)
+    });
+    // (The test window keeps the place of everything it ever drew, so
+    // what is gone is checked in the window's own state.)
+    assert!(
+        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
+            && !window.foreign_fresh_asked),
+        "the foreign banner is gone once resealed"
+    );
+}
+
+/// A building-only project with a `.und` folder copied from another of the
+/// person's projects (#226 / #398): names the original folder, offers
+/// "Start fresh here", and reseals cleanly on confirmation.
+#[gpui::test]
+fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::fixture_typescript("building-copied-first");
+    und_core::scan(&und_core::ScanOptions {
+        root: first.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+
+    let second = SampleProject::new("building-copied-second");
+    crate::canvas::parts::sample::copy_folder(&first.root.join(".und"), &second.root.join(".und"));
+
+    let (window, cx) = open_window(&second, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the building shows", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(!shows_parts(&window, cx));
+
+    let first_path = first.root.canonicalize().unwrap();
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.foreign);
+        assert_eq!(proj.from_folder.as_deref(), first_path.to_str());
+        assert_eq!(
+            foreign_map_sentence(proj.from_folder.as_deref()),
+            und_core::trust::from_elsewhere(first_path.to_str().unwrap())
+        );
+        assert_eq!(
+            foreign_start_fresh_label(proj.from_folder.as_deref()),
+            "Start fresh here"
+        );
+    });
+
+    wait_until_drawn(&window, cx, "foreign-map-banner");
+    click_on(cx, "foreign-start-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    assert!(!map_is_mine(&second), "one click changes nothing");
+    click_on(cx, "foreign-confirm-fresh-btn");
+    wait_for(&window, cx, "the map is this folder's own", |_| {
+        map_is_mine(&second)
+    });
+    assert_eq!(set_aside(&second), 1, "the old map is kept aside");
+    wait_for(
+        &window,
+        cx,
+        "ProjectState clears foreign and from_folder",
+        |window| {
+            window
+                .project
+                .as_ref()
+                .is_some_and(|proj| !proj.foreign && proj.from_folder.is_none())
+        },
+    );
+    assert!(
+        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
+            && !window.foreign_fresh_asked)
+    );
 }
 
 /// A project whose `.und` folder is read-only says so in one sentence,

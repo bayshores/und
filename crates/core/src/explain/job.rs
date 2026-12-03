@@ -274,6 +274,10 @@ impl Job {
                 ..JobReport::default()
             });
         };
+        // Tell the desktop app's updater that an agent job is working until
+        // this function returns, on every way out. Shared lock so the scan
+        // below can take one too without deadlocking.
+        let _working = crate::work_lock::WorkingLock::take().ok();
         // The map as the files are now, so the tasks and the check after
         // each answer compare with the same hashes.
         let scanned = scan(&ScanOptions {

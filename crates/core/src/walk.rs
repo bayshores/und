@@ -72,21 +72,33 @@ pub fn walk(root: &Path) -> Result<Vec<FoundFile>> {
     Ok(walk_with_skipped(root)?.files)
 }
 
+/// Builds a directory walker for a project at `root` using the scan's
+/// ignore rules: skips hidden files and folders, respects `.gitignore`
+/// even outside a git repository, never follows links, and skips
+/// `SKIP_DIRS` and `SKIP_FILES`.
+pub(crate) fn project_walker(root: &Path) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .hidden(true) // skip dot-files and dot-folders
+        .git_ignore(true)
+        .require_git(false) // honor .gitignore even outside a git repo
+        .follow_links(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !SKIP_DIRS.contains(&name.as_ref()) && !SKIP_FILES.contains(&name.as_ref())
+        })
+        .build()
+}
+
 /// Walk `root`, returning both kept files and any classified files left out
 /// because they exceed `MAX_FILE_BYTES`.
 pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
     let mut found = Vec::new();
     let mut skipped_large = Vec::new();
 
-    let walker = WalkBuilder::new(root)
-        .hidden(true) // skip dot-files and dot-folders
-        .git_ignore(true)
-        .require_git(false) // honor .gitignore even outside a git repo
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref()) && !SKIP_FILES.contains(&name.as_ref())
-        })
-        .build();
+    let walker = project_walker(root);
 
     for entry in walker {
         let Ok(entry) = entry else { continue };
@@ -192,7 +204,7 @@ impl Belongs {
 
 /// Windows uses `\` between folders. We store `/` everywhere so that a graph
 /// made on one system reads the same on another.
-fn to_posix(path: &Path) -> String {
+pub(crate) fn to_posix(path: &Path) -> String {
     path.components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()

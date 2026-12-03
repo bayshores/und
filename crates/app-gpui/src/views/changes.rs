@@ -116,6 +116,7 @@ pub struct ChangesActions {
 
 /// Inputs required to render one frame of the Changes main canvas.
 pub struct ChangesCanvasProps<'a> {
+    pub project_root: &'a Path,
     pub index: &'a GraphIndex,
     pub state: &'a ChangesStateSlot,
     /// The files that were saved a moment ago. The list names them
@@ -203,7 +204,15 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             let Some(impact) = props.state.impact.as_ref() else {
                 return div().flex_1().into_any_element();
             };
-            render_changes_list(props.index, props.state, props.editing, impact, theme, actions)
+            render_changes_list(
+                props.project_root,
+                props.index,
+                props.state,
+                props.editing,
+                impact,
+                theme,
+                actions,
+            )
         }
     }
 }
@@ -211,6 +220,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
 /// The list of all changes, in the panel: the same files the Stack marks,
 /// under the same three names, then the tests to run.
 fn render_changes_list(
+    project_root: &Path,
     index: &GraphIndex,
     state: &ChangesStateSlot,
     editing: &[String],
@@ -335,7 +345,7 @@ fn render_changes_list(
         .enumerate()
         .map(|(number, path)| {
             let on_copy = Rc::clone(&actions.on_copy_test);
-            let command = suggested_test_command(path);
+            let command = suggested_test_command(project_root, path);
             list_row(("changes-test-row", number), index, path, theme)
                 .child(
                     div()
@@ -829,12 +839,25 @@ pub fn affected_links_to_changed(aff: &AffectedFile, changed: &ChangedFile) -> b
 }
 
 /// Returns a clean runnable test command for a related test file path.
-pub fn suggested_test_command(test_path: &str) -> String {
+pub fn suggested_test_command(project_root: &Path, test_path: &str) -> String {
     let lower = test_path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
         if let Some(rest) = test_path.strip_prefix("crates/") {
             if let Some((crate_dir, _)) = rest.split_once('/') {
-                return format!("cargo test -p und-{crate_dir}");
+                if !crate_dir.is_empty()
+                    && crate_dir != "."
+                    && crate_dir != ".."
+                    && !crate_dir.contains('\\')
+                {
+                    let manifest = project_root
+                        .join("crates")
+                        .join(crate_dir)
+                        .join("Cargo.toml");
+                    if let Some(package_name) = cargo_package_name(&manifest) {
+                        return format!("cargo test -p {package_name}");
+                    }
+                }
+                return "cargo test".to_string();
             }
         }
         let stem = test_path
@@ -859,6 +882,61 @@ pub fn suggested_test_command(test_path: &str) -> String {
         return format!("go test ./{dir}/...");
     }
     format!("run the test file {test_path}")
+}
+
+/// Reads `[package].name` from a `Cargo.toml` file, returning `None` if the
+/// file cannot be read or does not declare a valid package name.
+fn cargo_package_name(manifest_path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(manifest_path).ok()?;
+    parse_cargo_package_name(&contents)
+}
+
+/// Extracts `[package].name` from `Cargo.toml` text without a full TOML crate.
+fn parse_cargo_package_name(contents: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw_line in contents.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_package = header
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| !s.starts_with('[') && s.trim() == "package");
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        let value = value.trim();
+        let (quote, rest) = if let Some(rest) = value.strip_prefix('"') {
+            ('"', rest)
+        } else {
+            ('\'', value.strip_prefix('\'')?)
+        };
+        let (parsed, after) = rest.split_once(quote)?;
+        let trailing = after.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        if !parsed.is_empty()
+            && parsed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Some(parsed.to_string());
+        }
+        return None;
+    }
+    None
 }
 
 /// Formats the comparison header title for a Git ref.
@@ -1046,21 +1124,135 @@ mod tests {
 
     #[test]
     fn suggests_language_appropriate_test_commands() {
+        let und_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
         assert_eq!(
-            suggested_test_command("crates/core/src/rehearse.rs"),
+            suggested_test_command(und_root, "crates/core/src/rehearse.rs"),
             "cargo test -p und-core"
         );
         assert_eq!(
-            suggested_test_command("ui/src/api.test.ts"),
+            suggested_test_command(und_root, "crates/app-gpui/src/views/changes.rs"),
+            "cargo test -p und-app-gpui"
+        );
+        assert_eq!(
+            suggested_test_command(und_root, "src/rehearse.rs"),
+            "cargo test rehearse"
+        );
+        assert_eq!(
+            suggested_test_command(und_root, "ui/src/api.test.ts"),
             "npx vitest run ui/src/api.test.ts"
         );
         assert_eq!(
-            suggested_test_command("tests/test_api.py"),
+            suggested_test_command(und_root, "tests/test_api.py"),
             "pytest tests/test_api.py"
         );
         assert_eq!(
-            suggested_test_command("pkg/auth/auth_test.go"),
+            suggested_test_command(und_root, "pkg/auth/auth_test.go"),
             "go test ./pkg/auth/..."
         );
+    }
+
+    #[test]
+    fn suggests_real_cargo_package_name_for_non_und_workspace_crates() {
+        let root =
+            std::env::temp_dir().join(format!("und-changes-cargo-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("crates/api/src")).unwrap();
+        std::fs::write(
+            root.join("crates/api/Cargo.toml"),
+            "[package]\nname = \"acme-api\" # workspace crate\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("crates/parser/src")).unwrap();
+        std::fs::write(
+            root.join("crates/parser/Cargo.toml"),
+            "[[bin]]\nname = \"parser-cli\"\n\n[package]\nname = 'parser'\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"und-core\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            suggested_test_command(&root, "crates/api/src/lib.rs"),
+            "cargo test -p acme-api",
+            "folder name differs from [package].name"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/parser/src/lib.rs"),
+            "cargo test -p parser",
+            "folder name matches [package].name and ignores earlier [[bin]].name"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/core/src/rehearse.rs"),
+            "cargo test -p und-core",
+            "und's own crates/core resolves from Cargo.toml"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn falls_back_to_cargo_test_when_crate_manifest_missing_or_unparseable() {
+        let root =
+            std::env::temp_dir().join(format!("und-changes-cargo-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Missing Cargo.toml
+        std::fs::create_dir_all(root.join("crates/missing/src")).unwrap();
+
+        // Unparseable Cargo.toml
+        std::fs::create_dir_all(root.join("crates/broken/src")).unwrap();
+        std::fs::write(
+            root.join("crates/broken/Cargo.toml"),
+            "[package]\nname = \"unclosed\n",
+        )
+        .unwrap();
+
+        // Only [[bin]] name, no [package].name
+        std::fs::create_dir_all(root.join("crates/no_pkg_name/src")).unwrap();
+        std::fs::write(
+            root.join("crates/no_pkg_name/Cargo.toml"),
+            "[package]\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"only-bin\"\n",
+        )
+        .unwrap();
+
+        // Invalid package name with whitespace/shell characters
+        std::fs::create_dir_all(root.join("crates/unsafe_name/src")).unwrap();
+        std::fs::write(
+            root.join("crates/unsafe_name/Cargo.toml"),
+            "[package]\nname = \"bad; echo hi\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            suggested_test_command(&root, "crates/missing/src/lib.rs"),
+            "cargo test"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/broken/src/lib.rs"),
+            "cargo test"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/no_pkg_name/src/lib.rs"),
+            "cargo test"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/unsafe_name/src/lib.rs"),
+            "cargo test"
+        );
+        assert_eq!(
+            suggested_test_command(&root, "crates/../outside.rs"),
+            "cargo test"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

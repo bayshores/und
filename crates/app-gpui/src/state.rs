@@ -746,6 +746,12 @@ pub struct ProjectState {
     pub quiz: QuizSessionSlot,
     pub changes: ChangesStateSlot,
     pub notice_message: Option<String>,
+    /// Someone else (or another folder) made the project's `.und/graph.db`
+    /// (`Store::is_mine` is false).
+    pub foreign: bool,
+    /// The person's own map copied from another folder (`Store::made_for_folder`);
+    /// `foreign` is set too.
+    pub from_folder: Option<String>,
     #[allow(dead_code)]
     pub is_first_visit: bool,
 }
@@ -848,6 +854,8 @@ impl ProjectState {
             quiz: QuizSessionSlot::default(),
             changes: ChangesStateSlot::default(),
             notice_message: None,
+            foreign: false,
+            from_folder: None,
             is_first_visit,
         }
     }
