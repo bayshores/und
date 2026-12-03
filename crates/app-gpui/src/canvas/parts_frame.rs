@@ -73,8 +73,9 @@ const PICTURE_TOP: f32 = 120.0;
 pub(crate) const PICTURE_BOTTOM: f32 = 95.0;
 const PICTURE_SIDE: f32 = 48.0;
 /// The side margin the picture by feature may shrink to, so that the
-/// blocks' names fit on a narrow window.
-const NAME_ROOM_SIDE: f32 = 12.0;
+/// blocks' names fit on a narrow window; a feature's name keeps this
+/// far from the window's edges.
+const NAME_ROOM_SIDE: f32 = 24.0;
 /// The room left at each end of a block's name on its top face.
 const NAME_END_ROOM: f32 = 6.0;
 /// A note keeps this far from the edges and from other text.
