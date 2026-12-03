@@ -13,9 +13,9 @@ coding agent can explain what the project is for. The buttons are new, too.
   for each, with a bridge for every request the web app sends to the server.
   Each bridge says the method and the path, like `POST /scans`.
 - Click a bridge, and the picture shows what happens: it follows that
-  request one function at a time, from the click to the server, with the
-  code of each step beside it. The arrow keys, or the Back and Next buttons,
-  go step by step.
+  request one function at a time, from the click to the server. The code of
+  each step sits in a glass tray at the bottom, with the Back and Next
+  buttons. The arrow keys work too.
 - A command-line tool is drawn as a row of white signs, one for each command
   you can type. Click a sign to follow that command into the library code it
   uses, in plain words.
@@ -62,11 +62,13 @@ coding agent can explain what the project is for. The buttons are new, too.
 - The buttons look like glass. They show the picture under them a little
   larger, light up toward your pointer, and float a few pixels against the
   picture as the pointer moves. When you press one it squashes a little and
-  springs back. With "Less motion" turned on, nothing moves.
+  springs back. With "motion" set to "less" in the themes panel (or when your
+  computer asks for less motion), nothing moves.
 - Point at a feature's name and its Rename and Hide buttons grow out of one
   drop of glass.
-- The app has short, quiet sounds, deep and dry, for pressing a button,
-  taking a step and blocks landing.
+- The app has short, deep, dry sounds for pressing a button, taking a step
+  and blocks landing. They are on at "quiet", and the themes panel has a
+  "sounds" setting: off, quiet, medium or loud.
 - On a Mac, zoom the map with a two-finger pinch.
 
 **Commands and agents**
