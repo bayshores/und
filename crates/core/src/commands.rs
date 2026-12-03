@@ -155,6 +155,9 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
         let Some(part) = index.part_number_of(file) else {
             continue;
         };
+        if !index.parts()[part].kind.is_program() {
+            continue;
+        }
         let library = library_side(index, part, file);
         for command in &defined.commands {
             let Some(handler) = handler_place(index, path, file_facts, command, part) else {
@@ -818,5 +821,23 @@ pub(crate) mod tests {
         assert!(named_like("src/enrich_plan/mod.rs", "enrich-plan"));
         assert!(!named_like("src/impact.rs", "diff"));
         assert!(!named_like("src/store.rs", "pin add"));
+    }
+
+    #[test]
+    fn commands_in_scripts_and_tests_are_ignored() {
+        let script = "import typer\napp = typer.Typer()\n\n\
+                      @app.command()\ndef prepare():\n    pass\n\n\
+                      @app.command()\ndef current_version():\n    pass\n\n\
+                      @app.command()\ndef release_notes():\n    pass\n"
+            .to_string();
+        let test_cli = "import click\n\n@click.group()\ndef cli():\n    pass\n\n\
+                        @cli.command()\ndef check():\n    pass\n"
+            .to_string();
+        let (_, found) = commands_of(&[
+            ("scripts/prepare_release.py", script),
+            ("tests/test_cli.py", test_cli),
+            ("backend/app.py", "def run():\n    return 1\n".to_string()),
+        ]);
+        assert!(found.commands.is_empty());
     }
 }
