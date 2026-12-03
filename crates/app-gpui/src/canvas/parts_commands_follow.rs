@@ -82,7 +82,7 @@ fn room_in(_state: &PartsState, window: (f32, f32)) -> (f32, f32) {
 /// The step and the walk as if they began long ago: their motion is over.
 fn settle(state: &mut PartsState) {
     if let Some(follow) = state.follow.as_mut() {
-        let long_ago = std::time::Instant::now()
+        let long_ago = crate::clock::now()
             .checked_sub(std::time::Duration::from_secs(30))
             .unwrap();
         follow.step_at = long_ago;
@@ -371,7 +371,7 @@ fn follow_command_writes_the_stills() {
         loop {
             // Settled: the step's own motion is over.
             if let Some(follow) = state.follow.as_mut() {
-                follow.step_at = std::time::Instant::now()
+                follow.step_at = crate::clock::now()
                     .checked_sub(std::time::Duration::from_secs(30))
                     .unwrap();
             }
@@ -435,7 +435,7 @@ fn follow_command_writes_the_clip() {
         // The step's own clock, in the clip's time.
         if let Some(follow) = state.follow.as_mut() {
             let since = (t - (next_at - step_every)).max(0.0);
-            follow.step_at = std::time::Instant::now()
+            follow.step_at = crate::clock::now()
                 .checked_sub(std::time::Duration::from_secs_f32(since))
                 .unwrap();
         }
