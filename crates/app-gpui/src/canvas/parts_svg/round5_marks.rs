@@ -40,8 +40,9 @@ pub(super) struct Mark {
 
 use Shape::{Poly, Rect};
 
-/// The ones I pick, one for each action whose mark reads at once. Walk it
-/// and follow have none that does, so they stay words.
+/// The ones I pick, one for each action whose mark reads (carry and put
+/// back only partly, as a pair). Walk it and follow have none that does, so
+/// they stay words.
 pub(super) const PICKED: [&str; 6] = ["R2", "H3", "N1", "B1", "C2", "P1"];
 
 pub(super) const MARKS: [Mark; 24] = [
@@ -255,84 +256,59 @@ pub(super) const MARKS: [Mark; 24] = [
     Mark {
         id: "C1",
         action: "carry",
-        idea: "a block carrying a smaller block",
-        read: "no: reads as a layout or a stack",
-        shapes: &[Rect(0, 3, 8, 5), Rect(2, 0, 4, 2)],
+        idea: "a block lifted above the gap it left in its row",
+        read: "partly: reads as something taken out of a row, not as carry it over",
+        shapes: &[Rect(0, 6, 2, 2), Rect(6, 6, 2, 2), Rect(2, 1, 4, 3)],
     },
     Mark {
         id: "C2",
         action: "carry",
-        idea: "a push pin cut from three solid pieces",
-        read: "yes: a pin, pinned to the agent (a familiar idea in solid blocks)",
+        idea: "a lifted block over an arrow that points to the other slot",
+        read: "partly: reads as move or send this, which is close to the idea",
         shapes: &[
-            Rect(1, 0, 6, 2),
-            Rect(2, 2, 4, 3),
-            Poly(&[(3, 5), (5, 5), (4, 8)]),
+            Rect(0, 0, 4, 3),
+            Rect(0, 5, 5, 2),
+            Poly(&[(5, 4), (8, 6), (5, 8)]),
         ],
     },
     Mark {
         id: "C3",
         action: "carry",
-        idea: "a block dropping into an open box",
-        read: "partly: put into a tray or an inbox, not clearly pin",
+        idea: "a block with a chevron going up over it: picked up",
+        read: "partly: reads as lift or upload, not as move to another file",
         shapes: &[
-            Rect(0, 4, 1, 4),
-            Rect(7, 4, 1, 4),
-            Rect(0, 7, 8, 1),
-            Rect(2, 1, 4, 4),
+            Rect(2, 5, 4, 3),
+            Poly(&[(0, 4), (2, 4), (5, 0), (3, 0)]),
+            Poly(&[(8, 4), (6, 4), (3, 0), (5, 0)]),
         ],
     },
     Mark {
         id: "P1",
         action: "put back",
-        idea: "the eye, without the slash",
-        read: "yes: show it again, if hide is the slashed eye (the two go as a pair)",
+        idea: "the same block over an arrow that points back",
+        read: "partly: reads as move it back, the pair of the carry arrow above",
         shapes: &[
-            Poly(&[
-                (0, 4),
-                (3, 1),
-                (5, 1),
-                (8, 4),
-                (7, 4),
-                (5, 2),
-                (3, 2),
-                (1, 4),
-            ]),
-            Poly(&[
-                (0, 4),
-                (1, 4),
-                (3, 6),
-                (5, 6),
-                (7, 4),
-                (8, 4),
-                (5, 7),
-                (3, 7),
-            ]),
-            Rect(3, 3, 2, 2),
+            Rect(4, 0, 4, 3),
+            Rect(3, 5, 5, 2),
+            Poly(&[(3, 4), (0, 6), (3, 8)]),
         ],
     },
     Mark {
         id: "P2",
         action: "put back",
-        idea: "the four bare corners with the block filled in again",
-        read: "no: reads as select or focus",
+        idea: "the same block with a chevron going down under it: set down",
+        read: "partly: reads as download or set down, ambiguous",
         shapes: &[
-            Rect(0, 0, 3, 1),
-            Rect(0, 1, 1, 2),
-            Rect(5, 0, 3, 1),
-            Rect(7, 1, 1, 2),
-            Rect(0, 7, 3, 1),
-            Rect(0, 5, 1, 2),
-            Rect(5, 7, 3, 1),
-            Rect(7, 5, 1, 2),
-            Rect(2, 2, 4, 4),
+            Rect(2, 0, 4, 3),
+            Poly(&[(0, 4), (2, 4), (5, 8), (3, 8)]),
+            Poly(&[(8, 4), (6, 4), (3, 8), (5, 8)]),
         ],
     },
     Mark {
         id: "P3",
         action: "put back",
         idea: "a bar that turns and comes back, with a head",
-        read: "partly: undo or turn around, a stock idea",
+        read: "partly: undo or turn around, a stock idea, nothing about a block",
         shapes: &[
             Rect(0, 1, 6, 2),
             Rect(6, 1, 2, 4),
