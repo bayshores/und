@@ -40,6 +40,7 @@ pub fn export_html(bundle_json: &str, title: &str) -> Result<String> {
         Ok(String::from_utf8_lossy(&file.data).into_owned())
     };
     let mut page = asset("index.html")?;
+    ensure_ui_built(&page)?;
 
     // Put each stylesheet and script into the page itself, in place of
     // the tag that would load it from a server.
@@ -93,6 +94,17 @@ pub fn export_html(bundle_json: &str, title: &str) -> Result<String> {
         &format!("<script>window.__UND__ = {data};</script>\n    "),
     );
     Ok(page)
+}
+
+/// Checks that `index.html` is the built web UI rather than `build.rs`'s
+/// placeholder page.
+fn ensure_ui_built(page: &str) -> Result<()> {
+    if page.contains("has not been built yet") {
+        return Err(anyhow!(
+            "the web page for `und export --format html` has not been built in this copy of und. run `pnpm install` and `pnpm build` in the `ui` folder, then build und again, or download a release build"
+        ));
+    }
+    Ok(())
 }
 
 pub struct ServeOptions {
@@ -200,10 +212,8 @@ impl Server {
             .headers()
             .iter()
             .find(|header| header.field.equiv("Host"))
-            .map(|header| header.value.as_str().to_ascii_lowercase());
-        let Some(host) = host else { return false };
-        let name = host.rsplit_once(':').map(|(name, _)| name).unwrap_or(&host);
-        matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+            .map(|header| header.value.as_str());
+        host.is_some_and(is_local_host)
     }
 
     /// The graph, reloaded from the database if a new scan has happened.
@@ -329,6 +339,28 @@ impl Server {
             _ => Ok(None),
         }
     }
+}
+
+/// True when a `Host` header names this computer only (`127.0.0.1`,
+/// `localhost`, or `[::1]`), optionally followed by a numeric port.
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((bracketed, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port_ok = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        return port_ok && bracketed == "::1";
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return false,
+        None => host.as_str(),
+    };
+    matches!(name, "127.0.0.1" | "localhost")
 }
 
 fn read_source(root: &Path, path: &str) -> Option<String> {
@@ -500,5 +532,57 @@ mod tests {
             "text/javascript; charset=utf-8"
         );
         assert_eq!(content_type_of("index.html"), "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn export_html_explains_when_web_ui_is_not_built() {
+        let err = ensure_ui_built("<h1>The web UI has not been built yet</h1>")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("pnpm build") && err.contains("has not been built"),
+            "got: {err}"
+        );
+        assert!(ensure_ui_built("<!doctype html><head></head>").is_ok());
+
+        let built = Assets::get("index.html").is_some_and(|page| {
+            !String::from_utf8_lossy(&page.data).contains("has not been built yet")
+        });
+        if !built {
+            let err = export_html("{}", "demo").unwrap_err().to_string();
+            assert!(
+                err.contains("pnpm build") && err.contains("has not been built"),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_hosts_include_ipv6_loopback_with_and_without_a_port() {
+        for allowed in [
+            "127.0.0.1",
+            "127.0.0.1:4310",
+            "localhost",
+            "LOCALHOST:4310",
+            "[::1]",
+            "[::1]:4310",
+        ] {
+            assert!(is_local_host(allowed), "expected local: {allowed}");
+        }
+        for refused in [
+            "",
+            "example.com",
+            "example.com:4310",
+            "127.0.0.1.evil.com",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "[::1]:abc",
+            "[::1]:",
+            "[::1]extra",
+            "[::2]",
+            "::1",
+        ] {
+            assert!(!is_local_host(refused), "expected refused: {refused}");
+        }
     }
 }
