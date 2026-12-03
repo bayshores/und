@@ -1464,7 +1464,7 @@ impl ShellWindow {
             self.camera_tween = None;
             return target;
         }
-        let now = Instant::now();
+        let now = crate::clock::now();
         if target != self.last_target_camera {
             self.last_target_camera = target;
             self.camera_tween = Some(CameraTween::start(
@@ -2258,7 +2258,8 @@ impl ShellWindow {
                     self.welcome_stack.turn
                 } else {
                     self.welcome_stack.turn
-                        + self.welcome_stack.started.elapsed().as_secs_f32() * WELCOME_SPIN_SPEED
+                        + crate::clock::since(self.welcome_stack.started).as_secs_f32()
+                            * WELCOME_SPIN_SPEED
                 };
                 let tilt = self.welcome_stack.tilt;
                 if !reduce_motion && !self.welcome_tick_pending {
@@ -4340,7 +4341,7 @@ impl WelcomeStack {
             turn: 32.0,
             tilt: 27.0,
             drag_from: None,
-            started: Instant::now(),
+            started: crate::clock::now(),
             shown_gen: 0,
         }
     }

@@ -190,7 +190,7 @@ impl StackState {
             cursor: None,
             frame: Rc::new(Cell::new(None)),
             painted_at: Rc::new(Cell::new(None)),
-            started: Instant::now(),
+            started: crate::clock::now(),
             log,
             looks_at: None,
             look_pending: false,
@@ -387,8 +387,9 @@ impl StackState {
     }
 
     fn glide_running(&self) -> bool {
-        self.glide
-            .is_some_and(|(_, began)| began.elapsed() < Duration::from_millis(CAMERA_GLIDE_MS))
+        self.glide.is_some_and(|(_, began)| {
+            crate::clock::since(began) < Duration::from_millis(CAMERA_GLIDE_MS)
+        })
     }
 
     /// `true` when the picture must be drawn again right away.
@@ -406,7 +407,7 @@ impl StackState {
         // Turn the short way round, also after many turns by hand.
         from.turn = target.turn + (from.turn - target.turn + 180.0).rem_euclid(360.0) - 180.0;
         self.camera = target;
-        self.glide = glides.then(|| (from, Instant::now()));
+        self.glide = glides.then(|| (from, crate::clock::now()));
     }
 
     /// The camera without the turn it makes by itself.
@@ -415,7 +416,7 @@ impl StackState {
         let Some((from, began)) = self.glide.filter(|_| self.glide_running()) else {
             return to;
         };
-        let part = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        let part = crate::clock::since(began).as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
         let t = ease_out_cubic(part.clamp(0.0, 1.0));
         StackCamera {
             turn: lerp(from.turn, to.turn, t),
@@ -432,7 +433,7 @@ impl StackState {
         let spins = self.settings.spin && (self.settings.frame_log || !reduce_motion);
         let mut camera = self.resting_camera();
         if spins {
-            camera.turn += self.started.elapsed().as_secs_f32() * SPIN_SPEED;
+            camera.turn += crate::clock::since(self.started).as_secs_f32() * SPIN_SPEED;
         }
         camera
     }
