@@ -2997,3 +2997,41 @@ fn while_a_project_is_read_only_stop_can_be_pressed(cx: &mut TestAppContext) {
         window.project.is_some()
     });
 }
+
+/// Another project read over an open one can be stopped by a click on
+/// the strip's "Stop", not only by Esc: the reading ends, nothing is
+/// said as an error, and the open project stays (#494).
+#[gpui::test]
+fn stop_on_the_strip_over_an_open_project_ends_the_reading(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("stop-over-first");
+    let second = SampleProject::new("stop-over-second");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    let first_root = first.path().canonicalize().unwrap();
+
+    // The reading waits while the click is made.
+    let hold = window.read_with(cx, |window, _| Arc::clone(&window.hold_scans));
+    hold.store(true, Ordering::Relaxed);
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    assert!(window.read_with(cx, |window, _| window.scanning.is_some()));
+    click_on(cx, "stop-reading-over-project-btn");
+    assert!(
+        window.read_with(cx, |window, _| window.scanning.is_none()),
+        "Stop ends the reading"
+    );
+    hold.store(false, Ordering::Relaxed);
+    for _ in 0..20 {
+        step(cx);
+    }
+    window.read_with(cx, |window, _| {
+        assert!(window.scanning.is_none(), "the reading stays stopped");
+        assert_eq!(window.error_message, None, "a stop is not an error");
+        assert_eq!(
+            window.project.as_ref().map(|proj| proj.root.clone()),
+            Some(first_root.clone()),
+            "the open project stays"
+        );
+    });
+}

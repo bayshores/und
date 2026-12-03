@@ -2202,30 +2202,56 @@ impl ShellWindow {
             .border_b_1()
             .border_color(rgba(theme.border_subtle));
         let strip = match (&self.scanning, &self.error_message) {
-            (Some(scan), _) => strip
-                .debug_selector(|| "scan-over-project".to_string())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(format!("opening {}", scan.folder_name)),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(scan.stage_label.clone()),
-                        ),
-                )
-                .child(scan_progress_bar(theme, scan.fraction)),
+            (Some(scan), _) => {
+                // The reading can be stopped by a click as well as by Esc;
+                // the open project stays.
+                let stop = glass_button(
+                    "stop-reading-over-project-btn",
+                    "Stop",
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.stop_scan(cx);
+                    }),
+                );
+                strip
+                    .debug_selector(|| "scan-over-project".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(format!("opening {}", scan.folder_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(scan.stage_label.clone()),
+                            )
+                            .child(stop)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_MONO_FAMILY)
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child("Esc"),
+                            ),
+                    )
+                    .child(scan_progress_bar(theme, scan.fraction))
+            }
             (None, Some(message)) => strip
                 .debug_selector(|| "scan-error-over-project".to_string())
                 .child(scan_error_line(theme, message))
