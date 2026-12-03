@@ -5878,7 +5878,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // Over words the agent wrote, who wrote them and when, under what a
     // click does.
     if let (Some(at), Some(ex)) = (pointer, explained.as_ref()) {
-        lines.extend(wrote_hint(&ops, ex, scene, at, mode.now_ms, measure));
+        // While a feature is walked, the title is the agent's sentence for
+        // the step: the hint names that feature's agent and time.
+        let walked = following.as_ref().and_then(|following| {
+            let said = following.way.stops.get(following.stop)?.said.as_ref();
+            match &following.way.source {
+                crate::canvas::parts_follow::WaySource::Feature(key) => {
+                    said.map(|_| Some(key.as_str()))
+                }
+                _ => Some(None),
+            }
+        });
+        if walked != Some(None) {
+            lines.extend(wrote_hint(
+                &ops,
+                ex,
+                scene,
+                at,
+                mode.now_ms,
+                walked.flatten(),
+                measure,
+            ));
+        }
     }
     if let Some(at) = pointer {
         hint_ops(&mut ops, &lines, at, room, button_by, measure, colors);
@@ -5905,11 +5926,15 @@ fn wrote_hint(
     scene: &PartsScene,
     at: Pt,
     now_ms: i64,
+    walked: Option<&str>,
     measure: &dyn Measure,
 ) -> Option<String> {
     let words = ex.words.filter(|_| ex.progress == Progress::Shown)?;
     let features = &words.explained.features;
-    let newest = features.iter().max_by_key(|feature| feature.made_at)?;
+    let newest = match walked {
+        Some(key) => features.iter().find(|feature| feature.key == key)?,
+        None => features.iter().max_by_key(|feature| feature.made_at)?,
+    };
     let on = ops.iter().find(|op| {
         matches!(
             op.what(),

@@ -3093,6 +3093,69 @@ mod feature_screens {
     }
 
     #[test]
+    fn pointing_at_a_walked_step_s_title_says_who_wrote_it() {
+        let (_, picture) = picture();
+        let mut state = state();
+        state.show_by_feature();
+        assert!(run(&mut state, "enter"));
+        let way = state.way().unwrap().clone();
+        let WaySource::Feature(key) = &way.source else {
+            panic!("a feature is walked")
+        };
+        let made_at = picture
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .features
+            .iter()
+            .find(|feature| &feature.key == key)
+            .unwrap()
+            .made_at;
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let still = frame(&state, picture);
+        let title = still
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    at,
+                    what: Thing::TopLine,
+                    ..
+                } => Some(*at),
+                _ => None,
+            })
+            .expect("a title");
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(picture);
+        let mut with = mode.with(picture, 1424.0, true);
+        with.now_ms = made_at + 2 * 3_600_000 + 60_000;
+        let hinted = build_frame(
+            &FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: Some(point(title.x + 6.0, title.y + 10.0)),
+                press: None,
+                follow: [None; 3],
+                mode: with,
+            },
+            &measure,
+        );
+        let hint = texts(&hinted.ops, |what| what == Thing::PointerHint);
+        assert!(
+            hint.contains("written by Claude Code from your code, 2 hours ago"),
+            "{hint}"
+        );
+    }
+
+    #[test]
     fn the_walk_moves_with_the_arrows_and_leaves_with_g_or_escape() {
         let mut state = state();
         state.show_by_feature();
