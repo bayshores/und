@@ -107,6 +107,26 @@ pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
 /// limit in tokens is turned into characters with it.
 const CHARS_PER_TOKEN: usize = 4;
 
+/// The most characters of the person's or agent's own words that an
+/// answer quotes back. An agent can send a task of megabytes; its answer
+/// must not repeat them.
+const ECHO_LIMIT: usize = 120;
+
+/// The words of the task that nothing matched, quoted: each cut short,
+/// and at most eight of them.
+fn missing_words(unmatched: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let mut quoted: Vec<String> = unmatched
+        .iter()
+        .take(SHOWN)
+        .map(|word| format!("\"{}\"", und_core::manifest::shorten(word, 40)))
+        .collect();
+    if unmatched.len() > SHOWN {
+        quoted.push(format!("{} more words", unmatched.len() - SHOWN));
+    }
+    quoted.join(", ")
+}
+
 /// The answer of `pack` as text, cut so it stays near `max_tokens`.
 /// The first file is always shown.
 pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
@@ -118,12 +138,7 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
         );
         return out;
     }
-    let missing = pack
-        .unmatched
-        .iter()
-        .map(|word| format!("\"{word}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let missing = missing_words(&pack.unmatched);
     if pack.files.is_empty() {
         say!(
             out,
@@ -139,7 +154,10 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
         "This task has no word to look for. The files pinned as starting points, and what they link to:"
             .to_string()
     } else {
-        format!("For \"{}\", most relevant first:", pack.task)
+        format!(
+            "For \"{}\", most relevant first:",
+            und_core::manifest::shorten(&pack.task, ECHO_LIMIT)
+        )
     };
     pack_list_text(pack, &heading, max_tokens)
 }
@@ -149,12 +167,7 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
 pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
     let mut out = String::new();
     say!(out, "{heading}");
-    let missing = pack
-        .unmatched
-        .iter()
-        .map(|word| format!("\"{word}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let missing = missing_words(&pack.unmatched);
     // Room for the closing lines.
     let limit = (max_tokens * CHARS_PER_TOKEN).saturating_sub(300);
     let mut shown = 0;
