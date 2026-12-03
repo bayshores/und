@@ -207,7 +207,7 @@ impl Server {
             let max_tokens = args
                 .get("max_tokens")
                 .and_then(Value::as_u64)
-                .map_or(PACK_TOKENS, |n| n as usize);
+                .map_or(PACK_TOKENS, |n| usize::try_from(n).unwrap_or(usize::MAX));
             let pack = pack_of(&self.root, task, self.db.as_deref())?;
             return Ok(pack_text(&pack, max_tokens));
         }
@@ -729,6 +729,19 @@ mod tests {
         assert!(none.contains("Nothing on the map matches"), "{none}");
         // No task is a tool error.
         assert_eq!(call(json!({}))["isError"], true);
+        // A very large max_tokens does not overflow or crash the server.
+        let huge = call(json!({
+            "task": "the store keeps a circle",
+            "max_tokens": 5_000_000_000_000_000_000_u64
+        }));
+        assert!(huge.get("isError").is_none(), "{huge}");
+        let huge_text = huge["content"][0]["text"].as_str().unwrap();
+        assert!(huge_text.contains("\n1. src/store.ts"), "{huge_text}");
+        assert!(huge_text.contains("\n2. "), "{huge_text}");
+        assert!(
+            !huge_text.contains("left out to keep this short"),
+            "{huge_text}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
