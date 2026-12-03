@@ -496,7 +496,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
 
     let name_depth = island.name_depth.max(NAME_DEPTH);
     let mut slabs: Vec<PartsSlab> = Vec::new();
-    let stand = |placed: &AreaBlock, x: f32, z: f32| {
+    let stand = |placed: &AreaBlock, x: f32, z: f32, side: GroundSide| {
         let mut block = placed.block.clone();
         block.area = Box3 {
             x,
@@ -512,6 +512,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
             blocks: vec![block],
             left_out_functions: 0,
             drawn: false,
+            side,
             area: Box3 {
                 x,
                 y: 0.0,
@@ -532,6 +533,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
             placed,
             web_left + column_x[column],
             top - BLOCK_DEPTH,
+            GroundSide::Sends,
         ));
     }
     if web_rows > 0 {
@@ -542,7 +544,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
         z = behind_web(z);
         for (number, (placed, _)) in island.handlers.iter().enumerate() {
             let x = web_left + band_x + number as f32 * (BLOCK_WIDTH + HANDLER_GAP);
-            slabs.push(stand(placed, x, z - BLOCK_DEPTH));
+            slabs.push(stand(placed, x, z - BLOCK_DEPTH, GroundSide::Answers));
         }
         z -= BLOCK_DEPTH;
     }
@@ -560,6 +562,7 @@ fn lay_out_island(island: &Island) -> PartsGround {
                     placed,
                     left + number as f32 * pitch,
                     top - BLOCK_DEPTH,
+                    GroundSide::Answers,
                 ));
             }
         }
@@ -617,6 +620,15 @@ fn place_islands(islands: &[Island]) -> (PartsScene, Vec<Placed>) {
     let row_far: Vec<f32> = (0..rows)
         .map(|row| -(depths[..row].iter().sum::<f32>() + row as f32 * ISLAND_GAP))
         .collect();
+    // A last row with fewer islands stands in the middle under the others.
+    let full = column_x[columns - 1] + widths[columns - 1];
+    let in_last = grounds.len() - (rows - 1) * columns;
+    let last_shift = if rows > 1 && in_last < columns {
+        let used = column_x[in_last - 1] + grounds[grounds.len() - 1].area.width;
+        (full - used) / 2.0
+    } else {
+        0.0
+    };
     let mut scene = PartsScene {
         grounds: Vec::with_capacity(grounds.len()),
         bridges: Vec::new(),
@@ -627,7 +639,8 @@ fn place_islands(islands: &[Island]) -> (PartsScene, Vec<Placed>) {
     let mut placed = Vec::with_capacity(grounds.len());
     for (number, mut ground) in grounds.into_iter().enumerate() {
         let (row, column) = (number / columns, number % columns);
-        let (dx, dz) = (column_x[column], row_far[row]);
+        let shift = if row + 1 == rows { last_shift } else { 0.0 };
+        let (dx, dz) = (column_x[column] + shift, row_far[row]);
         ground.area.x += dx;
         ground.area.z += dz;
         for slab in &mut ground.slabs {
@@ -888,7 +901,10 @@ mod tests {
             scene.grounds[2].area,
         );
         assert!(first.x < second.x && first.z + first.depth == second.z + second.depth);
-        assert!(third.z + third.depth < first.z && third.x == first.x);
+        // The third in front, in the middle under the two.
+        assert!(third.z + third.depth < first.z);
+        let middle = (first.x + second.x + second.width) / 2.0;
+        assert!((third.x + third.width / 2.0 - middle).abs() < 1.0);
         assert_tidy(&scene, "webapp");
         assert_eq!(
             build_feature_islands(&index, &requests, &explained, &least).unwrap(),
@@ -1044,7 +1060,7 @@ mod tests {
 
     #[test]
     fn one_to_sixteen_features_stay_tidy() {
-        for count in [1, 3, 4, 5, 8, 16] {
+        for count in [1, 3, 4, 5, 7, 8, 16] {
             let (index, requests, explained) = many(count);
             let scene = build_feature_islands(&index, &requests, &explained, &least).unwrap();
             let exact = build_parts(&index, &requests).unwrap();
@@ -1055,12 +1071,37 @@ mod tests {
                 exact.bridges.len() + exact.left_out_bridges,
                 "{count} features"
             );
-            // Two columns up to four islands, three for more.
-            let columns: BTreeSet<i64> = scene.grounds.iter().map(|g| g.area.x as i64).collect();
-            assert_eq!(
-                columns.len(),
-                count.min(MAX_STRIPS).min(if count <= 4 { 2 } else { 3 })
-            );
+            // Two columns up to four islands, three for more: as many
+            // islands in a row (one far edge), and a last row with fewer
+            // in the middle under the others.
+            let columns = count.min(MAX_STRIPS).min(if count <= 4 { 2 } else { 3 });
+            let mut rows: Vec<(i64, Vec<Box3>)> = Vec::new();
+            for ground in &scene.grounds {
+                let far = (ground.area.z + ground.area.depth).round() as i64;
+                match rows.iter_mut().find(|(f, _)| *f == far) {
+                    Some((_, row)) => row.push(ground.area),
+                    None => rows.push((far, vec![ground.area])),
+                }
+            }
+            let span = |row: &[Box3]| {
+                let low = row.iter().map(|a| a.x).fold(f32::MAX, f32::min);
+                let high = row.iter().map(|a| a.x + a.width).fold(f32::MIN, f32::max);
+                (low, high)
+            };
+            let all: Vec<Box3> = scene.grounds.iter().map(|g| g.area).collect();
+            let (first_low, first_high) = span(&all);
+            for (k, (_, row)) in rows.iter().enumerate() {
+                if k + 1 < rows.len() {
+                    assert_eq!(row.len(), columns, "{count} features");
+                } else {
+                    let (low, high) = span(row);
+                    assert!(
+                        ((low + high) - (first_low + first_high)).abs() < 1.0
+                            || row.len() == columns,
+                        "{count} features: the last row in the middle"
+                    );
+                }
+            }
             assert_tidy(&scene, &format!("{count} features"));
             assert_eq!(
                 build_feature_islands(&index, &requests, &explained, &least).unwrap(),

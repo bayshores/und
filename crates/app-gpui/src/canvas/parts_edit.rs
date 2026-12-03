@@ -1069,7 +1069,7 @@ mod frames {
     }
 
     /// The box of every block face drawn at full strength, on the screen.
-    /// A block under the keys may step back (`UNDER_KEYS`).
+    /// The tops of the blocks drawn in full.
     fn block_tops(frame: &Frame) -> Vec<Bounds<f32>> {
         frame
             .ops

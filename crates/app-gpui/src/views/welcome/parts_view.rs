@@ -74,6 +74,7 @@ impl ShellWindow {
             press: self.parts.press_now(),
             over_button: self.parts.over_button(),
             mode: self.parts.mode_now(),
+            fading: self.parts.fading(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {

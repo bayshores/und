@@ -1140,6 +1140,8 @@ pub(crate) mod sample {
     pub enum Arrange {
         Strips,
         Islands,
+        /// As the app builds it (`parts_looks::feature_scene`).
+        Building,
     }
 
     /// Scans `root` and stores `answer`; `change` may change what was
@@ -1184,6 +1186,9 @@ pub(crate) mod sample {
             Arrange::Islands => und_core::layout_islands::build_feature_islands(
                 &index, &requests, &explained, &depth,
             ),
+            Arrange::Building => {
+                und_core::layout_building::build_feature_building(&index, &explained, &|_| 0.0)
+            }
         }
         .expect("the features fit");
         let exact = build_parts(&index, &requests).expect("the exact picture");
@@ -2413,7 +2418,13 @@ mod tests {
             ("strips", sample::Arrange::Strips, 1424.0, Box::new(one)),
             ("narrow", sample::Arrange::Strips, 1100.0, Box::new(one)),
             ("islands", sample::Arrange::Islands, 1424.0, Box::new(one)),
-            // The building comes back here with its new layout (#257).
+            ("building", sample::Arrange::Building, 1424.0, Box::new(one)),
+            (
+                "building narrow",
+                sample::Arrange::Building,
+                1100.0,
+                Box::new(one),
+            ),
             (
                 "three",
                 sample::Arrange::Strips,
