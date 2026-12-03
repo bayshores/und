@@ -273,9 +273,11 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
         keys(&frame_now(&state, &root, 30.0, true, &measure)),
         [ActionKey::Back, ActionKey::Done]
     );
-    // Esc leaves: the picture of the commands again.
+    // Esc leaves: the picture of the commands again, its buttons once the
+    // tray has flowed back.
     assert!(state.leave(false));
     assert!(state.follow.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(450));
     let frame = frame_now(&state, &root, 30.0, true, &measure);
     assert_eq!(keys(&frame)[0], ActionKey::FollowCommand);
 }
