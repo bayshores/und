@@ -3618,6 +3618,7 @@ impl ShellWindow {
         // The panel: the list of all changes, until one file is opened.
         let changes_list = render_changes_panel(
             ChangesCanvasProps {
+                project_root: &proj.root,
                 index: &proj.index,
                 state: &proj.changes,
                 editing: &self.agent.editing(agent::now_ms()),
