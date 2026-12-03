@@ -197,7 +197,11 @@ impl CommandWords {
                 .mono()
                 .bold()
                 .whole(),
-            Piece::plain("is the odd one, its code is in", colors.text, size),
+            Piece::plain(
+                "works differently from the others. its code is in",
+                colors.text,
+                size,
+            ),
             Piece::plain(&odd.file, colors.warning, size).mono().whole(),
             Piece::plain(&odd.spot.said(), colors.accent, place)
                 .mono()

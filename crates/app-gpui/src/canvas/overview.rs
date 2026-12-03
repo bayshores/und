@@ -302,7 +302,7 @@ fn file_outgoing_counts(index: &GraphIndex) -> Vec<usize> {
 /// title has both) and no timing.
 fn link_words(has_request: bool, code_links: usize) -> String {
     if has_request {
-        "with web requests".to_string()
+        "they talk with web requests".to_string()
     } else if code_links == 1 {
         "1 place in the code connects them".to_string()
     } else {
@@ -725,7 +725,7 @@ fn build_six_stops(
             (title, sub, explanation, hi_files, key_files)
         } else {
             let title = "what happens when it runs".to_string();
-            let sub = "the way most of the work goes".to_string();
+            let sub = "the path most of the work takes".to_string();
             let text = tour
                 .steps
                 .iter()
@@ -1218,7 +1218,7 @@ mod tests {
 
     #[test]
     fn the_line_of_a_link_says_how_two_parts_are_linked_and_holds_no_timing() {
-        assert_eq!(link_words(true, 4), "with web requests");
+        assert_eq!(link_words(true, 4), "they talk with web requests");
         assert_eq!(link_words(false, 1), "1 place in the code connects them");
         assert_eq!(link_words(false, 12), "12 places in the code connect them");
     }

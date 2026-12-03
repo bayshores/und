@@ -32,6 +32,7 @@ mod own_file;
 mod rehearse;
 mod screen_sweep;
 mod screens;
+mod stop;
 mod trust;
 mod und_files;
 mod webapp;
