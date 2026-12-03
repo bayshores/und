@@ -394,6 +394,9 @@ pub struct ModeNow {
     /// Seconds since following began, and the way and stop that ended with
     /// seconds since: how the code tray moves.
     pub tray: (Option<f32>, Option<(WayAt, usize, f32)>),
+    /// A clicked block's code in the tray: the code, its scroll in rows,
+    /// seconds since it opened or began to close, and whether it closes.
+    pub block_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize, f32, bool)>,
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
 }
@@ -560,6 +563,12 @@ impl ModeNow {
                     .tray
                     .1
                     .and_then(|(at, stop, since)| Some((picture.way(at)?, stop, since))),
+                block: self
+                    .block_code
+                    .as_ref()
+                    .map(|(code, scroll, since, closing)| {
+                        (code.as_ref(), *scroll, *since, *closing)
+                    }),
             },
         }
     }
@@ -646,6 +655,8 @@ pub struct PartsMemo {
     pub cannot: Vec<ActionKey>,
     /// The corridor of the feature hovered in the last frame (`Frame::hover_hull`).
     pub hover_hull: Option<(usize, Bounds<f32>)>,
+    /// The tray of code at rest, as the last frame drew it.
+    pub tray: Option<Bounds<f32>>,
 }
 
 impl PartsMemo {
@@ -778,6 +789,14 @@ pub struct PartsState {
     /// The way and stop that ended, and when: its code tray flows back
     /// (`parts_tray::drop_out`).
     tray_left: Option<(WayAt, usize, Instant)>,
+    /// A clicked block's code in the tray (`parts_tray::BlockCode`), its
+    /// scroll in rows, and when it opened; or, closing, when it began to.
+    block_code: Option<(
+        Rc<crate::canvas::parts_tray::BlockCode>,
+        usize,
+        Instant,
+        bool,
+    )>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The requests are followed one after the other (way 1 of the first
@@ -853,6 +872,7 @@ impl PartsState {
             follow: None,
             walk_left: None,
             tray_left: None,
+            block_code: None,
             selected: None,
             tour: false,
             found: None,
@@ -1228,12 +1248,24 @@ impl PartsState {
                 && follow.came_from.is_some()
                 && follow.step_at.elapsed().as_secs_f32() < LIGHT_TRIP + 0.1
         });
+        // The code tray: its drop, its glide and its resizing.
+        let tray = self.follow.is_some_and(|follow| {
+            follow.began.elapsed().as_secs_f32() < 1.0
+                || follow.step_at.elapsed().as_secs_f32() < 0.6
+        }) || self
+            .tray_left
+            .is_some_and(|(_, _, when)| when.elapsed().as_secs_f32() < 1.0)
+            || self
+                .block_code
+                .as_ref()
+                .is_some_and(|(_, _, when, _)| when.elapsed().as_secs_f32() < 1.0);
         build
             || idle
             || press
             || buttons
             || glass
             || step
+            || tray
             || self.reframe_share().is_some()
             || self.glide_running()
             || self.memo.borrow().following
@@ -1284,6 +1316,8 @@ impl PartsState {
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
         let began = self.follow.map_or_else(Instant::now, |follow| follow.began);
         self.walk_left = None;
+        // A block's code makes room for the walk's.
+        self.block_code = None;
         self.tray_left = None;
         if self.follow.is_none() {
             self.start_reframe();
@@ -1513,6 +1547,84 @@ impl PartsState {
             Some(bridge) => self.start_following(bridge),
             None => false,
         }
+    }
+
+    /// Shows `code` (a clicked block's) in the tray: it grows out of the
+    /// block. Following stops.
+    pub fn open_block_code(&mut self, code: crate::canvas::parts_tray::BlockCode) {
+        if self.follow.is_some() {
+            self.leave(false);
+            self.tray_left = None;
+        }
+        self.block_code = Some((Rc::new(code), 0, Instant::now(), false));
+    }
+
+    /// The block whose code shows in the tray, while it shows.
+    pub fn block_code_at(&self) -> Option<BlockRef> {
+        self.block_code
+            .as_ref()
+            .filter(|(_, _, _, closing)| !closing)
+            .map(|(code, _, _, _)| code.at)
+    }
+
+    /// Esc or a click on empty canvas: the block's code flows back into
+    /// it. `false` when no code shows.
+    pub fn close_block_code(&mut self) -> bool {
+        match &mut self.block_code {
+            Some((_, _, when, closing)) if !*closing => {
+                *closing = true;
+                *when = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The wheel over the tray: the block's code scrolls by `rows`, within
+    /// what there is. `false` when nothing moved.
+    pub fn scroll_block_code(&mut self, rows: i32) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let Some((code, scroll, _, false)) = &mut self.block_code else {
+            return false;
+        };
+        let most = crate::canvas::parts_tray::block_scroll_most(code, room) as i32;
+        let next = (*scroll as i32 + rows).clamp(0, most) as usize;
+        if next == *scroll {
+            return false;
+        }
+        *scroll = next;
+        true
+    }
+
+    /// The file whose block's code shows in the tray, for the tests.
+    #[cfg(test)]
+    pub fn block_code_path(&self) -> Option<String> {
+        self.block_code
+            .as_ref()
+            .filter(|(_, _, _, closing)| !closing)
+            .map(|(code, _, _, _)| code.path.clone())
+    }
+
+    /// No block's code shows, at once, for the tests.
+    #[cfg(test)]
+    pub fn clear_block_code(&mut self) {
+        self.block_code = None;
+    }
+
+    /// `true` when `position` is on the tray of code.
+    pub fn over_tray(&self, position: Point<Pixels>) -> bool {
+        let memo = self.memo.borrow();
+        let (Some(origin), Some(tray)) = (memo.origin, memo.tray) else {
+            return false;
+        };
+        let (x, y) = (
+            f32::from(position.x) - origin.x,
+            f32::from(position.y) - origin.y,
+        );
+        x >= tray.origin.x
+            && x < tray.origin.x + tray.size.width
+            && y >= tray.origin.y
+            && y < tray.origin.y + tray.size.height
     }
 
     /// `true` while the tray of a way that ended flows back and the
@@ -1766,6 +1878,18 @@ impl PartsState {
                     .map(|(at, stop, when)| (at, stop, when.elapsed().as_secs_f32()))
                     .filter(|(_, _, since)| *since < 1.0),
             ),
+            block_code: self
+                .block_code
+                .as_ref()
+                .map(|(code, scroll, when, closing)| {
+                    (
+                        code.clone(),
+                        *scroll,
+                        when.elapsed().as_secs_f32(),
+                        *closing,
+                    )
+                })
+                .filter(|(_, _, since, closing)| !closing || *since < 1.0),
         }
     }
 

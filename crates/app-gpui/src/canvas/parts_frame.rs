@@ -1252,6 +1252,8 @@ pub struct Frame {
     /// its name over the gap to its two buttons, where the pointer keeps
     /// them shown.
     pub hover_hull: Option<(usize, Bounds<f32>)>,
+    /// The tray of code at rest, where the wheel scrolls its code.
+    pub tray: Option<Bounds<f32>>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -3137,8 +3139,15 @@ fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
 }
 
 /// The tray of a walked step's code as it is now (`parts_tray`).
+/// Where a tray comes from and goes back to.
+#[derive(Clone, Copy)]
+enum TrayFrom<'a> {
+    Way(&'a Way),
+    Block(und_core::layout_parts::BlockRef),
+}
+
 struct TrayNow<'a> {
-    way: &'a Way,
+    from: TrayFrom<'a>,
     content: parts_tray::TrayContent,
     /// The stop before's code while it crossfades into this one's.
     before: Option<parts_tray::TrayContent>,
@@ -3182,7 +3191,15 @@ impl TrayNow<'_> {
 
 /// Where the drop of a way's tray comes from: the middle of its bridge,
 /// or the first stop on the picture of a feature's way.
-fn tray_origin(way: &Way, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
+fn tray_origin(from: TrayFrom, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
+    let way = match from {
+        TrayFrom::Way(way) => way,
+        TrayFrom::Block(at) => {
+            let slab = scene.grounds.get(at.ground)?.slabs.get(at.slab)?;
+            slab.blocks.get(at.block)?;
+            return Some(flag_foot(view, &scene.block(at).area));
+        }
+    };
     if let Some(bridge) = way.bridge().and_then(|b| scene.bridges.get(b)) {
         let (x, y, z) = bridge_point(bridge.area, 0.5);
         return Some(view.at(x, y, z));
@@ -3198,20 +3215,26 @@ fn tray_origin(way: &Way, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
 /// walk's, as the camera's glides.
 const TRAY_GLIDE: f32 = 0.45;
 
+#[allow(clippy::too_many_arguments, reason = "what the tray needs")]
 fn tray_now<'a>(
     following: Option<&Following<'a>>,
     mode: parts_tray::TrayMode<'a>,
     key_places: &[KeyPlace],
     room: (f32, f32),
+    row_top: f32,
     rm: bool,
     colors: &PartsColors,
     measure: &dyn Measure,
 ) -> Option<TrayNow<'a>> {
+    if following.is_none() && mode.leaving.is_none() {
+        return block_tray(mode, room, row_top, rm, colors, measure);
+    }
     let (way, stop, leaving, since) = match (following, mode.leaving) {
         (Some(f), _) => (f.way, f.stop, false, mode.since_begin.unwrap_or(f32::MAX)),
         (None, Some((way, stop, since))) => (way, stop, true, since),
         (None, None) => return None,
     };
+    let from = TrayFrom::Way(way);
     if stop >= way.stops.len() {
         return None;
     }
@@ -3280,7 +3303,7 @@ fn tray_now<'a>(
         1.0
     };
     Some(TrayNow {
-        way,
+        from,
         content,
         target,
         drawn,
@@ -3297,6 +3320,57 @@ fn tray_now<'a>(
         leaving,
         share,
         reserve,
+    })
+}
+
+/// The tray of a clicked block's code, above the key row.
+fn block_tray<'a>(
+    mode: parts_tray::TrayMode<'a>,
+    room: (f32, f32),
+    row_top: f32,
+    rm: bool,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> Option<TrayNow<'a>> {
+    let (code, scroll, since, leaving) = mode.block?;
+    let content = parts_tray::block_content(code, scroll, room, colors, measure);
+    let target = parts_tray::tray_box_above(content.width, content.height, room, row_top - 10.0);
+    let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
+    let (glass, code_alpha, share) = if leaving {
+        if rm {
+            let k = fade(since, parts_tray::LESS_FADE);
+            (1.0 - k, 1.0 - k, if k >= 1.0 { 0.0 } else { 1.0 })
+        } else {
+            (
+                1.0,
+                1.0 - fade(since, 0.12),
+                1.0 - crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+            )
+        }
+    } else if rm {
+        let k = fade(since, parts_tray::LESS_FADE);
+        (k, k, 1.0)
+    } else {
+        (
+            1.0,
+            fade(since - parts_tray::MORPH_IN, parts_tray::CODE_IN),
+            crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+        )
+    };
+    Some(TrayNow {
+        from: TrayFrom::Block(code.at),
+        reserve: room.1 - target.origin.y + 16.0,
+        content,
+        before: None,
+        target,
+        drawn: target,
+        glass,
+        code: code_alpha,
+        old_code: 0.0,
+        buttons: parts_tray::NO_BUTTONS,
+        since,
+        leaving,
+        share,
     })
 }
 
@@ -3675,6 +3749,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         mode.tray,
         &key_places,
         room,
+        row_y - ROW_ABOVE,
         rm,
         colors,
         measure,
@@ -4333,6 +4408,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             carry: None,
             cannot,
             hover_hull: None,
+            tray: None,
         };
     };
 
@@ -4512,6 +4588,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             carry: None,
             cannot,
             hover_hull: None,
+            tray: None,
         };
     }
 
@@ -5236,7 +5313,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The tray of the step's code: glass over the picture, then the code.
     let tray_code = match &tray {
         Some(tray) => {
-            let origin = tray_origin(tray.way, scene, &view).unwrap_or_else(|| {
+            let origin = tray_origin(tray.from, scene, &view).unwrap_or_else(|| {
                 point(
                     tray.target.origin.x + tray.target.size.width / 2.0,
                     tray.target.origin.y,
@@ -5914,6 +5991,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         carry: carry_place,
         cannot,
         hover_hull,
+        tray: tray.as_ref().map(|tray| tray.target),
     }
 }
 

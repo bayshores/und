@@ -91,6 +91,18 @@ impl ShellWindow {
                 }),
                 on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                     let _ = on_scroll.update(cx, |this, cx| {
+                        // Over the tray of a block's code, the wheel
+                        // scrolls its code.
+                        let over = this
+                            .parts
+                            .pointer
+                            .is_some_and(|at| this.parts.over_tray(at));
+                        if over && !zooms && dy.abs() > 0.5 {
+                            if this.parts.scroll_block_code(if dy > 0.0 { 1 } else { -1 }) {
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if zooms {
                             this.parts.zoom_by((dy * 0.0035).clamp(-0.18, 0.18), false);
                         } else {
@@ -142,6 +154,7 @@ impl ShellWindow {
             }
             Some(Target::Block(block)) => {
                 self.parts.leave(false);
+                sound::play(Moment::Select);
                 self.open_parts_block(block, cx);
             }
             Some(Target::Bridge(bridge)) => {
@@ -151,19 +164,46 @@ impl ShellWindow {
                 }
             }
             Some(Target::Key(key)) => self.press_action(key, cx),
+            // A click on empty canvas: a block's code flows back into it.
+            None if self.parts.close_block_code() => {
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             _ => {}
         }
     }
 
-    /// Opens the code of a block, as a click on the building does.
+    /// Shows the code of a block in the tray at the bottom: its own
+    /// lines, read from its file. A second click on the same block leaves
+    /// it as it is.
     fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
-        let file = self.project.as_ref().and_then(|proj| {
+        if self.parts.block_code_at() == Some(block) {
+            return;
+        }
+        let code = self.project.as_ref().and_then(|proj| {
             let picture = self.parts.picture(&proj.root)?;
-            let (_, words) = self.parts.mode_now().scene(&picture);
-            Some(words.file_ids[block.ground][block.slab].clone())
+            let (scene, _) = self.parts.mode_now().scene(&picture);
+            let at = scene
+                .grounds
+                .get(block.ground)?
+                .slabs
+                .get(block.slab)?
+                .blocks
+                .get(block.block)?;
+            let node = proj.index.nodes().get(at.node)?;
+            let path = node.path.clone()?;
+            let text = std::fs::read_to_string(proj.root.join(&path)).ok()?;
+            Some(crate::canvas::parts_tray::BlockCode::of(
+                block,
+                &path,
+                &text,
+                node.start_line,
+                node.end_line,
+            ))
         });
-        if let Some(file) = file {
-            self.select_on_map(&file, cx);
+        if let Some(code) = code {
+            self.parts.open_block_code(code);
+            cx.notify();
         }
     }
 
@@ -179,6 +219,13 @@ impl ShellWindow {
         }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
             sound::play(Moment::View);
+            cx.notify();
+            return true;
+        }
+        if self.parts.close_block_code() {
+            // The block's code flows back into it, and the block is let go.
+            self.parts.selected = None;
+            sound::play(Moment::Select);
             cx.notify();
             return true;
         }
@@ -675,19 +722,9 @@ impl ShellWindow {
                 }
             }
             ActionKey::Open => {
-                // The chosen block's code, in the editor, where it begins.
-                let place = match (self.parts.selected, self.parts.picture(&root)) {
-                    (Some(Target::Block(block)), Some(picture)) => {
-                        let node = picture.scene.block(block).node;
-                        self.project.as_ref().and_then(|proj| {
-                            let node = proj.index.nodes().get(node)?;
-                            Some((node.path.clone()?, node.start_line.unwrap_or(1)))
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some((path, line)) = place {
-                    self.open_project_file(&path, line, cx);
+                // The chosen block's code, in the tray at the bottom.
+                if let Some(Target::Block(block)) = self.parts.selected {
+                    self.open_parts_block(block, cx);
                 }
             }
             ActionKey::Next | ActionKey::Back => {

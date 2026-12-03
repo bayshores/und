@@ -109,6 +109,8 @@ pub struct TrayContent {
     pub side: Hsla,
     pub width: f32,
     pub height: f32,
+    /// Every line shows its number (a block's code), not only the lit one.
+    pub numbers: bool,
 }
 
 /// The step's line and at most `AROUND` lines on either side of it, from
@@ -116,24 +118,38 @@ pub struct TrayContent {
 /// the common indent taken off, long lines cut with an ellipsis, colored
 /// as the file's language.
 pub fn code_lines(path: &str, code: &[(u32, String)], line: u32) -> Vec<CodeLine> {
-    let chosen: Vec<&(u32, String)> = code
+    let chosen: Vec<(u32, String)> = code
         .iter()
         .filter(|(number, _)| *number + AROUND >= line && *number <= line + AROUND)
+        .cloned()
         .collect();
-    let source: String = chosen
+    let mut lines = colored(path, &chosen, Some(line));
+    let empty = |l: &CodeLine| !l.lit && l.text().trim().is_empty();
+    while lines.first().is_some_and(empty) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// `code` colored as the file's language, the common indent taken off,
+/// long lines cut with an ellipsis; `lit` is the step's line.
+fn colored(path: &str, code: &[(u32, String)], lit: Option<u32>) -> Vec<CodeLine> {
+    let source: String = code
         .iter()
         .map(|(_, text)| text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     let doc = highlight_source(path, &source);
-    let indent = chosen
+    let indent = code
         .iter()
         .filter(|(_, text)| !text.trim().is_empty())
         .map(|(_, text)| text.len() - text.trim_start().len())
         .min()
         .unwrap_or(0);
-    let mut lines: Vec<CodeLine> = chosen
-        .iter()
+    code.iter()
         .enumerate()
         .map(|(k, (number, text))| {
             let spans = doc
@@ -157,18 +173,10 @@ pub fn code_lines(path: &str, code: &[(u32, String)], line: u32) -> Vec<CodeLine
             CodeLine {
                 number: *number,
                 runs: cut(dedent(runs, indent), MOST_CHARS),
-                lit: *number == line,
+                lit: Some(*number) == lit,
             }
         })
-        .collect();
-    let empty = |l: &CodeLine| !l.lit && l.text().trim().is_empty();
-    while lines.first().is_some_and(empty) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(empty) {
-        lines.pop();
-    }
-    lines
+        .collect()
 }
 
 /// `runs` without their first `indent` characters.
@@ -246,17 +254,130 @@ pub fn content(
             + lines.len().max(LEAST_ROWS) as f32 * CODE_ROW,
         lines,
         place,
+        numbers: false,
     }
 }
 
 /// The tray's box for `width` by `height` in a window of `room`: centered,
 /// `INSET` above its bottom, and never wider than the window allows.
 pub fn tray_box(width: f32, height: f32, room: (f32, f32)) -> Bounds<f32> {
+    tray_box_above(width, height, room, room.1 - INSET)
+}
+
+/// The same with its bottom at `bottom`.
+pub fn tray_box_above(width: f32, height: f32, room: (f32, f32), bottom: f32) -> Bounds<f32> {
     let width = width.min(room.0 - 2.0 * INSET);
     Bounds {
-        origin: point((room.0 - width) / 2.0, room.1 - INSET - height),
+        origin: point((room.0 - width) / 2.0, bottom - height),
         size: size(width, height),
     }
+}
+
+// ---------------------------------------------------------------------------
+// A block's code (a click on a block)
+// ---------------------------------------------------------------------------
+
+/// The buttons' room to pass for a tray with no buttons (a block's code):
+/// the well then starts where the buttons would.
+pub const NO_BUTTONS: f32 = -COLUMN_GAP;
+
+/// The most lines of a block's code the tray keeps.
+const BLOCK_MOST_LINES: usize = 400;
+
+/// The code of a clicked block: its own lines, read from its file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockCode {
+    pub at: und_core::layout_parts::BlockRef,
+    pub path: String,
+    pub code: Vec<(u32, String)>,
+}
+
+impl BlockCode {
+    /// The lines `start` to `end` of `text` (all of it without them), at
+    /// most `BLOCK_MOST_LINES`.
+    pub fn of(
+        at: und_core::layout_parts::BlockRef,
+        path: &str,
+        text: &str,
+        start: Option<u32>,
+        end: Option<u32>,
+    ) -> Self {
+        let first = start.unwrap_or(1).max(1);
+        let last = end.unwrap_or(u32::MAX).max(first);
+        let code = text
+            .lines()
+            .enumerate()
+            .map(|(n, line)| {
+                (
+                    n as u32 + 1,
+                    line.replace('\t', "    ").trim_end().to_string(),
+                )
+            })
+            .filter(|(n, _)| *n >= first && *n <= last)
+            .take(BLOCK_MOST_LINES)
+            .collect();
+        Self {
+            at,
+            path: path.to_string(),
+            code,
+        }
+    }
+}
+
+/// The rows of code a block's tray shows at most: a third of the window's
+/// height.
+pub fn block_rows(room: (f32, f32)) -> usize {
+    let room_for_code = room.1 / 3.0 - 2.0 * PAD - 2.0 * WELL_PAD - PLACE_ROW;
+    ((room_for_code / CODE_ROW).floor() as usize).max(3)
+}
+
+/// How far a block's code can scroll, in rows.
+pub fn block_scroll_most(code: &BlockCode, room: (f32, f32)) -> usize {
+    code.code.len().saturating_sub(block_rows(room))
+}
+
+/// What the tray shows of a block's code scrolled by `scroll` rows, and its
+/// size: as wide as the widest line, as tall as its rows up to a third of
+/// the window.
+pub fn block_content(
+    code: &BlockCode,
+    scroll: usize,
+    room: (f32, f32),
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> TrayContent {
+    let all: Vec<CodeLine> = code_lines_all(&code.path, &code.code);
+    let rows = block_rows(room).min(all.len().max(1));
+    let scroll = scroll.min(all.len().saturating_sub(rows));
+    let place = match (code.code.first(), code.code.last()) {
+        (Some((first, _)), Some((last, _))) if first != last => {
+            format!("{}:{first}-{last}", code.path)
+        }
+        (Some((first, _)), _) => format!("{}:{first}", code.path),
+        _ => code.path.clone(),
+    };
+    let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
+    let code_w = all
+        .iter()
+        .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
+        .fold(0.0, f32::max);
+    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
+        .max(2.0 * WELL_PAD + place_w)
+        + 8.0;
+    TrayContent {
+        lines: all.into_iter().skip(scroll).take(rows).collect(),
+        place,
+        side: colors.accent,
+        width: 2.0 * PAD + well_w,
+        height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
+        numbers: true,
+    }
+}
+
+/// All the lines of `code`, colored, the common indent taken off, long
+/// lines cut; none of them lit.
+pub fn code_lines_all(path: &str, code: &[(u32, String)]) -> Vec<CodeLine> {
+    colored(path, code, None)
 }
 
 /// The tallest tray of a way: the picture keeps the room above it for the
@@ -351,6 +472,21 @@ pub fn inside_ops(
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
     for (n, line) in content.lines.iter().enumerate() {
         let y = top + n as f32 * CODE_ROW;
+        if content.numbers && !line.lit {
+            let number = line.number.to_string();
+            let w = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
+            ops.push(DrawOp::Text {
+                text: number,
+                at: point(well.origin.x + WELL_PAD + numbers - w, y),
+                size: CODE_SIZE,
+                line_height: CODE_ROW,
+                color: a(colors.text_quiet.opacity(0.6)),
+                weight: FontWeight::NORMAL,
+                mono: true,
+                halo: None,
+                what: Thing::PanelCode,
+            });
+        }
         if line.lit {
             ops.push(DrawOp::Rect {
                 bounds: Bounds {
@@ -503,6 +639,10 @@ pub fn glass_ops(
 pub struct TrayMode<'a> {
     pub since_begin: Option<f32>,
     pub leaving: Option<(&'a Way, usize, f32)>,
+    /// A clicked block's code: the code, how far it is scrolled in rows,
+    /// seconds since it opened (or since it began to close), and whether it
+    /// is closing.
+    pub block: Option<(&'a BlockCode, usize, f32, bool)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -819,6 +959,7 @@ mod tests {
                     tray: TrayMode {
                         since_begin: (!leaving).then_some(begun),
                         leaving: leaving.then_some((way, stop, begun)),
+                        block: None,
                     },
                     ..Default::default()
                 },
@@ -1035,5 +1176,250 @@ mod tests {
         }
         let (half, _) = tray_of(LESS_FADE / 2.0, false, true);
         assert!((half.unwrap().size.width - rest.size.width).abs() < 1.0);
+    }
+
+    /// The sample's picture with the code of each of its blocks read from
+    /// its files.
+    fn sample_blocks() -> (crate::canvas::parts::PartsPicture, Vec<BlockCode>) {
+        use crate::canvas::parts::sample;
+        let (root, picture, index) = sample::picture_and_index("tray-block", &[sample::FILES]);
+        sample::write(&root);
+        let mut codes = Vec::new();
+        for (g, ground) in picture.scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                for (b, block) in slab.blocks.iter().enumerate() {
+                    let node = &index.nodes()[block.node];
+                    let Some(path) = node.path.clone() else {
+                        continue;
+                    };
+                    let text = std::fs::read_to_string(root.join(&path)).unwrap();
+                    let at = und_core::layout_parts::BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    };
+                    codes.push(BlockCode::of(
+                        at,
+                        &path,
+                        &text,
+                        node.start_line,
+                        node.end_line,
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (picture, codes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_frame(
+        picture: &crate::canvas::parts::PartsPicture,
+        code: &BlockCode,
+        scroll: usize,
+        since: f32,
+        closing: bool,
+        room: (f32, f32),
+        reduce_motion: bool,
+        measure: &dyn Measure,
+    ) -> crate::canvas::parts_frame::Frame {
+        use crate::canvas::parts_frame::{build_frame, FrameInput, PartsMode, FIRST_CAMERA};
+        let colors = colors();
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    tray: TrayMode {
+                        since_begin: None,
+                        leaving: None,
+                        block: Some((code, scroll, since, closing)),
+                    },
+                    ..Default::default()
+                },
+            },
+            measure,
+        )
+    }
+
+    #[test]
+    fn a_block_s_code_shows_in_the_tray_covering_nothing_at_most_a_third_high() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let (picture, codes) = sample_blocks();
+        assert!(codes.len() >= 6);
+        for code in &codes {
+            assert!(!code.code.is_empty(), "{}", code.path);
+            for room in [(1280.0_f32, 800.0_f32), (1424.0, 838.0)] {
+                let frame = block_frame(&picture, code, 0, 30.0, false, room, false, &measure);
+                let place = format!("{} {room:?}", code.path);
+                let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure)
+                    .unwrap_or_else(|| panic!("{place}: a tray"));
+                assert_eq!(frame.tray.map(|b| b.size), Some(tray.size), "{place}");
+                assert!(tray.size.height <= room.1 / 3.0 + 0.5, "{place}: {tray:?}");
+                let right = room.0 - (tray.origin.x + tray.size.width);
+                assert!((tray.origin.x - right).abs() < 1.0, "{place}: centered");
+                // It covers no block, name, flag, sign, nor any button.
+                for op in &frame.ops {
+                    if !matches!(
+                        op.what(),
+                        Thing::Block(_)
+                            | Thing::BlockName(_)
+                            | Thing::FileName(_)
+                            | Thing::GroundName(_)
+                            | Thing::Flag(_)
+                            | Thing::Key(_)
+                            | Thing::KeyWords(_)
+                    ) {
+                        continue;
+                    }
+                    let b = match op {
+                        DrawOp::Polygon { points, .. } => {
+                            let (mut lo, mut hi) = (points[0], points[0]);
+                            for p in points {
+                                lo = point(lo.x.min(p.x), lo.y.min(p.y));
+                                hi = point(hi.x.max(p.x), hi.y.max(p.y));
+                            }
+                            Bounds {
+                                origin: lo,
+                                size: size(hi.x - lo.x, hi.y - lo.y),
+                            }
+                        }
+                        DrawOp::Button { drawing, .. } => drawing.ring.bounds,
+                        _ => match text_box(op, &measure) {
+                            Some(b) => b,
+                            None => continue,
+                        },
+                    };
+                    assert!(!meet(&tray, &b), "{place}: the tray covers {:?}", op.what());
+                }
+                // The block's own lines, numbered, and its file's place.
+                let numbers: Vec<String> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Text {
+                            text,
+                            what: Thing::PanelCode,
+                            ..
+                        } if text.chars().all(|c| c.is_ascii_digit()) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    numbers.first(),
+                    Some(&code.code[0].0.to_string()),
+                    "{place}: from the block's first line"
+                );
+                let shown_place: String = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Text {
+                            text,
+                            what: Thing::PanelPlace,
+                            ..
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    shown_place.starts_with(&code.path),
+                    "{place}: {shown_place}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_code_scrolls_inside_the_tray() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let at = und_core::layout_parts::BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let text: String = (1..=80).map(|n| format!("let line{n} = {n};\n")).collect();
+        let code = BlockCode::of(at, "src/long.ts", &text, Some(10), Some(70));
+        assert_eq!(code.code.len(), 61);
+        let room = (1280.0, 800.0);
+        let rows = block_rows(room);
+        assert!(rows < 61);
+        let top = block_content(&code, 0, room, &colors, &measure);
+        assert_eq!(top.lines.len(), rows);
+        assert_eq!(top.lines[0].number, 10);
+        assert!(top.height <= room.1 / 3.0 + 0.5);
+        let down = block_content(&code, 5, room, &colors, &measure);
+        assert_eq!(down.lines[0].number, 15);
+        assert_eq!(down.width, top.width, "the tray keeps its width");
+        // Never past the end.
+        let most = block_scroll_most(&code, room);
+        let end = block_content(&code, most + 10, room, &colors, &measure);
+        assert_eq!(end.lines.last().unwrap().number, 70);
+    }
+
+    #[test]
+    fn a_block_s_tray_grows_out_of_it_and_flows_back_or_fades_with_motion_less() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let (picture, codes) = sample_blocks();
+        let code = &codes[0];
+        let room = (1424.0, 838.0);
+        let tray = |since: f32, closing: bool, rm: bool| {
+            let frame = block_frame(&picture, code, 0, since, closing, room, rm, &measure);
+            drawn_box(&frame, |what| what == Thing::Tray, &measure)
+        };
+        let rest = tray(30.0, false, false).unwrap();
+        let early = tray(0.05, false, false).unwrap();
+        assert!(early.size.width < rest.size.width / 2.0, "a drop first");
+        assert!(
+            tray(MORPH_OUT + 0.01, true, false).is_none(),
+            "gone after closing"
+        );
+        let half = tray(LESS_FADE / 2.0, false, true).unwrap();
+        assert!(
+            (half.size.width - rest.size.width).abs() < 1.0,
+            "no drop with Motion: Less"
+        );
+    }
+
+    /// Writes a walk's step and a block's code on the sample, as the app
+    /// draws them, into the folder `UND_TRAY_OUT` names, at 1424 by 838.
+    #[test]
+    #[ignore]
+    fn tray_writes_the_stills() {
+        use crate::canvas::parts_svg::to_svg;
+        let Ok(out) = std::env::var("UND_TRAY_OUT") else {
+            eprintln!("UND_TRAY_OUT is not set: nothing to write");
+            return;
+        };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let room = (1424.0, 838.0);
+        let (picture, codes) = sample_blocks();
+        let bridge = picture.first_way().unwrap();
+        let walk = frame_of(&picture, bridge, 1, room, 30.0, false, false, &measure);
+        std::fs::write(
+            out.join("walk-step.svg"),
+            to_svg(&walk.ops, room.0, room.1, colors.canvas, &fonts_folder()),
+        )
+        .unwrap();
+        let code = codes.iter().max_by_key(|code| code.code.len()).unwrap();
+        let block = block_frame(&picture, code, 0, 30.0, false, room, false, &measure);
+        std::fs::write(
+            out.join("block-code.svg"),
+            to_svg(&block.ops, room.0, room.1, colors.canvas, &fonts_folder()),
+        )
+        .unwrap();
     }
 }

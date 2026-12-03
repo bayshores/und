@@ -179,9 +179,14 @@ fn tab(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> ActiveTab {
     window.read_with(cx, |window, _| window.project.as_ref().unwrap().active_tab)
 }
 
+/// The file whose code shows: in the tray of the picture, else in the
+/// sheet of the building.
 fn selected(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> Option<String> {
     window.read_with(cx, |window, _| {
-        window.project.as_ref().unwrap().selected_file_id.clone()
+        window
+            .parts
+            .block_code_path()
+            .or_else(|| window.project.as_ref().unwrap().selected_file_id.clone())
     })
 }
 
@@ -566,20 +571,13 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
     });
 
     // An arrow key chooses the block where the web app starts, not a file
-    // of the building behind the picture; Enter opens its code. (In a
-    // test no editor is started: `platform::open_in_editor`.)
+    // of the building behind the picture; Enter shows its code in the tray.
     cx.simulate_keystrokes("right");
     assert_eq!(selected(&window, cx), None);
     assert!(window.read_with(cx, |window, _| window.parts.selected.is_some()));
     cx.simulate_keystrokes("enter");
     wait_for(&window, cx, "Enter opens the chosen block", |window| {
-        window
-            .project
-            .as_ref()
-            .unwrap()
-            .notice_message
-            .as_deref()
-            .is_some_and(|notice| notice.starts_with("opened src/main.tsx:3"))
+        window.parts.block_code_path().as_deref() == Some("src/main.tsx")
     });
     assert!(shows_parts(&window, cx), "the picture stays");
     cx.simulate_keystrokes("escape");
@@ -1166,6 +1164,9 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
                 )
             })
         });
+        wait_for(&window, cx, "the picture stands still", |window| {
+            !window.parts.keeps_moving(true, true)
+        });
         // The middle of each bridge's tag, in window coordinates.
         let bridges: Vec<(usize, gpui::Point<gpui::Pixels>)> = window.read_with(cx, |window, _| {
             let memo = window.parts.memo.borrow();
@@ -1185,8 +1186,24 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
                 .collect()
         });
         assert!(bridges.len() >= 4, "{} bridges at {width}", bridges.len());
-        for (b, place) in bridges {
+        for (b, _) in bridges {
             heard.take();
+            // The picture may have moved since (a glide back after the last
+            // walk): the tag's place now.
+            let place = window.read_with(cx, |window, _| {
+                let memo = window.parts.memo.borrow();
+                let origin = memo.origin.expect("painted");
+                memo.hits
+                    .iter()
+                    .find(|hit| hit.target == Target::Bridge(b))
+                    .map(|hit| {
+                        gpui::point(
+                            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                        )
+                    })
+                    .expect("the bridge is still there")
+            });
             cx.simulate_click(place, Modifiers::none());
             for _ in 0..4 {
                 step(cx);
@@ -1202,7 +1219,7 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
             });
             // The picture glides back as the tray flows to the bridge.
             wait_for(&window, cx, "the picture back in its place", |window| {
-                !window.parts.tray_leaving()
+                !window.parts.tray_leaving() && !window.parts.keeps_moving(true, true)
             });
             for _ in 0..4 {
                 step(cx);
@@ -1238,6 +1255,7 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
             // Nothing is shown first, so the click is what shows a file.
             window.update(cx, |window, _| {
                 window.project.as_mut().unwrap().selected_file_id = None;
+                window.parts.clear_block_code();
             });
             // The sheet that shows a file slides in and out and moves the
             // picture: let it finish before the picture is looked at.
@@ -1317,6 +1335,7 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
             cx.simulate_mouse_down(place, gpui::MouseButton::Left, Modifiers::none());
             window.update(cx, |window, _| {
                 window.project.as_mut().unwrap().selected_file_id = None;
+                window.parts.clear_block_code();
             });
             for _ in 0..8 {
                 step(cx);
