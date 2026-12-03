@@ -283,6 +283,7 @@ fn what_the_agent_started_is_stopped_too() {
     let work = work_folder("child");
     let pid_file = work.join("child.pid");
     let cancel = AtomicBool::new(false);
+    let began = Instant::now();
     // The fake prints a line once its child runs and the id is written.
     // That output, with the id in place, stops the run, so the test waits for an event instead of
     // a fixed time (PowerShell alone takes seconds to start on Windows).
@@ -296,6 +297,13 @@ fn what_the_agent_started_is_stopped_too() {
         |event| {
             // The child's own output may come first; stop once the id is
             // there.
+            let text = fs::read_to_string(&pid_file);
+            eprintln!(
+                "PROBE {:?} {:?} file={:?}",
+                began.elapsed(),
+                event,
+                text.as_ref().map(|t| t.as_bytes().to_vec())
+            );
             let written =
                 fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<u32>().is_ok());
             if matches!(event, RunEvent::Output { .. }) && written {
