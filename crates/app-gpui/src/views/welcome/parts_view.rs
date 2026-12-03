@@ -32,6 +32,7 @@ impl ShellWindow {
         if !self.shows_parts() {
             return None;
         }
+        self.refresh_offer(cx);
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
@@ -217,6 +218,11 @@ impl ShellWindow {
         if !on_map || !self.shows_parts() {
             return false;
         }
+        // The offer, the run and a failed run have an Esc of their own.
+        if let Some(FeatureKey::Press(action)) = self.parts.explain_key("escape") {
+            self.press_action(action, cx);
+            return true;
+        }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
             sound::play(Moment::View);
             cx.notify();
@@ -270,6 +276,13 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // While the agent is offered, works or failed, its row has the keys.
+        if let Some(action) = self.parts.explain_key(key) {
+            if let FeatureKey::Press(action) = action {
+                self.press_action(action, cx);
+            }
+            return true;
+        }
         // On the picture by feature, `Tab` selects a feature; its keys
         // stand next to its name.
         let edit_key = match key {
@@ -769,6 +782,12 @@ impl ShellWindow {
                 self.parts.leave(!platform::reduce_motion_enabled());
                 cx.notify();
             }
+            ActionKey::Explain
+            | ActionKey::NotNow
+            | ActionKey::OtherAgent
+            | ActionKey::Stop
+            | ActionKey::TryAgain
+            | ActionKey::ShowExact => self.run_explain_action(key, cx),
             ActionKey::Quiz => self.select_tab(ActiveTab::Quiz, cx),
             ActionKey::Building => {
                 self.parts.switch(&root);

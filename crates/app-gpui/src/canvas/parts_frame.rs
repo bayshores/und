@@ -283,6 +283,18 @@ pub enum ActionKey {
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
     GotIt,
+    /// On the offer, Enter: the agent explains the project.
+    Explain,
+    /// On the offer, Esc: the exact picture with its usual keys.
+    NotNow,
+    /// On the offer, A: the screen to choose the agent.
+    OtherAgent,
+    /// While the agent works, Esc: stops it.
+    Stop,
+    /// After a failed run, Enter: runs the agent again.
+    TryAgain,
+    /// After a failed run, Esc: the exact picture.
+    ShowExact,
     /// Next to a selected feature's name, Enter: walks that feature.
     WalkThis,
     /// Next to a selected feature's name, R: its name becomes a typed line.
@@ -318,7 +330,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 28] = [
+    pub const ALL: [ActionKey; 34] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -338,6 +350,12 @@ impl ActionKey {
         ActionKey::Exact,
         ActionKey::ByFeature,
         ActionKey::GotIt,
+        ActionKey::Explain,
+        ActionKey::NotNow,
+        ActionKey::OtherAgent,
+        ActionKey::Stop,
+        ActionKey::TryAgain,
+        ActionKey::ShowExact,
         ActionKey::WalkThis,
         ActionKey::Rename,
         ActionKey::Hide,
@@ -369,6 +387,8 @@ impl ActionKey {
             | ActionKey::NextCommand => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
+            ActionKey::Explain | ActionKey::TryAgain => Moment::AgentStart,
+            ActionKey::NotNow | ActionKey::ShowExact => Moment::View,
             ActionKey::Move => Moment::Lift,
             ActionKey::PutHere | ActionKey::PutBack => Moment::Land,
             _ => Moment::Press,
@@ -387,7 +407,11 @@ impl ActionKey {
             | ActionKey::NextCommand
             | ActionKey::OpenFound
             | ActionKey::Walk
-            | ActionKey::WalkThis
+            | ActionKey::Explain
+            | ActionKey::TryAgain => "Enter",
+            ActionKey::NotNow | ActionKey::Stop | ActionKey::ShowExact => "Esc",
+            ActionKey::OtherAgent => "A",
+            ActionKey::WalkThis
             | ActionKey::KeepName
             | ActionKey::PutHere
             | ActionKey::FollowCommand => "Enter",
@@ -437,6 +461,12 @@ impl ActionKey {
             ActionKey::PutBack => "Put back",
             ActionKey::FollowCommand => "See what happens",
             ActionKey::OtherCommands => "Other commands",
+            ActionKey::Explain => "Explain it",
+            ActionKey::NotNow => "Not now",
+            ActionKey::OtherAgent => "Other agent",
+            ActionKey::Stop => "Stop",
+            ActionKey::TryAgain => "Try again",
+            ActionKey::ShowExact => "Exact picture",
         }
     }
 
@@ -454,6 +484,8 @@ impl ActionKey {
                 | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
+                | ActionKey::Explain
+                | ActionKey::TryAgain
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
                 | ActionKey::PutHere
@@ -1184,6 +1216,9 @@ pub struct PartsMode<'a> {
     /// The walked feature's way, the stop the reader is (or was last) at,
     /// and how far the view has come to frame its stops (0 to 1, eased).
     pub walk_view: Option<(&'a Way, usize, f32)>,
+    /// The person's agent is offered, at work or failed: its keys take
+    /// the row.
+    pub run: Option<RunRow<'a>>,
     /// The feature selected on the picture by feature, with its typed
     /// name (`parts_edit`).
     pub edit: Option<EditView<'a>>,
@@ -1235,6 +1270,66 @@ pub struct EditView<'a> {
     /// How high the selected block stands, as a share of `LIFT_PX`.
     pub lift: f32,
     pub carrying: bool,
+}
+
+/// The key row of an agent's run, in place of the picture's own keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunRow<'a> {
+    /// Board B1: the offer, with the agent's name and und's estimate.
+    Offer { agent: &'a str, estimate: usize },
+    /// Board B2: the tokens used so far, and the estimate.
+    Working { used: usize, estimate: usize },
+    /// The run failed: why, in one sentence, for the top line.
+    Failed { error: &'a str },
+}
+
+impl RunRow<'_> {
+    /// The keys, in the order of the row.
+    pub fn keys(self) -> &'static [ActionKey] {
+        match self {
+            RunRow::Offer { .. } => &[ActionKey::Explain, ActionKey::NotNow, ActionKey::OtherAgent],
+            RunRow::Working { .. } => &[ActionKey::Stop],
+            RunRow::Failed { .. } => &[ActionKey::TryAgain, ActionKey::ShowExact],
+        }
+    }
+
+    /// The quiet words after `key`'s own, numbers bold: "Claude Code
+    /// reads it, about 3,000 tokens", "1,900 of about 3,000 tokens used".
+    fn tail(self, key: ActionKey, colors: &PartsColors) -> Vec<Piece> {
+        let quiet = |text: &str| Piece::plain(text, colors.text_quiet, KEY_WORDS_SIZE);
+        let number = |n: usize| {
+            Piece::plain(&with_commas(n), colors.text, KEY_WORDS_SIZE)
+                .bold()
+                .whole()
+        };
+        match (self, key) {
+            (RunRow::Offer { agent, estimate }, ActionKey::Explain) => vec![
+                quiet(&format!("{agent} reads it, about")),
+                number(estimate),
+                quiet("tokens"),
+            ],
+            (RunRow::Working { used, estimate }, ActionKey::Stop) => vec![
+                number(used),
+                quiet("of about"),
+                number(estimate),
+                quiet("tokens used"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// 3000 as "3,000".
+pub fn with_commas(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// A painted frame.
@@ -3534,8 +3629,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
+    let failed = match mode.run {
+        Some(RunRow::Failed { error }) if following.is_none() => Some(error),
+        _ => None,
+    };
     let line_pieces = match &following {
         _ if bare => Vec::new(),
+        // A failed run says why, in the agent's red.
+        None if failed.is_some() => {
+            vec![Piece::plain(failed.unwrap(), colors.claim, LINE_SIZE).bold()]
+        }
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
         }
@@ -3629,7 +3732,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // The key row.
     let mut keys = Vec::new();
+    let run = mode.run.filter(|_| following.is_none() && found.is_none());
     match (&following, mode.selected) {
+        (None, _) if run.is_some() => keys.extend_from_slice(run.unwrap().keys()),
         (None, _) if found.is_some() => {
             let pin = if found.is_some_and(|found| found.pinned) {
                 ActionKey::Unpin
@@ -3677,10 +3782,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
         (None, _) => {}
     }
-    if mode.exact_back && following.is_none() && found.is_none() && explained.is_none() {
+    if mode.exact_back
+        && following.is_none()
+        && found.is_none()
+        && explained.is_none()
+        && run.is_none()
+    {
         keys.push(ActionKey::ByFeature);
     }
-    if following.is_none() && found.is_none() && explained.is_none() && commands.is_none() {
+    if following.is_none()
+        && found.is_none()
+        && explained.is_none()
+        && commands.is_none()
+        && run.is_none()
+    {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
     if bare {
@@ -3740,8 +3855,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         _ => key.words().to_string(),
     };
-    let tail_of = |key: ActionKey| match (key, explained.and_then(|ex| ex.out_of_date())) {
-        (ActionKey::Update, Some(out)) => features::update_tail(out, colors, KEY_WORDS_SIZE),
+    let tail_of = |key: ActionKey| match (run, key, explained.and_then(|ex| ex.out_of_date())) {
+        (Some(run), ..) => run.tail(key, colors),
+        (None, ActionKey::Update, Some(out)) => features::update_tail(out, colors, KEY_WORDS_SIZE),
         _ => Vec::new(),
     };
     let (mut key_places, mut row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
@@ -7751,6 +7867,7 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                run: None,
                 edit: None,
                 hiding: None,
                 closing: None,

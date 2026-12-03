@@ -368,6 +368,229 @@ mod tests {
     use crate::canvas::stack::StackCamera;
     use crate::theme::ThemeTokens;
 
+    /// The agent explains the project (boards B1 and B2), drawn by the
+    /// app's own state and frame code at 30 frames a second into
+    /// `UND_PARTS_OUT/explain-frames`, with a still of each state in
+    /// `UND_PARTS_OUT/explain-stills`: the offer, Enter, the dim picture
+    /// with light on the bridges, the features filling in one by one while
+    /// the tokens count up, the finished picture; then a second short part
+    /// where the agent fails. The run is played from the job's events at
+    /// set times, so the clip is the same each time; the error sentence is
+    /// the one a failing fake agent really gets.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_explain_clip() {
+        use crate::canvas::parts::{sample, PartsState};
+        use crate::canvas::parts_explain::{fake, ExplainRun, Step};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let frames_dir = PathBuf::from(&out).join("explain-frames");
+        let stills = PathBuf::from(&out).join("explain-stills");
+        for dir in [&frames_dir, &stills] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        const FPS: f32 = 30.0;
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let answers = repository.join("crates/core/tests/explain");
+        let claude = und_core::agents::AgentCommand::Known {
+            agent: und_core::agents::known("claude").expect("a known agent"),
+            path: PathBuf::from("/opt/claude"),
+        };
+
+        let draw = |state: &PartsState,
+                    t: f32,
+                    press: Option<(ActionKey, f32)>,
+                    size: (f32, f32)|
+         -> String {
+            let picture = state.picture(state.root().unwrap()).unwrap();
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t,
+                reduce_motion: false,
+                pointer: None,
+                press: press
+                    .map(|(key, at)| (key, t - at))
+                    .filter(|(_, since)| (0.0..1.0).contains(since)),
+                follow: [None; 3],
+                mode: mode.with(&picture, size.0, false),
+            };
+            let frame = build_frame(&input, &measure);
+            to_svg(&frame.ops, size.0, size.1, colors.canvas, &fonts)
+        };
+
+        // Part one: the offer, the run, the finished picture.
+        let (root, index, picture) = sample::webapp_copy("explain-clip");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        let mut run = ExplainRun::offer(&root, None, claude.clone());
+        run.agent_name = "Claude Code".into();
+        let estimate = run.estimate;
+        state.begin_explain(run);
+        let enter_at = 6.4_f32;
+        let features_at = 9.6_f32;
+        let done_at = [12.0_f32, 14.0, 15.8];
+        let end_at = 16.6_f32;
+        let total = (19.6 * FPS) as usize;
+        let used_at = |t: f32| -> usize {
+            // About as many tokens as und guessed, spent as the run goes.
+            let share = ((t - enter_at) / (end_at - enter_at)).clamp(0.0, 1.0);
+            ((estimate as f32 * 0.93 * share) as usize / 10) * 10
+        };
+        let reread = |state: &mut PartsState| {
+            let store = Store::open(&Store::default_path(&root)).unwrap();
+            let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root).unwrap();
+            state.read_again(&root, Some(picture));
+            state.by_feature = Some(true);
+        };
+        let keys = fake::KEYS;
+        let mut press = None;
+        // The frame at a time: each moment comes once, whatever the rounding.
+        let once = |i: usize, at: f32| i == (at * FPS).round() as usize;
+        let shot = |name: &str, state: &PartsState, t: f32, press| {
+            std::fs::write(
+                stills.join(format!("{name}.svg")),
+                draw(state, t, press, window),
+            )
+            .unwrap();
+            std::fs::write(
+                stills.join(format!("{name}-1100.svg")),
+                draw(state, t, press, (1100.0, window.1)),
+            )
+            .unwrap();
+        };
+        for i in 0..total {
+            let t = i as f32 / FPS;
+            if once(i, enter_at) {
+                press = Some((ActionKey::Explain, t));
+            }
+            if once(i, enter_at + 0.12) {
+                let run = state.explain.as_mut().unwrap();
+                run.step = Step::Running;
+            }
+            if once(i, features_at) {
+                let mut store = Store::open(&Store::default_path(&root)).unwrap();
+                let answer = std::fs::read_to_string(answers.join("good.json")).unwrap();
+                und_core::explain::apply_features(&mut store, &answer, "Claude Code").unwrap();
+                drop(store);
+                reread(&mut state);
+                let run = state.explain.as_mut().unwrap();
+                run.features = Some(keys.iter().map(|k| k.to_string()).collect());
+                run.reading = vec![keys[1].to_string(), keys[0].to_string()];
+            }
+            for (n, at) in done_at.iter().enumerate() {
+                if once(i, *at) {
+                    let mut store = Store::open(&Store::default_path(&root)).unwrap();
+                    let way =
+                        std::fs::read_to_string(answers.join(format!("way-{}.json", keys[n])))
+                            .unwrap();
+                    und_core::explain::apply_way(&mut store, keys[n], &way).unwrap();
+                    drop(store);
+                    reread(&mut state);
+                    let run = state.explain.as_mut().unwrap();
+                    run.reading.retain(|k| k != keys[n]);
+                    run.done.push(keys[n].to_string());
+                    if let Some(next) = keys.get(n + 2) {
+                        run.reading.insert(0, next.to_string());
+                    }
+                }
+            }
+            if once(i, end_at) {
+                state.explain = None;
+                state.show_by_feature();
+            }
+            if let Some(run) = state
+                .explain
+                .as_mut()
+                .filter(|run| run.step == Step::Running)
+            {
+                run.used = used_at(t);
+            }
+            let svg = draw(&state, t, press, window);
+            std::fs::write(frames_dir.join(format!("f{i:04}.svg")), &svg).unwrap();
+            for (name, at) in [
+                ("1-offer", enter_at - 0.4),
+                ("2-waiting", features_at - 0.4),
+                ("3-reading", done_at[0] + 0.8),
+                ("4-reading-later", done_at[1] + 0.8),
+                ("5-done", end_at + 2.0),
+            ] {
+                if once(i, at) {
+                    shot(name, &state, t, press);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Part two: the agent fails. Its sentence is the one a failing fake
+        // agent gets, with the clip's agent named in it.
+        let (root, index, picture) = sample::webapp_copy("explain-clip-fails");
+        let folder = root.with_extension("agent");
+        let failing = fake::agent(&folder, &[fake::Step::Fail], &[]);
+        let mut probe = ExplainRun::offer(&root, None, failing);
+        assert!(probe.start());
+        let why = loop {
+            probe.poll();
+            if let Step::Failed(why) = &probe.step {
+                // The same sentence, about the agent of the clip.
+                break why.replacen(&probe.agent_name, "Claude Code", 1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        let mut run = ExplainRun::offer(&root, None, claude);
+        run.agent_name = "Claude Code".into();
+        state.begin_explain(run);
+        let _ = index;
+        let enter_at = 5.6_f32;
+        let fail_at = 7.8_f32;
+        let total_two = (10.6 * FPS) as usize;
+        let mut press = None;
+        for i in 0..total_two {
+            let t = i as f32 / FPS;
+            if once(i, enter_at) {
+                press = Some((ActionKey::Explain, t));
+            }
+            if once(i, enter_at + 0.12) {
+                state.explain.as_mut().unwrap().step = Step::Running;
+            }
+            if let Some(run) = state
+                .explain
+                .as_mut()
+                .filter(|run| run.step == Step::Running)
+            {
+                run.used = (((t - enter_at) * 160.0).max(0.0) as usize / 10) * 10;
+            }
+            if once(i, fail_at) {
+                state.explain.as_mut().unwrap().step = Step::Failed(why.clone());
+            }
+            // The clip goes on from part one's last frame, with the
+            // picture's arrival seen again.
+            let svg = draw(&state, t, press, window);
+            std::fs::write(frames_dir.join(format!("f{:04}.svg", total + i)), &svg).unwrap();
+            if once(i, fail_at + 1.6) {
+                shot("6-failed", &state, t, press);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn the_font_files_give_the_widths_of_their_letters() {
         let measure = FontMeasure::new(&fonts_folder());
@@ -486,6 +709,7 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                run: None,
                 edit: None,
                 hiding: None,
                 closing: None,
@@ -1029,6 +1253,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: state.by_feature,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
@@ -1188,6 +1413,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: state.by_feature,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
@@ -1437,6 +1663,7 @@ mod tests {
             let following = state.follow.is_some();
             let room = if following { narrow } else { window };
             let mode = ModeNow {
+                run: None,
                 selected: None,
                 by_feature: None,
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {

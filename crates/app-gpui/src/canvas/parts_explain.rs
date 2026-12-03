@@ -1,0 +1,877 @@
+//! The person's agent explains the open project (boards B1 and B2 of
+//! `docs/und-guide.pen`): whether way 1 offers it or runs it at once, the
+//! run on a thread of its own, and how far it has come as the job tells.
+//! No GPUI here, so the tests drive all of it with no window.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use und_core::agents::{AgentCommand, Found};
+use und_core::explain::{estimate, strip_controls, Job, JobEvent};
+use und_core::store::Store;
+use und_core::view::GraphIndex;
+
+use crate::canvas::parts_features::Progress;
+use crate::canvas::parts_frame::RunRow;
+use crate::theme::{chosen_agent, AppSettings, SpendRule};
+
+/// What way 1 does for a project with no stored features.
+#[derive(Debug, Clone)]
+pub enum Start {
+    /// No agent to run: nothing is spent, way 1 does what it did before.
+    Nothing,
+    /// Board B1: asks first.
+    Offer(AgentCommand),
+    /// Runs at once: the person said so in the settings, or said yes to
+    /// this agent on this project before.
+    Run(AgentCommand),
+}
+
+/// What way 1 does for the project in `root`, by the person's settings
+/// and the agents found on this computer.
+pub fn start_for(settings: &AppSettings, found: &[Found], root: &Path) -> Start {
+    let Some(agent) = chosen_agent(settings, found) else {
+        return Start::Nothing;
+    };
+    match settings.spend {
+        SpendRule::GoAhead => Start::Run(agent),
+        SpendRule::AskOncePerProject if settings.explain_allowed(root, &agent) => Start::Run(agent),
+        SpendRule::AskOncePerProject | SpendRule::AskEveryTime => Start::Offer(agent),
+    }
+}
+
+/// The id the settings keep for `agent` as the one used last.
+pub fn agent_id(agent: &AgentCommand) -> String {
+    match agent {
+        AgentCommand::Known { agent, .. } => agent.id.to_string(),
+        AgentCommand::Other(_) => "command".to_string(),
+    }
+}
+
+/// und's estimate of the tokens `agent` spends on the project, the
+/// agent's own instructions included. 0 when the map cannot be read.
+pub fn estimate_for(root: &Path, db: Option<&Path>, agent: &AgentCommand) -> usize {
+    let overhead = match agent {
+        AgentCommand::Known { agent, .. } => agent.overhead_tokens,
+        AgentCommand::Other(_) => 0,
+    };
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let index = GraphIndex::new(store.load_graph().ok()?);
+        estimate(&index, &store, root, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total)
+}
+
+/// Where a run is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Board B1: the offer shows.
+    Offer,
+    /// Board B2: the agent works.
+    Running,
+    /// The run ended without features; why, in one plain sentence.
+    Failed(String),
+}
+
+/// What changed when the job's events were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Polled {
+    /// Features or a way were stored: the picture is read again.
+    pub stored: bool,
+    /// The run ended.
+    pub ended: Option<Ended>,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Features are stored: board B3 shows them.
+    Features,
+    /// The person stopped it before any feature was stored: the exact
+    /// picture again.
+    Stopped,
+    /// It failed: the top line says why (`Step::Failed`).
+    Failed,
+}
+
+/// The job on its thread. Dropping it stops the job, and the job stops
+/// its agents: leaving the project or closing the window stops the run.
+struct RunThread {
+    cancel: Arc<AtomicBool>,
+    events: Arc<Mutex<Vec<JobEvent>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for RunThread {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// An agent's run over one project, from the offer to its end.
+pub struct ExplainRun {
+    pub root: PathBuf,
+    /// The project's map, when it is not in the default place.
+    pub db: Option<PathBuf>,
+    pub agent: AgentCommand,
+    /// The agent's name, safe to show.
+    pub agent_name: String,
+    /// und's estimate before the run.
+    pub estimate: usize,
+    pub step: Step,
+    /// The features' keys, once task A's answer is stored.
+    pub features: Option<Vec<String>>,
+    /// The features whose way is being read, in the order they started.
+    pub reading: Vec<String>,
+    /// The features whose way is stored, in the order they were.
+    pub done: Vec<String>,
+    /// Tokens used so far.
+    pub used: usize,
+    thread: Option<RunThread>,
+}
+
+impl ExplainRun {
+    /// The offer of `agent` for the project in `root`.
+    pub fn offer(root: &Path, db: Option<&Path>, agent: AgentCommand) -> Self {
+        let estimate = estimate_for(root, db, &agent);
+        Self {
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: strip_controls(&agent.name()),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// Another agent was chosen while the offer shows: the offer names it.
+    pub fn change_agent(&mut self, agent: AgentCommand) {
+        let other = agent_id(&agent) != agent_id(&self.agent) || agent.name() != self.agent.name();
+        if self.step == Step::Offer && other {
+            *self = Self::offer(&self.root, self.db.as_deref(), agent);
+        }
+    }
+
+    /// Starts the job on a thread of its own. `false` when it runs
+    /// already: one run per project at a time.
+    pub fn start(&mut self) -> bool {
+        if self.step == Step::Running {
+            return false;
+        }
+        self.step = Step::Running;
+        self.features = None;
+        self.reading.clear();
+        self.done.clear();
+        self.used = 0;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let job = Job::new(
+            &self.root,
+            self.db.as_deref(),
+            self.agent.clone(),
+            self.estimate,
+        );
+        let (stop, heard) = (cancel.clone(), events.clone());
+        let thread = std::thread::Builder::new()
+            .name("und explain".into())
+            .spawn(move || {
+                // An `Err` was told as `JobEvent::Failed` already.
+                let _ = job.run(&stop, |event| {
+                    if let Ok(mut events) = heard.lock() {
+                        events.push(event);
+                    }
+                });
+            })
+            .ok();
+        if thread.is_none() {
+            self.step = Step::Failed("und could not start the agent".to_string());
+            return false;
+        }
+        self.thread = Some(RunThread {
+            cancel,
+            events,
+            thread,
+        });
+        true
+    }
+
+    /// Esc while the agent works: no new task starts, and the agents that
+    /// run are stopped. What was stored stays.
+    pub fn stop(&mut self) {
+        if let Some(thread) = &self.thread {
+            thread.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Reads the job's new events into the run.
+    pub fn poll(&mut self) -> Polled {
+        let Some(thread) = &self.thread else {
+            return Polled::default();
+        };
+        let events: Vec<JobEvent> = thread
+            .events
+            .lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default();
+        let finished = thread
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished());
+        let stopped = thread.cancel.load(Ordering::SeqCst);
+        let mut polled = Polled::default();
+        for event in events {
+            match event {
+                JobEvent::FeaturesStored(keys) => {
+                    self.features = Some(keys);
+                    polled.stored = true;
+                }
+                // Only an update sends it, and the picture leaves those
+                // features out on its own.
+                JobEvent::Gone(_) => {}
+                JobEvent::Reading(key) => self.reading.push(key),
+                JobEvent::WayStored(key) => {
+                    self.reading.retain(|k| *k != key);
+                    self.done.push(key);
+                    polled.stored = true;
+                }
+                JobEvent::WayFailed(key, _) => self.reading.retain(|k| *k != key),
+                JobEvent::Tokens { used, .. } => self.used = used,
+                JobEvent::Done(report) => {
+                    self.used = report.used;
+                    polled.ended = Some(Ended::Features);
+                }
+                JobEvent::Failed(why) => {
+                    polled.ended = Some(if stopped && self.features.is_none() {
+                        Ended::Stopped
+                    } else {
+                        self.step = Step::Failed(strip_controls(&why));
+                        Ended::Failed
+                    });
+                }
+            }
+        }
+        // A thread that ended without a word: und itself failed.
+        if finished && polled.ended.is_none() {
+            polled.ended = Some(if stopped && self.features.is_none() {
+                Ended::Stopped
+            } else if self.features.is_some() {
+                Ended::Features
+            } else {
+                self.step = Step::Failed("und stopped the run, something went wrong".to_string());
+                Ended::Failed
+            });
+        }
+        if polled.ended.is_some() {
+            self.reading.clear();
+            if let Some(mut thread) = self.thread.take() {
+                if let Some(handle) = thread.thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        polled
+    }
+
+    /// The run as it is now, for the painter: it holds no borrow.
+    pub fn now(&self) -> RunNow {
+        RunNow {
+            agent_name: self.agent_name.clone(),
+            estimate: self.estimate,
+            used: self.used,
+            step: self.step.clone(),
+            features_known: self.features.is_some(),
+            reading: self.reading.last().cloned(),
+            done: self.done.clone(),
+        }
+    }
+}
+
+/// A run at one moment (`ExplainRun::now`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunNow {
+    pub agent_name: String,
+    pub estimate: usize,
+    pub used: usize,
+    pub step: Step,
+    /// Task A's answer is stored: the picture by feature shows.
+    pub features_known: bool,
+    /// The feature whose way is being read, the latest one started.
+    pub reading: Option<String>,
+    pub done: Vec<String>,
+}
+
+impl RunNow {
+    /// The picture's progress, while the agent works.
+    pub fn progress(&self) -> Option<Progress<'_>> {
+        if self.step != Step::Running {
+            return None;
+        }
+        Some(match (self.features_known, &self.reading) {
+            (false, _) => Progress::Waiting,
+            (true, Some(key)) => Progress::Reading {
+                key,
+                done: &self.done,
+            },
+            (true, None) => Progress::Done(&self.done),
+        })
+    }
+
+    /// The key row of the run.
+    pub fn row(&self) -> RunRow<'_> {
+        match &self.step {
+            Step::Offer => RunRow::Offer {
+                agent: &self.agent_name,
+                estimate: self.estimate,
+            },
+            Step::Running => RunRow::Working {
+                used: self.used,
+                estimate: self.estimate,
+            },
+            Step::Failed(error) => RunRow::Failed { error },
+        }
+    }
+}
+
+/// A fake agent made from the system's own tools, for the tests here and
+/// the clip: no test starts a real agent. It picks what to do by the
+/// feature key in the task, as the fake agents of the job's own tests.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use und_core::agents::AgentCommand;
+
+    /// The keys of the canned answer `good.json`, in its order.
+    pub const KEYS: [&str; 3] = [
+        "uploading-a-video",
+        "looking-at-past-scans",
+        "keeping-scans-on-the-server",
+    ];
+
+    /// One thing a fake agent does.
+    #[derive(Clone)]
+    pub enum Step {
+        /// Prints the canned answer `good.json` (task A) or
+        /// `way-<key>.json`.
+        Answer,
+        /// Waits 30 seconds.
+        Hang,
+        /// Waits until this file exists.
+        WaitFor(PathBuf),
+        /// Says why on its error output and ends with a failure.
+        Fail,
+        /// Appends its own process id to the file (Unix only).
+        #[cfg(unix)]
+        RecordPid(PathBuf),
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_str().unwrap().to_string()
+    }
+
+    fn answers() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain")
+    }
+
+    /// Writes the fake agent into `folder`: `task_a` for task A, and
+    /// `ways` for each key's task B (a key not named answers).
+    pub fn agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> AgentCommand {
+        fs::create_dir_all(folder).unwrap();
+        let answer = |key: Option<&str>| {
+            answers().join(match key {
+                Some(key) => format!("way-{key}.json"),
+                None => "good.json".to_string(),
+            })
+        };
+        let all: Vec<(&str, Vec<Step>)> = KEYS
+            .iter()
+            .map(|key| {
+                let steps = ways
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map_or(vec![Step::Answer], |(_, steps)| steps.clone());
+                (*key, steps)
+            })
+            .collect();
+        if cfg!(windows) {
+            let mut label = 0;
+            let mut render = |steps: &[Step], key: Option<&str>| {
+                let mut lines = Vec::new();
+                for step in steps {
+                    match step {
+                        Step::Answer => lines.push(format!("type \"{}\"", text(&answer(key)))),
+                        Step::Hang => lines.push("ping -n 30 127.0.0.1 >nul".to_string()),
+                        Step::WaitFor(file) => {
+                            label += 1;
+                            lines.push(format!(":wait{label}"));
+                            lines.push(format!("if exist \"{}\" goto done{label}", text(file)));
+                            lines.push("ping -n 2 127.0.0.1 >nul".to_string());
+                            lines.push(format!("goto wait{label}"));
+                            lines.push(format!(":done{label}"));
+                        }
+                        Step::Fail => {
+                            lines.push("echo the model is not available 1>&2".to_string());
+                            lines.push("exit /b 3".to_string());
+                        }
+                        #[cfg(unix)]
+                        Step::RecordPid(_) => unreachable!(),
+                    }
+                }
+                lines.push("exit /b 0".to_string());
+                lines.join("\r\n")
+            };
+            let mut script = String::from("@echo off\r\n");
+            for (at, (key, _)) in all.iter().enumerate() {
+                script.push_str(&format!(
+                    "findstr /C:\"key: {key}\" \"%~1\" >nul && goto key{at}\r\n"
+                ));
+            }
+            script.push_str(&render(task_a, None));
+            script.push_str("\r\n");
+            for (at, (key, steps)) in all.iter().enumerate() {
+                script.push_str(&format!(":key{at}\r\n{}\r\n", render(steps, Some(key))));
+            }
+            let path = folder.join("fake.cmd");
+            fs::write(&path, script).unwrap();
+            AgentCommand::Other(vec![text(&path), "{task_file}".into()])
+        } else {
+            let render = |steps: &[Step], key: Option<&str>| {
+                let mut lines = Vec::new();
+                for step in steps {
+                    lines.push(match step {
+                        Step::Answer => format!("cat '{}'", text(&answer(key))),
+                        Step::Hang => "sleep 30".to_string(),
+                        Step::WaitFor(file) => {
+                            format!("while [ ! -e '{}' ]; do sleep 0.02; done", text(file))
+                        }
+                        Step::Fail => "echo 'the model is not available' >&2; exit 3".to_string(),
+                        #[cfg(unix)]
+                        Step::RecordPid(file) => format!("echo $$ >> '{}'", text(file)),
+                    });
+                }
+                lines.push(":".to_string());
+                lines.join("\n")
+            };
+            let mut script = String::from("task=$(cat)\ncase \"$task\" in\n");
+            for (key, steps) in &all {
+                script.push_str(&format!(
+                    "  *\"key: {key}\"*)\n{}\n  ;;\n",
+                    render(steps, Some(key))
+                ));
+            }
+            script.push_str(&format!("  *)\n{}\n  ;;\nesac\n", render(task_a, None)));
+            let path = folder.join("fake.sh");
+            fs::write(&path, script).unwrap();
+            AgentCommand::Other(vec!["sh".into(), text(&path)])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{self, Step as Does, KEYS};
+    use super::*;
+    use crate::canvas::parts::{sample, FeatureKey, PartsPicture, PartsState};
+    use crate::canvas::parts_frame::with_commas;
+    use crate::canvas::parts_frame::{
+        build_frame, ActionKey, DrawOp, Frame, FrameInput, PartsColors, Thing, FIRST_CAMERA,
+    };
+    use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+    use crate::theme::{AgentChoice, ThemeTokens};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    fn command(words: &[&str]) -> AgentCommand {
+        AgentCommand::Other(words.iter().map(|w| w.to_string()).collect())
+    }
+
+    fn settings(spend: SpendRule, agent: AgentChoice) -> AppSettings {
+        AppSettings {
+            spend,
+            agent,
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn with_no_agent_nothing_is_offered_and_nothing_spent() {
+        let root = std::env::temp_dir();
+        // "no agent" in the settings, and no agent found on this computer.
+        for agent in [
+            AgentChoice::Off,
+            AgentChoice::Auto,
+            AgentChoice::Command(vec![]),
+        ] {
+            for spend in [
+                SpendRule::AskOncePerProject,
+                SpendRule::AskEveryTime,
+                SpendRule::GoAhead,
+            ] {
+                let start = start_for(&settings(spend, agent.clone()), &[], &root);
+                assert!(matches!(start, Start::Nothing), "{agent:?} {spend:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_spend_rule_offers_or_runs_as_it_says() {
+        let root = std::env::temp_dir();
+        let mine = AgentChoice::Command(vec!["my-agent".into()]);
+        let every = settings(SpendRule::AskEveryTime, mine.clone());
+        assert!(matches!(start_for(&every, &[], &root), Start::Offer(_)));
+        let go = settings(SpendRule::GoAhead, mine.clone());
+        assert!(matches!(start_for(&go, &[], &root), Start::Run(_)));
+
+        // Ask once for each project: after one yes, a second visit starts
+        // at once; another agent, or another project, asks again.
+        let mut once = settings(SpendRule::AskOncePerProject, mine.clone());
+        assert!(matches!(start_for(&once, &[], &root), Start::Offer(_)));
+        once.allow_explain(&root, &command(&["my-agent"]));
+        assert!(matches!(start_for(&once, &[], &root), Start::Run(_)));
+        let other = root.join("und-another-project");
+        assert!(matches!(start_for(&once, &[], &other), Start::Offer(_)));
+        once.agent = AgentChoice::Command(vec!["their-agent".into()]);
+        assert!(matches!(start_for(&once, &[], &root), Start::Offer(_)));
+        // A yes does not carry over to "ask me every time".
+        let mut every = every;
+        every.allow_explain(&root, &command(&["my-agent"]));
+        assert!(matches!(start_for(&every, &[], &root), Start::Offer(_)));
+    }
+
+    #[test]
+    fn numbers_get_commas() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(950), "950");
+        assert_eq!(with_commas(3000), "3,000");
+        assert_eq!(with_commas(1234567), "1,234,567");
+    }
+
+    /// A frame of the picture as the app draws it, 1424 by 838.
+    pub(crate) fn frame_of(state: &PartsState, picture: &PartsPicture) -> Frame {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(picture);
+        let room = (1424.0, 838.0);
+        build_frame(
+            &FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(picture, room.0, true),
+            },
+            &FontMeasure::new(&fonts_folder()),
+        )
+    }
+
+    fn texts(frame: &Frame, what: impl Fn(Thing) -> bool) -> String {
+        frame
+            .ops
+            .iter()
+            .filter(|op| what(op.what()))
+            .filter_map(|op| match op {
+                DrawOp::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn keys(frame: &Frame) -> Vec<ActionKey> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op.what() {
+                Thing::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The scanned webapp in its own folder, open on the exact picture, and
+    /// a folder for the fake agent.
+    fn opened(name: &str) -> (PathBuf, Arc<GraphIndex>, PartsState, PathBuf) {
+        let (root, index, picture) = sample::webapp_copy(name);
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        let folder = root.with_extension("agent");
+        let _ = std::fs::remove_dir_all(&folder);
+        (root, index, state, folder)
+    }
+
+    fn picture(state: &PartsState, root: &Path) -> Rc<PartsPicture> {
+        state.picture(root).unwrap()
+    }
+
+    /// Reads the run's news until `until` holds, for at most a minute.
+    fn poll_until(
+        state: &mut PartsState,
+        index: &GraphIndex,
+        mut until: impl FnMut(&PartsState, Polled) -> bool,
+    ) {
+        let began = Instant::now();
+        loop {
+            let polled = state.poll_explain(index, "scan-videos");
+            if until(state, polled) {
+                return;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "waited a minute");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_offer_names_the_agent_and_the_estimate() {
+        let (root, _, mut state, folder) = opened("offer");
+        let agent = fake::agent(&folder, &[Does::Answer], &[]);
+        state.begin_explain(ExplainRun::offer(&root, None, agent));
+        let run = state.explain.as_ref().unwrap();
+        assert!(run.estimate > 1000, "{}", run.estimate);
+        let frame = frame_of(&state, &picture(&state, &root));
+        // Board B1: the exact picture with its own headline, and the row.
+        assert_eq!(
+            keys(&frame),
+            [ActionKey::Explain, ActionKey::NotNow, ActionKey::OtherAgent]
+        );
+        assert_eq!(
+            texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
+            "Explain it Not now Other agent"
+        );
+        let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Explain));
+        assert_eq!(
+            tail,
+            format!(
+                "{} reads it, about {} tokens",
+                run.agent_name,
+                with_commas(run.estimate)
+            )
+        );
+        let line = texts(&frame, |what| what == Thing::TopLine);
+        assert!(line.contains("scan-videos"), "{line}");
+        // Esc: the exact picture with its usual keys; A: the agent screen.
+        assert_eq!(
+            state.explain_key("a"),
+            Some(FeatureKey::Press(ActionKey::OtherAgent))
+        );
+        assert_eq!(
+            state.explain_key("escape"),
+            Some(FeatureKey::Press(ActionKey::NotNow))
+        );
+        assert!(state.end_explain());
+        let frame = frame_of(&state, &picture(&state, &root));
+        assert_eq!(
+            keys(&frame),
+            [ActionKey::Main, ActionKey::Quiz, ActionKey::Building]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The whole run with the fake agent, step by step: each task waits
+    /// for a file the test writes, so every state can be looked at.
+    #[test]
+    fn the_picture_fills_in_feature_by_feature_and_ends_on_board_b3() {
+        let (root, index, mut state, folder) = opened("flow");
+        let gate = |name: &str| folder.join(format!("go-{name}"));
+        let ways: Vec<(&str, Vec<Does>)> = KEYS
+            .iter()
+            .map(|key| (*key, vec![Does::WaitFor(gate(key)), Does::Answer]))
+            .collect();
+        let agent = fake::agent(&folder, &[Does::WaitFor(gate("a")), Does::Answer], &ways);
+        state.begin_explain(ExplainRun::offer(&root, None, agent));
+        assert_eq!(
+            state.explain_key("enter"),
+            Some(FeatureKey::Press(ActionKey::Explain))
+        );
+        assert!(state.explain.as_mut().unwrap().start());
+        // One run per project at a time.
+        assert!(!state.explain.as_mut().unwrap().start());
+
+        // Task A: the exact picture, dim, the headline says who reads.
+        let now = state.mode_now().run.unwrap();
+        assert_eq!(now.progress(), Some(Progress::Waiting));
+        let frame = frame_of(&state, &picture(&state, &root));
+        assert_eq!(
+            texts(&frame, |what| what == Thing::TopLine),
+            format!(
+                "{} is reading your code to see what this project does",
+                now.agent_name
+            )
+        );
+        assert_eq!(keys(&frame), [ActionKey::Stop]);
+        assert!(
+            texts(&frame, |what| what == Thing::KeyTail(ActionKey::Stop)).ends_with("tokens used")
+        );
+        assert_eq!(
+            state.explain_key("escape"),
+            Some(FeatureKey::Press(ActionKey::Stop))
+        );
+
+        // The features are stored: the picture by feature, the first two
+        // being read (two at a time).
+        std::fs::write(gate("a"), "").unwrap();
+        poll_until(&mut state, &index, |state, _| {
+            state
+                .mode_now()
+                .run
+                .is_some_and(|run| run.reading.is_some())
+        });
+        assert!(state.shows_by_feature());
+        let mut seen = vec!["waiting".to_string()];
+        let mut used = 0;
+        for key in KEYS {
+            let now = state.mode_now().run.unwrap();
+            assert!(now.features_known);
+            seen.push(format!("reading, {} done", now.done.len()));
+            let frame = frame_of(&state, &picture(&state, &root));
+            let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Stop));
+            assert!(tail.ends_with("tokens used"), "{tail}");
+            let feature_names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
+            assert!(!feature_names.is_empty());
+            // Its way comes in: one more feature is done.
+            std::fs::write(gate(key), "").unwrap();
+            let before = now.done.len();
+            poll_until(&mut state, &index, |state, polled| {
+                polled.ended.is_some()
+                    || state
+                        .mode_now()
+                        .run
+                        .is_some_and(|run| run.done.len() > before)
+            });
+            if let Some(run) = state.mode_now().run {
+                assert!(run.done.contains(&key.to_string()), "{key}");
+                assert!(run.used >= used);
+                used = run.used;
+            }
+        }
+        poll_until(&mut state, &index, |state, _| state.explain.is_none());
+        // Board B3 with the lead feature: the agent's own words.
+        assert!(state.shows_by_feature());
+        let frame = frame_of(&state, &picture(&state, &root));
+        // Who wrote the words shows only on hover, by the pointer.
+        assert_eq!(texts(&frame, |what| what == Thing::Mark), "");
+        assert!(keys(&frame).contains(&ActionKey::Walk));
+        assert_eq!(
+            seen,
+            [
+                "waiting",
+                "reading, 0 done",
+                "reading, 1 done",
+                "reading, 2 done"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn esc_stops_the_agent_and_keeps_what_was_stored() {
+        let (root, index, mut state, folder) = opened("stop");
+        #[cfg(unix)]
+        let pids = folder.join("pids");
+        let hang = vec![
+            #[cfg(unix)]
+            Does::RecordPid(pids.clone()),
+            Does::Hang,
+        ];
+        let ways: Vec<(&str, Vec<Does>)> = KEYS.iter().map(|key| (*key, hang.clone())).collect();
+        let agent = fake::agent(&folder, &[Does::Answer], &ways);
+        state.begin_explain(ExplainRun::offer(&root, None, agent));
+        assert!(state.explain.as_mut().unwrap().start());
+        poll_until(&mut state, &index, |state, _| {
+            state
+                .mode_now()
+                .run
+                .is_some_and(|run| run.reading.is_some())
+        });
+        #[cfg(unix)]
+        let started: Vec<u32> = {
+            let began = Instant::now();
+            loop {
+                let text = std::fs::read_to_string(&pids).unwrap_or_default();
+                if !text.trim().is_empty() {
+                    break text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+                }
+                assert!(began.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        state.explain.as_mut().unwrap().stop();
+        poll_until(&mut state, &index, |state, _| state.explain.is_none());
+        // The features stay: board B3 shows them, with no way read.
+        assert!(state.shows_by_feature());
+        let features = state.features().expect("the features stay");
+        assert_eq!(features.said.explained.features.len(), 3);
+        #[cfg(unix)]
+        for pid in started {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(!alive, "the agent {pid} still runs");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_failing_agent_says_why_and_offers_to_try_again() {
+        let (root, index, mut state, folder) = opened("fails");
+        let agent = fake::agent(&folder, &[Does::Fail], &[]);
+        state.begin_explain(ExplainRun::offer(&root, None, agent));
+        assert!(state.explain.as_mut().unwrap().start());
+        poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
+        let run = state.explain.as_ref().expect("the failed run stays");
+        let Step::Failed(why) = &run.step else {
+            panic!("{:?}", run.step);
+        };
+        assert!(!why.is_empty());
+        let frame = frame_of(&state, &picture(&state, &root));
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let line: Vec<_> = frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::TopLine)
+            .collect();
+        assert!(!line.is_empty());
+        for op in line {
+            if let DrawOp::Text { color, .. } = op {
+                assert_eq!(*color, colors.claim, "the error is in the agent's red");
+            }
+        }
+        assert_eq!(texts(&frame, |what| what == Thing::TopLine), why.as_str());
+        assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
+        assert_eq!(
+            texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
+            "Try again Exact picture"
+        );
+        assert_eq!(
+            state.explain_key("enter"),
+            Some(FeatureKey::Press(ActionKey::TryAgain))
+        );
+        // Try again runs it again; Esc shows the exact picture.
+        assert!(state.explain.as_mut().unwrap().start());
+        poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
+        assert!(state.end_explain());
+        assert!(state.explain.is_none() && !state.shows_by_feature());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
