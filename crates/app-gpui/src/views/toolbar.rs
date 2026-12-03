@@ -260,29 +260,17 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             )
     });
 
-    // Right-side Find pill trigger matching `wCzIU.png` and `EFPzU.png`.
+    // Right-side Find pill trigger. No printed key hint inside the pill.
     let find_btn = has_project.then(|| {
         let label = if props.compact_width {
             "Find"
         } else {
             "Find a file"
         };
-        // The key that opens it, at the right end of the field.
-        let key = (!props.compact_width).then(|| {
-            div()
-                .font_family(FONT_MONO_FAMILY)
-                .text_size(px(11.0))
-                .text_color(rgb(theme.text_muted))
-                .child(if cfg!(target_os = "macos") {
-                    "\u{2318}K"
-                } else {
-                    "Ctrl K"
-                })
-        });
         let min_w = if props.compact_width {
             px(64.0)
         } else {
-            px(164.0)
+            px(136.0)
         };
         let mut btn = div()
             .id("toolbar-find-btn")
@@ -294,8 +282,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .border_1()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(10.0))
+            .justify_start()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .font_weight(FontWeight::NORMAL)
@@ -306,8 +293,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             })
             .active(|s| s.opacity(0.78))
             .on_click(move |_: &ClickEvent, window, cx| on_open_search(window, cx))
-            .child(label)
-            .children(key);
+            .child(label);
         if props.search_open {
             btn = btn
                 .bg(rgba(theme.control_hover_bg))

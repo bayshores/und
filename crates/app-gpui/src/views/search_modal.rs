@@ -260,25 +260,6 @@ pub struct SearchModalProps<'a> {
     pub theme: &'a ThemeTokens,
 }
 
-/// A key drawn as a small rounded chip, such as "Esc" or "↵".
-fn key_chip(label: &'static str, theme: &ThemeTokens) -> gpui::Div {
-    div()
-        .h(px(20.0))
-        .min_w(px(20.0))
-        .px(px(6.0))
-        .rounded(px(5.0))
-        .border_1()
-        .border_color(rgba(theme.border_strong))
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(11.0))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(rgb(theme.text_muted))
-        .child(label)
-}
-
 /// Renders the centered `Find a file` overlay.
 pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActions) -> AnyElement {
     let theme = props.theme;
@@ -379,9 +360,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                             .text_color(rgb(theme.text_muted))
                             .child(item.relative_path.clone()),
                     )
-                    .child(if selected {
-                        key_chip("\u{21b5}", theme).flex_shrink_0()
-                    } else {
+                    .child(
                         div()
                             .flex_shrink_0()
                             .max_w(px(150.0))
@@ -389,8 +368,8 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(12.0))
                             .text_color(rgb(theme.text_muted))
-                            .child(aside)
-                    })
+                            .child(aside),
+                    )
                     .into_any_element()
             })
             .collect()
@@ -488,6 +467,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                 .flex_col()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_key_down(move |event, window, cx| {
+                    cx.stop_propagation();
                     on_key(event, window, cx);
                 })
                 .child(
@@ -502,13 +482,30 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                         .gap(px(12.0))
                         .child(div().min_w_0().flex_1().child(query_display))
                         .child(
-                            key_chip("Esc", theme)
+                            div()
                                 .id("search-modal-close-btn")
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(rgba(theme.control_bg))
+                                .border_1()
+                                .border_color(rgba(theme.border_subtle))
                                 .cursor_pointer()
-                                .hover(|s| s.text_color(rgb(theme.text_primary)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(theme.text_secondary))
+                                .hover(|s| {
+                                    s.bg(rgba(theme.control_hover_bg))
+                                        .text_color(rgb(theme.text_primary))
+                                })
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_close_btn(window, cx);
-                                }),
+                                })
+                                .child("Close"),
                         ),
                 )
                 .child(
