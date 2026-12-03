@@ -1528,7 +1528,7 @@ mod tests {
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["show the exact picture"]
+            ["exact picture"]
         );
     }
 

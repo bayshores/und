@@ -1650,6 +1650,7 @@ mod tests {
         use crate::canvas::parts_frame::{build_frame, ActionKey, FrameInput, Target};
         use gpui::{point, px};
         use std::time::Duration;
+        use und_core::layout_parts::PartsItem;
 
         let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
             eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
@@ -1799,6 +1800,55 @@ mod tests {
                 }
             }
 
+            /// Frames until the button of `key` has arrived (and can be
+            /// clicked), then a moment more.
+            fn until(&mut self, state: &mut PartsState, root: &Path, key: ActionKey) {
+                for _ in 0..600 {
+                    if self.centre(state, key).is_some() {
+                        break;
+                    }
+                    self.frame(state, root);
+                }
+                assert!(self.centre(state, key).is_some(), "{key:?} never arrived");
+                self.hold(state, root, 0.7);
+            }
+
+            /// The middle of the target in the last frame.
+            fn centre_of(&self, state: &PartsState, target: Target) -> Option<Pt> {
+                let memo = state.memo.borrow();
+                let hit = memo.hits.iter().find(|hit| hit.target == target)?;
+                Some(point(
+                    hit.area.origin.x + hit.area.size.width / 2.0,
+                    hit.area.origin.y + hit.area.size.height / 2.0,
+                ))
+            }
+
+            /// A block of the picture on screen, near the middle: where
+            /// to point at it, and which it is.
+            fn block_near_middle(
+                &self,
+                state: &PartsState,
+                scene: &und_core::layout_parts::PartsScene,
+                window: (f32, f32),
+            ) -> (Pt, Target) {
+                for r in 0..60 {
+                    for k in 0..36 {
+                        let a = k as f32 * std::f32::consts::TAU / 36.0;
+                        let p: Pt = point(
+                            window.0 * 0.5 + a.cos() * r as f32 * 8.0,
+                            window.1 * 0.5 + a.sin() * r as f32 * 8.0,
+                        );
+                        let view = state.memo.borrow().view;
+                        if let Some(PartsItem::Block(at)) =
+                            view.and_then(|view| view.item_at(scene, p))
+                        {
+                            return (p, Target::Block(at));
+                        }
+                    }
+                }
+                panic!("a block on screen");
+            }
+
             /// The middle of the button of `key` in the last frame.
             fn centre(&self, state: &PartsState, key: ActionKey) -> Option<Pt> {
                 let memo = state.memo.borrow();
@@ -1820,15 +1870,21 @@ mod tests {
                 let place = point(px(at.x), px(at.y));
                 state.press_at(place);
                 self.hold(state, root, down);
-                if let PartsClick::Target(Some(Target::Key(key))) = state.release(place) {
-                    if !state.can_press(key) {
-                        state.button_cannot(key);
-                    } else if matches!(key, ActionKey::Next | ActionKey::Back) {
-                        state.key_down(key);
-                        run(state, root, key);
-                    } else if state.key_down(key) {
-                        self.pending = Some((key, Instant::now()));
+                match state.release(place) {
+                    PartsClick::Target(Some(Target::Key(key))) => {
+                        if !state.can_press(key) {
+                            state.button_cannot(key);
+                        } else if matches!(key, ActionKey::Next | ActionKey::Back) {
+                            state.key_down(key);
+                            run(state, root, key);
+                        } else if state.key_down(key) {
+                            self.pending = Some((key, Instant::now()));
+                        }
                     }
+                    PartsClick::Target(target) => {
+                        state.click_feature(target);
+                    }
+                    PartsClick::Drag => {}
                 }
             }
         }
@@ -1862,57 +1918,129 @@ mod tests {
             windows: (window, narrow),
         };
 
-        // One walk along a request: the main button pointed at and
-        // pressed, then back at the first stop (it cannot be pressed),
-        // next, next, back.
-        let play =
-            |reel: &mut Reel, root: &Path, picture: PartsPicture, other: Option<ActionKey>| {
-                let mut state = PartsState::new();
-                state.open(root, Some(picture));
-                let main = |reel: &Reel, state: &PartsState| {
-                    reel.centre(state, ActionKey::Main)
-                        .or_else(|| reel.centre(state, ActionKey::FollowCommand))
-                        .expect("a main button")
-                };
+        // The picture of a web app and a server (or of a command-line
+        // tool): the main button pointed at and pressed, then a walk
+        // (back at the first stop cannot be pressed, then next, next,
+        // back); on the first, a chosen block with its code button beside
+        // it.
+        let play = |reel: &mut Reel,
+                    root: &Path,
+                    picture: PartsPicture,
+                    other: Option<ActionKey>,
+                    block: bool| {
+            let mut state = PartsState::new();
+            state.open(root, Some(picture));
+            let main = |reel: &Reel, state: &PartsState| {
+                reel.centre(state, ActionKey::Main)
+                    .or_else(|| reel.centre(state, ActionKey::FollowCommand))
+                    .expect("a main button")
+            };
+            reel.pointer = None;
+            // The picture builds, and its buttons arrive after it.
+            let first = if other.is_some() {
+                ActionKey::FollowCommand
+            } else {
+                ActionKey::Main
+            };
+            reel.until(&mut state, root, first);
+            if let Some(other) = other {
+                let at = reel.centre(&state, other).expect("the other button");
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 0.9);
+            }
+            let at = main(reel, &state);
+            reel.glide(&mut state, root, at, 0.7);
+            reel.hold(&mut state, root, 1.0);
+            // Away from it and back: the light goes and comes.
+            reel.glide(&mut state, root, point(at.x - 140.0, at.y - 110.0), 0.5);
+            reel.hold(&mut state, root, 0.3);
+            let at = main(reel, &state);
+            reel.glide(&mut state, root, at, 0.4);
+            reel.hold(&mut state, root, 0.4);
+            reel.click(&mut state, root, 0.3);
+            reel.hold(&mut state, root, 1.8);
+            // The walk.
+            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            reel.glide(&mut state, root, at, 0.6);
+            reel.hold(&mut state, root, 0.5);
+            reel.click(&mut state, root, 0.2);
+            reel.hold(&mut state, root, 0.9);
+            for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
+                let at = reel.centre(&state, key).expect("a step button");
+                reel.glide(&mut state, root, at, 0.5);
+                reel.hold(&mut state, root, 0.4);
+                reel.click(&mut state, root, 0.2);
+                reel.hold(&mut state, root, 1.0);
+            }
+            reel.hold(&mut state, root, 0.6);
+            if block {
+                // Out of the walk, a block chosen with an arrow key: its
+                // code button stands beside it.
+                state.leave(false);
                 reel.pointer = None;
-                reel.hold(&mut state, root, 1.6);
-                if let Some(other) = other {
-                    let at = reel.centre(&state, other).expect("the other button");
-                    reel.glide(&mut state, root, at, 0.7);
-                    reel.hold(&mut state, root, 0.9);
-                }
-                let at = main(reel, &state);
+                reel.hold(&mut state, root, 1.4);
+                let scene = state.picture(root).expect("the picture").clone();
+                let (_, target) = reel.block_near_middle(&state, &scene.scene, window);
+                state.selected = Some(target);
+                reel.until(&mut state, root, ActionKey::Open);
+                let at = reel
+                    .centre(&state, ActionKey::Open)
+                    .expect("its code button");
                 reel.glide(&mut state, root, at, 0.7);
                 reel.hold(&mut state, root, 1.0);
-                // Away from it and back: the light goes and comes.
-                reel.glide(&mut state, root, point(at.x - 140.0, at.y - 110.0), 0.5);
-                reel.hold(&mut state, root, 0.3);
-                let at = main(reel, &state);
-                reel.glide(&mut state, root, at, 0.4);
-                reel.hold(&mut state, root, 0.4);
-                reel.click(&mut state, root, 0.3);
-                reel.hold(&mut state, root, 1.8);
-                // The walk.
-                let at = reel.centre(&state, ActionKey::Back).expect("back");
+                reel.click(&mut state, root, 0.25);
+                reel.hold(&mut state, root, 1.0);
+            }
+        };
+
+        // The picture by feature: a chosen feature has its actions beside
+        // its name, a chosen block its action beside the block.
+        let features = |reel: &mut Reel, root: &Path, picture: PartsPicture| {
+            let mut state = PartsState::new();
+            state.open(root, Some(picture));
+            assert!(state.show_by_feature(), "the picture by feature");
+            reel.pointer = None;
+            reel.until(&mut state, root, ActionKey::Walk);
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            reel.glide(&mut state, root, name, 0.8);
+            reel.hold(&mut state, root, 0.5);
+            reel.click(&mut state, root, 0.15);
+            reel.hold(&mut state, root, 1.0);
+            for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
+                let at = reel.centre(&state, key).expect("a button beside the name");
                 reel.glide(&mut state, root, at, 0.6);
-                reel.hold(&mut state, root, 0.5);
-                reel.click(&mut state, root, 0.2);
                 reel.hold(&mut state, root, 0.9);
-                for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
-                    let at = reel.centre(&state, key).expect("a step button");
-                    reel.glide(&mut state, root, at, 0.5);
-                    reel.hold(&mut state, root, 0.4);
-                    reel.click(&mut state, root, 0.2);
-                    reel.hold(&mut state, root, 1.0);
-                }
-                reel.hold(&mut state, root, 0.6);
-            };
+            }
+            // A block of the feature chosen with a click: Move beside it.
+            let scene = state.picture(root).expect("the picture").clone();
+            let scene = &scene.features.as_ref().expect("features").scene;
+            let (at, target) = reel.block_near_middle(&state, scene, window);
+            reel.glide(&mut state, root, at, 0.8);
+            reel.hold(&mut state, root, 0.4);
+            state.click_feature(Some(target));
+            reel.hold(&mut state, root, 1.2);
+            if let Some(at) = reel.centre(&state, ActionKey::Move) {
+                reel.glide(&mut state, root, at, 0.6);
+                reel.hold(&mut state, root, 1.2);
+            }
+        };
 
         let (root, picture) = crate::canvas::parts::sample::picture("buttons-clip");
-        play(&mut reel, &root, picture, None);
+        play(&mut reel, &root, picture, None, true);
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-clip-features", |_| {});
+        features(&mut reel, &root, picture);
         let root = folder("und");
         let picture = picture_of(&root, "und");
-        play(&mut reel, &root, picture, Some(ActionKey::OtherCommands));
+        play(
+            &mut reel,
+            &root,
+            picture,
+            Some(ActionKey::OtherCommands),
+            false,
+        );
 
         let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
         std::fs::write(out.join("times.txt"), times).unwrap();

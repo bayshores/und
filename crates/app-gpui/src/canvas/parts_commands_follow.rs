@@ -254,7 +254,7 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     let count = state.way().unwrap().stops.len();
     assert_eq!(
         keys(&frame_now(&state, &root, 30.0, true, &measure)),
-        [ActionKey::Next, ActionKey::Back]
+        [ActionKey::Back, ActionKey::Next]
     );
     // The right arrow walks on, the left one back, neither past the ends.
     assert!(!state.step(-1));
@@ -262,12 +262,12 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     assert!(state.step(-1));
     while state.step(1) {}
     assert_eq!(state.follow.unwrap().stop, count - 1);
-    // The last stop: Enter "follow the next command", which is also a
+    // The last stop: Enter "next command", which is also a
     // place to click.
     let frame = frame_now(&state, &root, 30.0, true, &measure);
-    assert_eq!(keys(&frame), [ActionKey::NextCommand, ActionKey::Back]);
+    assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::NextCommand]);
     assert_eq!(ActionKey::NextCommand.label(), "Enter");
-    assert_eq!(ActionKey::NextCommand.words(), "follow the next command");
+    assert_eq!(ActionKey::NextCommand.words(), "next command");
     assert!(frame
         .hits
         .iter()
@@ -284,7 +284,7 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     while state.step(1) {}
     assert_eq!(
         keys(&frame_now(&state, &root, 30.0, true, &measure)),
-        [ActionKey::Done, ActionKey::Back]
+        [ActionKey::Back, ActionKey::Done]
     );
     // Esc leaves: the picture of the commands again.
     assert!(state.leave(false));
@@ -650,7 +650,7 @@ fn while_a_command_is_followed_every_button_is_where_it_is_drawn_and_covers_no_n
             let frame = frame_in(&state, &root, window, 30.0, true, &measure);
             let room = room_in(&state, window);
             let place = format!("stop {stop} in {window:?}");
-            let faults = button_faults(&frame.hits, &frame.ops, room, &place);
+            let faults = button_faults(&frame.hits, &frame.ops, room, colors().canvas, &place);
             assert!(faults.is_empty(), "{faults:#?}");
             // The row keeps off every name and sign.
             let covered = signs(&frame)

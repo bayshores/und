@@ -861,6 +861,16 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
 
     // A click on a way goes it too.
     open_again(&project, &window, cx);
+    // The buttons arrive a moment after the screen; a click needs one.
+    wait_for(&window, cx, "the buttons of the screen arrive", |window| {
+        window.ways_in.as_ref().is_some_and(|ways| {
+            ways.memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.key == WayKey::Choice(1))
+        })
+    });
     let place = window.read_with(cx, |window, _| {
         let memo = window.ways_in.as_ref().unwrap().memo.borrow();
         let origin = memo.origin?;
@@ -1038,9 +1048,15 @@ fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
     wait_for(&window, cx, "the picture shows", |window| {
         window.shows_parts() && window.parts.has_begun()
     });
-    for _ in 0..6 {
-        step(cx);
-    }
+    // The buttons arrive a moment after the picture; a click needs one.
+    wait_for(&window, cx, "the buttons arrive", |window| {
+        window.parts.memo.borrow().hits.iter().any(|hit| {
+            matches!(
+                hit.target,
+                crate::canvas::parts_frame::Target::Key(ActionKey::Main)
+            )
+        })
+    });
     heard.take();
 
     // A click at the middle of each button on the picture lands on that

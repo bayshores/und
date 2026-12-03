@@ -271,6 +271,32 @@ pub fn button_ops(
     button_commands(ops, &look, left, middle, arrival, measure);
 }
 
+/// How far some part of a button (its face or its border) stands out from
+/// the `canvas` color, as it lies on it: the biggest step of any color
+/// channel, 0 to 1. A button under 0.05 cannot be told from the screen.
+#[cfg(test)]
+pub(crate) fn stands_out(
+    drawing: &crate::canvas::draw::button::ButtonDrawing,
+    canvas: Hsla,
+) -> f32 {
+    let step = |color: Hsla| {
+        let (c, g) = (gpui::Rgba::from(color), gpui::Rgba::from(canvas));
+        [(c.r, g.r), (c.g, g.g), (c.b, g.b)]
+            .into_iter()
+            .map(|(c, g)| ((c - g) * gpui::Rgba::from(color).a).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    [
+        drawing.face.top,
+        drawing.face.bottom,
+        drawing.ring.top,
+        drawing.ring.bottom,
+    ]
+    .into_iter()
+    .map(step)
+    .fold(0.0_f32, f32::max)
+}
+
 /// What is wrong with the buttons of a frame, for the tests of every
 /// screen: a hit box that is not its drawn shape plus at most `HIT_REACH`
 /// above and below, a button without a hit box (or a hit box without a
@@ -281,6 +307,7 @@ pub(crate) fn button_faults(
     hits: &[Hit],
     ops: &[DrawOp],
     room: (f32, f32),
+    canvas: Hsla,
     what: &str,
 ) -> Vec<String> {
     use crate::canvas::draw::button::HIT_REACH;
@@ -303,6 +330,12 @@ pub(crate) fn button_faults(
             continue;
         };
         let Thing::Key(key) = of else { continue };
+        let seen = stands_out(drawing, canvas);
+        if seen < 0.05 {
+            faults.push(format!(
+                "{what}: {key:?} cannot be told from the canvas (step {seen:.3})"
+            ));
+        }
         let ring = edges(&drawing.ring.bounds);
         let shape = match &drawing.under {
             Some(under) => {

@@ -215,13 +215,13 @@ impl CommandWords {
         Some(vec![Piece::plain(&text, colors.text, size)])
     }
 
-    /// The words of the key `→`: "show the next 3", or "show the first
-    /// 20" on the last page.
+    /// The words of the key `→`: "next 3 commands", or "first 20 commands"
+    /// on the last page.
     pub fn next_words(&self) -> String {
         if self.page + 1 < self.pages {
-            format!("show the next {}", self.next_count)
+            format!("next {} commands", self.next_count)
         } else {
-            format!("show the first {}", self.next_count)
+            format!("first {} commands", self.next_count)
         }
     }
 }
@@ -731,6 +731,7 @@ pub(crate) mod tests {
                     &frame.hits,
                     &frame.ops,
                     room,
+                    colors.canvas,
                     &format!("{name} at {room:?}"),
                 ));
             }
@@ -1039,7 +1040,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "show the next 3"
+            "next 3 commands"
         );
         assert_eq!(ActionKey::OtherCommands.label(), "→");
 
@@ -1062,7 +1063,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "show the first 20"
+            "first 20 commands"
         );
         assert!(state.next_commands(&root));
         assert_eq!(

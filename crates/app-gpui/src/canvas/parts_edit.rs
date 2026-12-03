@@ -1401,10 +1401,46 @@ mod frames {
                     ..Moment::of(picture)
                 });
                 buttons += keys(&frame).len();
+                // The actions of a selected feature stand beside its name,
+                // those of a block beside the block: never down in the
+                // old row at the bottom.
+                let feature = text_of(&frame, Thing::FeatureName(ground(picture, UPLOAD)));
+                for (key, at) in keys(&frame) {
+                    let ring_y = at.y + 16.0;
+                    match (name, key) {
+                        (
+                            "feature selected",
+                            ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide,
+                        ) => {
+                            let line = feature[0].1.origin.y + feature[0].1.size.height / 2.0;
+                            if (ring_y - line).abs() > 40.0 {
+                                faults.push(format!(
+                                    "{room:?}: {key:?} is {:.0} px from the name's line",
+                                    ring_y - line
+                                ));
+                            }
+                        }
+                        ("block selected", ActionKey::Move)
+                        | ("block carried", ActionKey::PutHere | ActionKey::PutBack) => {
+                            let moved = on_block(picture, PAST, MOVED, 1.0, true).unwrap();
+                            let at_block = block_box(&frame, moved.block.unwrap());
+                            let gap_y = (at_block.origin.y - ring_y)
+                                .max(ring_y - (at_block.origin.y + at_block.size.height))
+                                .max(0.0);
+                            if gap_y > 160.0 {
+                                faults.push(format!(
+                                    "{name} in {room:?}: {key:?} is {gap_y:.0} px from the block"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 faults.extend(button_faults(
                     &frame.hits,
                     &frame.ops,
                     room,
+                    colors().canvas,
                     &format!("{name} at {room:?}"),
                 ));
             }

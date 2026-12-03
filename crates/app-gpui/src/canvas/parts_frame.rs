@@ -399,23 +399,23 @@ impl ActionKey {
     pub fn words(self) -> &'static str {
         match self {
             ActionKey::Main => "follow",
-            ActionKey::Open => "show me its code",
+            ActionKey::Open => "show code",
             ActionKey::FollowThis => "follow",
             ActionKey::Quiz => "quiz me",
-            ActionKey::Building => "show the building",
+            ActionKey::Building => "the building",
             ActionKey::Next => "next",
             ActionKey::Back => "back",
             ActionKey::Done => "done",
             ActionKey::NextRequest => "next request",
-            ActionKey::NextCommand => "follow the next command",
-            ActionKey::OpenFound => "show me its code",
-            ActionKey::Pin => "pin it for my agent",
-            ActionKey::Unpin => "unpin it",
+            ActionKey::NextCommand => "next command",
+            ActionKey::OpenFound => "show code",
+            ActionKey::Pin => "pin for agent",
+            ActionKey::Unpin => "unpin",
             ActionKey::Update => "update it",
             ActionKey::Later => "later",
             ActionKey::Walk => "how it works",
-            ActionKey::Exact => "show the exact picture",
-            ActionKey::ByFeature => "show what it does",
+            ActionKey::Exact => "exact picture",
+            ActionKey::ByFeature => "what it does",
             ActionKey::GotIt => "got it",
             ActionKey::WalkThis => "how it works",
             ActionKey::Rename => "rename it",
@@ -425,7 +425,7 @@ impl ActionKey {
             ActionKey::PutHere => "put it here",
             ActionKey::PutBack => "put back",
             ActionKey::FollowCommand => "follow",
-            ActionKey::OtherCommands => "show the other commands",
+            ActionKey::OtherCommands => "other commands",
         }
     }
 
@@ -3195,10 +3195,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.extend([ActionKey::OpenFound, pin]);
         }
         (Some(following), _) if walking => {
+            keys.push(ActionKey::Back);
             if !following.at_last() {
                 keys.push(ActionKey::Next);
             }
-            keys.extend([ActionKey::Back, ActionKey::GotIt]);
+            keys.push(ActionKey::GotIt);
         }
         (None, _) if commands.is_some() => {
             keys.push(ActionKey::FollowCommand);
@@ -3224,9 +3225,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             } else {
                 ActionKey::Done
             };
-            keys.extend([enter, ActionKey::Back]);
+            keys.extend([ActionKey::Back, enter]);
         }
-        (Some(_), _) => keys.extend([ActionKey::Next, ActionKey::Back]),
+        (Some(_), _) => keys.extend([ActionKey::Back, ActionKey::Next]),
         (None, Some(Target::Block(_))) => keys.push(ActionKey::Open),
         (None, Some(Target::Bridge(_))) if mode.can_follow => keys.push(ActionKey::FollowThis),
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
@@ -3240,6 +3241,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
     if bare {
         keys.clear();
+    }
+    // What acts on a chosen block stands beside that block, not in the
+    // row: its code, and while places are found, pinning it for an agent.
+    let aside_block: Option<BlockRef> = if following.is_some() || bare {
+        None
+    } else if let Some(found) = found {
+        found.chosen_place().and_then(|place| match place.on {
+            StopOn::Block(at) => Some(at),
+            _ => None,
+        })
+    } else if explained.is_none() && commands.is_none() {
+        match mode.selected {
+            Some(Target::Block(at)) => Some(at),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut aside: Vec<ActionKey> = Vec::new();
+    if aside_block.is_some() {
+        let beside = |key: &ActionKey| {
+            matches!(
+                key,
+                ActionKey::Open | ActionKey::OpenFound | ActionKey::Pin | ActionKey::Unpin
+            )
+        };
+        aside = keys.iter().copied().filter(beside).collect();
+        keys.retain(|key| !beside(key));
     }
     // An action that cannot be done now keeps its button, dimmed.
     let cannot: Vec<ActionKey> = keys
@@ -4677,9 +4706,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         press,
         reduce_motion: rm,
     };
+    // A button that has not arrived yet is not there to click.
+    let mut unseen: Vec<ActionKey> = Vec::new();
     for (number, place) in key_places.iter().enumerate() {
         let drop = key_drop(t, number, rm);
         if drop.opacity <= 0.0 {
+            unseen.push(place.plan.key);
             continue;
         }
         button_ops(
@@ -4707,6 +4739,96 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 |_| (words_in, 0.0),
                 Thing::KeyTail(place.plan.key),
             );
+        }
+    }
+
+    hits.retain(|hit| !matches!(hit.target, Target::Key(key) if unseen.contains(&key)));
+
+    // Beside the chosen block: where it covers no name and keeps its
+    // room, within reach of the block, else farther off.
+    if let (Some(at), false) = (aside_block, aside.is_empty()) {
+        let mine = |what: Thing| what == Thing::Block(at) || what == Thing::BlockName(at);
+        let rect = ops
+            .iter()
+            .filter(|op| op.what() == Thing::Block(at))
+            .filter_map(|op| op_bounds(op, measure))
+            .reduce(|a, b| union(&a, &b));
+        if let Some(rect) = rect {
+            let mut kinds: [Vec<Mark>; 3] = Default::default();
+            for op in &ops {
+                let kind = match op {
+                    _ if mine(op.what()) || matches!(op.what(), Thing::Light(_)) => continue,
+                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Button { .. } => 0,
+                    _ if is_edge(op.what()) => 2,
+                    _ => 1,
+                };
+                kinds[kind].extend(marks_of(op, measure));
+            }
+            let room_now = (mode.fit_width.unwrap_or(room.0), room.1);
+            // Nearest first; where every near place lies over another
+            // block, the first place beyond that lies over none, else the
+            // nearest, and what it lies over steps back.
+            let mut spot: Option<KeySpot> = None;
+            for reach in [1.0, 2.0, 3.0, 4.0].map(|n| n * BLOCK_KEYS_REACH) {
+                let Some(found) = block_key_spot(&rect, &aside, &kinds, room_now, reach, measure)
+                else {
+                    continue;
+                };
+                let clear = found.1[1] >= 0.0;
+                if spot.is_none() || clear {
+                    spot = Some(found);
+                }
+                if clear {
+                    break;
+                }
+            }
+            let plans: Vec<ButtonPlan> = aside
+                .iter()
+                .map(|&key| ButtonPlan::plain(key, measure))
+                .collect();
+            let (starts, middle) = match spot {
+                Some((spot, _)) => spot,
+                None => {
+                    // Nowhere free of words: right of the block.
+                    let mut x = rect.origin.x + rect.size.width + BLOCK_KEYS_ROOM;
+                    let starts = plans
+                        .iter()
+                        .map(|plan| {
+                            let at = x;
+                            x += plan.width + BESIDE_KEY_GAP;
+                            at
+                        })
+                        .collect();
+                    (starts, rect.origin.y + rect.size.height / 2.0)
+                }
+            };
+            let under: Vec<Bounds<f32>> = plans
+                .iter()
+                .zip(&starts)
+                .map(|(plan, &x)| plan.bounds(x, middle))
+                .collect();
+            // A block the buttons still lie over steps back, with its name.
+            let mut stepped: Vec<Thing> = Vec::new();
+            for op in &ops {
+                if let Thing::Block(other) = op.what() {
+                    if other != at
+                        && op_bounds(op, measure)
+                            .is_some_and(|b| under.iter().any(|c| overlaps(c, &b, 0.0)))
+                        && !stepped.contains(&Thing::Block(other))
+                    {
+                        stepped.extend([Thing::Block(other), Thing::BlockName(other)]);
+                    }
+                }
+            }
+            for op in &mut ops {
+                if stepped.contains(&op.what()) {
+                    *op = fade_op(op.clone(), UNDER_KEYS);
+                }
+            }
+            for (plan, &x) in plans.iter().zip(&starts) {
+                button_ops(&mut ops, plan, x, middle, (1.0, 0.0), &buttons_now, measure);
+                hits.push(plan.hit(x, middle));
+            }
         }
     }
 
@@ -6203,7 +6325,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["follow", "quiz me", "show the building"]
+            ["follow", "quiz me", "the building"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.
@@ -6656,12 +6778,295 @@ mod tests {
                     &frame.hits,
                     &frame.ops,
                     room,
+                    colors().canvas,
                     &format!("{name} at {room:?}"),
                 ));
             }
         }
         assert!(buttons >= 10, "{buttons} buttons were checked");
         assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    /// The left edge of each button in `frame`, by its action.
+    fn button_lefts(frame: &Frame) -> Vec<(ActionKey, f32)> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Button {
+                    drawing,
+                    what: Thing::Key(key),
+                } => Some((*key, drawing.ring.bounds.origin.x)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn back_stands_left_of_next_on_every_screen_of_a_walk() {
+        let picture = picture();
+        let count = way_said(&picture).len();
+        let mut seen = 0;
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            for at in 0..count {
+                let lefts = button_lefts(&following_frame(&picture, at, room));
+                let left = |key: ActionKey| lefts.iter().find(|(of, _)| *of == key).map(|b| b.1);
+                let back = left(ActionKey::Back).expect("back is always there");
+                for forward in [ActionKey::Next, ActionKey::Done, ActionKey::NextRequest] {
+                    if let Some(forward) = left(forward) {
+                        seen += 1;
+                        assert!(back < forward, "stop {at} in {room:?}: {lefts:?}");
+                    }
+                }
+            }
+        }
+        assert!(seen >= 4, "{seen} pairs were checked");
+    }
+
+    /// The block `n` of the sample's picture, in the order it is drawn.
+    fn block_n(picture: &PartsPicture, n: usize) -> BlockRef {
+        picture
+            .scene
+            .items()
+            .into_iter()
+            .filter_map(|item| match item {
+                PartsItem::Block(at) => Some(at),
+                _ => None,
+            })
+            .nth(n)
+            .expect("a block")
+    }
+
+    /// The box of the faces of block `at` in `frame`.
+    fn faces_box(frame: &Frame, at: BlockRef) -> Bounds<f32> {
+        frame
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Block(at))
+            .filter_map(|op| op_bounds(op, &CharMeasure))
+            .reduce(|a, b| union(&a, &b))
+            .expect("the block is drawn")
+    }
+
+    /// What the buttons beside a chosen block must keep off: every name
+    /// and tag, and every other block that is not stepped back. Returns
+    /// what they cover.
+    fn covered_by_buttons(frame: &Frame, at: BlockRef, keys: &[ActionKey]) -> Vec<String> {
+        let mut covered = Vec::new();
+        for op in &frame.ops {
+            let DrawOp::Button {
+                drawing,
+                what: Thing::Key(key),
+            } = op
+            else {
+                continue;
+            };
+            if !keys.contains(key) {
+                continue;
+            }
+            let shape = drawing.ring.bounds;
+            for other in &frame.ops {
+                let hit = match other.what() {
+                    Thing::BlockName(of) | Thing::Block(of) if of == at => false,
+                    // A block the buttons lie over steps back; it is not
+                    // covered while it is drawn faint.
+                    Thing::Block(_) => {
+                        matches!(other, DrawOp::Polygon { fill, .. } if fill.a > 0.5)
+                            && op_bounds(other, &CharMeasure)
+                                .is_some_and(|b| overlaps(&b, &shape, 0.0))
+                    }
+                    Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Tag(_) => {
+                        op_bounds(other, &CharMeasure).is_some_and(|b| overlaps(&b, &shape, 0.0))
+                    }
+                    _ => false,
+                };
+                if hit {
+                    covered.push(format!("{key:?} covers {:?}", other.what()));
+                }
+            }
+        }
+        covered
+    }
+
+    fn frame_selecting(
+        picture: &PartsPicture,
+        selected: Option<Target>,
+        found: Option<&FoundState>,
+        room: (f32, f32),
+    ) -> Frame {
+        let colors = colors();
+        let input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: None,
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                selected,
+                found,
+                ..PartsMode::default()
+            },
+        };
+        build_frame(&input, &CharMeasure)
+    }
+
+    #[test]
+    fn the_buttons_of_a_chosen_block_stand_beside_it_and_cover_no_name_or_block() {
+        use crate::canvas::parts_found::{FoundPlace, FoundState};
+        let picture = picture();
+        let blocks = picture
+            .scene
+            .items()
+            .into_iter()
+            .filter(|item| matches!(item, PartsItem::Block(_)))
+            .count();
+        assert!(blocks >= 8, "{blocks} blocks");
+        let mut faults = Vec::new();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            for n in 0..blocks {
+                let at = block_n(&picture, n);
+                // A chosen block on the exact picture: its code.
+                let frame = frame_selecting(&picture, Some(Target::Block(at)), None, room);
+                let rect = faces_box(&frame, at);
+                let lefts = button_lefts(&frame);
+                let open = frame
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        DrawOp::Button {
+                            drawing,
+                            what: Thing::Key(ActionKey::Open),
+                        } => Some(drawing.ring.bounds),
+                        _ => None,
+                    })
+                    .expect("the chosen block has its code button");
+                let far = |b: &Bounds<f32>| {
+                    let dx = (rect.origin.x - (b.origin.x + b.size.width))
+                        .max(b.origin.x - (rect.origin.x + rect.size.width))
+                        .max(0.0);
+                    let dy = (rect.origin.y - (b.origin.y + b.size.height))
+                        .max(b.origin.y - (rect.origin.y + rect.size.height))
+                        .max(0.0);
+                    dx.max(dy)
+                };
+                if far(&open) > 4.0 * BLOCK_KEYS_REACH + BLOCK_KEYS_ROOM {
+                    faults.push(format!(
+                        "block {n} in {room:?}: the button is {:.0} px away",
+                        far(&open)
+                    ));
+                }
+                // The button is no longer in the row at the bottom.
+                if lefts
+                    .iter()
+                    .filter(|(key, _)| *key == ActionKey::Open)
+                    .count()
+                    != 1
+                {
+                    faults.push(format!("block {n} in {room:?}: one code button"));
+                }
+                faults.extend(
+                    covered_by_buttons(&frame, at, &[ActionKey::Open])
+                        .into_iter()
+                        .map(|line| format!("block {n} in {room:?}: {line}")),
+                );
+                let hits = frame
+                    .hits
+                    .iter()
+                    .filter(|hit| hit.target == Target::Key(ActionKey::Open))
+                    .count();
+                assert_eq!(hits, 1);
+                // The same block found by words: its code and pinning.
+                for pinned in [false, true] {
+                    let found = FoundState {
+                        typed: "scan".to_string(),
+                        places: vec![FoundPlace {
+                            on: StopOn::Block(at),
+                            name: "scan".to_string(),
+                            path: "src/api.ts".to_string(),
+                            line: 1,
+                            words: vec!["scan".to_string()],
+                        }],
+                        chosen: 0,
+                        pinned,
+                    };
+                    let frame = frame_selecting(&picture, None, Some(&found), room);
+                    let pin = if pinned {
+                        ActionKey::Unpin
+                    } else {
+                        ActionKey::Pin
+                    };
+                    for key in [ActionKey::OpenFound, pin] {
+                        if button_lefts(&frame)
+                            .iter()
+                            .filter(|(of, _)| *of == key)
+                            .count()
+                            != 1
+                        {
+                            faults.push(format!("block {n} found in {room:?}: {key:?} once"));
+                        }
+                    }
+                    faults.extend(
+                        covered_by_buttons(&frame, at, &[ActionKey::OpenFound, pin])
+                            .into_iter()
+                            .map(|line| format!("block {n} found in {room:?}: {line}")),
+                    );
+                    let rect = faces_box(&frame, at);
+                    // The nearest of the buttons stands within reach.
+                    let nearest = frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            DrawOp::Button {
+                                drawing,
+                                what: Thing::Key(key),
+                            } if *key == ActionKey::OpenFound || *key == pin => {
+                                let b = drawing.ring.bounds;
+                                let dx = (rect.origin.x - (b.origin.x + b.size.width))
+                                    .max(b.origin.x - (rect.origin.x + rect.size.width))
+                                    .max(0.0);
+                                let dy = (rect.origin.y - (b.origin.y + b.size.height))
+                                    .max(b.origin.y - (rect.origin.y + rect.size.height))
+                                    .max(0.0);
+                                Some(dx.max(dy))
+                            }
+                            _ => None,
+                        })
+                        .fold(f32::MAX, f32::min);
+                    let near = nearest <= 4.0 * BLOCK_KEYS_REACH + BLOCK_KEYS_ROOM;
+                    if !near {
+                        faults.push(format!(
+                            "block {n} found in {room:?}: buttons far from block"
+                        ));
+                    }
+                    // Hit boxes, order and the room are right in these too.
+                    faults.extend(crate::canvas::parts_buttons::button_faults(
+                        &frame.hits,
+                        &frame.ops,
+                        room,
+                        colors().canvas,
+                        &format!("block {n} found in {room:?}"),
+                    ));
+                }
+                faults.extend(crate::canvas::parts_buttons::button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors().canvas,
+                    &format!("block {n} chosen in {room:?}"),
+                ));
+            }
+        }
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
     }
 
     #[test]
@@ -6816,10 +7221,10 @@ mod tests {
                 .collect();
             if at + 1 < count {
                 assert!(words.is_empty(), "{words:?}");
-                assert_eq!(buttons, [ActionKey::Next, ActionKey::Back]);
+                assert_eq!(buttons, [ActionKey::Back, ActionKey::Next]);
             } else {
                 assert_eq!(words, ["done"]);
-                assert_eq!(buttons, [ActionKey::Done, ActionKey::Back]);
+                assert_eq!(buttons, [ActionKey::Back, ActionKey::Done]);
             }
             // There is no stop before the first: back is dim there.
             let cannot: &[ActionKey] = if at == 0 { &[ActionKey::Back] } else { &[] };

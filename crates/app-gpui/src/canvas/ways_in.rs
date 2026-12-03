@@ -862,10 +862,13 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
             );
             tag(&ops, &mut parts, Part::Line(column));
         }
-        hits.push(WayHit {
-            key,
-            area: hit_box(left, layout.key_y, width),
-        });
+        // A button that has not arrived yet is not there to click.
+        if key_arrival(column).0 > 0.0 {
+            hits.push(WayHit {
+                key,
+                area: hit_box(left, layout.key_y, width),
+            });
+        }
         zones.push(WayHit {
             key,
             area: Bounds {
@@ -900,10 +903,12 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         tag(&ops, &mut parts, Part::Key(key));
         ops.extend(button);
         tag(&ops, &mut parts, Part::RowWords(key));
-        hits.push(WayHit {
-            key,
-            area: hit_box(x, layout.row_y, width),
-        });
+        if key_arrival(3 + number).0 > 0.0 {
+            hits.push(WayHit {
+                key,
+                area: hit_box(x, layout.row_y, width),
+            });
+        }
         x += width + BUTTON_GAP;
     }
 
@@ -1192,6 +1197,10 @@ mod tests {
                 let (DrawOp::Button { drawing, .. }, Part::Key(key)) = (op, part) else {
                     continue;
                 };
+                assert!(
+                    crate::canvas::parts_buttons::stands_out(drawing, setup.colors.canvas) >= 0.05,
+                    "{key:?} can be told from the canvas at {room:?}"
+                );
                 // The button with its edge, as it stands at rest.
                 let ring = drawing.ring.bounds;
                 let shape = Bounds {

@@ -2395,13 +2395,13 @@ mod tests {
         assert!(state.start_tour());
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::NextRequest, ActionKey::Back]
+            [ActionKey::Back, ActionKey::NextRequest]
         );
         assert_eq!(ActionKey::NextRequest.words(), "next request");
         while state.go_to_next_request() {}
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::Done, ActionKey::Back]
+            [ActionKey::Back, ActionKey::Done]
         );
     }
 
@@ -2525,7 +2525,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "how it works show the exact picture"
+            "how it works exact picture"
         );
         assert!(frame
             .ops
@@ -2556,7 +2556,7 @@ mod feature_screens {
             .iter()
             .any(|op| matches!(op.what(), Thing::FeatureName(_))));
         let keys = texts(&exact.ops, |what| matches!(what, Thing::KeyWords(_)));
-        assert!(keys.starts_with("follow show what it does"), "{keys}");
+        assert!(keys.starts_with("follow what it does"), "{keys}");
         assert!(run(&mut state, "e"));
         assert!(state.shows_by_feature());
         let back = frame(&state, picture);
@@ -2617,7 +2617,7 @@ mod feature_screens {
             .collect();
         assert_eq!(
             buttons,
-            [ActionKey::Next, ActionKey::Back, ActionKey::GotIt]
+            [ActionKey::Back, ActionKey::Next, ActionKey::GotIt]
         );
 
         // The panel at the server's stop: the agent's sentence, the mark,
