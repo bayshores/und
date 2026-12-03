@@ -855,6 +855,35 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_argument_is_not_quoted_back_in_full() {
+        let (server, dir) = server();
+        let (text, _) = call(&server, "pack", json!({ "task": "q".repeat(5_000_000) }));
+        assert!(
+            text.starts_with("Nothing on the map matches this task."),
+            "{text}"
+        );
+        assert!(text.len() < 500, "{} bytes", text.len());
+        let many = (0..2000)
+            .map(|n| format!("zq{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (text, _) = call(&server, "pack", json!({ "task": many }));
+        assert!(text.contains(" more words."), "{text}");
+        assert!(text.len() < 1000, "{} bytes", text.len());
+        let (text, _) = call(
+            &server,
+            "pack",
+            json!({ "task": format!("add {}", "q".repeat(100_000)) }),
+        );
+        assert!(text.starts_with("For \"add qqq"), "{text}");
+        assert!(text.len() < 3000, "{} bytes", text.len());
+        let (text, is_error) = call(&server, "changes", json!({ "since": "a".repeat(100_000) }));
+        assert!(is_error);
+        assert!(text.len() < 500, "{} bytes", text.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_tool_call_without_a_name_is_an_invalid_request() {
         let (server, dir) = server();
         for params in [Value::Null, json!({}), json!({ "name": 3 })] {
