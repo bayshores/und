@@ -82,6 +82,12 @@ fn remove_folder(folder: &Path, patience: Duration) {
     }
 }
 
+/// How many programs und started in this process are running now. The
+/// desktop app does not update itself while this is more than 0.
+pub fn running_count() -> usize {
+    running().iter().filter(|entry| !entry.done).count()
+}
+
 /// Whether `stop_all` was called in this process.
 pub(super) fn stopped() -> bool {
     STOPPED.load(Ordering::SeqCst)

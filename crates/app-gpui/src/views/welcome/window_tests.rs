@@ -1866,6 +1866,99 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// The notice of a newer version and the "updates" rows of the Themes
+/// panel draw in every state without trouble, and "Not now" takes the
+/// notice away.
+#[gpui::test]
+fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
+    use crate::updates::center::{Phase, UpdateCenter};
+    use crate::updates::fetch::fake::Fake;
+    use crate::updates::install::Platform;
+    use crate::updates::release::{Asset, Release};
+    use crate::updates::verify::fake::FakeMac;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let project = SampleProject::web_app_and_server("update-notice");
+    let (window, cx) = open_window(&project, true, cx);
+    let release = Release {
+        version: semver::Version::new(9, 9, 9),
+        tag: "v9.9.9".to_string(),
+        prerelease: false,
+        notes: "## What is new\n- Updates from settings".to_string(),
+        assets: Vec::<Asset>::new(),
+        page: String::new(),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(UpdateCenter::with(
+            Platform::Windows,
+            Fake::with(&[]),
+            std::sync::Arc::new(FakeMac::good("T")),
+            std::sync::Arc::new(|_| Ok(())),
+        ));
+    });
+    window.update_in(cx, |window, _, cx| window.toggle_themes(cx));
+    for phase in [
+        Phase::Idle,
+        Phase::Checking,
+        Phase::UpToDate,
+        Phase::Available(release.clone()),
+        Phase::Installing("9.9.9".to_string()),
+        Phase::Command(
+            "9.9.9".to_string(),
+            "sudo apt install ./und-gpui_9.9.9_amd64.deb".to_string(),
+        ),
+        Phase::Failed(
+            "und could not reach GitHub, so check your internet and try again.".to_string(),
+        ),
+        Phase::InstallFailed(
+            "the file did not match its checksum, so it was deleted and never opened.".to_string(),
+        ),
+    ] {
+        cx.update(|_, cx| {
+            cx.global_mut::<UpdateCenter>().phase = phase;
+        });
+        step(cx);
+    }
+    // "Not now" keeps the version out of the notice and remembers it.
+    cx.update(|_, cx| {
+        cx.global_mut::<UpdateCenter>().phase = Phase::Available(release);
+        crate::updates::center::not_now(cx);
+    });
+    step(cx);
+    cx.update(|_, cx| {
+        assert!(cx.global::<UpdateCenter>().dismissed);
+        assert_eq!(
+            cx.global::<ThemeStore>().settings.skipped_update.as_deref(),
+            Some("9.9.9")
+        );
+    });
+}
+
+/// No update starts while the app scans: from the moment a scan is asked
+/// for, the updates see that something works (`updates::is_busy`).
+#[gpui::test]
+fn no_update_starts_while_the_app_scans(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("update-busy");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The map is scanned again after a change.
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    assert!(crate::updates::is_busy(), "a scan again of the map counts");
+    wait_for(&window, cx, "the scan ends", |window| !window.map_reloading);
+    // A project opened from the welcome screen.
+    let path = project.path().to_path_buf();
+    let (welcome, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    welcome.update(cx, |window, cx| window.start_scan(path, cx));
+    assert!(crate::updates::is_busy(), "the first scan counts");
+    wait_for(&welcome, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
+}
+
 /// Seals the project's map with another key, as if someone else had made
 /// it (#401).
 fn make_foreign(project: &SampleProject) {
@@ -3468,6 +3561,43 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     step(cx);
     let now = saved(cx);
     assert!(now.sounds && now.sound_loudness == Loudness::Loud);
+
+    // Updates: look now, how they go by themselves, and pre-releases.
+    cx.update(|_, cx| {
+        cx.set_global(crate::updates::center::UpdateCenter::with(
+            crate::updates::install::Platform::Windows,
+            crate::updates::fetch::fake::Fake::with(&[]),
+            std::sync::Arc::new(crate::updates::verify::fake::FakeMac::good("TEAM123456")),
+            std::sync::Arc::new(|_| Ok(())),
+        ));
+    });
+    step(cx);
+    reach(Pick::CheckNow, &window, cx);
+    cx.simulate_keystrokes("enter");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert!(saved(cx).last_update_check.is_some(), "Check now looked");
+    reach(Pick::Auto(0), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(!saved(cx).auto_check_updates, "automatic updates are off");
+    cx.simulate_keystrokes("right");
+    assert_eq!(panel_cursor(&window, cx), Some(Pick::Auto(1)));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(
+        now.auto_check_updates && !now.auto_install_updates,
+        "ask first"
+    );
+    // Not a Mac: there is no choice to install by itself.
+    cx.simulate_keystrokes("right");
+    assert!(!matches!(panel_cursor(&window, cx), Some(Pick::Auto(2))));
+    reach(Pick::Prereleases(true), &window, cx);
+    cx.simulate_keystrokes("space");
+    step(cx);
+    assert!(saved(cx).include_prereleases);
 
     // A theme, with Tab, and light or dark.
     press_until("shift-tab", Pick::Mode(Some(ThemeMode::Light)), &window, cx);
