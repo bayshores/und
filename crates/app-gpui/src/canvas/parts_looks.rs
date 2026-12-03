@@ -1314,16 +1314,14 @@ mod tests {
     }
 
     #[test]
-    fn the_mark_and_the_warning_show_on_both_looks() {
+    fn the_warning_shows_on_both_looks_and_no_mark_line_stands_under_the_headline() {
         let colors = colors();
         for look in ["islands", "building"] {
             let picture = picture(Project::Webapp, look);
             let frame = shown(picture, (1424.0, 838.0));
-            assert_eq!(
-                sentence(&frame, Thing::Mark),
-                "Claude Code wrote this",
-                "{look}"
-            );
+            // Who wrote the words shows on hover only (#339): no line under
+            // the headline in either look.
+            assert_eq!(sentence(&frame, Thing::Mark), "", "{look}");
             let said: Vec<Hsla> = frame
                 .ops
                 .iter()

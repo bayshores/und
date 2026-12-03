@@ -1350,6 +1350,13 @@ pub(crate) struct Laid {
     line_height: f32,
 }
 
+impl Placed {
+    /// The piece this word came from.
+    pub(crate) fn piece(&self) -> usize {
+        self.piece
+    }
+}
+
 impl Laid {
     pub(crate) fn size(&self) -> (f32, f32) {
         (self.width, self.rows as f32 * self.line_height)
@@ -1474,7 +1481,7 @@ fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
 
 /// The boxes of each run: words of one piece next to each other on a row
 /// make one box. (piece, bounds relative to the sentence's top left).
-fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
+pub(crate) fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
     let mut boxes: Vec<(usize, Bounds<f32>)> = Vec::new();
     for word in &laid.words {
         let top = word.row as f32 * laid.line_height;
