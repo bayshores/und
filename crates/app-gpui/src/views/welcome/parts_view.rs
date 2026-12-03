@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS_DOWN};
-use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
+use crate::canvas::parts_edit::{Answer, EditChange, EditKey, FeatureEdit};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{render_parts_canvas, PartsActions, PartsCanvasProps};
@@ -514,14 +514,20 @@ impl ShellWindow {
                     }
                 }
             }
+            EditChange::KeepLast => {
+                self.parts.key_down(ActionKey::Hide);
+                sound::play(Moment::Error);
+            }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
                 sound::play(Moment::Press);
+                let name = self.parts.shown_name(&key).unwrap_or_else(|| key.clone());
                 if rm {
                     if self
                         .write_feature(|store| store.hide_feature(&key, true))
                         .is_ok()
                     {
+                        self.parts.hid = Some((key, name));
                         self.show_features_again(false);
                     }
                 } else {
@@ -534,6 +540,7 @@ impl ShellWindow {
                                 .write_feature(|store| store.hide_feature(&key, true))
                                 .is_ok()
                             {
+                                view.parts.hid = Some((key, name));
                                 view.show_features_again(true);
                             }
                             cx.notify();
@@ -627,6 +634,29 @@ impl ShellWindow {
         write(&store).map_err(|error| error.to_string())
     }
 
+    /// `U` or its button, right after a feature was hidden: the feature
+    /// shows again, selected.
+    fn show_hidden_again(&mut self, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.parts.hid.clone() else {
+            return;
+        };
+        match self.write_feature(|store| store.hide_feature(&key, false)) {
+            Ok(()) => {
+                self.parts.hid = None;
+                self.parts.edit = FeatureEdit {
+                    selected: Some(key),
+                    ..FeatureEdit::default()
+                };
+                self.show_features_again(false);
+            }
+            Err(sentence) => {
+                sound::play(Moment::Error);
+                self.parts.edit.refuse(&sentence);
+            }
+        }
+        cx.notify();
+    }
+
     /// The picture by feature as the map now says, at once.
     fn show_features_again(&mut self, closes: bool) {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
@@ -715,6 +745,7 @@ impl ShellWindow {
                     }
                 }
             }
+            ActionKey::ShowAgain => self.show_hidden_again(cx),
             ActionKey::OtherCommands => {
                 if self.parts.next_commands(&root) {
                     cx.notify();

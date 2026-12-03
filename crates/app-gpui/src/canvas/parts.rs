@@ -383,6 +383,9 @@ pub struct ModeNow {
     pub edit: Option<crate::canvas::parts_edit::FeatureEdit>,
     /// A feature being hidden: its ground, and how far it has sunk.
     pub hiding: Option<(usize, f32)>,
+    /// The name of the feature the person hid last, while the picture by
+    /// feature shows.
+    pub hid: Option<String>,
     /// After a feature was hidden: the picture before, and how far the
     /// others have come from their old places.
     pub closing: Option<(Rc<PartsPicture>, f32)>,
@@ -504,6 +507,7 @@ impl ModeNow {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
             following,
+            hid: self.hid.as_deref().filter(|_| explained.is_some()),
             fit_width: self
                 .reframe
                 .filter(|_| !reduce_motion)
@@ -851,6 +855,9 @@ pub struct PartsState {
     pub edit: crate::canvas::parts_edit::FeatureEdit,
     /// A feature being hidden: its ground, and when it began to sink.
     hiding: Option<(usize, Instant)>,
+    /// The feature the person hid last, by key and name, until it shows
+    /// again: `U` or its button shows it again.
+    pub hid: Option<(String, String)>,
     /// After a feature was hidden: the picture before, and when the
     /// others began to close up.
     closing: Option<(Rc<PartsPicture>, Instant)>,
@@ -918,6 +925,7 @@ impl PartsState {
             explain: None,
             edit: Default::default(),
             hiding: None,
+            hid: None,
             closing: None,
             carry_base: None,
             lifted: None,
@@ -979,6 +987,9 @@ impl PartsState {
         };
         let old_look = look(&self.picture);
         let old = self.picture.take();
+        if old.as_ref().is_none_or(|(built_for, _)| built_for != root) {
+            self.hid = None;
+        }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         if old_look.is_some() && look(&self.picture) != old_look {
             self.shown_since.set(None);
@@ -1017,6 +1028,22 @@ impl PartsState {
     fn keep_edit(&mut self) {
         let shown = self.shown_features();
         self.edit.keep_to(&shown);
+        // A hidden feature that shows again needs no button to show it.
+        if self
+            .hid
+            .as_ref()
+            .is_some_and(|(key, _)| shown.iter().any(|s| &s.key == key))
+        {
+            self.hid = None;
+        }
+    }
+
+    /// The name feature `key` shows on the picture by feature.
+    pub fn shown_name(&self, key: &str) -> Option<String> {
+        self.shown_features()
+            .into_iter()
+            .find(|s| s.key == key)
+            .map(|s| s.name)
     }
 
     /// The features on the picture by feature, in the order of `Tab`.
@@ -1479,6 +1506,7 @@ impl PartsState {
                 {
                     FeatureKey::Press(ActionKey::Exact)
                 }
+                "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
                     let number = key.parse::<usize>().unwrap_or(1);
                     match self.features().and_then(|f| f.feature_at(number)) {
@@ -1982,6 +2010,11 @@ impl PartsState {
             },
             edit: Some(self.edit.clone()).filter(|edit| edit.selected.is_some()),
             hiding: self.hide_share(),
+            hid: self
+                .hid
+                .as_ref()
+                .map(|(_, name)| name.clone())
+                .filter(|_| self.shows_by_feature()),
             closing: self.close_share(),
             lift_times: self.lift_times(),
             held: (self.edit.carrying() || self.lift_times().1.is_some())
