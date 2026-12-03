@@ -314,6 +314,7 @@ fn with_motion_less_a_step_shows_its_end_at_once() {
                     tray: crate::canvas::parts_tray::TrayMode {
                         since_begin: Some(30.0),
                         leaving: None,
+                        block: None,
                     },
                     ..Default::default()
                 },

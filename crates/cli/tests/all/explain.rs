@@ -518,32 +518,44 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
                 .unwrap()
                 .success()
         };
+        // For the second press: und must still be stopping when it comes.
+        // Stopping ends by writing the end of the run into the map, so
+        // this test holds the map's write lock (undone below) while it
+        // presses; und waits for it, up to `BUSY_TIMEOUT`, and so is
+        // certainly still stopping when the second press arrives, however
+        // fast or slow the machine is. No pauses and no guessing: each
+        // step waits for what the one before it did.
+        let held = (presses == 2).then(|| {
+            let lock = rusqlite::Connection::open(project.join(".und/graph.db")).unwrap();
+            lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+            lock
+        });
         assert!(press());
         let mut said = Vec::new();
-        if presses == 1 {
-            while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(60)) {
-                let stopping = line.contains("What und stored so far stays.");
-                said.push(line);
-                if stopping {
-                    break;
-                }
-            }
-        } else {
-            // Pressed again and again until und ends, straight from here
-            // and with no pause: two signals sent at the same moment can
-            // arrive as one, and once the first is taken the stop can end
-            // the run within a millisecond. Any press und gets after the
-            // first ends it with 130.
-            let pid = child.id() as libc::pid_t;
-            while child.try_wait().unwrap().is_none() {
-                // SAFETY: `kill` only sends a signal, to the und this test
-                // started and has not yet waited for, so the id is its own.
-                unsafe {
-                    libc::kill(pid, libc::SIGINT);
-                }
+        // Und has taken the first press when it says it is stopping.
+        while let Ok(line) = said_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            let stopping = line.contains("What und stored so far stays.");
+            said.push(line);
+            if stopping {
+                break;
             }
         }
+        assert!(
+            said.iter()
+                .any(|line| line.contains("What und stored so far stays.")),
+            "und did not say it was stopping: {said:?}"
+        );
+        if presses == 2 {
+            // The second press ends und at once, with the code of a
+            // program stopped by Ctrl-C; the map's lock is let go after.
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "und ended before the second press"
+            );
+            assert!(press());
+        }
         let status = child.wait().unwrap();
+        drop(held);
         reader.join().unwrap();
         said.extend(said_rx.try_iter());
         let said = said.join("\n");
