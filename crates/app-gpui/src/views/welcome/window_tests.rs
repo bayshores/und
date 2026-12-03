@@ -1692,3 +1692,69 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// Once a chosen block's code shows, its "Show code" button goes: a press
+/// there would change nothing. Enter on it says so. When the code flows
+/// back, the button is there again (#400).
+#[gpui::test]
+fn once_a_block_s_code_shows_its_show_code_button_goes(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::sound::{Heard, Moment::*};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("open-once");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "a block is chosen", |window| {
+        matches!(window.parts.selected, Some(Target::Block(_)))
+    });
+    wait_for(&window, cx, "Show code is offered", |window| {
+        has_button(window, ActionKey::Open)
+    });
+    let open = button_place(&window, cx, ActionKey::Open);
+    cx.simulate_click(open, Modifiers::none());
+    wait_for(&window, cx, "the code shows", |window| {
+        window.parts.block_code_at().is_some()
+    });
+    wait_for(&window, cx, "Show code goes", |window| {
+        !has_button(window, ActionKey::Open)
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(window.read_with(cx, |window, _| !has_button(window, ActionKey::Open)));
+    heard.take();
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(heard.take(), [Cannot], "Enter says it has nothing to do");
+    assert!(window.read_with(cx, |window, _| window.parts.block_code_at().is_some()));
+
+    // Esc puts the code back; a chosen block offers it again.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the code goes back", |window| {
+        window.parts.block_code_at().is_none() && !window.parts.tray_leaving()
+    });
+    if window.read_with(cx, |window, _| {
+        !matches!(window.parts.selected, Some(Target::Block(_)))
+    }) {
+        cx.simulate_keystrokes("right");
+    }
+    wait_for(&window, cx, "Show code is offered again", |window| {
+        matches!(window.parts.selected, Some(Target::Block(_)))
+            && has_button(window, ActionKey::Open)
+    });
+}

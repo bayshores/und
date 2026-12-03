@@ -3818,6 +3818,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.extend([ActionKey::Back, enter]);
         }
         (Some(_), _) => keys.extend([ActionKey::Back, ActionKey::Next]),
+        // Once a block's code shows, "Show code" has nothing left to do
+        // for that block: its row offers nothing.
+        (None, Some(Target::Block(block)))
+            if mode
+                .tray
+                .block
+                .is_some_and(|(code, _, _, closing)| code.at == block && !closing) => {}
         (None, Some(Target::Block(_))) => keys.push(ActionKey::Open),
         (None, Some(Target::Bridge(_))) if mode.can_follow => keys.push(ActionKey::FollowThis),
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),

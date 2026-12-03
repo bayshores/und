@@ -416,6 +416,11 @@ impl ShellWindow {
         match key {
             "enter" => {
                 let action = match self.parts.selected {
+                    // Its code shows already: nothing to do.
+                    Some(Target::Block(block)) if self.parts.block_code_at() == Some(block) => {
+                        sound::play(Moment::Cannot);
+                        return true;
+                    }
                     Some(Target::Block(_)) => ActionKey::Open,
                     Some(Target::Bridge(_)) => ActionKey::FollowThis,
                     _ => ActionKey::Main,
