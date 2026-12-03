@@ -61,6 +61,10 @@ impl ButtonLight {
     };
 }
 
+/// The tint of a button that says which choice is on (a chosen look,
+/// agent or rule): clearly lighter than the choices beside it.
+pub const CHOSEN_TINT: f32 = 0.5;
+
 /// The colors of the buttons, from the screen's own.
 #[derive(Clone, Copy, Debug)]
 pub struct ButtonColors {
