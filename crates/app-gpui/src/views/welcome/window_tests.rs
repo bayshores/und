@@ -3783,3 +3783,69 @@ fn the_keyboard_reads_the_code_in_the_tray(cx: &mut TestAppContext) {
         window.parts.block_code_at().is_none()
     });
 }
+
+/// The line under way 2 says what the Changes tab will show, on the very
+/// first open, and that tab then shows it (issue #405): here one file
+/// changed since the last commit, not "nothing changed since you last
+/// looked".
+#[gpui::test]
+fn way_two_tells_what_changed_since_the_last_commit_on_a_first_open(cx: &mut TestAppContext) {
+    use crate::canvas::ways_in::WayTwo;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("way-two-git");
+    let (window, cx) = open_window(&project, true, cx);
+    assert!(asks(&window, cx));
+    wait_for(&window, cx, "way 2 knows what changed", |window| {
+        window.ways_changed().is_some()
+    });
+    let (way, files) = window.read_with(cx, |window, _| window.ways_changed().unwrap());
+    assert_eq!(
+        way,
+        WayTwo::Changed {
+            files: 1,
+            since_last_commit: true
+        }
+    );
+    assert_eq!(files, ["src/format.ts"]);
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "way 2 opens the changes", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+    let listed = window.read_with(cx, |window, _| {
+        let changes = &window.project.as_ref().unwrap().changes;
+        changes.impact.as_ref().map(|impact| {
+            impact
+                .changed
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(listed, Some(vec!["src/format.ts".to_string()]));
+}
+
+/// In a folder that does not use Git, the line under way 2 says so in
+/// one plain sentence, and the Changes tab shows the same state, not a
+/// count of changes.
+#[gpui::test]
+fn way_two_says_a_folder_without_git_has_no_changes_to_show(cx: &mut TestAppContext) {
+    use crate::canvas::ways_in::WayTwo;
+    use crate::views::changes::{classify_changes_state, ChangesViewKind};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("way-two-no-git");
+    let (window, cx) = open_window(&project, true, cx);
+    assert!(asks(&window, cx));
+    wait_for(&window, cx, "way 2 knows what changed", |window| {
+        window.ways_changed().is_some()
+    });
+    let way = window.read_with(cx, |window, _| window.ways_changed().unwrap().0);
+    assert_eq!(way, WayTwo::NoGit);
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "way 2 opens the changes", |window| {
+        window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+    let kind = window.read_with(cx, |window, _| {
+        classify_changes_state(&window.project.as_ref().unwrap().changes)
+    });
+    assert_eq!(kind, ChangesViewKind::NotGitRepo);
+}
