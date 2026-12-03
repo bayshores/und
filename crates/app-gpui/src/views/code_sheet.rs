@@ -206,9 +206,9 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
     let on_pin = Rc::clone(&actions.on_toggle_pin);
     // What the button does, not what a pin promises: see `PIN_NOTICE`.
     let pin_label = if props.pinned {
-        "unpin"
+        "Unpin"
     } else {
-        "pin for my agent"
+        "Pin for my agent"
     };
 
     div()
@@ -303,7 +303,7 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                                 .on_click(move |_: &ClickEvent, window, cx| {
                                                     on_close(window, cx);
                                                 })
-                                                .child("close"),
+                                                .child("Close"),
                                         ),
                                 ),
                         )
@@ -394,19 +394,19 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                 .child(
                     actions_row()
                         .child(
-                            main_pill("code-sheet-open-editor-btn", "open in editor", theme)
+                            main_pill("code-sheet-open-editor-btn", "Open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_open(open_path.clone(), open_line, window, cx);
                                 }),
                         )
                         .child(
-                            quiet_pill("code-sheet-practice-quiz-btn", "quiz me on this", theme)
+                            quiet_pill("code-sheet-practice-quiz-btn", "Quiz me on this", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_quiz(window, cx);
                                 }),
                         )
                         .child(
-                            quiet_pill("code-sheet-copy-summary-btn", "copy what it does", theme)
+                            quiet_pill("code-sheet-copy-summary-btn", "Copy what it does", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_copy(clipboard_summary.clone(), window, cx);
                                 }),
@@ -555,9 +555,9 @@ fn neighbor_list(
                 on_toggle(tab, window, cx);
             })
             .child(if open {
-                "show fewer".to_string()
+                "Show fewer".to_string()
             } else {
-                format!("show all {}", items.len())
+                format!("Show all {}", items.len())
             })
     });
 
@@ -687,7 +687,7 @@ fn render_from_start_trace(
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_muted))
-                .child("from the start"),
+                .child("how the program gets here from its start"),
         )
         .children(items)
         .into_any_element()
@@ -889,7 +889,7 @@ fn render_code_proof_block(
                                     .on_click(move |_: &ClickEvent, window, cx| {
                                         copy_cb(snippet.clone(), window, cx);
                                     })
-                                    .child("copy"),
+                                    .child("Copy"),
                             )
                         })
                         .when(can_expand, |row| {
@@ -913,9 +913,9 @@ fn render_code_proof_block(
                                         on_toggle_full_file(window, cx);
                                     })
                                     .child(if show_full_file {
-                                        "key lines"
+                                        "Key lines"
                                     } else {
-                                        "whole file"
+                                        "Whole file"
                                     }),
                             )
                         }),
@@ -978,8 +978,17 @@ fn build_plain_clipboard_summary(
     used_by_count: usize,
     uses_count: usize,
 ) -> String {
+    let files = |n: usize| {
+        if n == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{n} files")
+        }
+    };
     format!(
-        "{plain_title} ({rel_path})\n{summary}\nused by {used_by_count} files\nuses {uses_count} files"
+        "{plain_title} ({rel_path})\n{summary}\nused by {}\nuses {}",
+        files(used_by_count),
+        files(uses_count)
     )
 }
 

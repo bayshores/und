@@ -21,7 +21,7 @@ pub fn add(image: &Path, at: &str, path: &Path) -> Result<String> {
     let function = function_id(&store, at)?;
     let screen = screens::add(&store, &shelf, image, &function, Source::Person, None)?;
     Ok(format!(
-        "und added the screenshot as number {} for {}. `und screenshot list` shows all of them\n",
+        "Added the screenshot as number {} for {}. `und screenshot list` shows all of them.\n",
         screen.id,
         shown(&screen.function)
     ))
@@ -40,9 +40,9 @@ pub fn remove(id: i64, path: &Path) -> Result<String> {
     let shelf = Shelf::person()?;
     let store = map_of(path)?;
     if screens::remove(&store, &shelf, id)? {
-        Ok(format!("und took screenshot {id} away\n"))
+        Ok(format!("Removed screenshot {id}.\n"))
     } else {
-        bail!("this map has no screenshot {id}. `und screenshot list` shows their numbers")
+        bail!("this map has no screenshot {id}. `und screenshot list` shows their numbers.")
     }
 }
 
@@ -91,7 +91,7 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
     if listed.is_empty() {
         writeln!(
             out,
-            "this project has no screenshots yet. add one with `und screenshot add <image> --at <function>`"
+            "This project has no screenshots yet. Add one with `und screenshot add <image> --at <function>`."
         )?;
         return Ok(out);
     }
@@ -114,7 +114,7 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
     if let Some(folder) = listed[0].image.parent() {
         writeln!(
             out,
-            "\nthe images are in {}. they never leave your computer",
+            "\nThe images are in {}. They never leave your computer.",
             shown(&folder.display().to_string())
         )?;
     }
@@ -128,7 +128,7 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
     let given = given.trim();
     if given.chars().count() > FUNCTION_LIMIT {
         bail!(
-            "that function name is longer than {FUNCTION_LIMIT} characters, so it is not on the map and und did not add the screenshot. give the name as `und query def` prints it"
+            "that name is longer than {FUNCTION_LIMIT} characters, so it cannot be a function on the map, and und did not add the screenshot. Give the name as `und query def` prints it."
         )
     }
     let graph = store.load_graph()?;
@@ -171,10 +171,10 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
             .map(|id| format!("`{}`", shown(id)))
             .collect();
             if near.is_empty() {
-                bail!("the map of this project has no functions yet, so und cannot add a screenshot. run `und scan` first")
+                bail!("the map of this project has no functions yet, so und cannot add a screenshot. Run `und scan` first.")
             }
             bail!(
-                "nothing on the map is called `{}`. the nearest names are {}. `und query def <name>` shows the full name of one",
+                "nothing on the map is called `{}`. The nearest names are {}. `und query def <name>` shows the full name of one.",
                 shown(given),
                 or_list(&near)
             )
@@ -186,7 +186,7 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
                 .map(|node| format!("`{}`", shown(&node.id)))
                 .collect();
             bail!(
-                "{} functions on the map are called `{}`. add the screenshot again with the full name of one, {}",
+                "{} functions on the map are called `{}`. Add the screenshot again with the full name of one: {}.",
                 many.len(),
                 shown(given),
                 or_list(&ids)

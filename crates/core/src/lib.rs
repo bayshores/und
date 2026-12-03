@@ -68,4 +68,7 @@ pub mod view;
 pub mod voice;
 pub mod walk;
 
-pub use scan::{scan, scan_with_progress, ScanOptions, ScanProgress, ScanReport};
+pub use scan::{
+    scan, scan_until_stopped, scan_with_progress, ScanOptions, ScanProgress, ScanReport,
+    ScanStopped,
+};
