@@ -204,8 +204,8 @@ impl Transport for UreqTransport {
         let mut written: u64 = 0;
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
-            let count = std::io::Read::read(&mut reader, &mut buffer)
-                .map_err(|_| FetchError::Network)?;
+            let count =
+                std::io::Read::read(&mut reader, &mut buffer).map_err(|_| FetchError::Network)?;
             if count == 0 {
                 break;
             }
@@ -472,7 +472,9 @@ mod tests {
         let releases = crate::updates::release::parse_releases(&list).unwrap();
         assert!(!releases.is_empty());
         let latest = &releases[0];
-        let sums = latest.asset("SHA256SUMS").expect("a release has its checksums");
+        let sums = latest
+            .asset("SHA256SUMS")
+            .expect("a release has its checksums");
         let text = downloader.fetch_bytes(&sums.url, MAX_SUMS).unwrap();
         let parsed = crate::updates::verify::parse_sums(&String::from_utf8_lossy(&text));
         assert!(parsed.len() >= 5, "{parsed:?}");
