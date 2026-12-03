@@ -1746,6 +1746,105 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// Another project opened over an open one (from the Projects list, with
+/// Open Folder, or by a drop): while it is read, a strip above the open
+/// project says which project is being read and how far along it is.
+#[gpui::test]
+fn another_project_read_over_an_open_one_shows_its_progress(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("over-first");
+    let second = SampleProject::new("over-second");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    assert!(cx.debug_bounds("scan-over-project").is_none());
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    // Drawn at once, before the reading has begun.
+    let shown = window.read_with(cx, |window, _| {
+        window
+            .scanning
+            .as_ref()
+            .map(|scan| scan.folder_name.clone())
+    });
+    assert_eq!(
+        shown.as_deref(),
+        second.path().file_name().and_then(|name| name.to_str())
+    );
+    assert!(
+        cx.debug_bounds("scan-over-project").is_some(),
+        "the strip with the progress is drawn over the open project"
+    );
+    assert_eq!(
+        window.read_with(cx, |window, _| window
+            .project
+            .as_ref()
+            .unwrap()
+            .root
+            .clone()),
+        first.path().canonicalize().unwrap(),
+        "the open project stays while the other one is read"
+    );
+
+    let second_root = second.path().canonicalize().unwrap();
+    wait_for(&window, cx, "the second project opens", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.root == second_root)
+    });
+    // (The test window keeps the place of everything it ever drew, so
+    // what is gone is checked in the window's own state.)
+    assert!(window.read_with(cx, |window, _| {
+        window.scanning.is_none() && window.error_message.is_none()
+    }));
+}
+
+/// Another project that cannot be read: the open project stays, and a
+/// sentence the person can see says which project could not be read and
+/// why. Esc takes the sentence away.
+#[gpui::test]
+fn another_project_that_cannot_be_read_says_why_over_the_open_one(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("broken-first");
+    let second = SampleProject::new("broken-second");
+    let db = und_core::store::Store::default_path(second.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, "these few words are not a database\n").unwrap();
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    let first_root = first.path().canonicalize().unwrap();
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    wait_for(&window, cx, "the reading ends", |window| {
+        window.scanning.is_none()
+    });
+    step(cx);
+    let (root, message) = window.read_with(cx, |window, _| {
+        (
+            window.project.as_ref().map(|proj| proj.root.clone()),
+            window.error_message.clone(),
+        )
+    });
+    assert_eq!(root, Some(first_root), "the open project stays");
+    let name = second.path().file_name().unwrap().to_str().unwrap();
+    let message = message.expect("the window keeps a sentence");
+    assert!(
+        message.starts_with(&format!("couldn't read {name}. ")),
+        "{message}"
+    );
+    assert!(
+        cx.debug_bounds("scan-error-over-project").is_some(),
+        "the sentence is drawn over the open project"
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.error_message.is_none()));
+    assert!(window.read_with(cx, |window, _| window.project.is_some()));
+}
+
 /// While a block is carried, a click on "put it back" and on "put it
 /// here" does what `Esc` and `Enter` do.
 #[gpui::test]
