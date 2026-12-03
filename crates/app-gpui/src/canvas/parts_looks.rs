@@ -566,7 +566,7 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
 }
 
 /// What the picture leaves out, as one plain sentence: "2 more features
-/// and 3 requests are not drawn". `None` when it leaves nothing out.
+/// and 3 requests are not shown here". `None` when it leaves nothing out.
 pub fn left_out_pieces(scene: &PartsScene, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
     let functions: usize = scene
         .grounds
@@ -603,7 +603,7 @@ pub fn left_out_pieces(scene: &PartsScene, colors: &PartsColors, size: f32) -> O
     };
     let verb = if one { "is" } else { "are" };
     Some(vec![Piece::plain(
-        &format!("{list} {verb} not drawn"),
+        &format!("{list} {verb} not shown here"),
         colors.text,
         size,
     )])
@@ -1372,7 +1372,7 @@ mod tests {
         scene.left_out_bridges = 3;
         let said = said_of(&scene).unwrap();
         assert!(
-            said.contains("3 requests are not drawn"),
+            said.contains("3 requests are not shown here"),
             "{said} after {base:?}"
         );
         scene.left_out_bridges = 1;
@@ -1385,16 +1385,19 @@ mod tests {
         }
         assert!(said_of(&scene)
             .unwrap()
-            .contains("\"1 request is not drawn\""));
+            .contains("\"1 request is not shown here\""));
         scene.left_out_features = 2;
         assert!(said_of(&scene)
             .unwrap()
-            .contains("\"2 more features and 1 request are not drawn\""));
+            .contains("\"2 more features and 1 request are not shown here\""));
         // Drawn under the mark, inside the window, on no other words.
         let mut picture = in_look(Project::Many(3), "building");
         picture.features.scene.left_out_bridges = 3;
         let frame = shown(&picture, (1100.0, 720.0));
-        assert_eq!(sentence(&frame, Thing::LeftOut), "3 requests are not drawn");
+        assert_eq!(
+            sentence(&frame, Thing::LeftOut),
+            "3 requests are not shown here"
+        );
     }
 
     #[test]
@@ -1487,6 +1490,91 @@ mod tests {
             },
             measure(),
         )
+    }
+
+    #[test]
+    fn a_step_s_flag_covers_no_name_on_any_look() {
+        use crate::canvas::parts_follow::Following;
+        let colors = colors();
+        let mut checked = 0;
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                let features = &picture.features;
+                for way in features.walks.iter().take(3) {
+                    for stop in 0..way.stops.len() {
+                        for size in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+                            let frame = build_frame(
+                                &FrameInput {
+                                    scene: &features.scene,
+                                    words: &features.words,
+                                    camera: FIRST_CAMERA,
+                                    colors: &colors,
+                                    size,
+                                    t: 30.0,
+                                    reduce_motion: true,
+                                    pointer: None,
+                                    press: None,
+                                    follow: [None; 3],
+                                    mode: PartsMode {
+                                        can_follow: picture.can_follow,
+                                        following: Some(Following {
+                                            way,
+                                            stop,
+                                            since: 30.0,
+                                            came_from: None,
+                                        }),
+                                        walk_view: Some((way, stop, 1.0)),
+                                        explained: Some(ExplainedMode {
+                                            agent: "Claude Code",
+                                            words: Some(&features.said),
+                                            progress: Progress::Shown,
+                                        }),
+                                        ..PartsMode::default()
+                                    },
+                                },
+                                measure(),
+                            );
+                            let names: Vec<(String, Bounds<f32>)> = text_boxes(&frame)
+                                .into_iter()
+                                .filter(|(_, what, _)| {
+                                    matches!(
+                                        what,
+                                        Thing::BlockName(_)
+                                            | Thing::FileName(_)
+                                            | Thing::FeatureName(_)
+                                    )
+                                })
+                                .map(|(text, _, b)| (text, b))
+                                .collect();
+                            for op in &frame.ops {
+                                let DrawOp::Ellipse {
+                                    center,
+                                    rx,
+                                    ry,
+                                    what: Thing::Flag(n),
+                                    ..
+                                } = op
+                                else {
+                                    continue;
+                                };
+                                checked += 1;
+                                let disc = Bounds {
+                                    origin: gpui::point(center.x - rx, center.y - ry),
+                                    size: gpui::size(2.0 * rx, 2.0 * ry),
+                                };
+                                for (text, b) in &names {
+                                    assert!(
+                                        !meet(&disc, b),
+                                        "{project:?} {look} {size:?} stop {stop}: flag {n} on {text}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked} flags checked");
     }
 
     #[test]

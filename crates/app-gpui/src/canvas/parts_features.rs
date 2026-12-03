@@ -263,7 +263,8 @@ impl<'a> ExplainedMode<'a> {
             Progress::Shown | Progress::OutOfDate(_) => None,
             // Each box looks as lit as its own function (`look`).
             Progress::Lights(_) => Some(Look::Dim),
-            Progress::Waiting => Some(Look::Dim),
+            // Waiting for the first feature: quieter, still readable.
+            Progress::Waiting => Some(Look::Quiet),
             Progress::Reading { key: reading, done } => Some(match key {
                 Some(key) if key == reading => Look::Now,
                 Some(key) if done.iter().any(|d| d == key) => Look::Done,
@@ -510,7 +511,7 @@ fn rank(look: Look) -> u8 {
         Look::Now => 3,
         Look::Done => 2,
         Look::Lit | Look::Later => 1,
-        Look::Dim => 0,
+        Look::Dim | Look::Quiet => 0,
     }
 }
 
@@ -570,7 +571,7 @@ pub fn top_line_pieces(
     let agent = mode.agent;
     match (mode.progress, mode.words) {
         (Progress::Lights(_), _) => vec![Piece::plain(
-            "lit means you explained it in your own words",
+            "a lit feature is one you explained in your own words",
             colors.text,
             size,
         )
@@ -644,14 +645,17 @@ pub fn warning_pieces(
 }
 
 /// The notes of the agent at work: "reading this now" in the accent
-/// color, and "uploading a video, done. click it to look".
+/// color, and "uploading a video is explained. click it to see how it works".
 pub fn reading_pieces(colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![Piece::plain("reading this now", colors.accent, size)]
 }
 
 pub fn done_pieces(name: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![Piece::plain(
-        &format!("{}, done. click it to look", name.to_lowercase()),
+        &format!(
+            "{} is explained. click it to see how it works",
+            name.to_lowercase()
+        ),
         colors.text,
         size,
     )]
@@ -682,10 +686,14 @@ pub fn unchanged_pieces(mode: &ExplainedMode, colors: &PartsColors, size: f32) -
     // Two sentences, each on its own row, broken where a person pauses.
     let kept = match mode.kept() {
         Kept::Nothing => None,
-        Kept::Renamed => Some("and anything you renamed stays"),
-        Kept::Changed => Some("and anything you changed stays"),
+        Kept::Renamed => Some("and the names you gave them stay"),
+        Kept::Changed => Some("and your changes to them stay"),
     };
-    let mut pieces = vec![Piece::plain("these didn't change", colors.text, size)];
+    let mut pieces = vec![Piece::plain(
+        "these features didn't change",
+        colors.text,
+        size,
+    )];
     if let Some(kept) = kept {
         pieces.push(Piece::plain(kept, colors.text, size).on_new_row());
     }
@@ -1661,7 +1669,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| what == Thing::Note(NoteKind::Finished)).join(" "),
-            "uploading a video, done. click it to look"
+            "uploading a video is explained. click it to see how it works"
         );
         assert!(drawn(&frame, Thing::Check(finished)));
         assert!(!drawn(&frame, Thing::Check(reading)));
@@ -1675,6 +1683,127 @@ mod tests {
             .ops
             .iter()
             .any(|op| matches!(op.what(), Thing::Stub(_))));
+    }
+
+    #[test]
+    fn while_waiting_the_picture_stays_readable() {
+        let picture = webapp();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: None,
+            progress: Progress::Waiting,
+        };
+        let waiting = frame(&picture.exact, &picture.exact_words, mode, 30.0, true);
+        let normal = build_frame(
+            &FrameInput {
+                scene: &picture.exact,
+                words: &picture.exact_words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode::default(),
+            },
+            &CharMeasure,
+        );
+        for (at, _) in blocks_of(&picture.exact) {
+            let what = Thing::Block(at);
+            let (w, n) = (
+                top_of(&waiting, what).unwrap(),
+                top_of(&normal, what).unwrap(),
+            );
+            // At least 40 % of the way from the canvas to its own look.
+            assert!(
+                w.l >= colors.canvas.l + 0.4 * (n.l - colors.canvas.l),
+                "{at:?}: {:.3} against {:.3}",
+                w.l,
+                n.l
+            );
+        }
+    }
+
+    #[test]
+    fn the_done_note_covers_no_block_bridge_tag_or_name() {
+        let picture = webapp();
+        let done = vec!["uploading-a-video".to_string()];
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        for (key, size) in [
+            ("looking-at-past-scans", (1100.0, 720.0)),
+            ("looking-at-past-scans", (1424.0, 838.0)),
+            ("keeping-scans-on-the-server", (1100.0, 720.0)),
+            ("keeping-scans-on-the-server", (1424.0, 838.0)),
+        ] {
+            let mode = ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&picture.said),
+                progress: Progress::Reading { key, done: &done },
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(mode),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let note: Vec<gpui::Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::Note(NoteKind::Finished))
+                .filter_map(letters_of)
+                .collect();
+            assert!(!note.is_empty(), "the done note is drawn");
+            for op in &frame.ops {
+                let shape: Option<Vec<Pt>> = match op {
+                    DrawOp::Polygon {
+                        points,
+                        what: Thing::Block(_) | Thing::Bridge(_),
+                        ..
+                    } => Some(points.clone()),
+                    _ if matches!(
+                        op.what(),
+                        Thing::Tag(_) | Thing::BlockName(_) | Thing::FeatureName(_)
+                    ) =>
+                    {
+                        letters_of(op).map(|b| {
+                            vec![
+                                b.origin,
+                                gpui::point(b.origin.x + b.size.width, b.origin.y),
+                                gpui::point(b.origin.x + b.size.width, b.origin.y + b.size.height),
+                                gpui::point(b.origin.x, b.origin.y + b.size.height),
+                            ]
+                        })
+                    }
+                    _ => None,
+                };
+                let Some(shape) = shape else { continue };
+                for word in &note {
+                    assert!(
+                        !meets(*word, &shape),
+                        "{key}: the done note on {:?}",
+                        op.what()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2287,7 +2416,7 @@ mod tests {
         // One note for the two that did not change, a line to each.
         assert_eq!(
             joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
-            "these didn't change"
+            "these features didn't change"
         );
         assert_eq!(lines_of(&frame, NoteKind::Unchanged), 2);
         assert_eq!(lines_of(&frame, NoteKind::Changed(0)), 1);
@@ -2360,7 +2489,7 @@ mod tests {
         });
         assert_eq!(
             joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
-            "these didn't change and anything you renamed stays"
+            "these features didn't change and the names you gave them stay"
         );
         // Broken where a person pauses, each part on its own row.
         let rows: std::collections::BTreeSet<i32> = frame

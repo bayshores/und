@@ -22,7 +22,7 @@ use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
 
-use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_text, rescan, QueryKind};
+use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_answer, rescan, QueryKind};
 
 /// Protocol versions this server can speak, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -102,7 +102,11 @@ impl Server {
             }
             let reply = match serde_json::from_str::<Value>(&line) {
                 Ok(message) => self.handle(&message),
-                Err(err) => Some(error(Value::Null, -32700, &format!("not JSON: {err}"))),
+                Err(err) => Some(error(
+                    Value::Null,
+                    -32700,
+                    &format!("the message is not valid JSON: {err}"),
+                )),
             };
             if let Some(reply) = reply {
                 // Its keys sorted on purpose: the same text in every build.
@@ -127,9 +131,18 @@ impl Server {
             }
             Some("ping") => ok(id, json!({})),
             Some("tools/list") => ok(id, json!({ "tools": tools() })),
+            Some("tools/call") if params.get("name").and_then(Value::as_str).is_none() => error(
+                id,
+                -32602,
+                "`tools/call` needs `params` with the `name` of a tool",
+            ),
             Some("tools/call") => ok(id, self.call(&params)),
-            Some(other) => error(id, -32601, &format!("unknown method `{other}`")),
-            None => error(id, -32600, "the message has no method"),
+            Some(other) => error(
+                id,
+                -32601,
+                &format!("this server does not know the method `{other}`"),
+            ),
+            None => error(id, -32600, "the message has no \"method\" field"),
         };
         Some(reply)
     }
@@ -187,7 +200,9 @@ impl Server {
         }
         if tool == "pack" {
             let Some(task) = arg("task").filter(|t| !t.trim().is_empty()) else {
-                anyhow::bail!("`pack` needs a `task`: what the work is about, in plain words");
+                anyhow::bail!(
+                    "`pack` needs a `task`. It is what the work is about, in plain words."
+                );
             };
             let max_tokens = args
                 .get("max_tokens")
@@ -197,14 +212,14 @@ impl Server {
             return Ok(pack_text(&pack, max_tokens));
         }
         let Some(kind) = query_kind(tool) else {
-            anyhow::bail!("there is no tool named `{tool}`");
+            anyhow::bail!("there is no tool named `{tool}`. Call tools/list to see the tools.");
         };
         let Some(name) = arg("name").filter(|n| !n.trim().is_empty()) else {
-            anyhow::bail!("`{tool}` needs a `name`: a function, class or file");
+            anyhow::bail!("`{tool}` needs a `name`. It is a function, class or file.");
         };
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
-        query_text(kind, &store, name.trim())
+        query_answer(kind, &store, name.trim())
     }
 }
 
@@ -217,7 +232,7 @@ impl Server {
         let feature = match args.get("feature") {
             None | Some(Value::Null) => None,
             Some(Value::String(key)) if !key.trim().is_empty() => Some(key.trim()),
-            Some(_) => bail!("`feature` is the key of a feature, like \"uploading-a-video\""),
+            Some(_) => bail!("`feature` must be the key of a feature, like \"uploading-a-video\"."),
         };
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
@@ -238,14 +253,14 @@ impl Server {
         let answer = match args.get("answer") {
             Some(Value::String(text)) => text.clone(),
             Some(object @ Value::Object(_)) => object.to_string(),
-            _ => bail!("`explain_answer` needs an `answer`: your JSON answer to the task"),
+            _ => bail!("`explain_answer` needs an `answer`. It is your JSON answer to the task from explain_task."),
         };
         let agent = self.client.borrow().clone();
         match hand_in(&mut store, &self.root, &answer, feature, &agent) {
             Ok(report) => hand_in_text(&store, &report, feature, Asker::Mcp),
             Err(error) => match error.downcast_ref::<Refused>() {
                 Some(refused) => bail!(
-                    "The answer was refused, and nothing was stored: {}. \
+                    "the answer was refused, and nothing was stored: {}. \
                      Fix the answer and call explain_answer again.",
                     refused.0
                 ),
@@ -270,10 +285,10 @@ impl Server {
                 .filter(|text| !text.is_empty())
         };
         let Some(path) = arg("path") else {
-            bail!("`add_screenshot` needs a `path`, the image file you saved")
+            bail!("`add_screenshot` needs a `path`. It is the image file you saved.")
         };
         let Some(function) = arg("function") else {
-            bail!("`add_screenshot` needs a `function`, the name or id of the function the screenshot shows")
+            bail!("`add_screenshot` needs a `function`. It is the name or id of the function the screenshot shows.")
         };
         // Judged by its text before any file call: on Windows, opening a
         // network path sends the person's login to that computer.
@@ -307,7 +322,7 @@ impl Server {
             _ => error,
         })?;
         Ok(format!(
-            "und added the screenshot as number {} for {}. the person sees it next to that function on the map",
+            "und added the screenshot as number {} for {}. The person sees it next to that function on the map.",
             screen.id, screen.function
         ))
     }
@@ -487,7 +502,7 @@ fn tools() -> Value {
         },
         {
             "name": "add_screenshot",
-            "description": "Adds a screenshot of the person's app to the map, next to the function that draws what it shows. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots; it keeps a clean copy on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
+            "description": "Adds a screenshot of the person's app to the map and links it to the function that draws it. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots. It keeps a clean copy on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -868,6 +883,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_tool_call_without_a_name_is_an_invalid_request() {
+        let (server, dir) = server();
+        for params in [Value::Null, json!({}), json!({ "name": 3 })] {
+            let reply = server.handle(&request(9, "tools/call", params)).unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_very_long_name_is_not_found_in_a_short_sentence() {
+        let (server, dir) = server();
+        let long = "a".repeat(100_000);
+        for tool in [
+            "about",
+            "find_definition",
+            "callers",
+            "callees",
+            "imports",
+            "importers",
+        ] {
+            let (text, is_error) = call(&server, tool, json!({ "name": long }));
+            assert!(is_error, "{tool}");
+            assert!(
+                text.starts_with("nothing on the map is called `aaa"),
+                "{tool}: {text}"
+            );
+            assert!(text.len() < 300, "{tool}: {} bytes", text.len());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Every row of every table of the project's store, as text, except
     /// what the explain tools may write: their three tables and their
     /// `meta` keys.
@@ -954,11 +1002,14 @@ mod tests {
         );
         assert!(error, "no feature is stored yet: {text}");
         assert!(
-            text.contains("no feature has the key uploading-a-video"),
+            text.contains("there is no feature with the key uploading-a-video"),
             "{text}"
         );
         let (text, error) = call(&server, "explain_task", json!({ "feature": 7 }));
-        assert!(error && text.contains("`feature` is the key"), "{text}");
+        assert!(
+            error && text.contains("`feature` must be the key"),
+            "{text}"
+        );
 
         let (_, error) = call(
             &server,
@@ -1075,7 +1126,7 @@ mod tests {
         );
         assert!(error, "{text}");
         assert!(
-            text.starts_with("The answer was refused, and nothing was stored: "),
+            text.starts_with("the answer was refused, and nothing was stored: "),
             "{text}"
         );
         assert!(
@@ -1117,7 +1168,7 @@ mod tests {
         ] {
             let (text, error) = call(&server, tool, arguments);
             assert!(error, "{tool}: {text}");
-            assert!(text.contains(und_core::trust::FOREIGN_MAP), "{text}");
+            assert!(text.contains("someone else made this map"), "{text}");
             assert!(text.contains("und scan --fresh"), "{text}");
         }
         let store = Store::open(&root.join(".und/graph.db")).unwrap();
@@ -1232,7 +1283,7 @@ mod tests {
         assert!(!failed, "{said}");
         assert_eq!(
             said,
-            "und added the screenshot as number 1 for src/api.ts#createScan. the person sees it next to that function on the map"
+            "und added the screenshot as number 1 for src/api.ts#createScan. The person sees it next to that function on the map."
         );
         let store = Store::open(&Store::default_path(&root)).unwrap();
         let listed = screens::list(&store, &Shelf::at(&settings)).unwrap();
@@ -1281,7 +1332,7 @@ mod tests {
         );
         assert!(failed);
         assert!(
-            said.starts_with("that function name is longer than 300 characters"),
+            said.starts_with("that name is longer than 300 characters"),
             "{said}"
         );
         // A wrong function is said as it is, with the nearest names.

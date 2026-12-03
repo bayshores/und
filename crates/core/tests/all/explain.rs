@@ -304,7 +304,7 @@ fn hostile_answers_are_cleaned_or_dropped() {
     for expected in [
         "an earlier feature has the same name",
         "its name is empty",
-        "its name is too long: at most 5 words and 40 characters",
+        "its name is too long. a name has at most 5 words and 40 characters",
         "its sentence must have 1 to 200 characters, it has 100000",
         "it has no name",
         "`functions` is not a list",
