@@ -3412,12 +3412,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     width / 2.0,
                     (picture_top.unwrap_or(PICTURE_TOP) + room.1 - PICTURE_BOTTOM) / 2.0,
                 );
-                let scaled = |k: f32| FrameView {
+                // Measured on the picture as framed, before the camera's own
+                // zoom and pan: a reader who zooms in may take the names out.
+                let framed = FrameView::framed(
+                    scene,
+                    StackCamera {
+                        zoom: 1.0,
+                        pan_x: 0.0,
+                        pan_y: 0.0,
+                        ..camera
+                    },
+                    (width, room.1),
+                    bare,
+                    picture_top,
+                )
+                .unwrap_or(view);
+                let scaled_from = |view: FrameView, k: f32| FrameView {
                     left: middle.x - (middle.x - view.left) * k,
                     top: middle.y - (middle.y - view.top) * k,
                     scale: view.scale * k,
                     ..view
                 };
+                let scaled = |k: f32| scaled_from(framed, k);
                 // A name's box at scale `k`: its place moves with the
                 // picture, its size and its offset from the ground do not.
                 let name_box = |g: usize, k: f32| {
@@ -3451,7 +3467,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         }
                     }
                 }
-                Some(scaled(k))
+                Some(scaled_from(view, k))
             }
             view => view,
         }
