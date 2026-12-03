@@ -611,12 +611,20 @@ impl Store {
     // Queries
     // -----------------------------------------------------------------------
 
+    /// The longest text `find_nodes` looks for at the end of an id.
+    pub const LOOKUP_LIMIT: usize = 4096;
+
     /// Nodes whose id or name equals `text`. If nothing matches exactly,
     /// nodes whose id ends with `text` (so `shapes.ts` finds `src/shapes.ts`).
     pub fn find_nodes(&self, text: &str) -> Result<Vec<Node>> {
         let exact = self.select_nodes("WHERE id = ?1 OR name = ?1 ORDER BY id", text)?;
         if !exact.is_empty() {
             return Ok(exact);
+        }
+        // No id is this long, and SQLite refuses a longer LIKE pattern
+        // with its own error.
+        if text.len() > Self::LOOKUP_LIMIT {
+            return Ok(Vec::new());
         }
         let pattern = format!("%{}", escape_like(text));
         self.select_nodes(
@@ -1846,6 +1854,24 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text longer than any id finds nothing, instead of SQLite's error
+    /// about a pattern that is too complex.
+    #[test]
+    fn a_text_longer_than_any_id_finds_nothing() {
+        let db = std::env::temp_dir().join(format!("und-long-lookup-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        assert!(store.find_nodes(&"a".repeat(100_000)).unwrap().is_empty());
+        assert!(store
+            .find_nodes(&"a".repeat(Store::LOOKUP_LIMIT))
+            .unwrap()
+            .is_empty());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 
     /// A map from before `screens.label` that cannot be written (here a
     /// connection that may only read) is read without the column.
