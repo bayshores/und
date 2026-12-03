@@ -98,6 +98,10 @@ struct ScannedBundle {
     elapsed_ms: u128,
     /// Stands for the files as they were scanned (`Store::files_print`).
     files_print: String,
+    /// Someone else (or another folder) made this map (`!Store::is_mine`).
+    foreign: bool,
+    /// The person's own map copied from another folder (`Store::made_for_folder`).
+    from_folder: Option<String>,
     /// The new picture of the project, when it has a web app and a server.
     parts: Option<PartsPicture>,
 }
@@ -108,10 +112,12 @@ enum MapReload {
     Same,
     Changed {
         index: Arc<GraphIndex>,
-        overview: Overview,
+        overview: Box<Overview>,
         node_count: usize,
         edge_count: usize,
         files_print: String,
+        foreign: bool,
+        from_folder: Option<String>,
         parts: Option<Box<PartsPicture>>,
     },
 }
@@ -146,6 +152,9 @@ pub struct ShellWindow {
     /// open (`watch_agent` looks). The window says so and offers the way
     /// back to the projects.
     folder_gone: bool,
+    /// "Start fresh" was clicked once on a building-only foreign map: the
+    /// strip asks for confirmation ("Yes, start fresh" / "Keep map").
+    foreign_fresh_asked: bool,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
     story_sheet: Option<Entity<StorySheet>>,
@@ -296,6 +305,7 @@ impl ShellWindow {
             error_message: None,
             broken_map: None,
             folder_gone: false,
+            foreign_fresh_asked: false,
             project: None,
             story_state: None,
             story_sheet: None,
@@ -369,6 +379,24 @@ impl ShellWindow {
         sound::play(Moment::Press);
         cx.notify();
         true
+    }
+
+    /// Moves a foreign map aside and scans the project into a new one of the
+    /// person's own (`Store::start_fresh`); the open project is then read
+    /// again from it.
+    fn start_fresh_map(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let db = Store::default_path(root);
+        match Store::start_fresh(&db) {
+            Ok(store) => {
+                drop(store);
+                // The files are the same, so the map would read as
+                // unchanged: it is read again in any case.
+                self.map_print.clear();
+                self.reload_map(true, cx);
+            }
+            Err(_) => sound::play(Moment::Error),
+        }
+        cx.notify();
     }
 
     /// The person agreed to replace a broken map: und deletes it, makes
@@ -818,6 +846,8 @@ impl ShellWindow {
                 &bg_stop,
             )?;
             let store = Store::open(&report.db_path)?;
+            let foreign = !store.is_mine();
+            let from_folder = store.made_for_folder().map(str::to_string);
             let graph = store.load_graph()?;
             let files_print = store.files_print()?;
             let index = Arc::new(GraphIndex::new(graph));
@@ -835,6 +865,8 @@ impl ShellWindow {
                 edge_count: report.edges,
                 elapsed_ms: report.elapsed.as_millis(),
                 files_print,
+                foreign,
+                from_folder,
             })
         });
 
@@ -894,6 +926,7 @@ impl ShellWindow {
                         view.catch_up_read = false;
                         view.catch_up = None;
                         view.folder_gone = false;
+                        view.foreign_fresh_asked = false;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -915,6 +948,8 @@ impl ShellWindow {
                             &mut prefs,
                             &overrides,
                         );
+                        state.foreign = bundle.foreign;
+                        state.from_folder = bundle.from_folder;
                         if !asked_tab {
                             state.set_tab(ActiveTab::Map);
                         }
@@ -1205,17 +1240,21 @@ impl ShellWindow {
                 if files_print == known_print {
                     return Ok(MapReload::Same);
                 }
+                let foreign = !store.is_mine();
+                let from_folder = store.made_for_folder().map(str::to_string);
                 let graph = store.load_graph()?;
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
                 let name = folder_display_name(&bg_root);
                 Ok(MapReload::Changed {
                     parts: PartsPicture::from_store(&index, &store, &name, &bg_root).map(Box::new),
-                    overview: index.overview(),
+                    overview: Box::new(index.overview()),
                     index,
                     node_count,
                     edge_count,
                     files_print,
+                    foreign,
+                    from_folder,
                 })
             };
             let reload = read();
@@ -1237,6 +1276,8 @@ impl ShellWindow {
                     node_count,
                     edge_count,
                     files_print,
+                    foreign,
+                    from_folder,
                     parts,
                 }) = reload
                 else {
@@ -1263,9 +1304,14 @@ impl ShellWindow {
                         proj.selected_file_id = None;
                     }
                     proj.index = index;
-                    proj.overview = overview;
+                    proj.overview = *overview;
                     proj.node_count = node_count;
                     proj.edge_count = edge_count;
+                    proj.foreign = foreign;
+                    proj.from_folder = from_folder;
+                }
+                if !foreign {
+                    view.foreign_fresh_asked = false;
                 }
                 // An open folder that is gone falls back to one that is
                 // still there, and that is what is saved.
@@ -1501,6 +1547,7 @@ impl ShellWindow {
         self.show_full_file = false;
         self.error_message = None;
         self.folder_gone = false;
+        self.foreign_fresh_asked = false;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
         cx.notify();
@@ -1906,6 +1953,12 @@ impl ShellWindow {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        if self.foreign_fresh_asked {
+            self.foreign_fresh_asked = false;
+            sound::play(Moment::View);
+            cx.notify();
             return;
         }
         // The picture had nothing left to leave. The building waits
@@ -2450,6 +2503,114 @@ impl ShellWindow {
             }
         };
         Some(strip.into_any_element())
+    }
+
+    /// `true` when the building-only foreign map strip should show above the
+    /// workspace.
+    fn shows_foreign_map_banner(&self) -> bool {
+        self.ways_in.is_none()
+            && self.catch_up.is_none()
+            && !self.shows_parts()
+            && self.project.as_ref().is_some_and(|proj| proj.foreign)
+    }
+
+    /// Above a building-only project whose `.und/graph.db` was made by someone
+    /// else or for another folder (`!shows_parts && proj.foreign`): one plain
+    /// sentence explaining why their words are left out, plus a two-step
+    /// "Start fresh" / "Yes, start fresh" / "Keep map" control.
+    fn render_foreign_map_banner(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.shows_foreign_map_banner() {
+            return None;
+        }
+        let proj = self.project.as_ref()?;
+        let sentence = foreign_map_sentence(proj.from_folder.as_deref());
+        let actions = if self.foreign_fresh_asked {
+            let confirm = glass_button(
+                "foreign-confirm-fresh-btn",
+                "Yes, start fresh",
+                "",
+                true,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if std::mem::take(&mut this.foreign_fresh_asked) {
+                        if let Some(root) = this.project.as_ref().map(|proj| proj.root.clone()) {
+                            sound::play(Moment::Press);
+                            this.start_fresh_map(&root, cx);
+                        }
+                    }
+                }),
+            );
+            let keep = glass_button(
+                "foreign-keep-map-btn",
+                "Keep map",
+                "Esc",
+                false,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.foreign_fresh_asked = false;
+                    sound::play(Moment::View);
+                    cx.notify();
+                }),
+            );
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.0))
+                .child(confirm)
+                .child(keep)
+        } else {
+            let start_fresh = glass_button(
+                "foreign-start-fresh-btn",
+                foreign_start_fresh_label(proj.from_folder.as_deref()),
+                "",
+                true,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.foreign_fresh_asked = true;
+                    sound::play(Moment::Press);
+                    cx.notify();
+                }),
+            );
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .child(start_fresh)
+        };
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .border_b_1()
+                .border_color(rgba(theme.border_subtle))
+                .debug_selector(|| "foreign-map-banner".to_string())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.accent_warning))
+                        .child(sentence),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     fn render_welcome(
@@ -3946,6 +4107,7 @@ impl Render for ShellWindow {
                 .flex()
                 .flex_col()
                 .children(self.render_scan_over_project(&theme, window, cx))
+                .children(self.render_foreign_map_banner(&theme, window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -4364,6 +4526,24 @@ fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
         .text_size(px(13.0))
         .text_color(rgb(theme.accent_danger))
         .child(message.to_string())
+}
+
+/// The one plain sentence shown above a building-only project whose map was
+/// made by someone else or for another folder.
+fn foreign_map_sentence(from_folder: Option<&str>) -> String {
+    match from_folder {
+        Some(folder) => und_core::trust::from_elsewhere(folder),
+        None => und_core::trust::FOREIGN_MAP.to_string(),
+    }
+}
+
+/// The button words that offer to start fresh on a foreign map.
+fn foreign_start_fresh_label(from_folder: Option<&str>) -> &'static str {
+    if from_folder.is_some() {
+        "Start fresh here"
+    } else {
+        "Start fresh"
+    }
 }
 
 /// The "Make a new map" button under the sentence of a broken map, in a
