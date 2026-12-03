@@ -177,7 +177,7 @@ impl ShellWindow {
     /// Shows the code of a block in the tray at the bottom: its own
     /// lines, read from its file. A second click on the same block leaves
     /// it as it is.
-    fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
+    pub(super) fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
         if self.parts.block_code_at() == Some(block) {
             return;
         }

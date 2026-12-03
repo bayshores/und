@@ -1692,3 +1692,183 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// Everything on the picture that a click does something to answers the
+/// pointer: the hand shows and it lights up. A word lights the thing it
+/// names but shows no hand, and a block whose code already shows (a click
+/// on it does nothing) gets neither. At two sizes of the window (#313).
+#[gpui::test]
+fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    use und_core::layout_parts::{BlockRef, PartsItem};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("hand");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    // Points at `at` (inside the picture) and lets a frame be drawn.
+    let point_at = |cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        for _ in 0..3 {
+            step(cx);
+        }
+    };
+    // Where each thing can be pointed at: the middle of each hit, and the
+    // middle of each block's roof and each bridge.
+    let places = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("painted");
+            let to_window =
+                |x: f32, y: f32| gpui::point(gpui::px(origin.x + x), gpui::px(origin.y + y));
+            let mut places: Vec<gpui::Point<gpui::Pixels>> = memo
+                .hits
+                .iter()
+                .map(|hit| {
+                    to_window(
+                        hit.area.origin.x + hit.area.size.width / 2.0,
+                        hit.area.origin.y + hit.area.size.height / 2.0,
+                    )
+                })
+                .collect();
+            let view = memo.view.expect("a view");
+            let picture = window
+                .parts
+                .picture(&window.project.as_ref().unwrap().root)
+                .unwrap();
+            let scene = &picture.scene;
+            let mut items: Vec<PartsItem> = Vec::new();
+            for (g, ground) in scene.grounds.iter().enumerate() {
+                for (s, slab) in ground.slabs.iter().enumerate() {
+                    for b in 0..slab.blocks.len() {
+                        items.push(PartsItem::Block(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: b,
+                        }));
+                    }
+                }
+            }
+            items.extend((0..scene.bridges.len()).map(PartsItem::Bridge));
+            for item in items {
+                let a = scene.area(item);
+                let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+                places.push(to_window(p.x, p.y));
+            }
+            places
+        })
+    };
+    let expect = |target: Target| match target {
+        Target::Word(_) => (false, true),
+        _ => (true, true),
+    };
+    for size in [(1100.0, 720.0), (1600.0, 960.0)] {
+        cx.simulate_resize(gpui::size(gpui::px(size.0), gpui::px(size.1)));
+        for _ in 0..10 {
+            step(cx);
+        }
+        let mut seen: Vec<Target> = Vec::new();
+        for at in places(&window, cx) {
+            point_at(cx, at);
+            let (target, hand, lit) = window.read_with(cx, |window, _| {
+                (
+                    window.parts.target_at(at),
+                    window.parts.over_button(),
+                    window.parts.memo.borrow().pointed,
+                )
+            });
+            let Some(target) = target else {
+                continue;
+            };
+            if seen.contains(&target) {
+                continue;
+            }
+            seen.push(target);
+            let (wants_hand, wants_light) = expect(target);
+            assert_eq!(hand, wants_hand, "{size:?}: the hand over {target:?}");
+            assert_eq!(
+                lit == Some(target),
+                wants_light,
+                "{size:?}: the light on {target:?} (lit {lit:?})"
+            );
+        }
+        for kind in ["block", "bridge", "key"] {
+            assert!(
+                seen.iter().any(|t| match kind {
+                    "block" => matches!(t, Target::Block(_)),
+                    "bridge" => matches!(t, Target::Bridge(_)),
+                    _ => matches!(t, Target::Key(_)),
+                }),
+                "{size:?}: some {kind} was pointed at: {seen:?}"
+            );
+        }
+    }
+
+    // A block whose code shows: a click there does nothing, so it gets
+    // no hand and no light; empty canvas gets no hand.
+    let block = window.read_with(cx, |window, _| {
+        let picture = window
+            .parts
+            .picture(&window.project.as_ref().unwrap().root)
+            .unwrap();
+        let scene = &picture.scene;
+        (0..scene.grounds.len())
+            .flat_map(|g| {
+                (0..scene.grounds[g].slabs.len()).flat_map(move |s| {
+                    (0..scene.grounds[g].slabs[s].blocks.len()).map(move |b| BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    })
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut checked = false;
+    for at in block {
+        window.update(cx, |window, cx| window.open_parts_block(at, cx));
+        wait_for(&window, cx, "the code shows", |window| {
+            window.parts.block_code_at() == Some(at)
+        });
+        for _ in 0..20 {
+            step(cx);
+        }
+        let place = window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.unwrap();
+            let view = memo.view.unwrap();
+            let picture = window
+                .parts
+                .picture(&window.project.as_ref().unwrap().root)
+                .unwrap();
+            let scene = &picture.scene;
+            let a = scene.area(PartsItem::Block(at));
+            let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+            gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y))
+        });
+        point_at(cx, place);
+        let (target, hand, lit) = window.read_with(cx, |window, _| {
+            (
+                window.parts.target_at(place),
+                window.parts.over_button(),
+                window.parts.memo.borrow().pointed,
+            )
+        });
+        if target != Some(Target::Block(at)) {
+            continue;
+        }
+        assert!(!hand, "no hand over the block whose code shows");
+        assert_ne!(lit, Some(Target::Block(at)), "it does not light up");
+        checked = true;
+        break;
+    }
+    assert!(checked, "a block with its code showing was pointed at");
+    point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
+    assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
+}

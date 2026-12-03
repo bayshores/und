@@ -399,6 +399,9 @@ pub struct ModeNow {
     pub hover_feature: Option<usize>,
     /// How far its buttons have grown out of their drop (`None`: fully).
     pub hover_morph: Option<f32>,
+    /// The pointer is on a block, bridge or feature's name that a click
+    /// would do nothing to: it does not light up.
+    pub pointed_inert: bool,
     /// Seconds since following began, and the way and stop that ended with
     /// seconds since: how the code tray moves.
     pub tray: (Option<f32>, Option<(WayAt, usize, f32)>),
@@ -586,6 +589,7 @@ impl ModeNow {
             buttons: &self.buttons,
             hover_feature: self.hover_feature,
             hover_morph: self.hover_morph,
+            pointed_inert: self.pointed_inert,
             glass: self.glass,
             tray: crate::canvas::parts_tray::TrayMode {
                 since_begin: self.tray.0,
@@ -687,6 +691,8 @@ pub struct PartsMemo {
     pub hover_hull: Option<(usize, Bounds<f32>)>,
     /// The tray of code at rest, as the last frame drew it.
     pub tray: Option<Bounds<f32>>,
+    /// What the last frame lit as pointed at.
+    pub pointed: Option<Target>,
 }
 
 impl PartsMemo {
@@ -2003,6 +2009,9 @@ impl PartsState {
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
             hover_feature,
             hover_morph,
+            pointed_inert: self
+                .pointed
+                .is_some_and(|target| inert_kind(target) && !self.click_answers(target)),
             glass,
             tray: (
                 self.follow
@@ -2227,9 +2236,38 @@ impl PartsState {
         self.buttons.cannot_do(key, now);
     }
 
-    /// `true` while the pointer is on a button.
+    /// `true` while the pointer is on something a click does something
+    /// to: a button, or a block, bridge or feature's name that answers a
+    /// click. It shows a pointing hand.
     pub fn over_button(&self) -> bool {
-        matches!(self.pointed, Some(Target::Key(_)))
+        self.pointed
+            .is_some_and(|target| self.click_answers(target))
+    }
+
+    /// Whether a click on `target` does something now, as
+    /// `parts_released` would: a button presses; a feature's name walks
+    /// its feature; a block opens its code (on the found places, only a
+    /// found one is chosen); a bridge follows its request. A word only
+    /// lights the thing it names.
+    pub fn click_answers(&self, target: Target) -> bool {
+        let by_feature = self.shows_by_feature() && self.follow.is_none();
+        match target {
+            Target::Key(_) => true,
+            Target::Word(_) => false,
+            Target::Feature(_) => by_feature,
+            Target::Bridge(bridge) => self
+                .picture
+                .as_ref()
+                .is_some_and(|(_, picture)| picture.ways.get(bridge).is_some_and(Option::is_some)),
+            Target::Block(_) if by_feature => true,
+            Target::Block(block) => match self.found.as_ref() {
+                Some(found) => found
+                    .places
+                    .iter()
+                    .any(|place| place.on == StopOn::Block(block)),
+                None => self.block_code_at() != Some(block),
+            },
+        }
     }
 
     /// How far a glide that began at `began` has come, 0 to 1, before
@@ -3955,4 +3993,13 @@ mod feature_screens {
             }
         }
     }
+}
+
+/// The kinds of things that light up when pointed at only when a click
+/// on them does something (a word always lights the thing it names).
+fn inert_kind(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Block(_) | Target::Bridge(_) | Target::Feature(_)
+    )
 }
