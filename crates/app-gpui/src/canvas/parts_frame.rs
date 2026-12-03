@@ -303,7 +303,7 @@ pub enum ActionKey {
     Stop,
     /// After a failed run, Enter: runs the agent again.
     TryAgain,
-    /// After a failed run, Esc: the exact picture.
+    /// After a failed run, Esc: "Not now", the exact picture as it shows.
     ShowExact,
     /// Next to a selected feature's name, Enter: walks that feature.
     WalkThis,
@@ -486,7 +486,7 @@ impl ActionKey {
             ActionKey::OtherAgent => "Other agent",
             ActionKey::Stop => "Stop",
             ActionKey::TryAgain => "Try again",
-            ActionKey::ShowExact => "Exact picture",
+            ActionKey::ShowExact => "Not now",
         }
     }
 
