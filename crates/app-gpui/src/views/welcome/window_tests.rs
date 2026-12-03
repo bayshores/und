@@ -126,10 +126,12 @@ impl Drop for SampleProject {
 }
 
 /// Lets the window's own work run: timers, the reading of the project,
-/// and a redraw.
+/// and a redraw. GPUI's clock and the picture's (`crate::clock`) move on
+/// by one frame together.
 fn step(cx: &mut VisualTestContext) {
     cx.update(|window, _| window.refresh());
     cx.executor().advance_clock(Duration::from_millis(40));
+    crate::clock::advance(Duration::from_millis(40));
     cx.run_until_parked();
 }
 
@@ -145,7 +147,8 @@ fn wait_for(
             return;
         }
         step(cx);
-        // The camera's glide and Git run on the real clock.
+        // Git and the reading of the project run on their own threads, on
+        // the real clock; the picture's motion does not wait for it.
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("never happened: {what}");
@@ -1639,11 +1642,14 @@ fn one_click_does_the_main_thing(size: (f32, f32), name: &str, cx: &mut TestAppC
                 window.project.as_mut().unwrap().selected_file_id = None;
                 window.parts.clear_block_code();
             });
-            // The sheet that shows a file slides in and out and moves the
-            // picture: let it finish before the picture is looked at.
-            for _ in 0..40 {
+            // The tray that shows a file slides out and moves the picture:
+            // let it finish before the picture is looked at.
+            step(cx);
+            wait_for(&window, cx, "the picture stands still again", |window| {
+                !window.parts.keeps_moving(true, true) && !window.parts.tray_leaving()
+            });
+            for _ in 0..3 {
                 step(cx);
-                std::thread::sleep(Duration::from_millis(10));
             }
             let (block, place) = window.read_with(cx, |window, _| scan(window))[n];
             let file = window.read_with(cx, |window, _| {
