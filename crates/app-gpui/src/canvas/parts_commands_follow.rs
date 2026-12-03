@@ -9,7 +9,7 @@ use gpui::Hsla;
 
 use crate::canvas::parts::{PartsPicture, PartsState, WayAt};
 use crate::canvas::parts_commands::tests::{folder, picture_of};
-use crate::canvas::parts_follow::{build_panel, Following, PanelInput, StopOn, WaySource};
+use crate::canvas::parts_follow::{Following, StopOn, WaySource};
 use crate::canvas::parts_frame::{
     build_frame, ActionKey, DrawOp, Frame, FrameInput, Measure, PartsColors, Target, Thing,
     FIRST_CAMERA,
@@ -17,9 +17,6 @@ use crate::canvas::parts_frame::{
 use crate::canvas::parts_svg::{fonts_folder, to_svg, FontMeasure};
 use crate::theme::ThemeTokens;
 
-/// The reading panel's width and its gap to the picture, as in the app.
-const PANEL_WIDTH: f32 = 440.0;
-const PANEL_GAP: f32 = 6.0;
 const WINDOW: (f32, f32) = (1424.0, 838.0);
 
 fn colors() -> PartsColors {
@@ -76,16 +73,20 @@ fn frame_in(
     )
 }
 
-fn room_of(state: &PartsState) -> (f32, f32) {
-    room_in(state, WINDOW)
+/// The picture's room in `window`: all of it, also while following (the
+/// code is in the tray, `parts_tray`).
+fn room_in(_state: &PartsState, window: (f32, f32)) -> (f32, f32) {
+    window
 }
 
-/// The picture's room in `window`: beside the panel while following.
-fn room_in(state: &PartsState, window: (f32, f32)) -> (f32, f32) {
-    if state.follow.is_some() {
-        (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
-    } else {
-        window
+/// The step and the walk as if they began long ago: their motion is over.
+fn settle(state: &mut PartsState) {
+    if let Some(follow) = state.follow.as_mut() {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(30))
+            .unwrap();
+        follow.step_at = long_ago;
+        follow.began = long_ago;
     }
 }
 
@@ -129,28 +130,6 @@ fn flag_of(frame: &Frame, n: usize) -> Option<(Hsla, bool)> {
     Some((fill, ring))
 }
 
-/// The panel of the stop followed now, settled.
-fn panel_now(state: &PartsState, root: &Path, measure: &dyn Measure) -> Vec<DrawOp> {
-    let picture = state.picture(root).unwrap();
-    let follow = state.follow.unwrap();
-    let colors = colors();
-    build_panel(
-        &PanelInput {
-            following: Following {
-                way: picture.way(follow.way).unwrap(),
-                stop: follow.stop,
-                since: 30.0,
-                came_from: follow.came_from,
-            },
-            colors: &colors,
-            size: (PANEL_WIDTH, WINDOW.1),
-            reduce_motion: true,
-        },
-        measure,
-    )
-    .0
-}
-
 /// `true` when `text` is written as the app talks: no colon, and no
 /// capital outside code names, which are given.
 fn in_the_apps_voice(text: &str, code: &[&str]) -> bool {
@@ -178,10 +157,8 @@ fn following_a_command_lights_its_stops_in_order_and_reads_their_code() {
     let mut code_names = names.clone();
     code_names.push(&way.title);
     for at in 0..way.stops.len() {
+        settle(&mut state);
         let frame = frame_now(&state, &root, 30.0, true, &measure);
-        // The top line says the command as it is typed.
-        let top = said(&frame.ops, Thing::TopLine);
-        assert_eq!(top, format!("what happens when you run {}", way.title));
         // The stops light in order: passed ones green, this one white,
         // the ones ahead only outlined.
         for (n, stop) in way.stops.iter().enumerate() {
@@ -195,10 +172,10 @@ fn following_a_command_lights_its_stops_in_order_and_reads_their_code() {
                 std::cmp::Ordering::Greater => assert!(ring, "flag {n} is ahead at {at}"),
             }
         }
-        // The panel says the stop in the command's own words and shows
-        // the real line of its file, lit.
-        let panel = panel_now(&state, &root, &measure);
-        let sentence = said(&panel, Thing::PanelSentence);
+        // The title says the stop in the command's own words, and the tray
+        // shows the real line of its file, lit.
+        let panel = frame.ops.clone();
+        let sentence = said(&panel, Thing::TopLine);
         assert!(sentence.contains(&way.stops[at].name), "{sentence}");
         assert!(!sentence.contains("request"), "{sentence}");
         assert!(!sentence.contains("server"), "{sentence}");
@@ -215,13 +192,20 @@ fn following_a_command_lights_its_stops_in_order_and_reads_their_code() {
         let stop = &way.stops[at];
         let text = std::fs::read_to_string(root.join(&stop.path)).unwrap();
         let line = text.lines().nth(stop.line as usize - 1).unwrap().trim();
-        let code = said(&panel, Thing::PanelCode);
+        let lit = crate::canvas::parts_tray::code_lines(&stop.path, &stop.code, stop.line)
+            .into_iter()
+            .find(|code| code.lit)
+            .expect("the stop's line is in the tray");
+        let shown = lit.text();
+        let shown = shown.trim().trim_end_matches('…');
         assert!(
-            code.contains(line),
-            "the panel shows line {} of {}",
+            line.starts_with(shown),
+            "the tray shows line {} of {}: {shown}",
             stop.line,
             stop.path
         );
+        let code = said(&panel, Thing::PanelCode).replace(' ', "");
+        assert!(code.contains(&shown.replace(' ', "")), "{code}");
         assert!(panel.iter().any(|op| matches!(
             op,
             DrawOp::Rect {
@@ -229,7 +213,10 @@ fn following_a_command_lights_its_stops_in_order_and_reads_their_code() {
                 ..
             }
         )));
-        assert_eq!(said(&panel, Thing::PanelPlace), stop.path);
+        assert_eq!(
+            said(&panel, Thing::PanelPlace),
+            format!("{}:{}", stop.path, stop.line)
+        );
         state.step(1);
     }
 }
@@ -301,68 +288,63 @@ fn with_motion_less_a_step_shows_its_end_at_once() {
     let way = picture.ways[bridge].clone().unwrap();
     let colors = colors();
     let measure = FontMeasure::new(&fonts_folder());
-    let following = |since: f32| Following {
+    let commands = picture.commands.as_ref().unwrap();
+    let frame_at = |since: f32| {
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: WINDOW,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: crate::canvas::parts_frame::PartsMode {
+                    can_follow: true,
+                    following: Some(Following {
+                        way: &way,
+                        stop: 1,
+                        since,
+                        came_from: Some(0),
+                    }),
+                    commands: Some(&commands.pages[commands.page].said),
+                    tray: crate::canvas::parts_tray::TrayMode {
+                        since_begin: Some(30.0),
+                        leaving: None,
+                    },
+                    ..Default::default()
+                },
+            },
+            &measure,
+        )
+    };
+    // Only a short crossfade: done after `LESS_FADE`, and the title is the
+    // new step's from the first frame on, never two titles at once.
+    let settled = format!("{:?}", frame_at(30.0).ops);
+    let after = format!("{:?}", frame_at(crate::canvas::parts_tray::LESS_FADE).ops);
+    assert_eq!(after, settled);
+    let title = said(&frame_at(0.0).ops, Thing::TopLine);
+    assert_eq!(title, said(&frame_at(30.0).ops, Thing::TopLine));
+    let following = Following {
         way: &way,
         stop: 1,
-        since,
+        since: 0.0,
         came_from: Some(0),
     };
-    let input = |since: f32| PanelInput {
-        following: following(since),
-        colors: &colors,
-        size: (PANEL_WIDTH, WINDOW.1),
-        reduce_motion: true,
-    };
-    let at_once = format!("{:?}", build_panel(&input(0.0), &measure).0);
-    let settled = format!("{:?}", build_panel(&input(30.0), &measure).0);
-    assert_eq!(at_once, settled);
-    assert!(following(0.0).step_done(true) >= 1.0);
-    assert!(following(0.0).step_done(false) < 1.0);
+    assert!(following.step_done(true) >= 1.0);
+    assert!(following.step_done(false) < 1.0);
 }
 
-/// `svg` (the picture) with the panel's commands drawn at `x`.
-fn with_panel(svg: String, panel: &[DrawOp], x: f32) -> String {
-    let theme = ThemeTokens::static_noir();
-    let inner = to_svg(
-        panel,
-        PANEL_WIDTH,
-        WINDOW.1,
-        crate::canvas::parts_frame::color(theme.surface_sheet),
-        &fonts_folder(),
-    )
-    .replacen("<svg ", &format!("<svg x=\"{x}\" y=\"0\" "), 1);
-    svg.replace("</svg>\n", &format!("{inner}</svg>\n"))
-}
-
-/// The frame of `state` with its panel, as an SVG.
+/// The frame of `state`, as an SVG.
 fn svg_now(state: &PartsState, root: &Path, t: f32, reduce_motion: bool) -> String {
     let colors = colors();
     let fonts = fonts_folder();
     let measure = FontMeasure::new(&fonts);
     let frame = frame_now(state, root, t, reduce_motion, &measure);
-    let svg = to_svg(&frame.ops, WINDOW.0, WINDOW.1, colors.canvas, &fonts);
-    match state.follow {
-        Some(follow) => {
-            let picture = state.picture(root).unwrap();
-            let since = follow.step_at.elapsed().as_secs_f32();
-            let (panel, _) = build_panel(
-                &PanelInput {
-                    following: Following {
-                        way: picture.way(follow.way).unwrap(),
-                        stop: follow.stop,
-                        since,
-                        came_from: follow.came_from,
-                    },
-                    colors: &colors,
-                    size: (PANEL_WIDTH, WINDOW.1),
-                    reduce_motion,
-                },
-                &measure,
-            );
-            with_panel(svg, &panel, room_of(state).0 + PANEL_GAP)
-        }
-        None => svg,
-    }
+    to_svg(&frame.ops, WINDOW.0, WINDOW.1, colors.canvas, &fonts)
 }
 
 /// Writes a still of each stop of the first command of `fixtures/cli-rust`
@@ -647,6 +629,7 @@ fn while_a_command_is_followed_every_button_is_where_it_is_drawn_and_covers_no_n
             } else if stop > 1 {
                 state.step(1);
             }
+            settle(&mut state);
             let frame = frame_in(&state, &root, window, 30.0, true, &measure);
             let room = room_in(&state, window);
             let place = format!("stop {stop} in {window:?}");
