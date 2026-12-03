@@ -15,7 +15,7 @@ use und_core::explain::{
     MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
 };
 use und_core::store::Store;
-use und_core::trust::FOREIGN_MAP;
+use und_core::trust::NOT_YOURS;
 use und_core::{scan, ScanOptions};
 
 const KEYS: [&str; 3] = [
@@ -1095,7 +1095,7 @@ fn a_recipe_job_asks_nothing_when_it_cannot_ask() {
         .run(&AtomicBool::new(false), |e| events.push(e))
         .unwrap();
     let error = report.error.unwrap();
-    assert!(error.starts_with(FOREIGN_MAP), "{error}");
+    assert!(error.starts_with(NOT_YOURS), "{error}");
     assert_eq!(events, [JobEvent::Failed(error)]);
     assert!(!log.exists(), "no agent was asked");
     assert_eq!(runs(&project), runs_before, "no run was started");

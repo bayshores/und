@@ -17,7 +17,7 @@ pub fn import_theme_file(path: &Path) -> Result<ThemeTokens> {
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Imported Theme");
+        .unwrap_or("Imported theme");
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -669,7 +669,7 @@ fn clean_theme_name(raw: &str) -> String {
     let cleaned = raw.replace(['_', '-'], " ");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        "Imported Theme".to_string()
+        "Imported theme".to_string()
     } else {
         trimmed.to_string()
     }
