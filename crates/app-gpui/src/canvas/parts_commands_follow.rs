@@ -723,6 +723,57 @@ fn zooming_in_is_kept_when_a_ground_name_would_leave_the_window() {
     assert!((grown - 1.6).abs() < 0.02, "the picture grew {grown} times");
 }
 
+/// As the picture arrives, the line under the headline ("3 more commands
+/// aren't drawn here") never shows before the headline's words.
+#[test]
+fn the_line_under_the_headline_comes_after_it() {
+    use crate::canvas::parts_frame::PartsMode;
+    let measure = FontMeasure::new(&fonts_folder());
+    let colors = colors();
+    let root = folder("und");
+    let picture = picture_of(&root, "und");
+    let commands = picture.commands.as_ref().unwrap();
+    assert!(
+        commands.pages.len() > 1,
+        "und leaves commands for a next page"
+    );
+    let mut t = 0.0;
+    while t < 4.0 {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: WINDOW,
+                t,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    commands: Some(&commands.pages[commands.page].said),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let shown = |thing: Thing| {
+            frame.ops.iter().any(|op| {
+                matches!(op, DrawOp::Text { what, color, .. } if *what == thing && color.a > 0.0)
+            })
+        };
+        if shown(Thing::Mark) {
+            assert!(
+                shown(Thing::TopLine),
+                "at {t:.2} s the line shows before the headline"
+            );
+        }
+        t += 0.05;
+    }
+}
+
 /// With a block's code open in the tray the picture is smaller: on und
 /// itself no sign covers another sign or a name, at every size, and the
 /// block's own sign stays.
