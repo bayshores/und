@@ -69,7 +69,7 @@ pub fn map_of(path: &Path) -> Result<Store> {
     let report = rescan(&root, None)?;
     let store = Store::open(&report.db_path)?;
     if !store.is_mine() {
-        return Err(und_core::trust::NotYours.into());
+        return Err(store.refusal());
     }
     Ok(store)
 }

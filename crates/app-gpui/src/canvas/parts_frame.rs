@@ -1232,6 +1232,9 @@ pub struct PartsMode<'a> {
     pub foreign: bool,
     /// "Start fresh" was pressed once: the row asks for a yes.
     pub fresh_asked: bool,
+    /// The person's own map, made for the project in this other folder:
+    /// the sentence names it, and the button says "Start fresh here".
+    pub from_folder: Option<&'a str>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The request being followed.
@@ -3747,11 +3750,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // and the row offers to start fresh.
     let foreign = mode.foreign && following.is_none() && found.is_none() && mode.run.is_none();
     let foreign_note = foreign.then(|| {
-        vec![Piece::plain(
-            und_core::trust::FOREIGN_MAP,
-            colors.warning,
-            NOTE_SIZE,
-        )]
+        let said = match mode.from_folder {
+            Some(folder) => und_core::trust::from_elsewhere(folder),
+            None => und_core::trust::FOREIGN_MAP.to_string(),
+        };
+        vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
     });
     let mark = mark
         .or(said_mark)
@@ -3948,6 +3951,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         ActionKey::LightUp if next_light.is_some() => next_light
             .map(|(name, _)| format!("Light up {name}"))
             .unwrap_or_default(),
+        ActionKey::StartFresh if mode.from_folder.is_some() => "Start fresh here".to_string(),
         ActionKey::OtherCommands if commands.is_some() => {
             commands.map(CommandWords::next_words).unwrap_or_default()
         }
@@ -7687,7 +7691,7 @@ mod tests {
     fn a_map_someone_else_made_says_so_and_offers_to_start_fresh() {
         let picture = picture();
         let colors = colors();
-        let frame_for = |foreign: bool, fresh_asked: bool| {
+        let frame_from = |foreign: bool, fresh_asked: bool, from_folder: Option<&str>| {
             let input = FrameInput {
                 scene: &picture.scene,
                 words: &picture.words,
@@ -7703,11 +7707,13 @@ mod tests {
                     can_follow: true,
                     foreign,
                     fresh_asked,
+                    from_folder,
                     ..PartsMode::default()
                 },
             };
             build_frame(&input, &CharMeasure)
         };
+        let frame_for = |foreign: bool, fresh_asked: bool| frame_from(foreign, fresh_asked, None);
         let keys = |frame: &Frame| -> Vec<ActionKey> {
             frame
                 .hits
@@ -7737,6 +7743,15 @@ mod tests {
         let asked = frame_for(true, true);
         assert_eq!(keys(&asked), [ActionKey::SureFresh, ActionKey::KeepMap]);
         assert_eq!(ActionKey::SureFresh.words(), "Yes, start fresh");
+
+        // The person's own map of another folder names that folder.
+        let copied = frame_from(true, false, Some("/work/first"));
+        let said = texts(&copied, |_| true).join(" ");
+        assert!(
+            said.contains(&und_core::trust::from_elsewhere("/work/first")),
+            "{said}"
+        );
+        assert!(said.contains("Start fresh here"), "{said}");
 
         let mine = frame_for(false, false);
         let said = texts(&mine, |_| true).join(" ");
@@ -8189,6 +8204,7 @@ mod tests {
                 can_follow: true,
                 foreign: false,
                 fresh_asked: false,
+                from_folder: None,
                 selected: None,
                 following: Some(Following {
                     way: picture.ways[bridge].as_ref().unwrap(),

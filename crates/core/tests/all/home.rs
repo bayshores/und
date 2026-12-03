@@ -1,0 +1,328 @@
+//! A map is bound to its project folder (#398): a `.und` folder copied
+//! from one of the person's projects into another shows nothing of the
+//! first one there, a moved project keeps its map, and nothing is deleted
+//! on the way.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rusqlite::Connection;
+use und_core::explain::{apply_features, RecipeEdits, ShownBy, Words};
+use und_core::store::Store;
+use und_core::trust::FromElsewhere;
+use und_core::{scan, ScanOptions};
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let done = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .expect("git is needed for this test");
+    assert!(
+        done.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+/// Makes `folder` a repository with one commit named `message`.
+fn git_repo(folder: &Path, message: &str) {
+    git(folder, &["init", "-q"]);
+    git(folder, &["add", "-A"]);
+    git(folder, &["commit", "-q", "-m", message]);
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name)
+}
+
+fn answer() -> String {
+    fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/explain/good.json"))
+        .unwrap()
+}
+
+/// One test's folder.
+struct Work(PathBuf);
+
+impl Work {
+    fn new(test: &str) -> Work {
+        let work = crate::own_file::own_path(&format!("home-{test}"));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        Work(work)
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scan_at(root: &Path) {
+    scan(&ScanOptions {
+        root: root.to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+}
+
+fn store(root: &Path) -> Store {
+    Store::open(&Store::default_path(root)).unwrap()
+}
+
+/// Scans the project in `root` and stores the canned answer, a rename,
+/// a lesson and the person's choices in its map.
+fn explain(root: &Path) {
+    scan_at(root);
+    let mut store = store(root);
+    assert!(store.is_mine());
+    apply_features(&mut store, &answer(), "Claude Code").unwrap();
+    store
+        .rename_feature("looking-at-past-scans", Some("my scans"))
+        .unwrap();
+    let hash = store.file_hashes().unwrap()["src/api.ts"].clone();
+    store.save_lesson("src/api.ts", &hash, "a lesson").unwrap();
+    store.set_words(Words::Programmer).unwrap();
+}
+
+fn copy_map(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to.join(".und"));
+    copy_folder(&from.join(".und"), &to.join(".und"));
+}
+
+fn count(root: &Path, table: &str) -> i64 {
+    Connection::open(Store::default_path(root))
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// Every row an agent or the person wrote, to check that nothing went.
+fn words(root: &Path) -> Vec<i64> {
+    [
+        "features",
+        "feature_files",
+        "feature_edits",
+        "explain_runs",
+        "lessons",
+    ]
+    .iter()
+    .map(|table| count(root, table))
+    .collect()
+}
+
+/// The map from `from` shows nothing of itself in `root`, names `from`,
+/// and refuses every write without deleting anything.
+fn shows_nothing_and_keeps_all(root: &Path, from: &Path) {
+    let before = words(root);
+    let mut store = store(root);
+    assert!(!store.is_mine());
+    let folder = store.made_for_folder().expect("made for another folder");
+    // The full path of the first folder (it may be gone since).
+    assert_eq!(Path::new(folder).file_name(), from.file_name());
+    assert!(Path::new(folder).is_absolute());
+    assert!(store.features().unwrap().is_empty());
+    assert!(store.explained().unwrap().is_none());
+    // The trail, pins, marks and screenshots go by the map's id, which is
+    // not given out for it here.
+    assert_eq!(und_core::und_folder::map_if_mine(root).unwrap(), None);
+    assert!(store.lessons().unwrap().is_empty());
+    assert_eq!(store.words().unwrap(), Words::Plain);
+    assert!(!store
+        .refusal()
+        .to_string()
+        .contains("someone else made the map"));
+    let results = [
+        store.rename_feature("looking-at-past-scans", Some("x")),
+        store.hide_feature("looking-at-past-scans", true),
+        store.move_function("src/api.ts#listScans", "uploading-a-video"),
+        store.set_words(Words::Plain),
+        store.set_shown_by(ShownBy::Folder),
+        store.set_recipe_edits(&RecipeEdits::default()),
+        store.save_lesson("src/api.ts", "hash", "another lesson"),
+        apply_features(&mut store, &answer(), "Claude Code").map(|_| ()),
+    ];
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(error.is::<FromElsewhere>(), "{error}");
+    }
+    drop(store);
+    assert_eq!(words(root), before, "nothing was deleted or written");
+}
+
+#[test]
+fn a_map_copied_between_two_unrelated_repositories_shows_nothing() {
+    let work = Work::new("unrelated");
+    let (a, b) = (work.at("a"), work.at("b"));
+    copy_folder(&fixture("webapp"), &a);
+    git_repo(&a, "the web app");
+    copy_folder(&fixture("typescript"), &b);
+    git_repo(&b, "the shapes");
+    explain(&a);
+    copy_map(&a, &b);
+
+    // Before any scan of the copy: nothing of the first shows.
+    shows_nothing_and_keeps_all(&b, &a);
+    // After it, still nothing; the exact map is the second project's.
+    scan_at(&b);
+    shows_nothing_and_keeps_all(&b, &a);
+    let graph = store(&b).load_graph().unwrap();
+    assert!(graph.nodes.iter().any(|n| n.id == "src/store.ts#Store"));
+    // The first project keeps everything.
+    let first = store(&a);
+    assert!(first.is_mine());
+    assert_eq!(first.features().unwrap().len(), 3);
+}
+
+#[test]
+fn two_repositories_from_one_template_are_two_projects() {
+    let work = Work::new("template");
+    let (a, b) = (work.at("a"), work.at("b"));
+    copy_folder(&fixture("webapp"), &a);
+    git_repo(&a, "start from the template");
+    copy_folder(&fixture("webapp"), &b);
+    git_repo(&b, "start from the template, again");
+    explain(&a);
+    copy_map(&a, &b);
+    // The same code, but another history: git says another project.
+    scan_at(&b);
+    shows_nothing_and_keeps_all(&b, &a);
+}
+
+#[test]
+fn a_fork_keeps_the_map_at_once() {
+    let work = Work::new("fork");
+    let (a, b) = (work.at("a"), work.at("b"));
+    copy_folder(&fixture("webapp"), &a);
+    git_repo(&a, "the web app");
+    let clone = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&a)
+        .arg(&b)
+        .output()
+        .unwrap();
+    assert!(clone.status.success());
+    explain(&a);
+    copy_map(&a, &b);
+    // The same first commit and place: the same project, before a scan.
+    let store = store(&b);
+    assert!(store.is_mine());
+    assert_eq!(store.made_for_folder(), None);
+    assert_eq!(store.features().unwrap().len(), 3);
+}
+
+#[test]
+fn another_folder_of_one_repository_is_another_project() {
+    let work = Work::new("monorepo");
+    let repo = work.at("repo");
+    let (a, b) = (repo.join("packages/a"), repo.join("packages/b"));
+    copy_folder(&fixture("webapp"), &a);
+    copy_folder(&fixture("typescript"), &b);
+    git_repo(&repo, "two packages");
+    explain(&a);
+    copy_map(&a, &b);
+    scan_at(&b);
+    shows_nothing_and_keeps_all(&b, &a);
+}
+
+#[test]
+fn a_project_moved_inside_its_repository_keeps_its_map_after_a_scan() {
+    let work = Work::new("moved-in-repo");
+    let repo = work.at("repo");
+    let a = repo.join("packages/a");
+    copy_folder(&fixture("webapp"), &a);
+    git_repo(&repo, "one package");
+    explain(&a);
+    let moved = repo.join("apps/a");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&a, &moved).unwrap();
+    scan_at(&moved);
+    let store = store(&moved);
+    assert!(store.is_mine());
+    assert_eq!(store.features().unwrap().len(), 3);
+}
+
+#[test]
+fn a_project_moved_without_git_keeps_its_map_after_a_scan() {
+    let work = Work::new("moved");
+    let (a, moved) = (work.at("a"), work.at("moved"));
+    copy_folder(&fixture("webapp"), &a);
+    explain(&a);
+    fs::rename(&a, &moved).unwrap();
+    // Before the scan nothing tells that it is the same project.
+    assert!(!store(&moved).is_mine());
+    // The scan finds the same code: it is bound here, nothing lost.
+    scan_at(&moved);
+    let store = store(&moved);
+    assert!(store.is_mine());
+    assert_eq!(store.made_for_folder(), None);
+    let explained = store.explained().unwrap().unwrap();
+    assert_eq!(explained.features[1].name, "my scans");
+    assert_eq!(store.words().unwrap(), Words::Programmer);
+    assert_eq!(store.lessons().unwrap().len(), 1);
+}
+
+#[test]
+fn a_project_moved_and_rewritten_asks_and_deletes_nothing() {
+    let work = Work::new("rewritten");
+    let (a, moved) = (work.at("a"), work.at("moved"));
+    copy_folder(&fixture("webapp"), &a);
+    explain(&a);
+    fs::rename(&a, &moved).unwrap();
+    // Most of the code is new.
+    fs::remove_dir_all(moved.join("src")).unwrap();
+    fs::remove_dir_all(moved.join("backend")).unwrap();
+    copy_folder(&fixture("typescript").join("src"), &moved.join("src"));
+    scan_at(&moved);
+    shows_nothing_and_keeps_all(&moved, &a);
+    // Starting fresh moves the old map aside; nothing is deleted.
+    Store::start_fresh(&Store::default_path(&moved)).unwrap();
+    let aside = fs::read_dir(moved.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count();
+    assert_eq!(aside, 1);
+    scan_at(&moved);
+    assert!(store(&moved).is_mine());
+}

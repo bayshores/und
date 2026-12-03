@@ -142,7 +142,7 @@ pub const NOT_A_COMMIT_NAME: &str = "is not a commit name";
 pub const NO_COMMIT_CALLED: &str = "git knows no commit called";
 
 /// Run git in the project folder and return what it printed.
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     // `core.fsmonitor` in a repository's settings can name a program for
     // git to start. A project somebody else made must not get to do that.
     let output = match Command::new("git")

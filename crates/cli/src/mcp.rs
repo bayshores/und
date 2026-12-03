@@ -222,7 +222,7 @@ impl Server {
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
         if !store.is_mine() {
-            return Err(und_core::trust::NotYours.into());
+            return Err(store.refusal());
         }
         if tool == "explain_task" {
             let index = GraphIndex::new(store.load_graph()?);
@@ -283,7 +283,7 @@ impl Server {
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
         if !store.is_mine() {
-            return Err(und_core::trust::NotYours.into());
+            return Err(store.refusal());
         }
         let function = crate::screens::function_id(&store, function)?;
         let shelf = match &self.shelf {

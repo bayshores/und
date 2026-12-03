@@ -611,7 +611,7 @@ fn run_scan(
     print_report(&report);
     let store = Store::open(&report.db_path)?;
     if !store.is_mine() {
-        println!("\n{}", und_core::trust::NotYours);
+        println!("\n{}", store.refusal());
     }
     if store.take_dropped_words()? {
         println!("\n{}", und_core::trust::DROPPED_WORDS);
@@ -751,7 +751,7 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
     let store = Store::open(&db_path)?;
     // Not scanned here: what a foreign map holds is not shown.
     if !store.is_mine() {
-        return Err(und_core::trust::NotYours.into());
+        return Err(store.refusal());
     }
     print!("{}", query_text(what, &store, name)?);
     Ok(())

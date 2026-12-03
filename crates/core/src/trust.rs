@@ -12,9 +12,14 @@
 //! person's key. A database is this person's when its seal fits their key.
 //! A copied database carries its id and seal, but not the key.
 //!
-//! A known limit: the seal binds the id only, so a database the person
-//! made and then published (with its seal) reads as theirs again when it
-//! comes back, also after someone else changed it. This is rare: und
+//! After the person's first scan, the seal binds the project folder too
+//! (`home.rs`), so the person's own map copied into another of their
+//! projects is not shown there as that project's.
+//!
+//! A known limit: the seal binds the id and the folder only, so a
+//! database the person made and then published (with its seal) reads as
+//! theirs again when it comes back to the same folder, also after someone
+//! else changed it. This is rare: und
 //! writes `.und/.gitignore` holding `*`, so a `.und` folder is not
 //! committed unless someone forces it.
 
@@ -33,7 +38,33 @@ pub const FOREIGN_MAP: &str =
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
 pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
-/// The command that deletes such a map and makes the person's own.
+/// The sentence und says about the person's own map that was made for
+/// the project in `folder`, another folder than this one: a `.und` folder
+/// copied from one project into another (`Store::made_for_folder`).
+pub fn from_elsewhere(folder: &str) -> String {
+    format!("this map was made for the project in {folder}, so und shows none of its features, screenshots, trail or pins here")
+}
+
+/// The error of a write into the person's own map that was made for
+/// another folder (`from_elsewhere`). Nothing was written or deleted.
+#[derive(Debug)]
+pub struct FromElsewhere {
+    pub folder: String,
+}
+
+impl std::fmt::Display for FromElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. run `{FRESH_COMMAND}` to start a map of this folder's own; the old map is kept aside",
+            from_elsewhere(&self.folder)
+        )
+    }
+}
+
+impl std::error::Error for FromElsewhere {}
+
+/// The command that moves such a map aside and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
 /// The file name of the key inside the settings folder.
@@ -250,6 +281,14 @@ impl PersonKey {
     /// The seal of a database id under this key.
     pub(crate) fn seal(&self, id: &str) -> String {
         blake3::keyed_hash(&self.0, format!("und map {id}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// The seal of a database id bound to the project folder `home`
+    /// (`home::Home::text`): a copy in another folder does not fit it.
+    pub(crate) fn seal_home(&self, id: &str, home: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und map {id}\n{home}").as_bytes())
             .to_hex()
             .to_string()
     }
