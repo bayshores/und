@@ -27,7 +27,7 @@ use crate::model::{
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 14;
+pub const EXTRACTOR_VERSION: u32 = 16;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -230,9 +230,9 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
 
     let mut parser = Parser::new();
     parser.set_language(&spec.language)?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| anyhow!("tree-sitter could not parse the file"))?;
+    let tree = parser.parse(source, None).ok_or_else(|| {
+        anyhow!("und could not read the structure of this file (the parser tree-sitter gave up)")
+    })?;
 
     let mut facts = FileFacts {
         doc: file_doc(tree.root_node(), bytes, spec.hooks),

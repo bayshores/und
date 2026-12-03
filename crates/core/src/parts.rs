@@ -375,7 +375,15 @@ fn place_of(file: &PartFile, manifests: &[Manifest]) -> Place {
             .filter(|(_, manifest)| file.path.starts_with(&manifest.folder))
             .max_by_key(|(_, manifest)| manifest.folder.len())
     };
-    let owner = around(true).or_else(|| around(false));
+    let owner = around(true).or_else(|| around(false)).or_else(|| {
+        matches!(file.language, Some("html" | "css")).then(|| {
+            manifests
+                .iter()
+                .enumerate()
+                .filter(|(_, manifest)| manifest.folder.is_empty())
+                .max_by_key(|(_, manifest)| manifest.program)
+        })?
+    });
     let base = owner.map_or("", |(_, manifest)| manifest.folder.as_str());
     let first = file.path[base.len()..]
         .split_once('/')

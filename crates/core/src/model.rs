@@ -113,6 +113,8 @@ pub enum CobraRef {
     /// A name this file does not define: a variable or function of
     /// another file of the package, or of no file at all.
     Name(String),
+    /// A function in another Go package: `repoCmd.NewCmdRepo()`.
+    Qualified { qualifier: String, name: String },
     /// A name this file gives to more than one command.
     Unknown,
 }

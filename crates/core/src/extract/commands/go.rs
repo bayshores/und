@@ -215,20 +215,31 @@ pub(crate) fn find(root: Node, bytes: &[u8]) -> Option<RawCobra> {
             }),
             "call_expression" => {
                 let function = node.child_by_field_name("function")?;
-                if function.kind() != "identifier" {
-                    return None;
+                match function.kind() {
+                    "identifier" => {
+                        let name = text(function, bytes);
+                        Some(match functions.get(name) {
+                            Some(&at) => here(at),
+                            None => CobraRef::Name(name.to_string()),
+                        })
+                    }
+                    "selector_expression" => {
+                        let operand = function.child_by_field_name("operand")?;
+                        let field = function.child_by_field_name("field")?;
+                        (operand.kind() == "identifier").then(|| CobraRef::Qualified {
+                            qualifier: text(operand, bytes).to_string(),
+                            name: text(field, bytes).to_string(),
+                        })
+                    }
+                    _ => None,
                 }
-                let name = text(function, bytes);
-                Some(match functions.get(name) {
-                    Some(&at) => here(at),
-                    None => CobraRef::Name(name.to_string()),
-                })
             }
             _ => literal_of(node, &literals).map(here),
         }
     };
 
-    // Who is added to whom: `parent.AddCommand(child, ..)`.
+    // Who is added to whom: `parent.AddCommand(child, ..)` or
+    // `cmdutil.AddGroup(parent, title, child, ..)`.
     let mut adds = Vec::new();
     for call in all.iter().filter(|node| node.kind() == "call_expression") {
         let Some(function) = call
@@ -240,18 +251,29 @@ pub(crate) fn find(root: Node, bytes: &[u8]) -> Option<RawCobra> {
         let Some(field) = function.child_by_field_name("field") else {
             continue;
         };
-        if text(field, bytes) != "AddCommand" {
-            continue;
-        }
-        let parent = function
-            .child_by_field_name("operand")
-            .and_then(&reference)
-            .filter(|parent| *parent != CobraRef::Unknown);
         let Some(arguments) = call.child_by_field_name("arguments") else {
             continue;
         };
         let mut cursor = arguments.walk();
-        for argument in arguments.named_children(&mut cursor) {
+        let args: Vec<Node> = arguments.named_children(&mut cursor).collect();
+        let (parent, children) = match text(field, bytes) {
+            "AddCommand" => (
+                function
+                    .child_by_field_name("operand")
+                    .and_then(&reference)
+                    .filter(|parent| *parent != CobraRef::Unknown),
+                args.as_slice(),
+            ),
+            "AddGroup" if args.len() >= 3 => {
+                let Some(parent) = reference(args[0]).filter(|parent| *parent != CobraRef::Unknown)
+                else {
+                    continue;
+                };
+                (Some(parent), &args[2..])
+            }
+            _ => continue,
+        };
+        for &argument in children {
             if let Some(child) = reference(argument) {
                 adds.push(CobraAdd {
                     parent: parent.clone(),

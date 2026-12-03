@@ -1,25 +1,25 @@
-summary: It holds code in , code in internal/ and code in store/.
+summary: It holds a command-line tool.
 
 {
   "source": "generated",
   "steps": [
     {
       "title": "What this project is",
-      "text": "A tiny Go project. The tests scan it and check how much of it gets linked. It holds code in , code in internal/ and code in store/.",
+      "text": "A tiny Go project. The tests scan it and check how much of it gets linked. It holds a command-line tool.",
       "node": null,
       "view": "root",
       "page": "about"
     },
     {
       "title": "Its parts",
-      "text": "Top-level code: code files in the project's own folder. internal/, in `internal/`: code in internal/. store/, in `store/`: code in store/. Beside them: Tests (1 file) and Docs (1 file). An arrow from one box to another means the first uses the second.",
+      "text": "Command-line tool: a program people run by typing a command in a terminal. Beside it: Tests (1 file), Settings (1 file) and Docs (1 file). An arrow from one box to another means the first uses the second.",
       "node": null,
       "view": "root",
       "page": "parts"
     },
     {
       "title": "Where it starts",
-      "text": "The top-level code starts in `main.go`. A start is a good first file to read: the rest of the program is reached from there.",
+      "text": "The command-line tool starts in `main.go`. A start is a good first file to read: the rest of the program is reached from there.",
       "node": null,
       "view": "root",
       "page": "starts"
@@ -31,7 +31,7 @@ summary: It holds code in , code in internal/ and code in store/.
       "view": "layer:test"
     }
   ],
-  "explain": "A tiny Go project. It holds code in , code in internal/ and code in store/. The top-level code starts in main.go. 1 test file checks it."
+  "explain": "A tiny Go project. It holds a command-line tool. The command-line tool starts in main.go. 1 test file checks it."
 }
 
 [
