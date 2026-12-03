@@ -1736,11 +1736,139 @@ mod tests {
                     continue;
                 };
                 for op in &shown.ops {
-                    if !matches!(op.what(), Thing::GroundName(_)) {
+                    if !matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
                         continue;
                     }
                     let b = crate::canvas::parts_frame::op_bounds(op, &measure).unwrap();
                     // Sample the line: no point of it inside the name.
+                    for k in 0..=100 {
+                        let s = k as f32 / 100.0;
+                        let p = (from.x + (to.x - from.x) * s, from.y + (to.y - from.y) * s);
+                        assert!(
+                            !(p.0 > b.origin.x
+                                && p.0 < b.origin.x + b.size.width
+                                && p.1 > b.origin.y
+                                && p.1 < b.origin.y + b.size.height),
+                            "{} {room:?}: the leader runs through {op:?}",
+                            code.path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_leader_to_the_tray_crosses_no_file_name_on_a_crowded_app() {
+        // #512: When many file names lie between a chosen block and the code
+        // tray so no straight ray avoids them all, the leader still crosses
+        // no file name or ground name (any crossed file name moves or is left
+        // out).
+        let measure = FontMeasure::new(&fonts_folder());
+        let mut owned: Vec<(String, String)> = Vec::new();
+        let mut imports = String::new();
+        let mut calls = String::new();
+        for name in [
+            "UserActionsMenu",
+            "AppSidebar",
+            "DeleteUser",
+            "EditUser",
+            "UserSettings",
+            "DeleteAccount",
+            "Dashboard",
+            "Login",
+            "SignUp",
+            "Admin",
+            "Items",
+            "Layout",
+        ] {
+            imports.push_str(&format!("import {{ {name} }} from './{name}';\n"));
+            calls.push_str(&format!("  {name}();\n"));
+            owned.push((
+                format!("src/{name}.tsx"),
+                format!(
+                    "import {{ fetchUsers }} from './sdk.gen';\n\
+                     export function {name}() {{ return fetchUsers(); }}\n\
+                     export function {name}Detail() {{ return fetchUsers(); }}\n"
+                ),
+            ));
+        }
+        let main = format!("{imports}export function start() {{\n{calls}}}\nstart();\n");
+        let mut files: Vec<(&str, &str)> = vec![
+            (
+                "package.json",
+                "{ \"name\": \"many-files-tray\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+            ),
+            ("src/main.tsx", main.as_str()),
+            (
+                "src/sdk.gen.ts",
+                "export async function fetchUsers() { return fetch('/users'); }\n\
+                 export async function updateUser() { return fetch('/users/me', { method: 'PATCH' }); }\n",
+            ),
+            (
+                "backend/pyproject.toml",
+                "[project]\nname = \"srv\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+            ),
+            ("backend/app/__init__.py", ""),
+            (
+                "backend/app/main.py",
+                "from fastapi import FastAPI\nfrom .users import router\napp = FastAPI()\napp.include_router(router)\n",
+            ),
+            (
+                "backend/app/users.py",
+                "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/users')\ndef read_users(): return []\n@router.patch('/users/me')\ndef update_user(): return {}\n",
+            ),
+        ];
+        for (path, text) in &owned {
+            files.push((path.as_str(), text.as_str()));
+        }
+        let (_root, picture, index) =
+            crate::canvas::parts::sample::picture_and_index("many-files-tray", &[&files]);
+        let mut codes = Vec::new();
+        for (g, ground) in picture.scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                for (b, block) in slab.blocks.iter().enumerate() {
+                    let node = &index.nodes()[block.node];
+                    let Some(path) = node.path.as_deref() else {
+                        continue;
+                    };
+                    let Some((_, text)) = files.iter().find(|(p, _)| *p == path) else {
+                        continue;
+                    };
+                    codes.push(BlockCode::of(
+                        und_core::layout_parts::BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: b,
+                        },
+                        path,
+                        text,
+                        node.start_line,
+                        node.end_line,
+                    ));
+                }
+            }
+        }
+        assert!(codes.len() >= 10, "{} codes", codes.len());
+        for room in [(1100.0_f32, 720.0_f32), (1424.0, 838.0), (1920.0, 1080.0)] {
+            for code in &codes {
+                let shown = block_frame(&picture, code, 0, 30.0, false, room, true, &measure);
+                let Some((from, to)) = shown.ops.iter().find_map(|op| match op {
+                    DrawOp::Line {
+                        from,
+                        to,
+                        what: Thing::TrayLeader,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                for op in &shown.ops {
+                    if !matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
+                        continue;
+                    }
+                    let b = crate::canvas::parts_frame::op_bounds(op, &measure).unwrap();
                     for k in 0..=100 {
                         let s = k as f32 / 100.0;
                         let p = (from.x + (to.x - from.x) * s, from.y + (to.y - from.y) * s);
