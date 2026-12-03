@@ -1491,4 +1491,55 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn while_a_walk_s_tray_flows_back_the_buttons_wait_for_it() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let (_, picture) = crate::canvas::parts::sample::picture("tray-leaving");
+        let bridge = picture.first_way().unwrap();
+        for rm in [false, true] {
+            let gone = if rm { LESS_FADE } else { MORPH_OUT };
+            let shown_buttons = |since: f32| -> usize {
+                let frame = frame_of(
+                    &picture,
+                    bridge,
+                    0,
+                    (1424.0, 838.0),
+                    since,
+                    true,
+                    rm,
+                    &measure,
+                );
+                frame
+                    .ops
+                    .iter()
+                    .filter(
+                        |op| matches!(op, DrawOp::Button { drawing, .. } if drawing.opacity > 0.0),
+                    )
+                    .count()
+            };
+            assert_eq!(
+                shown_buttons(0.02),
+                0,
+                "Motion: Less {rm}: no button under the tray"
+            );
+            assert!(
+                shown_buttons(gone + 0.2) > 0,
+                "Motion: Less {rm}: then the key row"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_the_picture_ends_the_tray_s_way_back_at_once() {
+        let (root, picture) = crate::canvas::parts::sample::explained("tray-switch", |_| {});
+        let mut state = crate::canvas::parts::PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        assert!(state.run_feature_action(crate::canvas::parts_frame::ActionKey::Walk));
+        assert!(state.leave(false));
+        assert!(state.mode_now().tray.1.is_some(), "the tray flows back");
+        assert!(state.switch_exact());
+        assert!(state.mode_now().tray.1.is_none(), "gone with the switch");
+    }
 }

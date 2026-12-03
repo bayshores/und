@@ -304,7 +304,7 @@ pub enum ActionKey {
     Stop,
     /// After a failed run, Enter: runs the agent again.
     TryAgain,
-    /// After a failed run, Esc: the exact picture.
+    /// After a failed run, Esc: "Not now", the exact picture as it shows.
     ShowExact,
     /// Next to a selected feature's name, Enter: walks that feature.
     WalkThis,
@@ -487,7 +487,7 @@ impl ActionKey {
             ActionKey::OtherAgent => "Other agent",
             ActionKey::Stop => "Stop",
             ActionKey::TryAgain => "Try again",
-            ActionKey::ShowExact => "Exact picture",
+            ActionKey::ShowExact => "Not now",
         }
     }
 
@@ -5343,8 +5343,31 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
-    // The numbered flags on the stops of a followed request.
+    // The numbered flags on the stops of a followed request. A flag whose
+    // disc would cover a name, or another flag, stands on a longer pole.
     if let Some(following) = &following {
+        use crate::canvas::parts_follow::{FLAG_POLE, FLAG_RADIUS};
+        let names: Vec<Bounds<f32>> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.what(),
+                    Thing::BlockName(_)
+                        | Thing::FileName(_)
+                        | Thing::FeatureName(_)
+                        | Thing::GroundName(_)
+                )
+            })
+            .filter_map(|op| op_bounds(op, measure))
+            .collect();
+        let mut discs: Vec<Bounds<f32>> = Vec::new();
+        let disc_at = |roof: Pt, pole: f32| {
+            let r = FLAG_RADIUS + 2.0;
+            Bounds {
+                origin: point(roof.x - r, roof.y - pole - FLAG_RADIUS - r),
+                size: size(2.0 * r, 2.0 * r),
+            }
+        };
         for (number, stop) in following.way.stops.iter().enumerate() {
             let area = match stop.on {
                 StopOn::Block(at) => scene.block(at).area,
@@ -5358,7 +5381,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => None,
             };
             let roof = on_sign.unwrap_or_else(|| flag_foot(&view, &area));
-            flag_ops(&mut ops, following, number, roof, colors, measure, rm);
+            let pole = (0..6)
+                .map(|k| FLAG_POLE + 12.0 * k as f32)
+                .find(|&pole| {
+                    let disc = disc_at(roof, pole);
+                    !names
+                        .iter()
+                        .chain(discs.iter())
+                        .any(|other| overlaps(&disc, other, 0.0))
+                })
+                .unwrap_or(FLAG_POLE);
+            discs.push(disc_at(roof, pole));
+            flag_ops(&mut ops, following, number, roof, pole, colors, measure, rm);
         }
     }
     // The numbered flags on the found places.
@@ -5671,9 +5705,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut unseen: Vec<ActionKey> = Vec::new();
     for (number, place) in key_places.iter().enumerate() {
         let mut drop = key_drop(t, number, rm);
-        // In the tray, the buttons come with its code.
+        // In the tray, the buttons come with its code; after a walk the
+        // key row waits until the tray has flowed back.
         if following.is_some() {
             drop.opacity *= tray_code;
+        } else if let Some(tray) = tray.as_ref().filter(|tray| tray.leaving) {
+            if matches!(tray.from, TrayFrom::Way(_)) {
+                let gone = if rm {
+                    parts_tray::LESS_FADE
+                } else {
+                    parts_tray::MORPH_OUT
+                };
+                drop.opacity *= ((tray.since - gone) / 0.12).clamp(0.0, 1.0);
+            }
         }
         if drop.opacity <= 0.0 {
             unseen.push(place.plan.key);

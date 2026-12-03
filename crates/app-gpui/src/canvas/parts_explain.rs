@@ -860,13 +860,14 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "Try again Exact picture"
+            "Try again Not now"
         );
         assert_eq!(
             state.explain_key("enter"),
             Some(FeatureKey::Press(ActionKey::TryAgain))
         );
-        // Try again runs it again; Esc shows the exact picture.
+        // The second button says what it does: the exact picture is
+        // already on screen. Try again runs it again; Esc closes it.
         assert!(state.explain.as_mut().unwrap().start());
         poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
         assert!(state.end_explain());
