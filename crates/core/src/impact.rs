@@ -177,7 +177,10 @@ fn check_commit_name(since: &str) -> Result<()> {
         || since.starts_with('-')
         || !since.chars().all(allowed)
     {
-        bail!("`{since}` {NOT_A_COMMIT_NAME}. {COMMIT_EXAMPLES}");
+        bail!(
+            "`{}` {NOT_A_COMMIT_NAME}. {COMMIT_EXAMPLES}",
+            crate::manifest::shorten(since, 80)
+        );
     }
     Ok(())
 }
