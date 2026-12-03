@@ -1936,8 +1936,10 @@ pub(crate) fn flag_foot(view: &FrameView, a: &Box3) -> Pt {
 /// else below another corner, else nudged outward from one, wherever no
 /// block or bridge in `outlines` covers it, and between the window's sides
 /// `sides` (the left and right x a name keeps within). A name with no
-/// such place inside the window gets none: it is left out rather than cut
-/// by the window's edge (#506).
+/// such place gets none: it is left out rather than cut by the window's
+/// edge (#506) or drawn over a block it does not belong to (#507), as a
+/// name that would cover another name is; its blocks still say what they
+/// are.
 fn file_name_place(
     corners: &[Pt; 4],
     width: f32,
@@ -1945,13 +1947,13 @@ fn file_name_place(
     sides: (f32, f32),
 ) -> Option<Pt> {
     let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
-    let inside = |at: Pt| at.x >= sides.0 && at.x + width <= sides.1;
     let free = |at: Pt| {
         let r = Bounds {
             origin: point(at.x, at.y + 3.0),
             size: size(width, 12.0),
         };
-        inside(at)
+        at.x >= sides.0
+            && at.x + width <= sides.1
             && !outlines
                 .iter()
                 .any(|outline| rect_meets_outline(&r, outline))
@@ -1983,7 +1985,7 @@ fn file_name_place(
             }
         }
     }
-    Some(place(order[0])).filter(|at| inside(*at))
+    None
 }
 
 /// `true` when the rectangle `r` and the convex outline `outline` share
@@ -2325,6 +2327,46 @@ fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
         }
     }
     (high - low).max(0.0) * (to.x - from.x).hypot(to.y - from.y)
+}
+
+/// How far a block's leader to the tray keeps from a name it passes.
+const LEADER_CLEAR: f32 = 6.0;
+
+/// Where the leader from a chosen block's dot at `from` meets the tray's
+/// top edge, at height `y` between `edge.0` and `edge.1`: straight down
+/// when that line crosses none of `names` (with `LEADER_CLEAR` room),
+/// else the nearest place along the edge from which it passes them all
+/// (#507). `None` when no place does.
+fn leader_end(from: Pt, y: f32, edge: (f32, f32), names: &[Bounds<f32>]) -> Option<Pt> {
+    let straight = from.x.clamp(edge.0, edge.1);
+    let hulls: Vec<Vec<Pt>> = names
+        .iter()
+        .map(|b| {
+            rect_hull(&Bounds {
+                origin: point(b.origin.x - LEADER_CLEAR, b.origin.y - LEADER_CLEAR),
+                size: size(
+                    b.size.width + 2.0 * LEADER_CLEAR,
+                    b.size.height + 2.0 * LEADER_CLEAR,
+                ),
+            })
+        })
+        .collect();
+    let free = |x: f32| {
+        (edge.0..=edge.1).contains(&x)
+            && !hulls
+                .iter()
+                .any(|hull| length_inside(hull, from, point(x, y)) > 0.0)
+    };
+    let mut step = 0.0;
+    while step <= edge.1 - edge.0 {
+        for x in [straight - step, straight + step] {
+            if free(x) {
+                return Some(point(x, y));
+            }
+        }
+        step += 4.0;
+    }
+    None
 }
 
 /// The shapes of the picture at rest, as the first view puts them.
@@ -5861,13 +5903,26 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if let (TrayFrom::Block(_), Some((shape, _, glass))) = (tray.from, shape) {
                 let landed = (tray.code * glass).min(1.0);
                 if landed > 0.0 && origin.y < shape.origin.y {
-                    let to = point(
-                        origin.x.clamp(
-                            shape.origin.x + 12.0,
-                            shape.origin.x + shape.size.width - 12.0,
-                        ),
-                        shape.origin.y,
+                    // Not through a ground's name: the line leans along
+                    // the tray's edge as little as it takes to pass it, and
+                    // past the files' names too where one line can.
+                    let names_of = |what: fn(Thing) -> bool| -> Vec<Bounds<f32>> {
+                        ops.iter()
+                            .filter(|op| what(op.what()))
+                            .filter_map(|op| op_bounds(op, measure))
+                            .collect()
+                    };
+                    let grounds = names_of(|what| matches!(what, Thing::GroundName(_)));
+                    let all =
+                        names_of(|what| matches!(what, Thing::GroundName(_) | Thing::FileName(_)));
+                    let edge = (
+                        shape.origin.x + 12.0,
+                        shape.origin.x + shape.size.width - 12.0,
                     );
+                    let y = shape.origin.y;
+                    let to = leader_end(origin, y, edge, &all)
+                        .or_else(|| leader_end(origin, y, edge, &grounds))
+                        .unwrap_or(point(origin.x.clamp(edge.0, edge.1), y));
                     ops.push(DrawOp::Line {
                         from: origin,
                         to,
@@ -9856,6 +9911,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn on_crowded_grounds_no_file_name_covers_a_block_at_any_window_size() {
+        // Grounds of many files close together, as on a big web app: below
+        // some slabs no place is free of the blocks around it, and the name
+        // is left out rather than drawn over them (#507).
+        let mut pictures = three_pictures();
+        pictures.push(many_files());
+        pictures.push(crowded());
+        pictures.push(many_files_called("UserInformationStep"));
+        for (k, picture) in pictures.iter().enumerate() {
+            for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+                let mut frames = vec![(
+                    "whole".to_string(),
+                    frame_of(picture, FIRST_CAMERA, room, 30.0, true, None),
+                )];
+                if let Some(bridge) = picture.first_way() {
+                    let count = picture.ways[bridge].as_ref().unwrap().stops.len();
+                    for stop in [0, count / 2, count - 1] {
+                        frames.push((
+                            format!("walk stop {stop}"),
+                            following_frame(picture, stop, room),
+                        ));
+                    }
+                }
+                for (what, frame) in frames {
+                    let outlines = box_outlines(&picture.scene, &frame.view.expect("a view"));
+                    for op in &frame.ops {
+                        if !matches!(op.what(), Thing::FileName(_)) {
+                            continue;
+                        }
+                        let bounds = letters(op).unwrap();
+                        assert!(
+                            !outlines
+                                .iter()
+                                .any(|outline| rect_meets_outline(&bounds, outline)),
+                            "picture {k}, {room:?}, {what}: {op:?} covers a block"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_name_with_no_free_place_is_left_out() {
+        // A slab in the middle of one big block: every place below its
+        // corners is covered, so the name gets none.
+        let corners = [
+            point(400.0, 300.0),
+            point(440.0, 290.0),
+            point(480.0, 300.0),
+            point(440.0, 310.0),
+        ];
+        let block = vec![
+            point(0.0, 0.0),
+            point(1000.0, 0.0),
+            point(1000.0, 800.0),
+            point(0.0, 800.0),
+        ];
+        let sides = (NAME_EDGE, 1000.0 - NAME_EDGE);
+        assert_eq!(file_name_place(&corners, 60.0, &[block], sides), None);
+        assert!(file_name_place(&corners, 60.0, &[], sides).is_some());
+    }
+
+    #[test]
+    fn a_leader_leans_past_a_name_in_its_way_and_no_farther() {
+        let from = point(450.0, 300.0);
+        let edge = (300.0, 900.0);
+        // Nothing in the way: straight down.
+        assert_eq!(
+            leader_end(from, 480.0, edge, &[]),
+            Some(point(450.0, 480.0))
+        );
+        // A ground's name right below the dot, as "server" below EditUser.
+        let name = Bounds {
+            origin: point(445.0, 440.0),
+            size: size(55.0, 26.0),
+        };
+        let to = leader_end(from, 480.0, edge, &[name]).expect("a place");
+        assert_ne!(to.x, 450.0, "the line leans");
+        assert_eq!(to.y, 480.0, "it still ends on the tray's edge");
+        let clear = Bounds {
+            origin: point(name.origin.x - 5.0, name.origin.y - 5.0),
+            size: size(name.size.width + 10.0, name.size.height + 10.0),
+        };
+        assert_eq!(length_inside(&rect_hull(&clear), from, to), 0.0, "{to:?}");
+        // It leans to the nearer side, and only as far as it must.
+        assert!(to.x < 450.0 && to.x > 400.0, "{to:?}");
+        // A name across the whole edge leaves no place.
+        let wall = Bounds {
+            origin: point(0.0, 440.0),
+            size: size(1200.0, 26.0),
+        };
+        assert_eq!(leader_end(from, 480.0, edge, &[wall]), None);
     }
 
     #[test]
