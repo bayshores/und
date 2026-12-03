@@ -60,10 +60,10 @@ fn a_name_that_is_part_of_real_names_gets_them_offered() {
     let output = und(&root, &["query", "def", "create"], "");
     assert_eq!(
         err(&output),
-        "error: nothing in the map is called `create`. Did you mean `src/api.ts#createScan` or `backend/app/api/scans.py#create_scan`?\n"
+        "error: nothing on the map is called `create`. Did you mean `src/api.ts#createScan` or `backend/app/api/scans.py#create_scan`?\n"
     );
     let output = und(&root, &["query", "def", "zzzz"], "");
-    assert_eq!(err(&output), "error: nothing in the map is called `zzzz`\n");
+    assert_eq!(err(&output), "error: nothing on the map is called `zzzz`\n");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -112,10 +112,7 @@ fn someone_elses_pins_are_said_to_be_hidden() {
     assert!(as_other(&["pin", "add", "src"]).status.success());
     let output = und(&root, &["pin", "list"], "");
     let out = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        out.starts_with("someone else made the map in this project"),
-        "{out}"
-    );
+    assert!(out.starts_with(und_core::trust::NOT_YOURS), "{out}");
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&other);
 }

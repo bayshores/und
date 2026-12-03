@@ -198,7 +198,7 @@ fn a_name_that_cannot_be_stored_is_refused_with_a_reason() {
             .move_function("src/api.ts#nothing", UPLOAD)
             .unwrap_err()
             .to_string(),
-        "there is no function src/api.ts#nothing in the map"
+        "there is no function src/api.ts#nothing on the map"
     );
     // The name of a hidden feature is free; its own name is too.
     store.hide_feature(PAST, true).unwrap();

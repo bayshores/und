@@ -92,9 +92,9 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
     let mut out = String::new();
     for pin in wanted {
         if pins.add(&pin) {
-            writeln!(out, "Pinned {}", name(&pin))?;
+            writeln!(out, "Pinned {}.", name(&pin))?;
         } else {
-            writeln!(out, "{} was pinned already", name(&pin))?;
+            writeln!(out, "{} was already pinned.", name(&pin))?;
         }
     }
     pins.save(root)?;
@@ -112,11 +112,11 @@ pub fn remove(root: &Path, given: &[String]) -> Result<String> {
         // A folder that was deleted is given without `/` at its end.
         let as_folder = format!("{pin}/");
         if pins.remove(&pin) {
-            writeln!(out, "Unpinned {}", name(&pin))?;
+            writeln!(out, "Removed the pin from {}.", name(&pin))?;
         } else if pins.remove(&as_folder) {
-            writeln!(out, "Unpinned {}", name(&as_folder))?;
+            writeln!(out, "Removed the pin from {}.", name(&as_folder))?;
         } else {
-            writeln!(out, "{} was not pinned", name(&pin))?;
+            writeln!(out, "{} was not pinned.", name(&pin))?;
         }
     }
     pins.save(root)?;
@@ -136,7 +136,7 @@ pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
         }
         writeln!(
             out,
-            "Nothing is pinned. Pin a starting point with: und pin add <file or folder>"
+            "Nothing is pinned. To pin a starting point, run: und pin add <file or folder>"
         )?;
         writeln!(out, "\n{WHAT_A_PIN_IS}")?;
         return Ok(out);
@@ -185,7 +185,7 @@ mod tests {
 
         assert!(remove(&root, std::slice::from_ref(&file))
             .unwrap()
-            .contains("Unpinned"));
+            .contains("Removed the pin from"));
         assert!(list(&root, None).unwrap().contains("Nothing is pinned"));
         let _ = std::fs::remove_dir_all(&root);
     }
