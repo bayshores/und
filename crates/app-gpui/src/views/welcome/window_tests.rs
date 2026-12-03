@@ -1779,6 +1779,36 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     step(cx);
     assert!(settings_open(&window, cx));
 
+    // The ring of the keys shows from the first key, stays while keys are
+    // used, and goes when the mouse moves over the panel.
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some());
+    step(cx);
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "it stays while no mouse moves"
+    );
+    let size = cx.update(|window, _| window.viewport_size());
+    let over_panel = |dx: f32| gpui::point(size.width - gpui::px(200.0 + dx), gpui::px(150.0));
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        panel_cursor(&window, cx),
+        None,
+        "a moving mouse takes the ring away"
+    );
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some(), "a key brings it back");
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "the same place is no move"
+    );
+    cx.simulate_mouse_move(over_panel(30.0), None, Modifiers::none());
+    assert_eq!(panel_cursor(&window, cx), None);
+
     // Motion: Less, then Full again, kept in the settings file.
     reach(Pick::Motion(true), &window, cx);
     cx.simulate_keystrokes("enter");

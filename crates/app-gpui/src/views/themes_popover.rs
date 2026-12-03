@@ -18,8 +18,11 @@ use crate::theme_import;
 /// and external editor preference selection.
 pub struct ThemesPopover {
     status_message: Option<(bool, String)>,
-    /// The choice the keyboard stands on, while the keys are used.
+    /// The choice the keyboard stands on, while the keys are used. It
+    /// shows from the first key and goes when the mouse moves.
     cursor: Option<Pick>,
+    /// Where the mouse was last seen over the panel.
+    mouse_at: Option<gpui::Point<gpui::Pixels>>,
 }
 
 /// One choice of the panel. A click and a key do the same thing for it
@@ -72,6 +75,7 @@ impl ThemesPopover {
         Self {
             status_message: None,
             cursor: None,
+            mouse_at: None,
         }
     }
 
@@ -840,6 +844,18 @@ impl Render for ThemesPopover {
             }])
             .flex()
             .flex_col()
+            // The ring of the keys goes when the mouse moves.
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                let moved = this.mouse_at.is_none_or(|at| {
+                    (f32::from(at.x) - f32::from(event.position.x)).abs() > 1.0
+                        || (f32::from(at.y) - f32::from(event.position.y)).abs() > 1.0
+                });
+                this.mouse_at = Some(event.position);
+                if moved && this.cursor.is_some() {
+                    this.cursor = None;
+                    cx.notify();
+                }
+            }))
             // Consume clicks inside the popover so backdrop clicks do not dismiss it.
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -912,16 +928,5 @@ impl Render for ThemesPopover {
                     ),
             )
             .child(self.render_agent_row(&theme, cx))
-            .child(
-                div()
-                    .px(px(18.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.text_secondary))
-                    .child("use the arrow keys or tab to move, enter or space to pick, and esc to close"),
-            )
     }
 }
