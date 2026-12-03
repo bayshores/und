@@ -31,6 +31,57 @@ use crate::und_folder::{
     NoDiskWait,
 };
 
+/// The name a map that `Store::start_fresh` replaced keeps, after the
+/// name of the map file and a dot.
+pub const ASIDE: &str = "from-someone";
+
+/// Moves the map at `db_path` and its `-wal` and `-shm` files to a name
+/// no file has yet: `<name>.from-someone-<seconds>`, with `-2`, `-3` and
+/// so on after it when that is taken. A link is moved itself, never what
+/// it points at. Returns the new path of the map, `None` when there was no
+/// map.
+fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
+    let with = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if !["", "-wal", "-shm"]
+        .iter()
+        .any(|s| there(&with(db_path, s)))
+    {
+        return Ok(None);
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let base = with(db_path, &format!(".{ASIDE}-{seconds}"));
+    let mut aside = base.clone();
+    let mut n = 1;
+    while ["", "-wal", "-shm"].iter().any(|s| there(&with(&aside, s))) {
+        n += 1;
+        aside = with(&base, &format!("-{n}"));
+    }
+    // The `-wal` and `-shm` files first: a map moved without its `-wal`
+    // would lose what is only in it.
+    for suffix in ["-wal", "-shm", ""] {
+        let from = with(db_path, suffix);
+        if !there(&from) {
+            continue;
+        }
+        let to = with(&aside, suffix);
+        std::fs::rename(&from, &to).map_err(|error| {
+            anyhow!(
+                "und could not move {} to {}: {error}",
+                from.display(),
+                to.display()
+            )
+        })?;
+    }
+    Ok(Some(aside))
+}
+
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
 
@@ -113,22 +164,21 @@ impl Store {
         Store::open_as(db_path, &key_for_store()?)
     }
 
-    /// Delete the database at `db_path`, someone else's map, and make a
-    /// new, empty one of the person's own. A scan fills it.
+    /// Move the database at `db_path`, someone else's map, aside and make
+    /// a new, empty one of the person's own. A scan fills it. Nothing is
+    /// deleted: the old map and its `-wal` and `-shm` files keep their
+    /// contents under `graph.db.from-someone-<seconds since 1970>` in the
+    /// same folder (`ASIDE`), where SQLite can still open them together.
     pub fn start_fresh(db_path: &Path) -> Result<Store> {
-        // Without the person's key, the new map would be no one's: delete
+        // Without the person's key, the new map would be no one's: move
         // nothing.
         let key = key_for_store()?;
-        // Through a linked `.und`, the files deleted would be elsewhere.
+        // Through a linked `.und`, the files moved would be elsewhere.
         refuse_links(db_path)?;
         // The old map's screenshots may go later, once und can prove the
         // map is gone everywhere (`screen_sweep`).
         crate::screen_sweep::note_fresh(db_path);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut path = db_path.as_os_str().to_owned();
-            path.push(suffix);
-            remove(Path::new(&path))?;
-        }
+        move_aside(db_path)?;
         Store::open_as(db_path, &key)
     }
 

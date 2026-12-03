@@ -57,8 +57,9 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
-        /// Delete the map that came with the project and make your own.
-        /// Use it when someone else made the map.
+        /// Move the map that came with the project aside (to
+        /// `.und/graph.db.from-someone-<time>`) and make your own. Use it
+        /// when someone else made the map.
         #[arg(long)]
         fresh: bool,
     },

@@ -230,11 +230,44 @@ fn a_scan_makes_the_file_cache_of_a_foreign_map_ones_own() {
 fn starting_fresh_gives_a_map_of_ones_own() {
     let project = Project::new("fresh");
     project.make_foreign();
+    let features = project.count("features");
+    assert!(features > 0);
     let store = Store::start_fresh(&project.db()).unwrap();
     assert!(store.is_mine());
     assert_eq!(project.count("features"), 0);
     assert_eq!(project.count("feature_edits"), 0);
     drop(store);
+    // Nothing was deleted: the old map is kept aside, whole.
+    let aside: Vec<PathBuf> = fs::read_dir(project.root.join(".und"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    let kept: i64 = Connection::open(&aside[0])
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM features", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, features);
+    // A second fresh start keeps the first one aside too.
+    drop(Store::start_fresh(&project.db()).unwrap());
+    let count = fs::read_dir(project.root.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count();
+    assert_eq!(count, 2);
     project.scan();
     let store = project.store();
     assert!(store.is_mine());

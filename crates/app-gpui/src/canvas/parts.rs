@@ -415,6 +415,8 @@ pub struct ModeNow {
     pub block_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize, f32, bool)>,
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
+    /// "Start fresh" was pressed once: the row asks "Yes, start fresh".
+    pub fresh_asked: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -511,6 +513,7 @@ impl ModeNow {
         PartsMode {
             can_follow: picture.first_way().is_some(),
             foreign: picture.foreign,
+            fresh_asked: self.fresh_asked,
             selected: self.selected,
             following,
             fit_width: self
@@ -874,6 +877,9 @@ pub struct PartsState {
     /// each feature it can hover over, by feature key (the one it came
     /// from with the picture before it was lifted).
     carry_pictures: Vec<(String, Rc<PartsPicture>)>,
+    /// "Start fresh" was pressed once on a map someone else made: the row
+    /// asks for a yes before the map is moved aside.
+    pub fresh_asked: bool,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -932,6 +938,7 @@ impl PartsState {
             lifted: None,
             landed: None,
             carry_pictures: Vec::new(),
+            fresh_asked: false,
         }
     }
 
@@ -968,6 +975,7 @@ impl PartsState {
         self.lifted = None;
         self.landed = None;
         self.carry_pictures.clear();
+        self.fresh_asked = false;
         self.memo.borrow_mut().reset();
     }
 
@@ -1006,6 +1014,7 @@ impl PartsState {
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
         self.by_feature = self.by_feature.filter(|_| explained);
+        self.fresh_asked = false;
         self.keep_edit();
     }
 
@@ -2008,6 +2017,7 @@ impl PartsState {
             hover_feature,
             hover_morph,
             glass,
+            fresh_asked: self.fresh_asked,
             tray: (
                 self.follow
                     .map(|follow| follow.began.elapsed().as_secs_f32()),

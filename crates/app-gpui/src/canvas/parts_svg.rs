@@ -700,6 +700,7 @@ mod tests {
             mode: PartsMode {
                 can_follow: true,
                 foreign: false,
+                fresh_asked: false,
                 selected: None,
                 following: following(moment),
                 fit_width: None,
@@ -1286,6 +1287,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1446,6 +1448,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1686,6 +1689,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                fresh_asked: false,
                 tray: (
                     began.filter(|_| following).map(|at| t - at),
                     left.map(|(way, stop, at)| (way, stop, t - at))

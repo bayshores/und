@@ -1701,6 +1701,20 @@ fn make_foreign(project: &SampleProject) {
     store.set_meta("map_seal", "00").unwrap();
 }
 
+/// How many maps were moved aside in the project's `.und` folder.
+fn set_aside(project: &SampleProject) -> usize {
+    std::fs::read_dir(project.root.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count()
+}
+
 fn map_is_mine(project: &SampleProject) -> bool {
     und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
         .unwrap()
@@ -1709,7 +1723,8 @@ fn map_is_mine(project: &SampleProject) -> bool {
 
 /// A project whose map someone else made (#401): the exact picture shows
 /// as for any project, one sentence says why the other person's words are
-/// left out, and its button and F start fresh with a map of one's own.
+/// left out, and its button and F start fresh with a map of one's own,
+/// each only after a yes, moving the old map aside.
 #[gpui::test]
 fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppContext) {
     use crate::canvas::parts_frame::ActionKey;
@@ -1742,12 +1757,17 @@ fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppCo
     };
     assert!(foreign(&window, cx), "the picture knows whose map it is");
 
-    // A click on "Start fresh": a map of one's own, and the picture again.
+    // A click on "Start fresh" only asks; the yes moves the map aside.
     let button = button_place(&window, cx, ActionKey::StartFresh);
     cx.simulate_click(button, Modifiers::none());
+    let yes = button_place(&window, cx, ActionKey::SureFresh);
+    assert!(!map_is_mine(&project), "one click changes nothing");
+    assert_eq!(set_aside(&project), 0);
+    cx.simulate_click(yes, Modifiers::none());
     wait_for(&window, cx, "the map is one's own", |_| {
         map_is_mine(&project)
     });
+    assert_eq!(set_aside(&project), 1, "the old map is kept aside");
     wait_for(&window, cx, "the picture is read again", |window| {
         let root = window.project.as_ref().unwrap().root.clone();
         window
@@ -1776,7 +1796,19 @@ fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppCo
     });
     assert!(foreign(&window, cx));
     cx.simulate_keystrokes("f");
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(!map_is_mine(&project), "one F changes nothing");
+    // Esc keeps the map; then F asks again and a second F is the yes.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.parts.fresh_asked));
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F asks", |window| window.parts.fresh_asked);
+    cx.simulate_keystrokes("f");
     wait_for(&window, cx, "F starts fresh", |_| map_is_mine(&project));
+    assert_eq!(set_aside(&project), 2);
     wait_for(&window, cx, "the picture is read again after F", |window| {
         let root = window.project.as_ref().unwrap().root.clone();
         window

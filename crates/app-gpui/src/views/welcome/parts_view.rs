@@ -223,6 +223,11 @@ impl ShellWindow {
             self.press_action(action, cx);
             return true;
         }
+        // After "Start fresh", Esc keeps the map.
+        if self.parts.fresh_asked {
+            self.press_action(ActionKey::KeepMap, cx);
+            return true;
+        }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
             sound::play(Moment::View);
             cx.notify();
@@ -453,7 +458,12 @@ impl ShellWindow {
                 .picture(&root)
                 .is_some_and(|picture| picture.foreign) =>
             {
-                self.press_action(ActionKey::StartFresh, cx);
+                let action = if self.parts.fresh_asked {
+                    ActionKey::SureFresh
+                } else {
+                    ActionKey::StartFresh
+                };
+                self.press_action(action, cx);
             }
             // The building's outline and folder keys have nothing to do
             // here.
@@ -804,11 +814,24 @@ impl ShellWindow {
                 self.parts.switch(&root);
                 cx.notify();
             }
-            ActionKey::StartFresh => self.start_fresh(&root, cx),
+            // Asks first: only the yes moves the map aside.
+            ActionKey::StartFresh => {
+                self.parts.fresh_asked = true;
+                cx.notify();
+            }
+            ActionKey::KeepMap => {
+                self.parts.fresh_asked = false;
+                cx.notify();
+            }
+            ActionKey::SureFresh => {
+                if std::mem::take(&mut self.parts.fresh_asked) {
+                    self.start_fresh(&root, cx);
+                }
+            }
         }
     }
 
-    /// Deletes the map someone else made and scans the project into a new
+    /// Moves the map someone else made aside and scans the project into a new
     /// one of the person's own (`Store::start_fresh`); the picture is then
     /// read again from it.
     fn start_fresh(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
