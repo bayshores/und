@@ -14,6 +14,7 @@ pub mod parts_frame;
 pub mod parts_paint;
 #[cfg(test)]
 mod parts_svg;
+pub mod parts_tray;
 pub mod stack;
 pub mod territory;
 pub mod ways_in;
