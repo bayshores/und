@@ -118,6 +118,9 @@ pub struct FeaturePicture {
     pub said: FeatureWords,
     /// The way through each feature, by feature (`Explained::features`).
     pub walks: Vec<Way>,
+    /// The look it is drawn in: the recipe's, or strips when that look
+    /// does not fit the project (`parts_looks::feature_scene`).
+    pub look: und_core::explain::Arrangement,
 }
 
 impl FeaturePicture {
@@ -136,13 +139,9 @@ impl FeaturePicture {
         let depth = |feature: &und_core::explain::Feature| {
             crate::canvas::parts_features::name_depth(feature, &measure)
         };
-        // A project with no server, or one the exact picture does not fit,
-        // gets one area per feature instead of strips and bridges.
-        let scene =
-            und_core::layout_features::build_feature_strips(index, requests, explained, &depth)
-                .unwrap_or_else(|_| {
-                    und_core::layout_features::build_feature_areas(index, explained, &depth)
-                });
+        // In the look the recipe says (`parts_looks`).
+        let (look, scene) =
+            crate::canvas::parts_looks::feature_scene(index, requests, explained, &depth);
         if scene.grounds.is_empty() {
             return None;
         }
@@ -151,6 +150,7 @@ impl FeaturePicture {
             said: FeatureWords::of(index, &scene, explained),
             walks: walks_of(index, &scene, explained, root),
             scene,
+            look,
         })
     }
 
@@ -313,7 +313,7 @@ impl PartsPicture {
     /// True when the picture has an exact picture to show in place of the
     /// picture by feature.
     pub fn has_exact(&self) -> bool {
-        !crate::canvas::parts_features::areas_only(&self.scene)
+        !crate::canvas::parts_features::by_feature(&self.scene)
     }
 
     /// The way `at` points to.
@@ -477,6 +477,9 @@ impl ModeNow {
             bare: false,
             next_request: self.next_request,
             found: self.found.as_deref(),
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64),
             explained: features.map(|features| ExplainedMode {
                 agent: &features.said.explained.agent,
                 words: Some(&features.said),
@@ -727,6 +730,10 @@ pub struct PartsState {
     building: HashSet<PathBuf>,
     /// When the picture first appeared for the open project.
     shown_since: Cell<Option<Instant>>,
+    /// The picture in the look it had before the open project's picture
+    /// by feature came in another one: it fades while the new one builds
+    /// (`parts_looks::fading`).
+    old_look: Option<Rc<PartsPicture>>,
     /// Where the camera is going; `camera_now` is where it is.
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
@@ -825,6 +832,7 @@ impl PartsState {
             picture: None,
             building: HashSet::new(),
             shown_since: Cell::new(None),
+            old_look: None,
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
@@ -871,6 +879,7 @@ impl PartsState {
     pub fn open(&mut self, root: &Path, picture: Option<PartsPicture>) {
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         self.shown_since.set(None);
+        self.old_look = None;
         self.camera = FIRST_CAMERA;
         self.glide = None;
         self.drag = None;
@@ -898,9 +907,25 @@ impl PartsState {
     /// seen from where the camera is.
     pub fn read_again(&mut self, root: &Path, picture: Option<PartsPicture>) {
         let had = self.picture.is_some();
-        self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         if !had {
             self.shown_since.set(None);
+        }
+        // The picture by feature came in another look: it builds again,
+        // its grounds settling and its blocks rising.
+        let look = |picture: &Option<(PathBuf, Rc<PartsPicture>)>| {
+            picture
+                .as_ref()
+                .and_then(|(_, p)| p.features.as_ref())
+                .map(|features| features.look)
+        };
+        let old_look = look(&self.picture);
+        let old = self.picture.take();
+        self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        if old_look.is_some() && look(&self.picture) != old_look {
+            self.shown_since.set(None);
+            self.old_look = old
+                .filter(|(built_for, _)| built_for == root)
+                .map(|(_, picture)| picture);
         }
         self.pointed = None;
         // The ways may have changed with the code.
@@ -1151,6 +1176,19 @@ impl PartsState {
         self.selected = None;
         self.reframe = None;
         true
+    }
+
+    /// While the picture by feature changes its look: the old picture,
+    /// and seconds since the change began.
+    pub fn fading(&self) -> Option<(Rc<PartsPicture>, f32)> {
+        // Before the new look's first frame, the change has not begun.
+        let since = self
+            .shown_since
+            .get()
+            .map_or(0.0, |since| since.elapsed().as_secs_f32());
+        let old = self.old_look.clone()?;
+        (since < crate::canvas::parts_looks::LOOK_CHANGE && self.by_feature != Some(false))
+            .then_some((old, since))
     }
 
     /// Seconds since the picture first showed for this project. The first
@@ -2766,7 +2804,7 @@ mod feature_screens {
     use crate::canvas::parts_follow::WaySource;
     use crate::canvas::parts_frame::Measure;
     use crate::canvas::parts_frame::{
-        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, BLOCK_NAME_SIZE, PICTURE_BOTTOM,
+        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, PICTURE_BOTTOM,
     };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
@@ -2901,10 +2939,7 @@ mod feature_screens {
             line.starts_with("scan-videos lets you upload a video"),
             "{line}"
         );
-        assert_eq!(
-            texts(&frame.ops, |what| what == Thing::Mark),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&frame.ops, |what| what == Thing::Mark), "");
         let names = texts(&frame.ops, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(
             names,
@@ -3029,8 +3064,10 @@ mod feature_screens {
             title.starts_with("this is where the server creates the scan"),
             "{title}"
         );
+        // Who wrote the words shows on hover; under the title only the
+        // agent's notes.
         let mark = texts(ops, |what| what == Thing::Mark);
-        assert!(mark.starts_with("Claude Code wrote this"), "{mark}");
+        assert!(!mark.contains("wrote this"), "{mark}");
         let place = texts(ops, |what| what == Thing::PanelPlace);
         assert!(place.starts_with("backend/app/api/scans.py:"), "{place}");
         assert!(
@@ -3259,10 +3296,7 @@ mod feature_screens {
                 })
                 .count();
             assert_eq!(names, blocks, "{name}");
-            assert_eq!(
-                texts(&b3.ops, |what| what == Thing::Mark),
-                "Claude Code wrote this"
-            );
+            assert_eq!(texts(&b3.ops, |what| what == Thing::Mark), "");
             assert!(!texts(&b3.ops, |what| what == Thing::TopLine).is_empty());
             for op in &b3.ops {
                 assert!(
@@ -3328,8 +3362,7 @@ mod feature_screens {
                 let letters = |text: &str| text.split_whitespace().collect::<String>();
                 assert_eq!(letters(&sentence), letters(&said), "{name}, stop {stop}");
                 assert!(
-                    texts(&frame.ops, |what| what == Thing::Mark)
-                        .starts_with("Claude Code wrote this"),
+                    !texts(&frame.ops, |what| what == Thing::Mark).contains("wrote this"),
                     "{name}, stop {stop}"
                 );
             }
@@ -3443,14 +3476,10 @@ mod feature_screens {
                         if walking {
                             let (at, at_stop, _, _) = mode.follow.unwrap();
                             let way = picture.way(at).unwrap();
-                            // The tray of the step's code takes the bottom
-                            // of the window: on a picture turned far round, a
-                            // name may be drawn smaller, never under 10 px.
-                            let least = if window >= 1424.0 && turn == 0.0 {
-                                BLOCK_NAME_SIZE
-                            } else {
-                                10.0
-                            };
+                            // The tray of the step's code takes the bottom of
+                            // the window: a name may be drawn smaller than
+                            // its normal size, never under 10 px.
+                            let least = 10.0;
                             for (stop_at, stop) in way.stops.iter().enumerate() {
                                 let StopOn::Block(block) = stop.on else {
                                     continue;

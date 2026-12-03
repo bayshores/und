@@ -153,6 +153,7 @@ pub fn build_commands_page(
         library_slabs.push(PartsSlab {
             file,
             row: 0,
+            side: GroundSide::Answers,
             blocks: vec![PartsBlock {
                 node: file,
                 role: BlockRole::Used,
@@ -211,6 +212,7 @@ pub fn build_commands_page(
         tool_slabs.push(PartsSlab {
             file: command.handler.file,
             row: slots[k] % 2,
+            side: GroundSide::Sends,
             blocks: vec![PartsBlock {
                 node,
                 role: BlockRole::Sends,

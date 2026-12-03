@@ -493,6 +493,7 @@ mod tests {
                 commands: None,
                 buttons: &[],
                 hover_feature: None,
+                now_ms: 0,
                 hover_morph: None,
                 glass: Glass::default(),
                 tray: Default::default(),

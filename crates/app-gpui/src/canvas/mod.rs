@@ -1,6 +1,7 @@
 //! Interactive spatial canvases rendered with GPUI vector primitives.
 
 pub mod draw;
+pub mod make_yours;
 pub mod overview;
 pub mod parts;
 pub mod parts_buttons;
@@ -12,6 +13,7 @@ pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;
 pub mod parts_frame;
+pub mod parts_looks;
 pub mod parts_paint;
 #[cfg(test)]
 mod parts_svg;

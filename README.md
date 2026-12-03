@@ -9,7 +9,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-1f2328?labelColor=0a0b0e" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-1f2328?labelColor=0a0b0e&logo=rust" alt="Built with Rust" /></a>
   <img src="https://img.shields.io/badge/first%20scan-0.07%20s-1f2328?labelColor=0a0b0e" alt="First scan: 0.07 seconds" />
-  <img src="https://img.shields.io/badge/AI%20tokens%20to%20map-0-1f2328?labelColor=0a0b0e" alt="AI tokens to map: 0" />
 </p>
 
 <p><b>Early alpha (v0.1).</b> und works, and parts of it will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>

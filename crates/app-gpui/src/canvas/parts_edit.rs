@@ -923,6 +923,8 @@ mod frames {
         pointer: Option<gpui::Point<f32>>,
         hover_feature: Option<usize>,
         hover_morph: Option<f32>,
+        /// Now, in ms since 1970, for the hint over the agent's words.
+        now_ms: i64,
     }
 
     impl<'a> Moment<'a> {
@@ -940,6 +942,7 @@ mod frames {
                 pointer: None,
                 hover_feature: None,
                 hover_morph: None,
+                now_ms: 0,
             }
         }
     }
@@ -979,6 +982,7 @@ mod frames {
                     held_fit: m.held,
                     hover_feature: m.hover_feature,
                     hover_morph: m.hover_morph,
+                    now_ms: m.now_ms,
                     ..PartsMode::default()
                 },
             },
@@ -1069,7 +1073,7 @@ mod frames {
     }
 
     /// The box of every block face drawn at full strength, on the screen.
-    /// A block under the keys may step back (`UNDER_KEYS`).
+    /// The tops of the blocks drawn in full.
     fn block_tops(frame: &Frame) -> Vec<Bounds<f32>> {
         frame
             .ops
@@ -2191,31 +2195,106 @@ mod frames {
     }
 
     #[test]
-    fn a_name_the_person_gave_is_in_the_accent_color_and_the_mark_leaves_it_out() {
+    fn a_name_the_person_gave_is_in_the_accent_color_and_shows_no_agent_hint() {
         let picture = renamed();
-        let frame = frame(&Moment::of(picture));
-        let given = &text_of(&frame, Thing::FeatureName(ground(picture, UPLOAD)))[0];
+        let still = frame(&Moment::of(picture));
+        let given = &text_of(&still, Thing::FeatureName(ground(picture, UPLOAD)))[0];
         assert_eq!(given.0, "sending a video in");
         assert_eq!(given.4, colors().accent);
-        let other = &text_of(&frame, Thing::FeatureName(ground(picture, PAST)))[0];
+        let other = &text_of(&still, Thing::FeatureName(ground(picture, PAST)))[0];
         assert_eq!(other.4, colors().text);
-        let mark: Vec<String> = text_of(&frame, Thing::Mark)
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
-        assert_eq!(
-            mark.join(" "),
-            "Claude Code wrote this except the name you gave"
+        assert!(text_of(&still, Thing::Mark).is_empty(), "no mark line");
+
+        // Pointing at each name: the agent's name says who wrote it and
+        // when; the person's says nothing about the agent.
+        let made_at = features(picture)
+            .said
+            .explained
+            .features
+            .iter()
+            .map(|feature| feature.made_at)
+            .max()
+            .unwrap();
+        let hint_over = |key: &str| {
+            let name = &text_of(&still, Thing::FeatureName(ground(picture, key)))[0];
+            let mut moment = Moment::of(picture);
+            moment.pointer = Some(gpui::point(name.1.origin.x + 4.0, name.1.origin.y + 4.0));
+            moment.now_ms = made_at + 2 * 3_600_000 + 60_000;
+            let hinted = frame(&moment);
+            let hint = text_of(&hinted, Thing::PointerHint);
+            let names: Vec<Bounds<f32>> = hinted
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.what(),
+                        Thing::FeatureName(_) | Thing::GroundName(_) | Thing::BlockName(_)
+                    )
+                })
+                .filter_map(|op| crate::canvas::parts_frame::op_bounds(op, measure()))
+                .collect();
+            for line in &hint {
+                assert!(
+                    !names
+                        .iter()
+                        .any(|b| crate::canvas::parts_frame::overlaps(b, &line.1, 0.0)),
+                    "{} covers a name",
+                    line.0
+                );
+            }
+            hint.into_iter().map(|line| line.0).collect::<Vec<_>>()
+        };
+        let agents = hint_over(PAST);
+        assert!(
+            agents.contains(&"written by Claude Code from your code, 2 hours ago".to_string()),
+            "{agents:?}"
         );
-        let plain_mark: Vec<String> = text_of(&frame_of_plain(), Thing::Mark)
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
-        assert_eq!(plain_mark.join(" "), "Claude Code wrote this");
+        let persons = hint_over(UPLOAD);
+        assert!(
+            !persons.iter().any(|line| line.contains("written by")),
+            "{persons:?}"
+        );
     }
 
-    fn frame_of_plain() -> Frame {
-        frame(&Moment::of(plain()))
+    #[test]
+    fn the_headline_and_the_warnings_say_who_wrote_them_on_hover_only() {
+        let picture = plain();
+        let still = frame(&Moment::of(picture));
+        assert!(text_of(&still, Thing::Mark).is_empty(), "no mark line");
+        assert!(text_of(&still, Thing::PointerHint).is_empty());
+        let made_at = features(picture)
+            .said
+            .explained
+            .features
+            .iter()
+            .map(|feature| feature.made_at)
+            .max()
+            .unwrap();
+        let over = |what: Thing| {
+            let (_, bounds, ..) = text_of(&still, what).into_iter().next()?;
+            let mut moment = Moment::of(picture);
+            moment.pointer = Some(gpui::point(bounds.origin.x + 4.0, bounds.origin.y + 4.0));
+            moment.now_ms = made_at + 5 * 60_000;
+            let hint: Vec<String> = text_of(&frame(&moment), Thing::PointerHint)
+                .into_iter()
+                .map(|line| line.0)
+                .collect();
+            Some(hint)
+        };
+        let wrote = vec!["written by Claude Code from your code, 5 minutes ago".to_string()];
+        assert_eq!(over(Thing::TopLine), Some(wrote.clone()), "the headline");
+        let warning = Thing::Note(crate::canvas::parts_frame::NoteKind::Said(0));
+        assert_eq!(over(warning), Some(wrote), "the first warning");
+    }
+
+    #[test]
+    fn how_long_ago_reads_in_plain_words() {
+        use crate::canvas::parts_frame::ago;
+        assert_eq!(ago(20_000), "a moment ago");
+        assert_eq!(ago(60_000), "1 minute ago");
+        assert_eq!(ago(2 * 3_600_000 + 59 * 60_000), "2 hours ago");
+        assert_eq!(ago(26 * 3_600_000), "1 day ago");
+        assert_eq!(ago(-5), "a moment ago", "a clock that went back");
     }
 
     #[test]
@@ -2727,6 +2806,7 @@ mod frames {
                 pointer: None,
                 hover_feature: None,
                 hover_morph: None,
+                now_ms: 0,
             };
             write(&folder, &format!("f{i:04}"), &frame(&moment));
         }
