@@ -148,11 +148,6 @@ impl FeatureWords {
             functions,
         }
     }
-
-    /// The agent's name, for the mark line.
-    pub fn agent(&self) -> &str {
-        &self.explained.agent
-    }
 }
 
 /// Every block of `scene` with its node.
@@ -569,29 +564,6 @@ pub fn top_line_pieces(
             .bold(),
         ],
     }
-}
-
-/// The mark line under the agent's words: "Claude Code wrote this". `None`
-/// while no words of the agent are on screen.
-pub fn mark_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Piece>> {
-    let words = mode.words.filter(|_| mode.progress == Progress::Shown)?;
-    // A name the person gave is theirs, not the agent's.
-    let given = words
-        .explained
-        .features
-        .iter()
-        .filter(|feature| renamed(feature))
-        .count();
-    let except = match given {
-        0 => String::new(),
-        1 => " except the name you gave".to_string(),
-        _ => " except the names you gave".to_string(),
-    };
-    Some(vec![Piece::plain(
-        &format!("{} wrote this{except}", words.agent()),
-        colors.accent,
-        MARK_SIZE,
-    )])
 }
 
 /// The note of a warning: the agent's words in the warning color, names
@@ -1523,13 +1495,10 @@ mod tests {
         // The part names, once each.
         let names = texts(&frame, |what| matches!(what, Thing::GroundName(_)));
         assert_eq!(names, ["web app", "server"]);
-        // The headline is the agent's, and the mark says who wrote it.
+        // The headline is the agent's; who wrote it shows only on hover.
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
-        assert_eq!(
-            texts(&frame, |what| what == Thing::Mark).join(" "),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
@@ -2107,13 +2076,17 @@ mod tests {
                 }
             }
             let (width, height) = (1424.0, 838.0);
+            // The headline, and the free row under it where the mark
+            // line stood.
             let mark_bottom = frame
                 .ops
                 .iter()
-                .filter(|op| op.what() == Thing::Mark)
+                .filter(|op| op.what() == Thing::TopLine)
                 .filter_map(letters_of)
                 .map(|b| b.origin.y + b.size.height)
-                .fold(0.0, f32::max);
+                .fold(0.0, f32::max)
+                + 4.0
+                + crate::canvas::parts_frame::MARK_HEIGHT;
             let room_w = width - 2.0 * 48.0;
             let room_h = height - 95.0 - (mark_bottom + 28.0);
             let fills_w = (high_x - low_x) / room_w;
