@@ -248,7 +248,7 @@ fn a_slow_agent_is_stopped_at_the_timeout() {
     assert_eq!(
         error.to_string(),
         format!(
-            "{} took longer than 1 second, und stopped it",
+            "{} took longer than 1 second, so und stopped it",
             if cfg!(windows) { "cmd" } else { "sh" }
         )
     );
@@ -337,7 +337,7 @@ fn an_error_says_the_first_line_of_standard_error() {
     );
     assert!(error
         .to_string()
-        .ends_with("stopped with an error, it said something broke"));
+        .ends_with("stopped with an error and said: something broke"));
     fs::remove_dir_all(&work).unwrap();
 }
 

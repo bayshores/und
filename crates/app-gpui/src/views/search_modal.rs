@@ -173,7 +173,7 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
                 plain_role: plain_role_for_file(file_node),
                 part_name: part_for_path(&rel),
                 relative_path: rel,
-                subtitle: Some(format!("has {}", hit.name)),
+                subtitle: Some(format!("{} is in this file", hit.name)),
             },
         ));
     }
@@ -688,7 +688,7 @@ mod tests {
             listed,
             vec![
                 ("app/src/router.ts", None),
-                ("app/src/links.ts", Some("has rooter")),
+                ("app/src/links.ts", Some("rooter is in this file")),
             ]
         );
     }

@@ -4,7 +4,7 @@
 
 use gpui::{
     div, px, rgb, rgba, AnyElement, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Stateful, StatefulInteractiveElement, Styled,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
 };
 
 use crate::assets::FONT_UI_FAMILY;
@@ -68,7 +68,11 @@ pub fn actions_row() -> Div {
 }
 
 /// The one main action of a panel.
-pub fn main_pill(id: &'static str, label: &'static str, theme: &ThemeTokens) -> Stateful<Div> {
+pub fn main_pill(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
     pill(id, label)
         .px(px(14.0))
         .bg(rgb(theme.primary_cta_bg))
@@ -103,7 +107,7 @@ pub fn idle_pill(id: &'static str, label: &'static str, theme: &ThemeTokens) -> 
         .text_color(rgb(theme.text_muted))
 }
 
-fn pill(id: &'static str, label: &'static str) -> Stateful<Div> {
+fn pill(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(34.0))
@@ -113,5 +117,5 @@ fn pill(id: &'static str, label: &'static str) -> Stateful<Div> {
         .justify_center()
         .font_family(FONT_UI_FAMILY)
         .text_size(px(12.5))
-        .child(label)
+        .child(label.into())
 }
