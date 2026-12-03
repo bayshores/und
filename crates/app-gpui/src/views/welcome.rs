@@ -1295,7 +1295,7 @@ impl ShellWindow {
             Ok(cmd) => {
                 sound::play(Moment::Press);
                 proj.notice_message = Some(format!(
-                    "opened {}:{} in {}",
+                    "opened {} at line {} in {}",
                     relative_path,
                     line.max(1),
                     cmd.editor_label
@@ -1773,7 +1773,7 @@ impl ShellWindow {
         });
         proj.notice_message = Some(match saved {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
-            Ok(()) => "unpinned".to_string(),
+            Ok(()) => "unpinned. your agent no longer sees this file first".to_string(),
             Err(err) => format!("couldn't save the pin. {err}"),
         });
         cx.notify();
@@ -2051,7 +2051,7 @@ impl ShellWindow {
         };
         let open_label: SharedString = match &self.scanning {
             Some(scan) => format!("opening {}", scan.folder_name).into(),
-            None => "open a folder".into(),
+            None => "Open a folder".into(),
         };
         let hint: SharedString = match &self.scanning {
             Some(scan) => scan.stage_label.clone().into(),
@@ -3748,7 +3748,7 @@ impl Render for ShellWindow {
                                                 this.projects_closing = false;
                                                 this.return_to_welcome(cx);
                                             }))
-                                            .child("start screen"),
+                                            .child("Start screen"),
                                     ),
                             )
                             .child(
@@ -3774,7 +3774,7 @@ impl Render for ShellWindow {
                                         this.projects_closing = false;
                                         this.prompt_open_folder(cx);
                                     }))
-                                    .child("open another folder"),
+                                    .child("Open another folder"),
                             )
                             .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                             .with_animation(
@@ -4232,8 +4232,8 @@ fn stack_element(
     // The user moved the picture away from what the panel talks about:
     // one click brings it back.
     let look_back = stack.left_its_look().then_some(match &shows {
-        StackShows::Quiz(_) => "back to the question",
-        _ => "back to where you were",
+        StackShows::Quiz(_) => "Back to the question",
+        _ => "Go back",
     });
     // A sign of the agent that gets weaker is drawn again and again.
     let sign_fades = agent_did.iter().any(|mark| mark.fading);

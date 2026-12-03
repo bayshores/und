@@ -193,7 +193,7 @@ impl ExplainRun {
             })
             .ok();
         if thread.is_none() {
-            self.step = Step::Failed("und could not start the agent".to_string());
+            self.step = Step::Failed("und couldn't start the agent".to_string());
             return false;
         }
         self.thread = Some(RunThread {
@@ -266,7 +266,8 @@ impl ExplainRun {
             } else if self.features.is_some() {
                 Ended::Features
             } else {
-                self.step = Step::Failed("und stopped the run, something went wrong".to_string());
+                self.step =
+                    Step::Failed("something went wrong, so und stopped the agent".to_string());
                 Ended::Failed
             });
         }

@@ -74,7 +74,7 @@ pub fn spoken_git_error(error: &str) -> String {
         return error.to_string();
     };
     let head = head.trim_end().trim_end_matches('.');
-    let try_these = "try HEAD, HEAD~1, main or a1b2c3d";
+    let try_these = "try HEAD for your last commit, HEAD~1 for the one before it, a branch like main, or a commit id like a1b2c3d";
     if let Some(name) = head.strip_prefix(NO_COMMIT_CALLED) {
         return format!(
             "Git has no commit called {}. {try_these}",
@@ -132,15 +132,15 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             "this folder doesn't use Git",
             "run git init and make a first commit, then your changes show up here. a commit is a saved version of your project",
             theme,
-            Some(("back to the map", actions.on_return_to_map)),
+            Some(("Back to the map", actions.on_return_to_map)),
             None,
         ),
         ChangesViewKind::NoCommitsYet => render_status_card(
             "there are no commits yet",
             "make a first commit so und has something to compare your edits with. a commit is a saved version of your project",
             theme,
-            Some(("back to the map", actions.on_return_to_map)),
-            Some(("refresh", actions.on_refresh)),
+            Some(("Back to the map", actions.on_return_to_map)),
+            Some(("Refresh", actions.on_refresh)),
         ),
         ChangesViewKind::Error => render_status_card(
             "couldn't compare the changes",
@@ -151,11 +151,11 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
                 .map(spoken_git_error)
                 .unwrap_or_else(|| "Git couldn't read the changes".to_string()),
             theme,
-            Some(("compare with the last commit", {
+            Some(("Compare with last commit", {
                 let cb = Rc::clone(&actions.on_select_commit);
                 Rc::new(move |w, cx| cb("HEAD".to_string(), w, cx))
             })),
-            Some(("back to the map", actions.on_return_to_map)),
+            Some(("Back to the map", actions.on_return_to_map)),
         ),
         ChangesViewKind::EmptyCleanTree => {
             let can_compare_prev = props
@@ -166,19 +166,19 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             let secondary = if can_compare_prev && props.state.since == "HEAD" {
                 let cb = Rc::clone(&actions.on_select_commit);
                 Some((
-                    "compare with the commit before",
+                    "Compare with commit before",
                     Rc::new(move |w: &mut Window, cx: &mut gpui::App| {
                         cb("HEAD~1".to_string(), w, cx);
                     }) as ChangesUnitAction,
                 ))
             } else {
-                Some(("back to the map", actions.on_return_to_map))
+                Some(("Back to the map", actions.on_return_to_map))
             };
             render_status_card(
                 "nothing changed since your last commit",
                 "change any file and you'll see it here, with the files that use it",
                 theme,
-                Some(("refresh", actions.on_refresh)),
+                Some(("Refresh", actions.on_refresh)),
                 secondary,
             )
         }
@@ -225,16 +225,16 @@ fn render_changes_list(
                 .child(comparison_title(&impact.since)),
         )
         .child(
-            quiet_pill("changes-commit-picker-btn", "pick a commit", theme)
+            quiet_pill("changes-commit-picker-btn", "Pick a commit", theme)
                 .on_click(move |_: &ClickEvent, window, cx| on_toggle_picker(window, cx)),
         )
         .child(
             quiet_pill(
                 "changes-refresh-btn",
                 if state.loading {
-                    "looking again"
+                    "Looking again"
                 } else {
-                    "refresh"
+                    "Refresh"
                 },
                 theme,
             )
@@ -326,7 +326,7 @@ fn render_changes_list(
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.5))
                         .text_color(rgb(theme.text_muted))
-                        .child("copy command"),
+                        .child("Copy command"),
                 )
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_copy(command.clone(), window, cx);
@@ -849,7 +849,7 @@ pub fn comparison_title(since: &str) -> String {
     if since == "HEAD" {
         "since your last commit".to_string()
     } else if since == "HEAD~1" {
-        "since the commit before that".to_string()
+        "since the commit before your last one".to_string()
     } else {
         "since that commit".to_string()
     }
@@ -958,11 +958,11 @@ mod tests {
         assert_eq!(classify_changes_state(&slot), ChangesViewKind::NoCommitsYet);
         assert_eq!(
             spoken_git_error(&as_option),
-            "--all isn't a commit name. try HEAD, HEAD~1, main or a1b2c3d"
+            "--all isn't a commit name. try HEAD for your last commit, HEAD~1 for the one before it, a branch like main, or a commit id like a1b2c3d"
         );
         assert_eq!(
             spoken_git_error(&unknown),
-            "Git has no commit called nope. try HEAD, HEAD~1, main or a1b2c3d"
+            "Git has no commit called nope. try HEAD for your last commit, HEAD~1 for the one before it, a branch like main, or a commit id like a1b2c3d"
         );
         assert_eq!(
             spoken_git_error("could not run git (not found). Is git installed?"),

@@ -171,7 +171,7 @@ pub enum Thing {
     /// The line under the headline: the features whose code is gone, or
     /// what a command-line picture left out.
     Mark,
-    /// "3 requests are not drawn", under the mark (`parts_looks`).
+    /// "3 requests are not shown here", under the mark (`parts_looks`).
     LeftOut,
     /// The check flag on a feature the agent is done with, by ground.
     Check(usize),
@@ -462,7 +462,7 @@ impl ActionKey {
             ActionKey::NextRequest => "Next request",
             ActionKey::NextCommand => "Next command",
             ActionKey::OpenFound => "Show code",
-            ActionKey::Pin => "Pin for agent",
+            ActionKey::Pin => "Pin for my agent",
             ActionKey::Unpin => "Unpin",
             ActionKey::Update => "Update it",
             ActionKey::Later => "Later",
@@ -476,7 +476,7 @@ impl ActionKey {
             ActionKey::KeepName => "Keep this name",
             ActionKey::Move => "Move",
             ActionKey::PutHere => "Put it here",
-            ActionKey::PutBack => "Put back",
+            ActionKey::PutBack => "Put it back",
             ActionKey::FollowCommand => "See what happens",
             ActionKey::OtherCommands => "Other commands",
             ActionKey::LightUp => "Light it up",
@@ -6250,9 +6250,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut lines = Vec::new();
     if let (Some(_), Some(target)) = (pointer, under) {
         let says = match target {
-            Target::Block(_) if following.is_none() && explained.is_none() => Some("Show code"),
-            Target::Bridge(_) if following.is_none() && mode.can_follow => Some("See what happens"),
-            Target::Feature(_) if edit.is_some() || hovering => Some("How it works"),
+            Target::Block(_) if following.is_none() && explained.is_none() => {
+                Some("click to see its code")
+            }
+            Target::Bridge(_) if following.is_none() && mode.can_follow => {
+                Some("click to see what happens")
+            }
+            Target::Feature(_) if edit.is_some() || hovering => Some("click to see how it works"),
             _ => None,
         };
         lines.extend(says.map(str::to_string));
@@ -8632,8 +8636,8 @@ mod tests {
                         continue;
                     }
                     let want = match target {
-                        Target::Block(_) => "Show code",
-                        _ => "See what happens",
+                        Target::Block(_) => "click to see its code",
+                        _ => "click to see what happens",
                     };
                     let Some((said, bounds)) = hint_of(&frame) else {
                         faults.push(format!("{target:?} at {room:?}: no hint"));

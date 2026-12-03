@@ -189,16 +189,16 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 main_pill(
                     "quiz-next-question-btn",
                     if is_last {
-                        "see how I did"
+                        "See how I did"
                     } else {
-                        "next question"
+                        "Next question"
                     },
                     theme,
                 )
                 .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx)),
             )
             .child(
-                quiet_pill("quiz-open-map-btn", "show it on the map", theme).on_click(
+                quiet_pill("quiz-open-map-btn", "Show it on the map", theme).on_click(
                     move |_: &ClickEvent, window, cx| {
                         on_open_map(open_target.clone(), window, cx);
                     },
@@ -213,11 +213,11 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         // "Skip": both leave the question, and this one says what it does.
         actions_row()
             .children(matches!(second_try, QuizSecondTry::Offered(_)).then(|| {
-                main_pill("quiz-try-again-btn", "try again", theme)
+                main_pill("quiz-try-again-btn", "Try again", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_try_again(window, cx))
             }))
             .child(
-                quiet_pill("quiz-show-answer-btn", "show me the answer", theme)
+                quiet_pill("quiz-show-answer-btn", "Show me the answer", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_show_answer(window, cx)),
             )
             .child(
@@ -227,7 +227,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     } else {
         actions_row()
             .child(
-                quiet_pill("quiz-skip-btn", "skip", theme)
+                quiet_pill("quiz-skip-btn", "Skip", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
             )
             .child(
@@ -360,15 +360,15 @@ fn answer_headline(outcome: Option<QuizQuestionOutcome>, right_role: &str) -> St
 fn second_try_note(second_try_count: usize) -> Option<String> {
     match second_try_count {
         0 => None,
-        1 => Some("1 more on the second try".to_string()),
-        more => Some(format!("{more} more on the second try")),
+        1 => Some("you got 1 more right on the second try".to_string()),
+        more => Some(format!("you got {more} more right on the second try")),
     }
 }
 
 /// The big line of the end screen: how many answers were right the first
 /// time. The note under it says how many more were right the second time.
 fn summary_headline(first_try_right: usize, questions: usize) -> String {
-    format!("{first_try_right} of {questions} right the first time")
+    format!("you got {first_try_right} of {questions} right the first time")
 }
 
 /// The sentence under the big line of the end screen, in plain words.
@@ -845,7 +845,7 @@ fn render_summary_quiz_sheet(
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(rgb(theme.text_muted))
-                                .child("that's the round"),
+                                .child("that was the last question"),
                         )
                         .child(
                             div()
@@ -894,11 +894,11 @@ fn render_summary_quiz_sheet(
                 .border_t_1()
                 .border_color(rgba(theme.border_subtle))
                 .child(
-                    main_pill("quiz-play-again-btn", "again", theme)
+                    main_pill("quiz-play-again-btn", "Start again", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
                 )
                 .child(
-                    quiet_pill("quiz-back-map-btn", "go to the map", theme)
+                    quiet_pill("quiz-back-map-btn", "Go to the map", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx)),
                 ),
         )
@@ -1229,17 +1229,20 @@ mod tests {
         assert_eq!(second_try_note(0), None);
         assert_eq!(
             second_try_note(1).as_deref(),
-            Some("1 more on the second try")
+            Some("you got 1 more right on the second try")
         );
         assert_eq!(
             second_try_note(3).as_deref(),
-            Some("3 more on the second try")
+            Some("you got 3 more right on the second try")
         );
     }
 
     #[test]
     fn the_end_screen_uses_plain_words() {
-        assert_eq!(summary_headline(3, 5), "3 of 5 right the first time");
+        assert_eq!(
+            summary_headline(3, 5),
+            "you got 3 of 5 right the first time"
+        );
         let notes = [summary_note(5, 5), summary_note(3, 5), summary_note(1, 5)];
         assert_ne!(notes[0], notes[1]);
         assert_ne!(notes[1], notes[2]);
