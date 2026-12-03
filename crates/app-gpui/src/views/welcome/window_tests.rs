@@ -1015,6 +1015,16 @@ fn button_place(
     key: crate::canvas::parts_frame::ActionKey,
 ) -> gpui::Point<gpui::Pixels> {
     use crate::canvas::parts_frame::Target;
+    // The button is there once a frame has drawn it.
+    wait_for(window, cx, "the button is drawn", |window| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    });
     window.read_with(cx, |window, _| {
         let memo = window.parts.memo.borrow();
         let origin = memo.origin.expect("the picture was painted");
