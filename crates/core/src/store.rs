@@ -656,6 +656,27 @@ impl Store {
         )
     }
 
+    /// The ids of up to `limit` functions, classes and files whose name
+    /// holds `text`, any case, shortest name first: the names a person who
+    /// typed `text` may have meant.
+    pub fn names_holding(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        let text = text.trim();
+        // A name this short or this long would not narrow anything down.
+        if text.chars().count() < 3 || text.len() > 200 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(text));
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM nodes WHERE name LIKE ?1 ESCAPE '\\'
+               AND kind IN ('function', 'class', 'file')
+             ORDER BY length(name), id LIMIT ?2",
+        )?;
+        let ids = statement
+            .query_map(params![pattern, limit as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
