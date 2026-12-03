@@ -2,7 +2,7 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
-## 0.2.0 (not released yet)
+## 0.2.0 (2026-12-03)
 
 The Map tab now draws a project as a picture you can follow, and your own
 coding agent can explain what the project is for. The buttons are new, too.
