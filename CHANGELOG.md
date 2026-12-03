@@ -102,11 +102,16 @@ coding agent can explain what the project is for. The buttons are new, too.
 
 **Safer to use on a project you did not write**
 
-- A `.und` folder that came with a project, made by someone else, is not
-  trusted. und leaves out the features, summaries, screenshots and agent
-  trail in it, in the app too. The command line and the MCP server say so in
-  one sentence and offer `und scan --fresh` to make a map of your own. The
-  app does not say so yet.
+- A `.und` folder that came with a project and was made by someone else is
+  not trusted. und leaves out the features, summaries, screenshots and agent
+  trail in it, in the app and on the command line. The exact map still
+  shows, because a scan reads the code again. On the command line, `und scan`
+  says in one sentence that the map is someone else's, the commands that show
+  the agent's words stop with the same sentence, and `und scan --fresh`
+  replaces the map with one of your own. The MCP server's explain tools stop
+  with it too. In the app, nothing is said until you ask it to explain the
+  project: that run stops, and the top line gives the same sentence, which
+  names `und scan --fresh`. The app has no button for starting fresh yet.
 - und writes the files in `.und` without following links, and does not write
   the agent note or an export through a link.
 - A screenshot you add is read safely, and the agent trail does not record a
