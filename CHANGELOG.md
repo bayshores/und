@@ -42,6 +42,17 @@ coding agent can explain what the project is for. The buttons are new, too.
   stay when the agent explains the project again. The agent is asked again
   only about a feature whose files changed (`und explain --update`), and the
   picture marks which features are out of date.
+- In the app, pick "tell me what this project does" on a project that has not
+  been explained yet, and the app offers to have your coding agent explain
+  it. The offer names the agent and about how many tokens it will use. You
+  can start, skip, or choose another agent. While the agent works, the
+  picture fills in feature by feature, the feature being read is lit, and a
+  Stop button keeps what was already stored. If the run fails, the top line
+  says why in one sentence, and you can try again.
+- The themes panel has an "agent" row. Choose which coding agent explains
+  your code, and when und may spend tokens: ask once for each project, ask
+  every time, or go ahead. Your yes is kept in your own settings, not in the
+  project's `.und` folder, which can come with a project you cloned.
 - A coding agent that works through the MCP server can fetch the task and
   hand in its answer itself (`explain_task`, `explain_answer`).
 
@@ -66,8 +77,8 @@ coding agent can explain what the project is for. The buttons are new, too.
   computer asks for less motion), nothing moves.
 - Point at a feature's name and its Rename and Hide buttons grow out of one
   drop of glass.
-- The app has short, deep, dry sounds for pressing a button, taking a step
-  and blocks landing. They are on at "quiet", and the themes panel has a
+- The app has short, deep, dry sounds for pressing a button, taking a step,
+  blocks landing, and the start, answer, end and failure of an agent's run. They are on at "quiet", and the themes panel has a
   "sounds" setting: off, quiet, medium or loud.
 - On a Mac, zoom the map with a two-finger pinch.
 
