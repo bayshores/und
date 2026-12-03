@@ -481,23 +481,18 @@ impl ShellWindow {
     /// says happens.
     fn press_agent_key(&mut self, key: AgentKey, cx: &mut Context<Self>) {
         let found = found_agents(cx).map(<[Found]>::to_vec);
+        let agent_is_off = matches!(cx.global::<ThemeStore>().settings.agent, AgentChoice::Off);
         let Some(screen) = self.agent_screen.as_mut() else {
             return;
         };
         screen.press = Some((key, crate::clock::now()));
-        crate::sound::play(match key {
-            AgentKey::Agent(n) if found.as_ref().is_none_or(|found| n >= found.len()) => {
-                crate::sound::Moment::Cannot
-            }
-            AgentKey::Other => crate::sound::Moment::Press,
-            AgentKey::Done => crate::sound::Moment::View,
-            _ => crate::sound::Moment::Select,
-        });
         match key {
             AgentKey::Agent(n) => {
                 let Some(agent) = found.as_ref().and_then(|found| found.get(n)) else {
+                    crate::sound::play(crate::sound::Moment::Cannot);
                     return;
                 };
+                crate::sound::play(crate::sound::Moment::Select);
                 screen.line = None;
                 let id = agent.agent.id.to_string();
                 cx.update_global::<ThemeStore, _>(|store, _| {
@@ -505,6 +500,7 @@ impl ShellWindow {
                 });
             }
             AgentKey::Other => {
+                crate::sound::play(crate::sound::Moment::Press);
                 let text = match &cx.global::<ThemeStore>().settings.agent {
                     AgentChoice::Command(words) => command_line(words),
                     _ => String::new(),
@@ -515,14 +511,33 @@ impl ShellWindow {
                     since: crate::clock::now(),
                 });
             }
+            AgentKey::KeepCommand => {
+                self.keep_command(cx);
+                return;
+            }
             AgentKey::Off => {
+                crate::sound::play(crate::sound::Moment::Select);
                 screen.line = None;
                 cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Off));
             }
             AgentKey::Spend(rule) => {
+                if agent_is_off {
+                    crate::sound::play(crate::sound::Moment::Cannot);
+                    cx.notify();
+                    return;
+                }
+                crate::sound::play(crate::sound::Moment::Select);
                 cx.update_global::<ThemeStore, _>(|store, _| store.set_spend(rule));
             }
             AgentKey::Done => {
+                let has_typed = screen
+                    .line
+                    .as_ref()
+                    .is_some_and(|line| !line.text.trim().is_empty());
+                if has_typed && !self.keep_command(cx) {
+                    return;
+                }
+                crate::sound::play(crate::sound::Moment::View);
                 self.agent_screen = None;
             }
         }
@@ -531,33 +546,37 @@ impl ShellWindow {
 
     /// Enter on the typed line: split into words with no shell; kept as
     /// "other command" when the runner would start its program, else the
-    /// line says why.
-    fn keep_command(&mut self, cx: &mut Context<Self>) {
+    /// line says why. Returns `true` when the command was kept.
+    fn keep_command(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(line) = self
             .agent_screen
             .as_mut()
             .and_then(|screen| screen.line.as_mut())
         else {
-            return;
+            return false;
         };
         let words = match agents::split_command(&line.text) {
             Ok(words) => words,
             Err(error) => {
+                crate::sound::play(crate::sound::Moment::Error);
                 line.refused = Some(error.to_string());
                 cx.notify();
-                return;
+                return false;
             }
         };
         if !agents::other_program_found(&words[0]) {
+            crate::sound::play(crate::sound::Moment::Error);
             line.refused = Some(REFUSED_RELATIVE.to_string());
             cx.notify();
-            return;
+            return false;
         }
         if let Some(screen) = self.agent_screen.as_mut() {
             screen.line = None;
         }
+        crate::sound::play(crate::sound::Moment::Select);
         cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Command(words)));
         cx.notify();
+        true
     }
 }
 
