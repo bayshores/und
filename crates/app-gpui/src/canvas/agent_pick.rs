@@ -38,10 +38,12 @@ pub const NONE_FOUND: &str = "und found no coding agent on this computer";
 pub const OTHER: &str = "Other command";
 pub const NO_AGENT: &str = "No agent, show me the exact picture";
 /// Under the typed line of "other command".
-pub const HOW_IT_RUNS: &str = "und sends the task on standard input and reads JSON back";
+pub const HOW_IT_RUNS: &str =
+    "und sends the task to this program and reads its answer back as JSON";
 pub const DONE: &str = "Done";
 /// Under a typed program that is neither a full path nor found here.
-pub const REFUSED_RELATIVE: &str = "und can't find this program, type its full path";
+pub const REFUSED_RELATIVE: &str =
+    "und can't find this program. type its full path, like /usr/local/bin/my-agent";
 
 /// The most agents with a number key.
 pub const MOST_AGENTS: usize = 9;
@@ -103,7 +105,7 @@ impl AgentKey {
 
 /// The spend rules, in the order of their keys.
 pub const SPEND_RULES: [(SpendRule, &str); 3] = [
-    (SpendRule::AskOncePerProject, "Ask me once for each project"),
+    (SpendRule::AskOncePerProject, "Ask once per project"),
     (SpendRule::AskEveryTime, "Ask me every time"),
     (SpendRule::GoAhead, "Go ahead without asking"),
 ];
@@ -684,6 +686,14 @@ fn agent_button(
             beat.lit = beat.lit.max(pressed.lit);
         }
     }
+    // The current choice is a lit button, clearly lighter than the others:
+    // it says which one is on, as on "make it yours".
+    let mut button_colors = input.colors.buttons;
+    if main {
+        button_colors.tint_main = button_colors
+            .tint_main
+            .max(crate::canvas::draw::button::CHOSEN_TINT);
+    }
     let look = ButtonLook {
         label: key.label(),
         words,
@@ -694,7 +704,7 @@ fn agent_button(
         can: true,
         beat,
         reduce_motion: input.reduce_motion,
-        colors: &input.colors.buttons,
+        colors: &button_colors,
         what: Thing::TopLine,
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
@@ -890,6 +900,39 @@ mod tests {
                 // The words on a button are the buttons' size everywhere.
                 assert!(*size >= LINE_SIZE.min(BUTTON_WORDS), "{text} is {size} px");
             }
+        }
+    }
+
+    #[test]
+    fn the_chosen_agent_and_rule_are_clearly_lighter_than_the_others() {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let listed = two();
+        let picture = picture();
+        let measure = FontMeasure::new(&fonts_folder());
+        for room in SIZES {
+            let mut inp = input(&listed, &colors, Some(&picture));
+            inp.size = room;
+            let frame = build_agent_pick(&inp, &measure);
+            let faces: Vec<(bool, f32)> = frame
+                .ops
+                .iter()
+                .zip(&frame.parts)
+                .filter_map(|(op, part)| match (op, part) {
+                    (DrawOp::Button { drawing, .. }, Part::Key(_)) => {
+                        Some((drawing.main, drawing.face.top.l * drawing.face.top.a))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let chosen: Vec<f32> = faces.iter().filter(|f| f.0).map(|f| f.1).collect();
+            let others: Vec<f32> = faces.iter().filter(|f| !f.0).map(|f| f.1).collect();
+            assert!(!chosen.is_empty() && !others.is_empty());
+            let darkest_chosen = chosen.iter().copied().fold(f32::MAX, f32::min);
+            let lightest_other = others.iter().copied().fold(0.0, f32::max);
+            assert!(
+                darkest_chosen > lightest_other + 0.3,
+                "{room:?}: chosen {darkest_chosen:.3}, others {lightest_other:.3}"
+            );
         }
     }
 

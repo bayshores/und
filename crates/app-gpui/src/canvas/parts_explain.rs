@@ -125,6 +125,16 @@ impl Drop for RunThread {
     }
 }
 
+/// The agent's name as the picture says it: a known agent's own name,
+/// and "your command" for another command, whose program (often `sh` or
+/// `python`) would say nothing to the person.
+fn shown_name(agent: &AgentCommand) -> String {
+    match agent {
+        AgentCommand::Other(_) => "your command".to_string(),
+        AgentCommand::Known { .. } => strip_controls(&agent.name()),
+    }
+}
+
 /// An agent's run over one project, from the offer to its end.
 pub struct ExplainRun {
     pub root: PathBuf,
@@ -154,7 +164,7 @@ impl ExplainRun {
         Self {
             root: root.to_path_buf(),
             db: db.map(Path::to_path_buf),
-            agent_name: strip_controls(&agent.name()),
+            agent_name: shown_name(&agent),
             agent,
             estimate,
             step: Step::Offer,
@@ -208,7 +218,7 @@ impl ExplainRun {
             })
             .ok();
         if thread.is_none() {
-            self.step = Step::Failed("und could not start the agent".to_string());
+            self.step = Step::Failed("und couldn't start the agent".to_string());
             return false;
         }
         self.thread = Some(RunThread {
@@ -281,7 +291,8 @@ impl ExplainRun {
             } else if self.features.is_some() {
                 Ended::Features
             } else {
-                self.step = Step::Failed("und stopped the run, something went wrong".to_string());
+                self.step =
+                    Step::Failed("something went wrong, so und stopped the agent".to_string());
                 Ended::Failed
             });
         }
@@ -669,11 +680,13 @@ mod tests {
             "Explain it Not now Other agent"
         );
         let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Explain));
+        // Another command is named as the person's command, not by its
+        // program (here `sh`).
+        assert_eq!(run.agent_name, "your command");
         assert_eq!(
             tail,
             format!(
-                "{} reads it, about {} tokens",
-                run.agent_name,
+                "your command reads it, about {} tokens",
                 with_commas(run.estimate)
             )
         );
@@ -875,13 +888,14 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "Try again Exact picture"
+            "Try again Not now"
         );
         assert_eq!(
             state.explain_key("enter"),
             Some(FeatureKey::Press(ActionKey::TryAgain))
         );
-        // Try again runs it again; Esc shows the exact picture.
+        // The second button says what it does: the exact picture is
+        // already on screen. Try again runs it again; Esc closes it.
         assert!(state.explain.as_mut().unwrap().start());
         poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
         assert!(state.end_explain());

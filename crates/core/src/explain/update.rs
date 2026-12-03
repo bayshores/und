@@ -194,7 +194,7 @@ pub fn update_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) ->
 /// cost tokens for something the person does not look at.
 fn shown_feature(store: &Store, key: &str) -> Result<Feature> {
     let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
-        bail!("no feature has the key {key}");
+        bail!("there is no feature with the key {key}");
     };
     if feature.hidden {
         bail!("the feature {key} is hidden; show it again to update it");
@@ -482,7 +482,7 @@ pub fn gone_features(store: &Store) -> Result<Vec<String>> {
 }
 
 /// The sentence for a map that does not fit the stored features.
-pub const MAP_LOOKS_DIFFERENT: &str = "The map looks different from the one the features were written for, so und asks nothing and spends nothing. Scan the right folder again, or check that the same branch is checked out";
+pub const MAP_LOOKS_DIFFERENT: &str = "The map looks different from the one the features were written for, so und asks the agent nothing and spends no tokens. Scan the right folder again, or check that the same branch is checked out";
 
 /// True when the map does not look like the one the stored features were
 /// written for: it holds no function at all, or the code of more than half
