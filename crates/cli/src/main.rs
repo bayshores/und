@@ -23,7 +23,7 @@ mod screens;
 mod testing;
 mod trail;
 
-use answers::{impact_of, impact_text, query_text, QueryKind};
+use answers::{impact_of, impact_text, query_answer, QueryKind};
 use und_server::{ServeOptions, Server};
 
 #[derive(Parser)]
@@ -752,7 +752,7 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
     if !store.is_mine() {
         return Err(und_core::trust::NotYours.into());
     }
-    print!("{}", query_text(what, &store, name)?);
+    print!("{}", query_answer(what, &store, name)?);
     Ok(())
 }
 
