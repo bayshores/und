@@ -228,11 +228,16 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
             read_answer(std::io::stdin())?
         }
     };
-    let agent = options
-        .agent
-        .as_deref()
-        .and_then(agents::known)
-        .map_or(PASTED_BY, |agent| agent.name);
+    let agent = match options.agent.as_deref() {
+        Some(id) => match agents::known(id) {
+            Some(agent) => agent.name,
+            None => bail!(
+                "und does not know an agent called \"{id}\". It knows {}. To use any other agent, add --command.",
+                known_list()
+            ),
+        },
+        None => PASTED_BY,
+    };
     let mut store = Store::open(db_path)?;
     let feature = options.feature.as_deref();
     match hand_in(&mut store, root, &answer, feature, agent) {

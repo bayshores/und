@@ -140,7 +140,7 @@ enum Command {
         #[arg(long, conflicts_with = "batch")]
         groups: bool,
         /// Print the whole plan as JSON, for other programs to read.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["batch", "groups"])]
         json: bool,
     },
     /// Store descriptions that an AI wrote. It reads the AI's JSON answer
@@ -191,15 +191,15 @@ enum Command {
         yes: bool,
         /// Print the task for any AI, so you can copy and paste it by hand:
         /// the list of functions, or with --feature the code of one feature.
-        #[arg(long, conflicts_with_all = ["answer", "agents"])]
+        #[arg(long, group = "feature_mode", conflicts_with_all = ["answer", "agents"])]
         task: bool,
         /// The feature for --task and --answer, by its key, like
         /// `uploading-a-video`.
-        #[arg(long)]
+        #[arg(long, requires = "feature_mode")]
         feature: Option<String>,
         /// Check and store an AI's answer. Read it from standard input (a
         /// pipe), or from a file with --file.
-        #[arg(long, conflicts_with = "agents")]
+        #[arg(long, group = "feature_mode", conflicts_with = "agents")]
         answer: bool,
         /// With --answer: read the answer from this file.
         #[arg(long, requires = "answer")]
@@ -772,7 +772,7 @@ fn format_report(report: &ScanReport) -> String {
         let _ = writeln!(out, "\n{line}");
     }
 
-    if report.files.is_empty() && report.problems.is_empty() {
+    if report.files.is_empty() && report.problems.is_empty() && report.skipped_large.is_empty() {
         let _ = writeln!(out, "\nund found no code it reads in this folder.");
     }
 
@@ -1516,5 +1516,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_large_files_does_not_also_say_no_code_was_found() {
+        let root = std::env::temp_dir().join(format!("und-only-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("huge.ts"), vec![b'a'; 1_050_000]).unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let text = format_report(&report);
+        assert!(
+            text.contains("und left out 1 file over 1 MB: huge.ts"),
+            "got:\n{text}"
+        );
+        assert!(
+            !text.contains("und found no code it reads in this folder."),
+            "got:\n{text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_flag_combinations_are_rejected() {
+        for args in [
+            vec!["und", "explain", "--feature", "uploading-a-video"],
+            vec!["und", "enrich-plan", "--batch", "1", "--json"],
+            vec!["und", "enrich-plan", "--groups", "--json"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected parse error for {args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["und", "explain", "--task", "--feature", "x"]).is_ok());
+        assert!(Cli::try_parse_from(["und", "explain", "--answer", "--feature", "x"]).is_ok());
     }
 }

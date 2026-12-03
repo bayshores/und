@@ -61,3 +61,30 @@ fn rehearse_with_no_questions_asks_for_at_least_one() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unknown_agent_is_refused_with_answer_and_mcp_refuses_a_file_path() {
+    let root = project("flags");
+    let answer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json");
+    let said = stderr_of(
+        &root,
+        &[
+            "explain",
+            "--agent",
+            "bogus",
+            "--answer",
+            "--file",
+            answer.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        said.contains("und does not know an agent called \"bogus\""),
+        "got: {said}"
+    );
+    let mcp_said = stderr_of(&root, &["mcp", "--path", "README.md"]);
+    assert!(
+        mcp_said.contains("is a file, not a folder"),
+        "got: {mcp_said}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
