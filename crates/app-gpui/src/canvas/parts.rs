@@ -863,6 +863,7 @@ impl PartsState {
         }
         let shown = self.shown_features();
         let was_carrying = self.edit.carrying();
+        let before = self.edit.clone();
         let answer = crate::canvas::parts_edit::key(&mut self.edit, &shown, key);
         match (was_carrying, self.edit.carrying()) {
             (false, true) => {
@@ -875,7 +876,13 @@ impl PartsState {
             (true, false) if answer == Answer::Took => self.land(),
             _ => {}
         }
+        edit_sound(&before, &self.edit, &answer, key);
         answer
+    }
+
+    /// `true` once the picture began to build itself on screen.
+    pub fn has_begun(&self) -> bool {
+        self.shown_since.get().is_some()
     }
 
     fn land(&mut self) {
@@ -2116,6 +2123,39 @@ pub(crate) mod sample {
         let made = with(&index, &root, &picture);
         let _ = std::fs::remove_dir_all(&root);
         (root, picture, made)
+    }
+}
+
+/// The sound of a key on the picture by feature, from what it changed:
+/// a block lifted, carried, put down in place; a name begun; another
+/// feature or block chosen; or a list that has no more.
+pub(crate) fn edit_sound(
+    before: &crate::canvas::parts_edit::FeatureEdit,
+    after: &crate::canvas::parts_edit::FeatureEdit,
+    answer: &crate::canvas::parts_edit::Answer,
+    key: crate::canvas::parts_edit::EditKey,
+) {
+    use crate::canvas::parts_edit::{Answer, EditKey};
+    use crate::sound::{play, Moment};
+    let moment = match (before.carrying(), after.carrying()) {
+        (false, true) => Some(Moment::Lift),
+        (true, false) if *answer == Answer::Took => Some(Moment::Land),
+        (true, true) if before.carry != after.carry => Some(Moment::Carry),
+        (true, _) => None,
+        (false, false) if !before.typing() && after.typing() => Some(Moment::Press),
+        (false, false) if before.selected != after.selected || before.block != after.block => {
+            Some(Moment::Select)
+        }
+        (false, false) => None,
+    };
+    let moves = matches!(
+        key,
+        EditKey::Up | EditKey::Down | EditKey::Left | EditKey::Right
+    );
+    match moment {
+        Some(moment) => play(moment),
+        None if *answer == Answer::Took && moves && !after.typing() => play(Moment::Cannot),
+        None => {}
     }
 }
 

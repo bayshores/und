@@ -209,7 +209,7 @@ The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It
 
 1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
-   sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
+   sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev pkg-config
    ```
 2. Build and open the app, with the path of your project at the end:
    ```sh

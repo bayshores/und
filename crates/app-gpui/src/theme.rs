@@ -565,6 +565,43 @@ pub struct AppSettings {
     /// by itself, also when the computer's own setting is off.
     #[serde(default)]
     pub less_motion: bool,
+    /// The app's sounds: on unless the person turned them off. Apart
+    /// from "Less motion": that one changes nothing here.
+    #[serde(default = "sounds_on", deserialize_with = "lenient_sounds")]
+    pub sounds: bool,
+    /// How loud the sounds are.
+    #[serde(default, deserialize_with = "lenient_loudness")]
+    pub sound_loudness: crate::sound::Loudness,
+    /// Keys this version does not know, perhaps written by a newer und.
+    /// They are kept and written back on save, so nothing is lost.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn sounds_on() -> bool {
+    true
+}
+
+/// Reads "sounds" without failing the whole file: anything but `false`
+/// (a hand-edited value, a word) leaves the sounds on.
+fn lenient_sounds<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value != serde_json::Value::Bool(false))
+}
+
+/// Reads "sound_loudness" without failing the whole file: a value this
+/// version does not know means quiet.
+fn lenient_loudness<'de, D>(
+    deserializer: D,
+) -> std::result::Result<crate::sound::Loudness, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// Reads the imported themes of the settings file. A theme that an older
@@ -592,6 +629,9 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             imported_themes: Vec::new(),
             less_motion: false,
+            sounds: true,
+            sound_loudness: crate::sound::Loudness::default(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -736,6 +776,14 @@ impl ThemeStore {
         let _ = self.settings.save();
     }
 
+    /// Sounds on or off, and how loud. Off closes the sound device.
+    pub fn set_sounds(&mut self, on: bool, loudness: crate::sound::Loudness) {
+        self.settings.sounds = on;
+        self.settings.sound_loudness = loudness;
+        crate::sound::settings(on, loudness);
+        let _ = self.settings.save();
+    }
+
     pub fn set_editor(&mut self, editor: EditorPreference) {
         self.settings.editor = editor;
         let _ = self.settings.save();
@@ -750,6 +798,74 @@ impl ThemeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sounds_are_on_and_quiet_unless_turned_off_and_less_motion_keeps_them() {
+        use crate::sound::Loudness;
+        let older: AppSettings = serde_json::from_str(
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir", "less_motion": true }"#,
+        )
+        .unwrap();
+        assert!(older.less_motion);
+        assert!(
+            older.sounds,
+            "a settings file from before sounds has them on"
+        );
+        assert_eq!(older.sound_loudness, Loudness::Quiet);
+
+        let off = AppSettings {
+            sounds: false,
+            sound_loudness: Loudness::Loud,
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains(r#""sound_loudness":"loud""#), "{saved}");
+        let read: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!((read.sounds, read.sound_loudness), (false, Loudness::Loud));
+    }
+
+    #[test]
+    fn a_hand_edited_sound_value_keeps_the_other_settings() {
+        use crate::sound::Loudness;
+        for (loudness, sounds) in [(r#""max""#, r#""yes""#), (r#""Loud""#, "1"), ("3", "null")] {
+            let raw = format!(
+                r#"{{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                     "mode_override": "dark", "less_motion": true,
+                     "sounds": {sounds}, "sound_loudness": {loudness} }}"#
+            );
+            let read: AppSettings = serde_json::from_str(&raw).expect(&raw);
+            assert!(read.less_motion, "{raw}");
+            assert_eq!(read.mode_override, Some(ThemeMode::Dark), "{raw}");
+            assert_eq!(read.sound_loudness, Loudness::Quiet, "{raw}");
+            assert!(read.sounds, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_key_this_version_does_not_know_survives_a_save() {
+        let dir =
+            std::env::temp_dir().join(format!("und-gpui-settings-extra-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                 "from_a_newer_und": { "kept": [1, 2] } }"#,
+        )
+        .unwrap();
+        let mut settings = AppSettings::load_from(&path).unwrap();
+        settings.less_motion = true;
+        settings.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            saved["from_a_newer_und"],
+            serde_json::json!({ "kept": [1, 2] })
+        );
+        assert_eq!(saved["less_motion"], serde_json::json!(true));
+        assert!(saved.get("extra").is_none(), "{saved}");
+    }
 
     #[test]
     fn all_six_builtin_themes_exist_with_expected_modes() {

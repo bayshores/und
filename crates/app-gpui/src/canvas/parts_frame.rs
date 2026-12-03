@@ -286,6 +286,44 @@ pub enum ActionKey {
     OtherCommands,
 }
 
+/// How many slabs and blocks rise when the picture builds itself, one
+/// after another in the order of `scene.items()` (`block_rise_start`).
+pub fn rising_count(scene: &PartsScene) -> usize {
+    scene
+        .items()
+        .into_iter()
+        .filter(|item| matches!(item, PartsItem::Slab(_) | PartsItem::Block(_)))
+        .count()
+}
+
+impl ActionKey {
+    /// Its sound, played as its cap goes down: what the action is about
+    /// to do.
+    pub fn sound(self) -> crate::sound::Moment {
+        use crate::sound::Moment;
+        match self {
+            ActionKey::Main
+            | ActionKey::FollowCommand
+            | ActionKey::FollowThis
+            | ActionKey::Walk
+            | ActionKey::WalkThis
+            | ActionKey::Exact
+            | ActionKey::ByFeature
+            | ActionKey::GotIt
+            | ActionKey::Building
+            | ActionKey::Quiz
+            | ActionKey::OtherCommands
+            | ActionKey::NextRequest
+            | ActionKey::NextCommand => Moment::View,
+            ActionKey::Next | ActionKey::Back => Moment::WalkStep,
+            ActionKey::Done => Moment::WalkDone,
+            ActionKey::Move => Moment::Lift,
+            ActionKey::PutHere | ActionKey::PutBack => Moment::Land,
+            _ => Moment::Press,
+        }
+    }
+}
+
 impl ActionKey {
     pub fn label(self) -> &'static str {
         match self {
