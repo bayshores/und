@@ -24,7 +24,8 @@ coding agent can explain what the project is for. The buttons are new, too.
 - A command-line tool is drawn as a row of white signs, one for each command
   you can type. Click a sign to follow that command into the library code it
   uses, in plain words.
-- A project with no server is drawn as areas, one for each job it does.
+- A project with no server is drawn as areas, one for each feature, once your
+  agent has explained it.
 - Point at a block, a bridge or a name and a few words by the pointer say
   what a click does. Point at the sentence of a step, and a hint says who
   wrote it and when. The keys still work too. Every action can also be
@@ -101,13 +102,18 @@ coding agent can explain what the project is for. The buttons are new, too.
 
 **Safer to use on a project you did not write**
 
-- A `.und` folder that came with a project is not trusted.
-- und writes its files without following links, and does not write the agent
-  note or an export through a link.
-- A screenshot is read safely, a path whose text names a network place is not
-  recorded as an event, and the agent is stopped when und stops. Only one
-  agent runs at a time.
-- When two und programs use one map, the second waits for the first.
+- A `.und` folder that came with a project, made by someone else, is not
+  trusted. und leaves out the features, summaries, screenshots and agent
+  trail in it, in the app too. The command line and the MCP server say so in
+  one sentence and offer `und scan --fresh` to make a map of your own. The
+  app does not say so yet.
+- und writes the files in `.und` without following links, and does not write
+  the agent note or an export through a link.
+- A screenshot you add is read safely, and the agent trail does not record a
+  path whose text names a network place.
+- A running agent is stopped when und stops.
+- When two und programs use one map, the second waits for the first (up to 10
+  seconds) and then says the map is busy.
 
 **Install**
 
