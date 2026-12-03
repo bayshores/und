@@ -906,4 +906,66 @@ func newListCmd() *cobra.Command {
         let names: Vec<&str> = found.commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["codespace list", "repo list"]);
     }
+
+    #[test]
+    fn two_cobra_tools_in_one_repo_keep_both_sets_of_commands() {
+        let server_equal = r#"
+package main
+
+import "github.com/spf13/cobra"
+
+func main() {
+	root := &cobra.Command{Use: "server"}
+	root.AddCommand(
+		&cobra.Command{Use: "serve", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "migrate", Run: func(cmd *cobra.Command, args []string) {}},
+	)
+	_ = root.Execute()
+}
+"#;
+        let worker = r#"
+package main
+
+import "github.com/spf13/cobra"
+
+func main() {
+	root := &cobra.Command{Use: "worker"}
+	root.AddCommand(
+		&cobra.Command{Use: "run", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "status", Run: func(cmd *cobra.Command, args []string) {}},
+	)
+	_ = root.Execute()
+}
+"#;
+        let (_, equal) = commands_of(&[
+            ("cmd/server/main.go", server_equal.to_string()),
+            ("cmd/worker/main.go", worker.to_string()),
+        ]);
+        assert_eq!(equal.program, None);
+        let names: Vec<&str> = equal.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["migrate", "run", "serve", "status"]);
+
+        let server_larger = r#"
+package main
+
+import "github.com/spf13/cobra"
+
+func main() {
+	root := &cobra.Command{Use: "server"}
+	root.AddCommand(
+		&cobra.Command{Use: "serve", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "migrate", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "seed", Run: func(cmd *cobra.Command, args []string) {}},
+	)
+	_ = root.Execute()
+}
+"#;
+        let (_, unequal) = commands_of(&[
+            ("cmd/server/main.go", server_larger.to_string()),
+            ("cmd/worker/main.go", worker.to_string()),
+        ]);
+        assert_eq!(unequal.program.as_deref(), Some("server"));
+        let names: Vec<&str> = unequal.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["migrate", "run", "seed", "serve", "status"]);
+    }
 }

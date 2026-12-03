@@ -148,7 +148,8 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         .copied()
         .filter(|id| !parent.contains_key(id) && has_children.contains(id))
         .collect();
-    let root = match roots.as_slice() {
+    let pkgs_with_root: HashSet<Pkg<'_>> = roots.iter().map(|&id| pkg_of(id.0)).collect();
+    let program_root = match roots.as_slice() {
         [only] => Some(*only),
         many if many.len() > 1 => {
             let distinct_packages = many
@@ -192,25 +193,36 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         let mut words = Vec::new();
         let mut current = id;
         for _ in 0..8 {
-            if Some(current) == root {
-                words.reverse();
-                return Some(words.join(" "));
+            match parent.get(&current) {
+                None => {
+                    if words.is_empty() {
+                        return None;
+                    }
+                    words.reverse();
+                    return Some(words.join(" "));
+                }
+                Some(Some(next)) => {
+                    words.push(literal(current)?.word.clone()?);
+                    current = *next;
+                }
+                Some(None) => return None,
             }
-            words.push(literal(current)?.word.clone()?);
-            current = (*parent.get(&current)?)?;
         }
         None
     };
 
     let mut found: Vec<(Vec<CliCommand>, u32)> = vec![(Vec::new(), 0); files.len()];
     for id in all {
-        if Some(id) == root || has_children.contains(&id) {
+        if has_children.contains(&id) {
             continue;
         }
         // A command that nothing adds, in a package that runs one
         // (`rootCmd.Execute()`) and has no other program command, is the
         // program itself, with no commands.
-        if !parent.contains_key(&id) && runs_by_pkg.contains(&pkg_of(id.0)) && root.is_none() {
+        if !parent.contains_key(&id)
+            && runs_by_pkg.contains(&pkg_of(id.0))
+            && !pkgs_with_root.contains(&pkg_of(id.0))
+        {
             continue;
         }
         let Some(this) = literal(id) else {
@@ -229,6 +241,6 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
     for (commands, _) in &mut found {
         commands.sort_by(|a, b| a.line.cmp(&b.line).then(a.name.cmp(&b.name)));
     }
-    let program = root.and_then(|id| literal(id)?.word.clone());
+    let program = program_root.and_then(|id| literal(id)?.word.clone());
     (found, program)
 }
