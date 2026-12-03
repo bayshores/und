@@ -849,6 +849,29 @@ mod tests {
         (text, result["isError"] == true)
     }
 
+    #[test]
+    fn a_very_long_name_is_not_found_in_a_short_sentence() {
+        let (server, dir) = server();
+        let long = "a".repeat(100_000);
+        for tool in [
+            "about",
+            "find_definition",
+            "callers",
+            "callees",
+            "imports",
+            "importers",
+        ] {
+            let (text, is_error) = call(&server, tool, json!({ "name": long }));
+            assert!(is_error, "{tool}");
+            assert!(
+                text.starts_with("nothing on the map is called `aaa"),
+                "{tool}: {text}"
+            );
+            assert!(text.len() < 300, "{tool}: {} bytes", text.len());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Every row of every table of the project's store, as text, except
     /// what the explain tools may write: their three tables and their
     /// `meta` keys.

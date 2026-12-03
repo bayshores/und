@@ -68,6 +68,12 @@ pub struct GraphIndex {
     layer_files: HashMap<String, Vec<usize>>,
     /// The files where the program starts. See `route.rs`.
     pub(crate) entries: OnceLock<Vec<usize>>,
+    /// File node number -> the nodes inside that file, the file included.
+    /// Made the first time a view asks (`nodes_in_files`).
+    file_nodes: OnceLock<HashMap<usize, Vec<usize>>>,
+    /// `file_links().1`, kept for the views of tests, which ask it for
+    /// every folder.
+    file_uses: OnceLock<FileLinks>,
     /// (part id, folder) -> what its view shows. Worked out once each.
     listings: Mutex<HashMap<(String, String), Arc<LayerListing>>>,
     /// Names an AI gave to groups of files, by group key.
@@ -248,6 +254,10 @@ struct Frame<'a> {
     children: Vec<Child>,
     /// Which child holds a graph node. `None` when the view does not show it.
     member: Box<dyn Fn(usize) -> Option<usize> + 'a>,
+    /// Every node `member` can place, and maybe more; `None` for any node.
+    /// With it a view looks only at the links of these nodes, not at every
+    /// link of the map: a map has thousands of views (`all_views`).
+    inside: Option<Vec<usize>>,
 }
 
 /// A part of the project is listed for an AI with this many of its files.
@@ -467,6 +477,8 @@ impl GraphIndex {
             users,
             layer_files,
             entries: OnceLock::new(),
+            file_nodes: OnceLock::new(),
+            file_uses: OnceLock::new(),
             listings: Mutex::new(HashMap::new()),
             group_names,
             readmes,
@@ -669,6 +681,17 @@ impl GraphIndex {
         self.frame(id).map(|frame| self.finish_view(frame))
     }
 
+    /// `view`, made by looking at every link of the map, as before views
+    /// looked only at the links of their own nodes. For the test that
+    /// both give the same.
+    #[cfg(test)]
+    fn view_reading_every_link(&self, id: &str) -> Option<View> {
+        self.frame(id).map(|mut frame| {
+            frame.inside = None;
+            self.finish_view(frame)
+        })
+    }
+
     /// The boxes of the view with this id, before they are laid out.
     fn frame(&self, id: &str) -> Option<Frame<'_>> {
         if id == ROOT_VIEW {
@@ -745,6 +768,7 @@ impl GraphIndex {
                 let layer = self.layer_of(self.file_of[node]?)?;
                 child_of_layer.get(layer.id.as_str()).copied()
             }),
+            inside: None,
         }
     }
 
@@ -1082,7 +1106,7 @@ impl GraphIndex {
         let mut child_of_file: HashMap<usize, usize> = HashMap::new();
 
         let test_uses =
-            (layer.id == TEST_PART && !listing.folders.is_empty()).then(|| self.file_links().1);
+            (layer.id == TEST_PART && !listing.folders.is_empty()).then(|| self.file_uses());
         for (folder, count) in &listing.folders {
             let child = children.len();
             let files: Vec<usize> = self
@@ -1101,7 +1125,7 @@ impl GraphIndex {
                 weight: *count,
                 opens: Some(view_id),
                 path: Some(folder.clone()),
-                description: Some(self.folder_text(folder, files, test_uses.as_ref())),
+                description: Some(self.folder_text(folder, files, test_uses)),
                 members: Vec::new(),
                 named_by_ai: false,
             });
@@ -1166,6 +1190,7 @@ impl GraphIndex {
             description: Some(description),
             breadcrumb,
             children,
+            inside: Some(self.nodes_in_files(child_of_file.keys().copied())),
             member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
         }
     }
@@ -1230,6 +1255,7 @@ impl GraphIndex {
             description: Some(description),
             breadcrumb,
             children,
+            inside: Some(self.nodes_in_files(child_of_file.keys().copied())),
             member: Box::new(move |node: usize| child_of_file.get(&self.file_of[node]?).copied()),
         })
     }
@@ -1253,6 +1279,7 @@ impl GraphIndex {
             description: node.doc.clone().or_else(|| node.signature.clone()),
             breadcrumb: self.breadcrumb_for(container),
             children,
+            inside: Some(self.subtree_nodes(container)),
             // A node belongs to the child that it is, or that it sits inside.
             member: Box::new(move |mut current: usize| loop {
                 if let Some(&child) = child_number.get(&current) {
@@ -1403,6 +1430,7 @@ impl GraphIndex {
             breadcrumb,
             children,
             member,
+            inside,
         } = frame;
         struct Total {
             count: usize,
@@ -1420,7 +1448,23 @@ impl GraphIndex {
         let mut cache: HashMap<usize, Option<usize>> = HashMap::new();
         let mut cached_member = |node: usize| *cache.entry(node).or_insert_with(|| member(node));
 
-        for (number, (edge, &(src, dst))) in self.edges.iter().zip(&self.edge_ends).enumerate() {
+        // Only a link with an end in the view counts, so the links of the
+        // nodes inside are enough, taken in the order of the map.
+        let numbers: Vec<usize> = match inside {
+            Some(inside) => {
+                let mut numbers: Vec<usize> = inside
+                    .iter()
+                    .flat_map(|&node| self.in_edges[node].iter().chain(&self.out_edges[node]))
+                    .copied()
+                    .collect();
+                numbers.sort_unstable();
+                numbers.dedup();
+                numbers
+            }
+            None => (0..self.edges.len()).collect(),
+        };
+        for number in numbers {
+            let (edge, &(src, dst)) = (&self.edges[number], &self.edge_ends[number]);
             // "tested by" points the opposite way of the import it comes
             // from, so drawing both would just double every arrow.
             if edge.kind == EdgeKind::TestedBy {
@@ -1934,6 +1978,28 @@ impl GraphIndex {
         }
         // A symbol is drawn in the view of whatever contains it.
         node.parent.clone().unwrap_or_else(|| ROOT_VIEW.to_string())
+    }
+
+    /// For every source file, the files it uses (`file_links`), worked
+    /// out once.
+    fn file_uses(&self) -> &FileLinks {
+        self.file_uses.get_or_init(|| self.file_links().1)
+    }
+
+    /// Every node inside the files `files`, the files included.
+    fn nodes_in_files(&self, files: impl Iterator<Item = usize>) -> Vec<usize> {
+        let by_file = self.file_nodes.get_or_init(|| {
+            let mut by_file: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (node, file) in self.file_of.iter().enumerate() {
+                if let Some(file) = file {
+                    by_file.entry(*file).or_default().push(node);
+                }
+            }
+            by_file
+        });
+        files
+            .flat_map(|file| by_file.get(&file).into_iter().flatten().copied())
+            .collect()
     }
 
     /// Collect `root` and every descendant node inside it.
