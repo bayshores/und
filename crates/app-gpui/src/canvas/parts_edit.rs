@@ -1739,7 +1739,6 @@ mod frames {
     fn the_buttons_stay_while_the_pointer_travels_from_the_name_to_each_of_them() {
         use crate::canvas::parts::PartsState;
         use crate::canvas::parts_frame::Target;
-        let _switch = crate::platform::motion_switch_lock();
         let to = |p: gpui::Point<f32>| gpui::point(gpui::px(p.x), gpui::px(p.y));
         let middle = |b: &Bounds<f32>| {
             gpui::point(
