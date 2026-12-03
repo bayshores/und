@@ -93,7 +93,10 @@ pub fn find_requests(index: &GraphIndex, facts: &[(String, FileFacts)]) -> Reque
         .filter(|(path, _)| index.has_file(path))
         .collect();
     facts.sort_by(|a, b| a.0.cmp(&b.0));
-    let only_facts: Vec<Option<&FileFacts>> = facts.iter().map(|(_, facts)| Some(facts)).collect();
+    let only_facts: Vec<(&str, Option<&FileFacts>)> = facts
+        .iter()
+        .map(|(path, facts)| (path.as_str(), Some(facts)))
+        .collect();
     let ids: Vec<Vec<String>> = facts
         .iter()
         .map(|(path, facts)| def_ids(path, facts))

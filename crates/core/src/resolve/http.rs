@@ -65,19 +65,23 @@ pub(crate) type RouteRef = (usize, usize);
 pub(crate) const MOST_ROUTES: usize = 2;
 
 /// Fits every request of `files` to the routes of `files` by method and
-/// address. `None` stands for a file without facts.
-pub(crate) fn fit_requests(files: &[Option<&FileFacts>]) -> Vec<Fit> {
+/// address. Each entry is `(path, facts)`. Routes in test files are
+/// ignored so tests are never linked as the server.
+pub(crate) fn fit_requests(files: &[(&str, Option<&FileFacts>)]) -> Vec<Fit> {
     let mut answers: Vec<(Option<&str>, Vec<&str>, RouteRef)> = Vec::new();
-    for (file, facts) in files.iter().enumerate() {
+    for (file, (path, facts)) in files.iter().enumerate() {
         let Some(facts) = facts else {
             continue;
         };
+        if crate::lang::is_test_path(path) {
+            continue;
+        }
         for (place, route) in facts.routes.iter().enumerate() {
             answers.push((route.method.as_deref(), parts(&route.path), (file, place)));
         }
     }
     let mut fits = Vec::new();
-    for (file, facts) in files.iter().enumerate() {
+    for (file, (_, facts)) in files.iter().enumerate() {
         let Some(facts) = facts else {
             continue;
         };
@@ -116,8 +120,8 @@ pub(crate) fn fit_requests(files: &[Option<&FileFacts>]) -> Vec<Fit> {
 }
 
 /// The definition that answers route `route` of file `file`.
-fn route_def(files: &[Option<&FileFacts>], file: usize, route: usize) -> Option<usize> {
-    files[file].and_then(|facts| facts.routes[route].in_def)
+fn route_def(files: &[(&str, Option<&FileFacts>)], file: usize, route: usize) -> Option<usize> {
+    files[file].1.and_then(|facts| facts.routes[route].in_def)
 }
 
 /// Calls `link(from, to, line)` for each request and the code that
@@ -131,12 +135,18 @@ pub(super) fn link_requests(
         Some(def) => def_ids[file][def].as_str(),
         None => files[file].path.as_str(),
     };
-    let facts: Vec<Option<&FileFacts>> = files.iter().map(|file| file.facts.as_ref()).collect();
+    let facts: Vec<(&str, Option<&FileFacts>)> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.facts.as_ref()))
+        .collect();
     for fit in fit_requests(&facts) {
         if fit.routes.len() > MOST_ROUTES {
             continue;
         }
-        let request = &facts[fit.file].expect("a fit is made from facts").requests[fit.request];
+        let request = &facts[fit.file]
+            .1
+            .expect("a fit is made from facts")
+            .requests[fit.request];
         let from = id(fit.file, request.in_def);
         for (file, route) in fit.routes {
             let target = id(file, route_def(&facts, file, route));
