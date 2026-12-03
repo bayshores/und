@@ -1464,7 +1464,7 @@ impl ShellWindow {
             self.camera_tween = None;
             return target;
         }
-        let now = Instant::now();
+        let now = crate::clock::now();
         if target != self.last_target_camera {
             self.last_target_camera = target;
             self.camera_tween = Some(CameraTween::start(
@@ -1568,6 +1568,15 @@ impl ShellWindow {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        // The picture had nothing left to leave. The building waits
+        // behind it: its selection and folders are not the picture's.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() {
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -2258,7 +2267,8 @@ impl ShellWindow {
                     self.welcome_stack.turn
                 } else {
                     self.welcome_stack.turn
-                        + self.welcome_stack.started.elapsed().as_secs_f32() * WELCOME_SPIN_SPEED
+                        + crate::clock::since(self.welcome_stack.started).as_secs_f32()
+                            * WELCOME_SPIN_SPEED
                 };
                 let tilt = self.welcome_stack.tilt;
                 if !reduce_motion && !self.welcome_tick_pending {
@@ -4340,7 +4350,7 @@ impl WelcomeStack {
             turn: 32.0,
             tilt: 27.0,
             drag_from: None,
-            started: Instant::now(),
+            started: crate::clock::now(),
             shown_gen: 0,
         }
     }

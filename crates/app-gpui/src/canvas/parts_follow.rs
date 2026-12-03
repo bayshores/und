@@ -644,18 +644,20 @@ pub fn name_color(look: Look, colors: &PartsColors) -> Hsla {
 }
 
 /// How far a flag's disc stands above its roof, and its size.
-const FLAG_POLE: f32 = 20.0;
-const FLAG_RADIUS: f32 = 10.0;
+pub(crate) const FLAG_POLE: f32 = 20.0;
+pub(crate) const FLAG_RADIUS: f32 = 10.0;
 const FLAG_NUMBER_SIZE: f32 = 11.5;
 
 /// A numbered flag standing on `roof` (the middle of a stop's roof on
 /// screen). Stops passed are filled green, the stop now white, stops
 /// ahead only outlined.
+#[allow(clippy::too_many_arguments, reason = "what a flag needs")]
 pub fn flag_ops(
     ops: &mut Vec<DrawOp>,
     following: &Following,
     stop: usize,
     roof: Pt,
+    pole: f32,
     colors: &PartsColors,
     measure: &dyn Measure,
     reduce_motion: bool,
@@ -669,7 +671,7 @@ pub fn flag_ops(
         (1.0, 0.0)
     };
     let what = Thing::Flag(stop);
-    let center = point(roof.x, roof.y - FLAG_POLE - FLAG_RADIUS - drop);
+    let center = point(roof.x, roof.y - pole - FLAG_RADIUS - drop);
     ops.push(DrawOp::Line {
         from: point(roof.x, roof.y - drop),
         to: point(center.x, center.y + FLAG_RADIUS),

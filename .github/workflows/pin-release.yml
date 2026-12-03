@@ -3,6 +3,11 @@
 # so the plugin downloads exactly that release, and commits the change to
 # main. Nobody has to do it by hand.
 #
+# main accepts changes only through a pull request (ruleset "Protect
+# main"). This workflow is the one exception: it pushes with the deploy
+# key in the secret PIN_RELEASE_KEY, and the ruleset lets deploy keys
+# through. `scripts/setup-pin-key.sh` makes that key.
+#
 # It takes about 10 seconds and compiles nothing.
 name: Pin release
 
@@ -18,7 +23,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 # A newer run stops an older one.
 concurrency:
@@ -34,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          ssh-key: ${{ secrets.PIN_RELEASE_KEY }}
       - name: Write the release into the plugin
         env:
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
@@ -48,5 +54,8 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --quiet --all --message "Pin the Claude Code plugin to und $TAG"
+          # A push with a deploy key starts workflows, unlike a push with
+          # the workflow's own token. "[skip ci]" keeps this one from
+          # starting a CI run for a change that only names a release.
+          git commit --quiet --all --message "Pin the Claude Code plugin to und $TAG" --message "[skip ci]"
           git push origin HEAD:main
