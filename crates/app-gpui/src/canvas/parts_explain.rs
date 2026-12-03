@@ -206,9 +206,12 @@ impl ExplainRun {
             self.estimate,
         );
         let (stop, heard) = (cancel.clone(), events.clone());
+        let working = crate::updates::busy();
         let thread = std::thread::Builder::new()
             .name("und explain".into())
             .spawn(move || {
+                // No update starts while an agent works.
+                let _working = working;
                 // An `Err` was told as `JobEvent::Failed` already.
                 let _ = job.run(&stop, |event| {
                     if let Ok(mut events) = heard.lock() {

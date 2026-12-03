@@ -1239,6 +1239,9 @@ pub struct PartsMode<'a> {
     pub foreign: bool,
     /// "Start fresh" was pressed once: the row asks for a yes.
     pub fresh_asked: bool,
+    /// The person's own map, made for the project in this other folder:
+    /// the sentence names it, and the button says "Start fresh here".
+    pub from_folder: Option<&'a str>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The request being followed.
@@ -1265,6 +1268,10 @@ pub struct PartsMode<'a> {
     /// The exact picture shows in place of the picture by feature: `E`
     /// goes back to it.
     pub exact_back: bool,
+    /// The exact picture of a project no agent explained yet, while the
+    /// person's agent can be offered: `E`, "What it does", brings the
+    /// offer back (`PartsState::offers_again`).
+    pub offer_back: bool,
     /// The walked feature's way, the stop the reader is (or was last) at,
     /// and how far the view has come to frame its stops (0 to 1, eased).
     pub walk_view: Option<(&'a Way, usize, f32)>,
@@ -1304,6 +1311,9 @@ pub struct PartsMode<'a> {
     /// their one drop of glass, 0 (the drop) to 1 (two circles), a little
     /// more while they spring. `None`: they stand there.
     pub hover_morph: Option<f32>,
+    /// The pointer is on a block, bridge or feature's name that a click
+    /// would do nothing to (`PartsState::click_answers`): it stays unlit.
+    pub pointed_inert: bool,
     /// The light and the parallax of the glass.
     pub glass: Glass,
     /// How the tray of a walked step moves (`parts_tray`).
@@ -3767,11 +3777,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // and the row offers to start fresh.
     let foreign = mode.foreign && following.is_none() && found.is_none() && mode.run.is_none();
     let foreign_note = foreign.then(|| {
-        vec![Piece::plain(
-            und_core::trust::FOREIGN_MAP,
-            colors.warning,
-            NOTE_SIZE,
-        )]
+        let said = match mode.from_folder {
+            Some(folder) => und_core::trust::from_elsewhere(folder),
+            None => und_core::trust::FOREIGN_MAP.to_string(),
+        };
+        vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
     });
     let mark = mark
         .or(said_mark)
@@ -3918,7 +3928,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
         (None, _) => {}
     }
-    if mode.exact_back
+    if (mode.exact_back || mode.offer_back)
         && following.is_none()
         && found.is_none()
         && explained.is_none()
@@ -3997,6 +4007,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         ActionKey::LightUp if next_light.is_some() => next_light
             .map(|(name, _)| format!("Light up {name}"))
             .unwrap_or_default(),
+        ActionKey::StartFresh if mode.from_folder.is_some() => "Start fresh here".to_string(),
         ActionKey::OtherCommands if commands.is_some() => {
             commands.map(CommandWords::next_words).unwrap_or_default()
         }
@@ -4675,14 +4686,38 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // What the pointer is on: a key, a word, then a block or a bridge.
     let pointed_hit =
         pointer.and_then(|at| hits.iter().find(|hit| contains(&hit.area, at)).copied());
-    let pointed = pointed_hit.map(|hit| hit.target).or_else(|| {
-        let at = pointer?;
-        match view.as_ref()?.item_at(scene, at)? {
-            PartsItem::Block(block) => Some(Target::Block(block)),
-            PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
-            _ => None,
-        }
-    });
+    let pointed = pointed_hit
+        .map(|hit| hit.target)
+        .or_else(|| {
+            // A bridge's tag, where it rests: its hit comes later, and
+            // pointing at it lights its bridge as pointing at the bridge
+            // does.
+            let at = pointer?;
+            let view = view.as_ref()?;
+            if signed.is_some() {
+                return None;
+            }
+            tag_shares_at_rest(scene, view, words, &[], measure)
+                .iter()
+                .position(|(_, _, tag)| contains(tag, at))
+                .map(Target::Bridge)
+        })
+        .or_else(|| {
+            let at = pointer?;
+            match view.as_ref()?.item_at(scene, at)? {
+                PartsItem::Block(block) => Some(Target::Block(block)),
+                PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
+                _ => None,
+            }
+        })
+        // A thing a click would do nothing to does not light up.
+        .filter(|target| {
+            !(mode.pointed_inert
+                && matches!(
+                    target,
+                    Target::Block(_) | Target::Bridge(_) | Target::Feature(_)
+                ))
+        });
     // The feature under the pointer is lit and shows its buttons beside
     // its name as a chosen one does, when none is chosen.
     let hovering = mode.edit.is_none() && explained.is_some() && following.is_none();
@@ -8085,7 +8120,7 @@ mod tests {
     fn a_map_someone_else_made_says_so_and_offers_to_start_fresh() {
         let picture = picture();
         let colors = colors();
-        let frame_for = |foreign: bool, fresh_asked: bool| {
+        let frame_from = |foreign: bool, fresh_asked: bool, from_folder: Option<&str>| {
             let input = FrameInput {
                 scene: &picture.scene,
                 words: &picture.words,
@@ -8101,11 +8136,13 @@ mod tests {
                     can_follow: true,
                     foreign,
                     fresh_asked,
+                    from_folder,
                     ..PartsMode::default()
                 },
             };
             build_frame(&input, &CharMeasure)
         };
+        let frame_for = |foreign: bool, fresh_asked: bool| frame_from(foreign, fresh_asked, None);
         let keys = |frame: &Frame| -> Vec<ActionKey> {
             frame
                 .hits
@@ -8135,6 +8172,15 @@ mod tests {
         let asked = frame_for(true, true);
         assert_eq!(keys(&asked), [ActionKey::SureFresh, ActionKey::KeepMap]);
         assert_eq!(ActionKey::SureFresh.words(), "Yes, start fresh");
+
+        // The person's own map of another folder names that folder.
+        let copied = frame_from(true, false, Some("/work/first"));
+        let said = texts(&copied, |_| true).join(" ");
+        assert!(
+            said.contains(&und_core::trust::from_elsewhere("/work/first")),
+            "{said}"
+        );
+        assert!(said.contains("Start fresh here"), "{said}");
 
         let mine = frame_for(false, false);
         let said = texts(&mine, |_| true).join(" ");
@@ -8587,6 +8633,7 @@ mod tests {
                 can_follow: true,
                 foreign: false,
                 fresh_asked: false,
+                from_folder: None,
                 selected: None,
                 following: Some(Following {
                     way: picture.ways[bridge].as_ref().unwrap(),
@@ -8602,6 +8649,7 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                offer_back: false,
                 walk_view: None,
                 run: None,
                 edit: None,
@@ -8614,6 +8662,7 @@ mod tests {
                 hover_feature: None,
                 now_ms: 0,
                 hover_morph: None,
+                pointed_inert: false,
                 glass: Glass::default(),
                 tray: Default::default(),
             },

@@ -120,6 +120,8 @@ Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 - **Windows:** open the `.msi` file. It is not signed yet, so Windows shows "Windows protected your PC". Choose "More info", then "Run anyway".
 - **Linux:** install the `.deb` file with `sudo apt install ./und-gpui_0.2.0_amd64.deb`. Or make the `.AppImage` file runnable with `chmod +x und-gpui_0.2.0_x86_64.AppImage` and start it.
 
+**Updates.** The desktop app looks for a newer version once a day, and you can turn that off in the settings. On a Mac it checks Apple's signature before it installs an update, and it can install by itself if you choose. On Windows and Linux it checks the file against the release's own list of checksums and always asks before it installs.
+
 **Command-line program.** One command downloads `und` for your computer, checks it against the release's checksum, and installs it for your user account. It asks for no password.
 
 On a Mac or on Linux, in a terminal:
