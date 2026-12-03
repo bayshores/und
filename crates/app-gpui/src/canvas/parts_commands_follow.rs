@@ -629,3 +629,69 @@ fn while_a_command_is_followed_no_sign_covers_a_sign_or_a_name() {
         }
     }
 }
+
+/// Zooming in makes the picture larger by the zoom, even when a ground's
+/// name then leaves the window: the names' room is kept on the picture as
+/// framed, not against the reader's zoom.
+#[test]
+fn zooming_in_is_kept_when_a_ground_name_would_leave_the_window() {
+    use crate::canvas::parts_frame::PartsMode;
+    use crate::canvas::stack::StackCamera;
+    let measure = FontMeasure::new(&fonts_folder());
+    let colors = colors();
+    let root = folder("und");
+    let picture = picture_of(&root, "und");
+    let commands = picture.commands.as_ref().unwrap();
+    let frame_at = |zoom: f32| {
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: StackCamera {
+                    zoom,
+                    ..FIRST_CAMERA
+                },
+                colors: &colors,
+                size: WINDOW,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    commands: Some(&commands.pages[commands.page].said),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        )
+    };
+    // The width of all the blocks drawn together.
+    let span = |frame: &Frame| {
+        let xs: Vec<f32> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Polygon {
+                    points,
+                    what: Thing::Block(_),
+                    ..
+                } => Some(points.iter().map(|p| p.x).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        xs.iter().copied().fold(f32::MIN, f32::max) - xs.iter().copied().fold(f32::MAX, f32::min)
+    };
+    let one = frame_at(1.0);
+    let zoomed = frame_at(1.6);
+    // At this zoom a ground's name is past the window's left edge.
+    let left = ground_names(&zoomed, &measure)
+        .iter()
+        .map(|(_, b)| b.origin.x)
+        .fold(f32::MAX, f32::min);
+    assert!(left < 24.0, "a name leaves the room: {left}");
+    let grown = span(&zoomed) / span(&one);
+    assert!((grown - 1.6).abs() < 0.02, "the picture grew {grown} times");
+}
