@@ -57,6 +57,7 @@ use crate::views::code_sheet::{
 };
 use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
 use crate::views::frame::workspace;
+use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
     outline_child_index, render_outline_sheet, OutlineOffer, OutlineSheetProps,
 };
@@ -128,6 +129,10 @@ pub struct ShellWindow {
     hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
     error_message: Option<String>,
+    /// The folder of the open project was moved or deleted while it was
+    /// open (`watch_agent` looks). The window says so and offers the way
+    /// back to the projects.
+    folder_gone: bool,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
     story_sheet: Option<Entity<StorySheet>>,
@@ -273,6 +278,7 @@ impl ShellWindow {
             hovered_card_id: None,
             scanning: None,
             error_message: None,
+            folder_gone: false,
             project: None,
             story_state: None,
             story_sheet: None,
@@ -664,6 +670,7 @@ impl ShellWindow {
                         view.catch_up_put_off = false;
                         view.catch_up_read = false;
                         view.catch_up = None;
+                        view.folder_gone = false;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -721,7 +728,13 @@ impl ShellWindow {
                     }
                     Err(err) => {
                         sound::play(Moment::Error);
-                        view.error_message = Some(format!("couldn't read this project. {err}"));
+                        // Over an open project "this project" would be
+                        // the open one, so the sentence names the other.
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {err}")
+                        } else {
+                            format!("couldn't read this project. {err}")
+                        });
                     }
                 }
                 cx.notify();
@@ -785,6 +798,7 @@ impl ShellWindow {
             let mut after = 0;
             let mut wake_at = None;
             let mut first_look = true;
+            let mut seen_gone = false;
             loop {
                 let look = {
                     let (root, executor, saved) = (root.clone(), executor.clone(), saved.clone());
@@ -803,26 +817,34 @@ impl ShellWindow {
                                 futures::future::select(timer, woken.next()).await;
                             }
                             let saves = saved.take();
+                            let folder_gone = !root.is_dir();
                             let trail_stamp = agent::trail_stamp(&root);
                             let map_stamp = agent::map_stamp(&root);
                             let new_events = first_look || trail_stamp != seen_trail;
                             first_look = false;
                             let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
-                            let news = new_events || map_stamp != seen_map || !saves.is_empty();
+                            let news = new_events
+                                || map_stamp != seen_map
+                                || !saves.is_empty()
+                                || folder_gone != seen_gone;
                             if news || due || stopped.load(Ordering::Relaxed) {
                                 let events = new_events.then(|| agent::ask_trail(&root, after));
-                                return (events, trail_stamp, map_stamp, saves, woken);
+                                return (events, trail_stamp, map_stamp, saves, folder_gone, woken);
                             }
                         }
                     })
                 };
-                let (events, trail_stamp, map_stamp, saves, back) = look.await;
+                let (events, trail_stamp, map_stamp, saves, folder_gone, back) = look.await;
                 woken = back;
+                seen_gone = folder_gone;
                 seen_trail = trail_stamp;
                 first_look = false;
                 let next = this.update(cx, |view, cx| {
                     if view.agent_watch_gen != watch || view.project.is_none() {
                         return None;
+                    }
+                    if folder_gone != view.folder_gone {
+                        view.folder_was_lost(folder_gone, cx);
                     }
                     let now = agent::now_ms();
                     let fades = !platform::reduce_motion_enabled();
@@ -868,6 +890,19 @@ impl ShellWindow {
             stopped.store(true, Ordering::Relaxed);
             let _ = wake.try_send(());
         }
+    }
+
+    /// The folder of the open project went away (moved, renamed or
+    /// deleted), or came back. The window says so above the project, the
+    /// Changes tab says so instead of asking for Git, and Esc or the
+    /// button goes back to the projects.
+    fn folder_was_lost(&mut self, gone: bool, cx: &mut Context<Self>) {
+        self.folder_gone = gone;
+        if gone {
+            sound::play(Moment::Error);
+        }
+        self.changes_follow(cx);
+        cx.notify();
     }
 
     /// `UND_WATCH_LOG=1`: says how long after the last save something
@@ -1216,6 +1251,7 @@ impl ShellWindow {
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
+        self.folder_gone = false;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
         cx.notify();
@@ -1290,6 +1326,20 @@ impl ShellWindow {
             return;
         };
         let full_path = proj.root.join(relative_path);
+        // The editor would be told to open a file that is not there, and
+        // the window would say it opened it.
+        if !full_path.is_file() {
+            sound::play(Moment::Error);
+            proj.notice_message = Some(if self.folder_gone {
+                format!(
+                    "couldn't open {relative_path}, because the project's folder was moved or deleted"
+                )
+            } else {
+                format!("couldn't open {relative_path}, because it isn't there anymore")
+            });
+            cx.notify();
+            return;
+        }
         let pref = cx.global::<ThemeStore>().settings.editor;
         match platform::open_in_editor(&full_path, Some(line.max(1)), pref) {
             Ok(cmd) => {
@@ -1384,6 +1434,9 @@ impl ShellWindow {
         let index = Arc::clone(&proj.index);
 
         let task = cx.background_executor().spawn(async move {
+            if !root.is_dir() {
+                anyhow::bail!(crate::views::changes::FOLDER_GONE);
+            }
             let commits = load_recent_commits(&root);
             let changes = und_core::impact::changes_since(&root, &since)?;
             let impact = index.impact(&since, &changes);
@@ -1464,7 +1517,7 @@ impl ShellWindow {
             self.camera_tween = None;
             return target;
         }
-        let now = Instant::now();
+        let now = crate::clock::now();
         if target != self.last_target_camera {
             self.last_target_camera = target;
             self.camera_tween = Some(CameraTween::start(
@@ -1564,10 +1617,33 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        // First away: the sentence that another project could not be read.
+        let error_shows = self.project.is_some() && self.agent_screen.is_none();
+        if error_shows && self.error_message.take().is_some() {
+            sound::play(Moment::View);
+            cx.notify();
+            return;
+        }
+        // The open project's folder is gone: nothing in it can be used,
+        // so one step back is back to the projects.
+        if error_shows && self.folder_gone {
+            sound::play(Moment::View);
+            self.return_to_welcome(cx);
+            return;
+        }
         if self.agent_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        // The picture had nothing left to leave. The building waits
+        // behind it: its selection and folders are not the picture's.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() {
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -1993,6 +2069,101 @@ impl ShellWindow {
         true
     }
 
+    /// While another project is read over the open one, or could not be
+    /// read: the same words, bar and sentence as on the Welcome screen,
+    /// in a strip above the open project, which stays as it is. And when
+    /// the open project's folder is gone: a sentence that says so, and
+    /// the way back to the projects.
+    fn render_scan_over_project(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.scanning.is_none() && self.error_message.is_none() && !self.folder_gone {
+            return None;
+        }
+        let strip = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(rgba(theme.border_subtle));
+        let strip = match (&self.scanning, &self.error_message) {
+            (Some(scan), _) => strip
+                .debug_selector(|| "scan-over-project".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme.text_primary))
+                                .child(format!("opening {}", scan.folder_name)),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(scan.stage_label.clone()),
+                        ),
+                )
+                .child(scan_progress_bar(theme, scan.fraction)),
+            (None, Some(message)) => strip
+                .debug_selector(|| "scan-error-over-project".to_string())
+                .child(scan_error_line(theme, message)),
+            (None, None) => {
+                let name = self.project.as_ref()?.name.clone();
+                let back = glass_button(
+                    "folder-gone-back-btn",
+                    FOLDER_GONE_BACK,
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        sound::play(Moment::Press);
+                        this.return_to_welcome(cx);
+                    }),
+                );
+                strip.debug_selector(|| "folder-gone-over-project".to_string()).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            scan_error_line(
+                                theme,
+                                &format!(
+                                    "the folder of {name} was moved or deleted, so its files can't be read anymore"
+                                ),
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(back)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme.text_muted))
+                                .child("Esc"),
+                        ),
+                )
+            }
+        };
+        Some(strip.into_any_element())
+    }
+
     fn render_welcome(
         &mut self,
         theme: &ThemeTokens,
@@ -2114,28 +2285,16 @@ impl ShellWindow {
                             .child(hint),
                     ),
             )
-            .children(self.scanning.as_ref().map(|scan| {
-                div()
-                    .w_full()
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(rgba(theme.border_subtle))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(scan.fraction.clamp(0.04, 1.0)))
-                            .rounded_full()
-                            .bg(rgb(theme.accent_primary)),
-                    )
-            }))
-            .children(self.error_message.as_ref().map(|msg| {
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.accent_danger))
-                    .child(msg.clone())
-            }));
+            .children(
+                self.scanning
+                    .as_ref()
+                    .map(|scan| scan_progress_bar(theme, scan.fraction)),
+            )
+            .children(
+                self.error_message
+                    .as_ref()
+                    .map(|msg| scan_error_line(theme, msg)),
+            );
 
         let now = unix_now();
         let selected = self.welcome_selected;
@@ -2258,7 +2417,8 @@ impl ShellWindow {
                     self.welcome_stack.turn
                 } else {
                     self.welcome_stack.turn
-                        + self.welcome_stack.started.elapsed().as_secs_f32() * WELCOME_SPIN_SPEED
+                        + crate::clock::since(self.welcome_stack.started).as_secs_f32()
+                            * WELCOME_SPIN_SPEED
                 };
                 let tilt = self.welcome_stack.tilt;
                 if !reduce_motion && !self.welcome_tick_pending {
@@ -3447,6 +3607,7 @@ impl Render for ShellWindow {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .children(self.render_scan_over_project(&theme, window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -3828,6 +3989,36 @@ impl Render for ShellWindow {
 
         root
     }
+}
+
+/// The words on the button that leads back to the projects when the open
+/// project's folder is gone.
+pub(crate) const FOLDER_GONE_BACK: &str = "Back to projects";
+
+/// The thin bar that fills while a project is read.
+fn scan_progress_bar(theme: &ThemeTokens, fraction: f32) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(2.0))
+        .rounded_full()
+        .bg(rgba(theme.border_subtle))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction.clamp(0.04, 1.0)))
+                .rounded_full()
+                .bg(rgb(theme.accent_primary)),
+        )
+}
+
+/// The sentence that says why a project could not be read.
+fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
+    div()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(13.0))
+        .text_color(rgb(theme.accent_danger))
+        .child(message.to_string())
 }
 
 /// The Stack of the Map tab, with the selected file and its connections
@@ -4340,7 +4531,7 @@ impl WelcomeStack {
             turn: 32.0,
             tilt: 27.0,
             drag_from: None,
-            started: Instant::now(),
+            started: crate::clock::now(),
             shown_gen: 0,
         }
     }
