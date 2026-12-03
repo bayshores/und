@@ -2084,6 +2084,87 @@ fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppCo
     });
 }
 
+/// A `.und` folder copied from one of the person's projects into another
+/// (#398): the second opens on its own exact picture, way 1 shows none of
+/// the first one's features, one sentence names the folder the map was
+/// made for, and "Start fresh here" asks once, then keeps the old map
+/// aside and makes a map of this folder's own.
+#[gpui::test]
+fn a_map_copied_from_another_project_shows_none_of_it(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    let _config = TestConfigFolder::new();
+    // The first project, explained with the canned answer.
+    let first = SampleProject::fixture_webapp("copied-map-first");
+    und_core::scan(&und_core::ScanOptions {
+        root: first.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let answer = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json"),
+    )
+    .unwrap();
+    let db = und_core::store::Store::default_path(&first.root);
+    let mut store = und_core::store::Store::open(&db).unwrap();
+    und_core::explain::apply_features(&mut store, &answer, "Claude Code").unwrap();
+    drop(store);
+
+    // Another web app with a server, with the first one's `.und` folder.
+    let second = SampleProject {
+        root: std::env::temp_dir().join(format!(
+            "und-window-test-copied-map-second-{}",
+            std::process::id()
+        )),
+    };
+    crate::canvas::parts::sample::write_files(
+        &second.root,
+        crate::canvas::parts::sample::FETCH_FILES,
+    );
+    crate::canvas::parts::sample::copy_folder(&first.root.join(".und"), &second.root.join(".und"));
+
+    let (window, cx) = open_window(&second, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 leaves the question", |window| {
+        window.ways_in.is_none()
+    });
+    step(cx);
+    assert!(shows_parts(&window, cx), "the exact picture of the second");
+    assert!(!window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    let from = window.read_with(cx, |window, _| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .and_then(|picture| picture.from_folder.clone())
+    });
+    let first_path = first.root.canonicalize().unwrap();
+    assert_eq!(
+        from.as_deref(),
+        first_path.to_str(),
+        "the sentence names it"
+    );
+
+    // One click only asks; the yes keeps the old map aside.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    let button = button_place(&window, cx, ActionKey::StartFresh);
+    cx.simulate_click(button, Modifiers::none());
+    let yes = button_place(&window, cx, ActionKey::SureFresh);
+    assert!(!map_is_mine(&second), "one click changes nothing");
+    cx.simulate_click(yes, Modifiers::none());
+    wait_for(&window, cx, "the map is this folder's own", |_| {
+        map_is_mine(&second)
+    });
+    assert_eq!(set_aside(&second), 1, "the old map is kept aside");
+    // The first project keeps everything.
+    let store = und_core::store::Store::open(&db).unwrap();
+    assert!(store.is_mine());
+    assert_eq!(store.features().unwrap().len(), 3);
+}
+
 /// A project whose `.und` folder is read-only says so in one sentence,
 /// with no SQLite words. Unix only: there a folder can be made read-only
 /// for its owner.
