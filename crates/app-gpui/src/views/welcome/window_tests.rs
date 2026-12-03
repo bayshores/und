@@ -1992,6 +1992,90 @@ fn a_hidden_feature_shows_again_with_less_motion(cx: &mut TestAppContext) {
     hide_and_show_again(true, cx);
 }
 
+/// A store that refuses (here a map that is no longer the person's own):
+/// a refused hide plays the error sound, the feature stays where it was,
+/// selected, and the store's sentence shows next to its name; a refused
+/// move puts the block back and shows the sentence next to it (#444).
+fn refused_hide_and_move(less_motion: bool, cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::KEYS;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::explained_webapp(if less_motion {
+        "refused-less"
+    } else {
+        "refused"
+    });
+    let (window, cx) = open_by_feature(&project, less_motion, cx);
+    let db = und_core::store::Store::default_path(&project.root);
+    und_core::store::Store::open(&db)
+        .unwrap()
+        .set_meta("map_seal", "broken")
+        .unwrap();
+    let refused = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.edit.refused.clone())
+    };
+
+    // H: refused.
+    cx.simulate_keystrokes("tab");
+    heard.take();
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the hide is refused", |window| {
+        window.parts.edit.refused.is_some()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert!(heard.take().contains(&Moment::Error));
+    assert_eq!(shown_features(&window, cx), KEYS, "nothing is hidden");
+    window.read_with(cx, |window, _| {
+        let now = window.parts.mode_now();
+        assert_eq!(now.hiding, None, "the feature does not stay sunk");
+        assert_eq!(window.parts.edit.selected.as_deref(), Some(KEYS[0]));
+        assert_eq!(window.parts.hid, None);
+        let edit = now.edit.expect("the feature stays selected");
+        assert!(edit.refused.is_some_and(|said| !said.is_empty()));
+    });
+
+    // Moving a block: refused too, and said next to the block.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("right");
+    let block = window.read_with(cx, |window, _| window.parts.edit.block.clone());
+    assert!(block.is_some(), "a block is selected");
+    cx.simulate_keystrokes("space");
+    cx.simulate_keystrokes("down");
+    for _ in 0..10 {
+        step(cx);
+    }
+    heard.take();
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "the move is refused", |window| {
+        window.parts.edit.refused.is_some()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert!(heard.take().contains(&Moment::Error));
+    assert!(refused(&window, cx).is_some_and(|said| !said.is_empty()));
+    window.read_with(cx, |window, _| {
+        assert!(!window.parts.edit.carrying());
+        assert_eq!(window.parts.edit.selected.as_deref(), Some(KEYS[0]));
+        assert_eq!(window.parts.edit.block, block, "the block stays selected");
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+}
+
+#[gpui::test]
+fn a_refused_hide_or_move_says_why(cx: &mut TestAppContext) {
+    refused_hide_and_move(false, cx);
+}
+
+#[gpui::test]
+fn a_refused_hide_or_move_says_why_with_less_motion(cx: &mut TestAppContext) {
+    refused_hide_and_move(true, cx);
+}
+
 /// A map that cannot be read as a map (a file that is not a database, and
 /// one cut short) is said in plain words, with a button that makes a new
 /// map; the project then opens.

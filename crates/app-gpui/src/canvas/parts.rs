@@ -1336,6 +1336,36 @@ impl PartsState {
         self.hiding = ground.map(|g| (g, crate::clock::now()));
     }
 
+    /// The store refused to hide the feature: it rises back at once, and
+    /// stays selected with the store's sentence next to its name.
+    pub fn hide_refused(&mut self, key: &str, sentence: &str) {
+        self.hiding = None;
+        self.edit = crate::canvas::parts_edit::FeatureEdit {
+            selected: Some(key.to_string()),
+            ..Default::default()
+        };
+        self.edit.refuse(sentence);
+        self.keep_edit();
+    }
+
+    /// The store refused to move function `id`: the block is back where it
+    /// stood, and it stays selected in its feature with the store's
+    /// sentence next to it.
+    pub fn move_refused(&mut self, id: &str, sentence: &str) {
+        let from = self
+            .shown_features()
+            .into_iter()
+            .find(|shown| shown.blocks.iter().any(|block| block == id));
+        if let Some(from) = from {
+            self.edit = crate::canvas::parts_edit::FeatureEdit {
+                selected: Some(from.key),
+                block: Some(id.to_string()),
+                ..Default::default()
+            };
+        }
+        self.edit.refuse(sentence);
+    }
+
     /// The place of feature `key` in `Explained::features`.
     pub fn feature_place(&self, key: &str) -> Option<usize> {
         self.features()?
