@@ -1850,7 +1850,7 @@ fn thing(op: &DrawOp) -> Thing {
         | DrawOp::Ellipse { what, .. }
         | DrawOp::Rect { what, .. }
         | DrawOp::Text { what, .. }
-        | DrawOp::Key { what, .. } => *what,
+        | DrawOp::Button { what, .. } => *what,
     }
 }
 
@@ -2015,6 +2015,9 @@ mod tests {
                     .position(|ground| ground.feature == Some(f))?,
                 typing: None,
                 refused: None,
+                block: None,
+                lift: 0.0,
+                carrying: false,
             })
         });
         let following = walked.map(|(f, stop)| Following {
