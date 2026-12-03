@@ -325,7 +325,7 @@ fn a_go_tool_s_commands_lead_to_the_functions_that_run_them() {
         lines,
         [
             "add | main.go#runAdd:41 | store/store.go | main.go#runAdd:42 > store/store.go#Save:10",
-            "export | export.go#exportNotes:11 | export.go | export.go#exportNotes:11",
+            "export | export.go#exportNotes:11 | store/store.go | export.go#exportNotes:12 > store/store.go#All:5",
             "list | main.go#newListCmd:22 | store/store.go | main.go#newListCmd:23 > store/store.go#All:5",
         ]
     );

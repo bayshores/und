@@ -60,6 +60,19 @@ fn cobra_cli_project_with_go_mod_is_a_command_line_tool_and_folder_parts_phrase_
     );
 
     let (index, tour) = tour_of(&root);
+    let entries: Vec<&str> = index
+        .entry_files()
+        .iter()
+        .map(|&i| index.nodes()[i].id.as_str())
+        .collect();
+    assert!(
+        entries.contains(&"cmd/gh/main.go"),
+        "expected cmd/gh/main.go in entry files: {entries:?}"
+    );
+    assert!(
+        !entries.contains(&"pkg/cmd/root/root.go"),
+        "pkg/cmd/root/root.go should not be an entry file: {entries:?}"
+    );
     let about = tour
         .steps
         .iter()
@@ -70,6 +83,16 @@ fn cobra_cli_project_with_go_mod_is_a_command_line_tool_and_folder_parts_phrase_
         "expected command-line tool in tour:\nabout: {}\nexplain: {}",
         about.text,
         tour.explain
+    );
+    let starts = tour
+        .steps
+        .iter()
+        .find(|s| s.page.as_deref() == Some("starts"))
+        .expect("expected a 'starts' tour step");
+    assert!(
+        starts.text.contains("cmd/gh/main.go"),
+        "expected starts step to mention cmd/gh/main.go: {}",
+        starts.text
     );
     assert!(
         !tour.explain.contains("code in api/"),
@@ -94,14 +117,20 @@ fn cobra_cli_project_with_go_mod_is_a_command_line_tool_and_folder_parts_phrase_
     let starts = folder_tour
         .steps
         .iter()
-        .find(|s| s.page.as_deref() == Some("starts"));
-    if let Some(starts) = starts {
-        assert!(
-            !starts.text.contains("The cmd/"),
-            "starts text used 'The cmd/': {}",
-            starts.text
-        );
-    }
+        .find(|s| s.page.as_deref() == Some("starts"))
+        .expect("expected a 'starts' tour step");
+    assert!(
+        !starts.text.contains("The cmd/"),
+        "starts text used 'The cmd/': {}",
+        starts.text
+    );
+    assert!(
+        starts
+            .text
+            .contains("Code in cmd/ starts in `cmd/tool/main.go`"),
+        "expected clean folder phrasing in starts step: {}",
+        starts.text
+    );
     assert!(
         !folder_tour.explain.contains("The cmd/"),
         "explain used 'The cmd/': {}",
@@ -147,8 +176,8 @@ fn remix_indie_stack_starts_in_entry_and_root_not_mocks() {
         "mocks/index.js should not be an entry file: {entries:?}"
     );
     assert!(
-        entries.contains(&"app/entry.server.tsx") || entries.contains(&"app/root.tsx"),
-        "expected app/entry.server.tsx or app/root.tsx in entries: {entries:?}"
+        entries.contains(&"app/entry.server.tsx"),
+        "expected app/entry.server.tsx in entries: {entries:?}"
     );
     assert!(
         !tour.explain.contains("mocks/index.js"),

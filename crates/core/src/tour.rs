@@ -33,7 +33,7 @@ pub const RELIED_STOP_TITLE: &str = "What most of the code relies on";
 
 /// File names that usually hold the start of a program.
 pub(crate) const ENTRY_NAMES: &[&str] = &[
-    "main", "index", "app", "cli", "server", "__main__", "manage", "entry", "root", "lib",
+    "main", "index", "app", "cli", "server", "__main__", "manage", "entry", "lib",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
