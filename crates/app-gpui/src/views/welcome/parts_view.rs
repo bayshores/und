@@ -166,7 +166,8 @@ impl ShellWindow {
             }
             Some(Target::Key(key)) => self.press_action(key, cx),
             // A click on empty canvas: a block's code flows back into it.
-            None if self.parts.close_block_code() => {
+            // A click on the tray itself is on the code being read.
+            None if !self.parts.over_tray(position) && self.parts.close_block_code() => {
                 sound::play(Moment::Select);
                 cx.notify();
             }
