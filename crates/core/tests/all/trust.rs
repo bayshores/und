@@ -36,7 +36,7 @@ struct Project {
 impl Project {
     fn new(test: &str) -> Project {
         let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-        let work = std::env::temp_dir().join(format!("und-trust-{test}-{}", std::process::id()));
+        let work = crate::own_file::own_path(&format!("trust-{test}"));
         let _ = fs::remove_dir_all(&work);
         let root = work.join("project");
         copy_folder(&from, &root);
@@ -153,7 +153,7 @@ fn a_foreign_database_shows_none_of_its_words() {
         assert!(error.is::<NotYours>());
         assert_eq!(
             error.to_string(),
-            format!("{FOREIGN_MAP}. Run `und scan --fresh` to start a map of your own")
+            format!("{FOREIGN_MAP}. run `und scan --fresh` to replace it with a map of your own")
         );
     }
 }
@@ -196,7 +196,7 @@ fn starting_fresh_gives_a_map_of_ones_own() {
 
 #[test]
 fn a_moved_database_stays_its_makers_and_no_one_elses() {
-    let work = std::env::temp_dir().join(format!("und-trust-keys-{}", std::process::id()));
+    let work = crate::own_file::own_path("trust-keys");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).unwrap();
     let mine = PersonKey::in_folder(&work.join("me")).unwrap();
@@ -226,7 +226,7 @@ fn a_moved_database_stays_its_makers_and_no_one_elses() {
 fn an_old_database_is_adopted_only_without_explain_words() {
     // `graph-v0.1.0.db` was written by und 0.1.0: no id, no seal, and no
     // explain tables yet.
-    let work = std::env::temp_dir().join(format!("und-trust-old-{}", std::process::id()));
+    let work = crate::own_file::own_path("trust-old");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).unwrap();
     let db = work.join("graph.db");
@@ -291,7 +291,7 @@ fn a_database_is_opened_safely() {
 /// A folder for one test, with a project folder and a folder of the
 /// person's own files outside it.
 fn link_folders(test: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let work = std::env::temp_dir().join(format!("und-trust-link-{test}-{}", std::process::id()));
+    let work = crate::own_file::own_path(&format!("trust-link-{test}"));
     let _ = fs::remove_dir_all(&work);
     let project = work.join("project");
     let own = work.join("own");
@@ -427,7 +427,7 @@ fn adopting_an_older_map_keeps_the_exact_map_and_drops_the_rest() {
 /// A project folder with only an empty `.und/graph.db` in it, as a
 /// project could ship it.
 fn empty_database(test: &str) -> (PathBuf, PathBuf) {
-    let work = std::env::temp_dir().join(format!("und-trust-{test}-{}", std::process::id()));
+    let work = crate::own_file::own_path(&format!("trust-{test}"));
     let _ = fs::remove_dir_all(&work);
     let db = work.join("project/.und/graph.db");
     fs::create_dir_all(db.parent().unwrap()).unwrap();

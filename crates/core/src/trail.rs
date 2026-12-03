@@ -3,7 +3,9 @@
 //! what the agent did while they were not looking.
 //!
 //! It is kept in its own SQLite file, `.und/trail.db`, next to the map.
-//! Nothing in it leaves the computer. It holds paths, tool names and
+//! It names the map it was kept for, and is used only next to that map,
+//! when the map is the person's own (`Trail::of_project`). Nothing in it
+//! leaves the computer. It holds paths, tool names and
 //! search words. It never holds what is inside a file, and it never
 //! holds the text of a prompt.
 //!
@@ -16,11 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::store::DATA_DIR;
+use crate::und_folder::{map_if_mine, open_database, set_disk_wait, switch_to_wal, DiskWait};
 
 /// The longest text kept for a search or a question. Longer text is cut.
 const DETAIL_CHARS: usize = 200;
@@ -127,16 +130,56 @@ impl Trail {
         root.join(DATA_DIR).join("trail.db")
     }
 
-    /// Open the trail, creating the file if needed. The folder must
-    /// exist: a trail is only kept for a project und was used on.
-    pub fn open(path: &Path) -> Result<Trail> {
-        let conn = Connection::open(path)
+    /// The trail of the project in `root`, made when missing. `None`
+    /// when und was never used on the project (it has no `.und` folder),
+    /// or its map is not the person's own. A trail kept for another map,
+    /// or for none, starts empty; the numbers of its events go on.
+    pub fn of_project(root: &Path) -> Result<Option<Trail>> {
+        let data = root.join(DATA_DIR);
+        if !std::fs::symlink_metadata(&data).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+        let Some(map) = map_if_mine(root)? else {
+            return Ok(None);
+        };
+        let trail = Trail::open(&Trail::default_path(root))?;
+        let kept_for: Option<String> = trail
+            .conn
+            .query_row(
+                "SELECT value FROM trail_meta WHERE key = 'map'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if kept_for.as_deref() != Some(map.as_str()) {
+            let tx = trail.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM events", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trail_meta (key, value) VALUES ('map', ?1)",
+                params![map],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some(trail))
+    }
+
+    /// Open the trail file at `path`, creating it if needed, without
+    /// asking whose it is (`of_project` does). The folder must exist: a
+    /// trail is only kept for a project und was used on. No part of it is
+    /// followed when it is a link.
+    pub(crate) fn open(path: &Path) -> Result<Trail> {
+        let (conn, _) = open_database(path)
             .with_context(|| format!("could not open the trail {}", path.display()))?;
         // Several hooks can write at the same moment: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        set_disk_wait(&conn, DiskWait::Full)?;
+        // Making the tables can be done again: in WAL mode it does not wait
+        // for the disk. See `DiskWait`.
+        if switch_to_wal(&conn)? {
+            set_disk_wait(&conn, DiskWait::Normal)?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS events (
+            "CREATE TABLE IF NOT EXISTS events (
                  id      INTEGER PRIMARY KEY AUTOINCREMENT,
                  at_ms   INTEGER NOT NULL,
                  session TEXT NOT NULL,
@@ -145,8 +188,12 @@ impl Trail {
                  path    TEXT,
                  detail  TEXT
              );
-             CREATE INDEX IF NOT EXISTS events_by_session ON events (session, id);",
+             CREATE INDEX IF NOT EXISTS events_by_session ON events (session, id);
+             CREATE TABLE IF NOT EXISTS trail_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        // What the agents did cannot be scanned again: each event waits
+        // until it is on the disk.
+        set_disk_wait(&conn, DiskWait::Full)?;
         Ok(Trail { conn })
     }
 
@@ -216,6 +263,15 @@ impl Trail {
         Ok(events)
     }
 
+    /// The events where an agent changed or made a file, after the time
+    /// `at_ms` (milliseconds since 1970), oldest first.
+    pub fn edits_since(&self, at_ms: i64) -> Result<Vec<TrailEvent>> {
+        self.select(
+            "WHERE kind = 'edit' AND at_ms > ?1 ORDER BY id",
+            params![at_ms],
+        )
+    }
+
     /// Delete every event.
     pub fn clear(&self) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM events", [])?)
@@ -272,7 +328,15 @@ fn cut(text: &str) -> String {
 
 /// `path` as the map writes it: relative to `root`, with `/`. `None`
 /// for a path outside the project. A relative path is taken as it is.
+///
+/// `path` comes from an agent, and a hook may run before the person
+/// allowed the agent's tool call: a path whose text names a network
+/// place or a device (`path_text::is_plain`) is `None` before any file
+/// call, so nothing is recorded for it.
 pub fn path_in_project(root: &Path, path: &str) -> Option<String> {
+    if !crate::path_text::is_plain(path) {
+        return None;
+    }
     let path = Path::new(path);
     let inside = if path.is_absolute() {
         match path.strip_prefix(root) {
@@ -396,6 +460,44 @@ mod tests {
         })
     }
 
+    /// What the agents did cannot be scanned again: on every open, each
+    /// event waits until it is on the disk.
+    #[test]
+    fn every_event_waits_for_the_disk() {
+        let (trail, dir) = trail("wait");
+        assert_eq!(
+            crate::und_folder::disk_wait(&trail.conn).unwrap(),
+            DiskWait::Full
+        );
+        drop(trail);
+        let again = Trail::open(&dir.join("trail.db")).unwrap();
+        assert_eq!(
+            crate::und_folder::disk_wait(&again.conn).unwrap(),
+            DiskWait::Full
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Where SQLite cannot use WAL, the trail stays in its old mode and
+    /// every commit waits for the disk.
+    #[test]
+    fn a_trail_without_wal_waits_for_the_disk() {
+        crate::und_folder::NO_WAL.set(true);
+        let (trail, dir) = trail("no-wal");
+        crate::und_folder::NO_WAL.set(false);
+        let mode: String = trail
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(
+            crate::und_folder::disk_wait(&trail.conn).unwrap(),
+            DiskWait::Full
+        );
+        drop(trail);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn one_event_in_gives_one_row_out() {
         let (trail, dir) = trail("one");
@@ -490,6 +592,39 @@ mod tests {
         assert!(skipped(json!({ "hook_event_name": "Stop" })));
         assert!(skipped(json!({ "session_id": "s" })));
         assert!(skipped(json!("not an object")));
+    }
+
+    /// A path whose text names a network place or a device is left out
+    /// before any file call, also when it would lie inside the project:
+    /// `//work/shop/...` is the project's own folder to a unix system.
+    #[test]
+    fn a_network_or_device_path_is_skipped_by_its_text() {
+        let root = root();
+        let skipped = |path: &str| {
+            let hook = tool("s", "Read", json!({ "file_path": path }));
+            event_from_hook(&root, "claude-code", &hook).is_none()
+        };
+        for path in [
+            "\\\\host\\share\\a.ts",
+            "//host/share/a.ts",
+            "\\\\?\\UNC\\host\\share\\a.ts",
+            "\\\\.\\pipe\\x",
+            "src/con.ts",
+            "src/a.ts:stream",
+        ] {
+            assert!(skipped(path), "{path}");
+            assert_eq!(path_in_project(&root, path), None, "{path}");
+        }
+        let doubled = format!("/{}", at("src/a.ts").replace('\\', "/"));
+        assert!(skipped(&doubled), "{doubled}");
+        let search = tool(
+            "s",
+            "Grep",
+            json!({ "pattern": "x", "path": "\\\\host\\share" }),
+        );
+        assert!(event_from_hook(&root, "claude-code", &search).is_none());
+        // The same file, named plainly, is recorded.
+        assert!(!skipped(&at("src/a.ts")));
     }
 
     #[test]

@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use und_core::store::DATA_DIR;
 use und_core::trail::{event_from_hook, Trail, TrailEvent, TrailKind, TrailSession};
 
 /// Adds one line of text to `out`, like `println!` does on the screen.
@@ -22,14 +21,11 @@ macro_rules! say {
     }};
 }
 
-/// The trail of a project, or `None` when und was never used on it.
-/// und does not make its folder in a project just because an agent
-/// worked there.
+/// The trail of a project, or `None` when und was never used on it or
+/// its map is not the person's own. und does not make its folder in a
+/// project just because an agent worked there.
 pub fn open(root: &Path) -> Result<Option<Trail>> {
-    if !root.join(DATA_DIR).is_dir() {
-        return Ok(None);
-    }
-    Trail::open(&Trail::default_path(root)).map(Some)
+    Trail::of_project(root)
 }
 
 /// Reads one hook event from standard input and stores it.
@@ -42,12 +38,32 @@ pub fn record_from_stdin(path: Option<PathBuf>, agent: &str) -> Result<bool> {
 /// Stores the hook event in `text`. `false` when there was nothing to
 /// store. The project is `path`, else the folder Claude Code names in
 /// CLAUDE_PROJECT_DIR, else the folder the event itself names.
+/// The project an event is about: `path`, else the folder Claude Code
+/// names in CLAUDE_PROJECT_DIR (`project_dir`), else the folder the event
+/// itself names (`cwd`). That last one comes with the agent's work, so
+/// one whose text names a network place or a device is not looked at:
+/// `None` then, and nothing is done for the event.
+pub(crate) fn event_root(
+    path: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    hook: &Value,
+) -> Result<Option<PathBuf>> {
+    if let Some(root) = path.or(project_dir) {
+        return Ok(Some(root));
+    }
+    let cwd = hook
+        .get("cwd")
+        .and_then(Value::as_str)
+        .context("the event does not say which project it is about")?;
+    Ok(und_core::path_text::is_plain(cwd).then(|| PathBuf::from(cwd)))
+}
+
 pub fn record(path: Option<PathBuf>, agent: &str, text: &str) -> Result<bool> {
     let hook: Value = serde_json::from_str(text).context("the event is not JSON")?;
-    let root = path
-        .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
-        .or_else(|| hook.get("cwd").and_then(Value::as_str).map(PathBuf::from))
-        .context("the event does not say which project it is about")?;
+    let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
+    let Some(root) = event_root(path, project_dir, &hook)? else {
+        return Ok(false);
+    };
     let Some(trail) = open(&root)? else {
         return Ok(false);
     };
@@ -78,7 +94,7 @@ pub fn find_session<'a>(sessions: &'a [TrailSession], wanted: &str) -> Result<&'
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as i64)
@@ -89,7 +105,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 /// `just now`, `5 minutes ago`, `2 hours ago`, `3 days ago`.
-fn ago(then_ms: i64, now_ms: i64) -> String {
+pub(crate) fn ago(then_ms: i64, now_ms: i64) -> String {
     let minutes = ((now_ms - then_ms).max(0) / 60_000) as usize;
     match minutes {
         0 => "just now".to_string(),
@@ -181,6 +197,8 @@ pub fn events_text(session: &TrailSession, events: &[TrailEvent]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use und_core::store::{Store, DATA_DIR};
+
     use super::*;
 
     fn project(name: &str, used: bool) -> PathBuf {
@@ -188,7 +206,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         if used {
-            std::fs::create_dir_all(dir.join(DATA_DIR)).unwrap();
+            // A project und was used on has a map of the person's own.
+            Store::open(&Store::default_path(&dir)).unwrap();
         }
         // The real folder, as an agent would name it.
         dir.canonicalize().unwrap()
@@ -203,6 +222,37 @@ mod tests {
             "tool_input": { "file_path": root.join(file) },
         })
         .to_string()
+    }
+
+    /// The folder an event names is looked at only when its text names
+    /// no network place: else the event is about no project, and nothing
+    /// is recorded or added. A folder the person or Claude Code named
+    /// wins over it.
+    #[test]
+    fn an_event_in_a_network_folder_is_about_no_project() {
+        let event = |cwd: &str| serde_json::json!({ "session_id": "s", "cwd": cwd });
+        assert_eq!(
+            event_root(None, None, &event("\\\\host\\share\\app")).unwrap(),
+            None
+        );
+        assert_eq!(
+            event_root(None, None, &event("//host/share/app")).unwrap(),
+            None
+        );
+        assert_eq!(
+            event_root(None, None, &event("/work/app")).unwrap(),
+            Some(PathBuf::from("/work/app"))
+        );
+        assert_eq!(
+            event_root(
+                None,
+                Some(PathBuf::from("/work/app")),
+                &event("\\\\host\\share\\app")
+            )
+            .unwrap(),
+            Some(PathBuf::from("/work/app"))
+        );
+        assert!(event_root(None, None, &serde_json::json!({})).is_err());
     }
 
     #[test]

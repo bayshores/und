@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{FontWeight, Hsla, Rgba};
 
-use crate::canvas::draw::key::key_drawing;
+use crate::canvas::draw::button::{ButtonDrawing, RoundShape};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{DrawOp, Measure};
 use crate::canvas::parts_paint::ellipse_points;
@@ -36,23 +36,6 @@ fn points(list: &[Pt]) -> String {
         .map(|p| format!("{:.2},{:.2}", p.x, p.y))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn path_of(rings: &[&[Pt]]) -> String {
-    let mut d = String::new();
-    for ring in rings {
-        for (index, p) in ring.iter().enumerate() {
-            let _ = write!(
-                d,
-                "{}{:.2},{:.2} ",
-                if index == 0 { "M" } else { "L" },
-                p.x,
-                p.y
-            );
-        }
-        d.push_str("Z ");
-    }
-    d
 }
 
 fn escape(text: &str) -> String {
@@ -204,35 +187,52 @@ fn write_op(svg: &mut String, op: &DrawOp) {
                 escape(text)
             );
         }
-        DrawOp::Key {
-            axes,
-            origin,
-            label,
-            state,
-            palette,
-            ..
-        } => {
-            let drawing = key_drawing(axes, *origin, label, *state, palette.as_ref());
-            for ((quad, color), (_, edge)) in drawing.faces.iter().zip(&drawing.edges) {
-                let _ = writeln!(
-                    svg,
-                    "<polygon points=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/>",
-                    points(quad),
-                    css(*color),
-                    css(*edge)
-                );
-            }
-            for shape in &drawing.label {
-                let mut rings: Vec<&[Pt]> = vec![shape.outer.as_slice()];
-                rings.extend(shape.holes.iter().map(Vec::as_slice));
-                let _ = writeln!(
-                    svg,
-                    "<path d=\"{}\" fill=\"{}\" fill-rule=\"evenodd\"/>",
-                    path_of(&rings),
-                    css(drawing.label_color)
-                );
-            }
-        }
+        DrawOp::Button { drawing, .. } => write_button(svg, drawing),
+    }
+}
+
+/// A rounded shape with a vertical gradient, as SVG: a button's body.
+fn write_round(svg: &mut String, shape: &RoundShape, id: &str) {
+    if shape.top.a <= 0.0 && shape.bottom.a <= 0.0 {
+        return;
+    }
+    let b = shape.bounds;
+    let _ = writeln!(
+        svg,
+        "<defs><linearGradient id=\"{id}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient></defs>\n<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"url(#{id})\"/>",
+        css(shape.top),
+        css(shape.bottom),
+        b.origin.x,
+        b.origin.y,
+        b.size.width,
+        b.size.height,
+        shape.radius
+    );
+}
+
+/// A button as SVG: the same shapes the painter hands to GPUI.
+fn write_button(svg: &mut String, drawing: &ButtonDrawing) {
+    // One gradient name for each button on the page.
+    let n = svg.len();
+    write_round(svg, &drawing.face, &format!("bf{n}"));
+    for (i, shape) in drawing.glow.iter().enumerate() {
+        write_round(svg, shape, &format!("bg{n}{i}"));
+    }
+    for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
+        let _ = writeln!(
+            svg,
+            "<polygon points=\"{}\" fill=\"{}\"/>",
+            points(piece),
+            css(*color)
+        );
+    }
+    for piece in &drawing.marks {
+        let _ = writeln!(
+            svg,
+            "<polygon points=\"{}\" fill=\"{}\"/>",
+            points(piece),
+            css(drawing.ink)
+        );
     }
 }
 
@@ -360,6 +360,7 @@ mod tests {
 
     use super::*;
     use crate::canvas::parts::PartsPicture;
+    use crate::canvas::parts_buttons::Glass;
     use crate::canvas::parts_follow::{build_panel, Following, PanelInput};
     use crate::canvas::parts_frame::{
         build_frame, ActionKey, FrameInput, Names, PartsColors, PartsMode, Target, FIRST_CAMERA,
@@ -506,6 +507,15 @@ mod tests {
                 walk: None,
                 exact_back: false,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
+                held_fit: None,
+                commands: None,
+                buttons: &[],
+                hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             },
         };
         let at_rest = |name, t| Moment {
@@ -681,6 +691,129 @@ mod tests {
             );
             let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
             std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+        }
+    }
+
+    /// Board B6 on `fixtures/webapp`, into `UND_PARTS_OUT/changed`: one
+    /// changed file, two, three, a feature whose code is gone, a renamed
+    /// feature, on strips and islands, and a narrow window;
+    /// then the frames of the gold edge and the notes arriving, 30 a
+    /// second, into `UND_PARTS_OUT/changed-frames`.
+    #[test]
+    #[ignore]
+    fn parts_svg_writes_the_changed_pictures() {
+        use crate::canvas::parts_features::sample::{changed, gone, webapp_with, Arrange};
+        use crate::canvas::parts_features::{ExplainedMode, OutOfDate, Progress};
+
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let stills = PathBuf::from(&out).join("changed");
+        let frames = PathBuf::from(&out).join("changed-frames");
+        for dir in [&stills, &frames] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let upload = "uploading-a-video";
+        let past = "looking-at-past-scans";
+        let one = |e: &mut und_core::explain::Explained| changed(e, upload, &["src/main.tsx"]);
+        let pictures = [
+            (
+                "1-one-file",
+                webapp_with("b6-one", Arrange::Strips, &measure, one),
+                1424.0,
+            ),
+            (
+                "2-two-files",
+                webapp_with("b6-two", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx", "src/client.ts"])
+                }),
+                1424.0,
+            ),
+            (
+                "3-three-files",
+                webapp_with("b6-three", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx", "src/client.ts", "src/api.ts"]);
+                    changed(e, past, &["src/api.ts"]);
+                }),
+                1424.0,
+            ),
+            (
+                "4-gone",
+                webapp_with("b6-gone", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx"]);
+                    gone(e, "keeping-scans-on-the-server");
+                }),
+                1424.0,
+            ),
+            (
+                "5-renamed",
+                webapp_with("b6-renamed", Arrange::Strips, &measure, |e| {
+                    changed(e, upload, &["src/main.tsx"]);
+                    let renamed = e.features.iter_mut().find(|f| f.key == past).unwrap();
+                    renamed.name = "browsing old scans".into();
+                    renamed.edited.push("name".into());
+                }),
+                1424.0,
+            ),
+            (
+                "6-islands",
+                webapp_with("b6-islands", Arrange::Islands, &measure, one),
+                1424.0,
+            ),
+            (
+                "7-narrow",
+                webapp_with("b6-narrow", Arrange::Strips, &measure, one),
+                1100.0,
+            ),
+        ];
+        let draw = |picture: &crate::canvas::parts_features::sample::FeaturePicture,
+                    out: &OutOfDate,
+                    width: f32,
+                    t: f32,
+                    rm: bool| {
+            let window = (width, 838.0);
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: window,
+                    t,
+                    reduce_motion: rm,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&picture.said),
+                            progress: Progress::OutOfDate(out),
+                        }),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts)
+        };
+        for (name, picture, width) in &pictures {
+            let out = OutOfDate::of(&picture.said.explained, 600).expect("something changed");
+            let svg = draw(picture, &out, *width, 30.0, true);
+            std::fs::write(stills.join(format!("{name}.svg")), svg).unwrap();
+        }
+        // The clip: the picture arrives, then the gold edge and the notes.
+        let (_, picture, _) = &pictures[0];
+        let out = OutOfDate::of(&picture.said.explained, 600).unwrap();
+        for i in 0..(7.0 * 30.0) as usize {
+            let svg = draw(picture, &out, 1424.0, i as f32 / 30.0, false);
+            std::fs::write(frames.join(format!("f{i:04}.svg")), svg).unwrap();
         }
     }
 
@@ -998,6 +1131,16 @@ mod tests {
                     }
                     _ => None,
                 },
+                edit: None,
+                hiding: None,
+                closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
+                buttons: Vec::new(),
+                hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1163,6 +1306,16 @@ mod tests {
                     }
                     _ => None,
                 },
+                edit: None,
+                hiding: None,
+                closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
+                buttons: Vec::new(),
+                hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1246,6 +1399,16 @@ mod tests {
 
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
+        // The sounds, as the app asks for them, into a track made by the
+        // app's sound thread code: the build from the first frame, then
+        // each key.
+        let mut track = crate::sound::Track::new();
+        {
+            use crate::canvas::parts_frame::rising_count;
+            use crate::sound::{build_due, Request};
+            let blocks = rising_count(&picture.scene);
+            track.ask(0.0, Request::Later(build_due(track.instant(0.0), blocks)));
+        }
 
         const FPS: f32 = 30.0;
         let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
@@ -1348,11 +1511,12 @@ mod tests {
                 state.pointer_moved(point(px(at.x), px(at.y)), false);
             }
 
-            // 2. The keys: Enter follows the first request when its cap
-            // is down, the right arrow walks on, Esc leaves.
+            // 2. The keys: Enter follows the first request when its
+            // button is down, the right arrow walks on, Esc leaves.
             if once(t, enter_at) {
                 state.key_down(ActionKey::Main);
                 press = Some((ActionKey::Main, enter_at));
+                track.ask(t, crate::sound::Request::Play(ActionKey::Main.sound()));
             }
             if once(t, follow_at) {
                 let first = picture.first_way().expect("a way");
@@ -1365,11 +1529,16 @@ mod tests {
                     let before = state.follow.map(|follow| follow.stop);
                     assert!(state.step(1), "a stop at {at}");
                     press = Some((ActionKey::Next, at));
+                    track.ask(
+                        t,
+                        crate::sound::Request::Play(crate::sound::Moment::WalkStep),
+                    );
                     step = Some((t, before));
                 }
             }
             if once(t, esc_at) {
                 state.leave(false);
+                track.ask(t, crate::sound::Request::Play(crate::sound::Moment::View));
                 step = None;
                 reframe = Some((narrow.0, t));
             }
@@ -1387,6 +1556,16 @@ mod tests {
                 next_request: false,
                 found: None,
                 walk_view: None,
+                edit: None,
+                hiding: None,
+                closing: None,
+                lift_times: (None, None),
+                held: None,
+                carrying: false,
+                buttons: Vec::new(),
+                hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1470,6 +1649,1025 @@ mod tests {
             }
             std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
         }
+        track.write(&frames_dir.join("sound.wav"), total as f32 / FPS);
         eprintln!("wrote {total} frames");
+    }
+
+    /// The buttons of the real app at real speed, for the clip the owner
+    /// sees: the picture's state, frame code and button timing run on the
+    /// wall clock, with a scripted pointer. Writes one SVG for each frame
+    /// into `UND_BUTTONS_OUT/frames` and `times.txt` (the seconds each
+    /// frame was made at). The picture of a web app and a server shows the
+    /// main button pointed at and pressed, a walk along a request with a
+    /// back button that cannot be pressed at the first stop, and the
+    /// picture of a command-line tool the same.
+    #[test]
+    #[ignore]
+    fn buttons_svg_writes_the_clip() {
+        use crate::canvas::parts::{PartsClick, PartsState, PRESS_DOWN};
+        use crate::canvas::parts_commands::tests::{folder, picture_of};
+        use crate::canvas::parts_frame::{build_frame, ActionKey, FrameInput, Target};
+        use gpui::{point, px};
+        use std::time::Duration;
+        use und_core::layout_parts::PartsItem;
+
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
+            return;
+        };
+        let out = PathBuf::from(out);
+        let frames_dir = out.join("frames");
+        let _ = std::fs::remove_dir_all(&frames_dir);
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+
+        const FPS: f32 = 30.0;
+
+        /// The reel: the wall clock, the frames made, and what the pointer
+        /// and the buttons are doing.
+        struct Reel<'a> {
+            frames_dir: PathBuf,
+            began: Instant,
+            times: Vec<f32>,
+            pending: Option<(ActionKey, Instant)>,
+            pointer: Option<Pt>,
+            reel: (&'a PartsColors, &'a ThemeTokens, &'a Path, &'a FontMeasure),
+            windows: ((f32, f32), (f32, f32)),
+        }
+
+        impl Reel<'_> {
+            /// The frame of `state` now, at its time on the wall clock.
+            fn frame(&mut self, state: &mut PartsState, root: &Path) {
+                let (colors, theme, fonts, measure) = self.reel;
+                let (window, narrow) = self.windows;
+                let picture = state.picture(root).expect("the picture");
+                // The wall clock sets the pace: a frame every 1/30 s.
+                let due = self.began + Duration::from_secs_f32(self.times.len() as f32 / FPS);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                // An action runs when its button has gone down.
+                if let Some((key, at)) = self.pending {
+                    if at.elapsed() >= PRESS_DOWN {
+                        self.pending = None;
+                        run(state, root, key);
+                    }
+                }
+                let t = state.seconds();
+                let room = if state.follow.is_some() {
+                    narrow
+                } else {
+                    window
+                };
+                let mode = state.mode_now();
+                let (scene, words) = mode.scene(&picture);
+                let follow = state.memo.borrow().follow();
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors,
+                    size: room,
+                    t,
+                    reduce_motion: false,
+                    pointer: state
+                        .pointer_for_frame()
+                        .map(|p| point(f32::from(p.x), f32::from(p.y))),
+                    press: state.press_now(),
+                    follow,
+                    mode: mode.with(&picture, room.0, false),
+                };
+                let frame = build_frame(&input, measure);
+                {
+                    let mut memo = state.memo.borrow_mut();
+                    memo.cannot = frame.cannot.clone();
+                    memo.hover_hull = frame.hover_hull;
+                    memo.take_dt(
+                        frame.view,
+                        frame.hits.clone(),
+                        frame.notes.clone(),
+                        point(0.0, 0.0),
+                        false,
+                        room,
+                        1.0 / FPS,
+                    );
+                }
+                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, fonts);
+                if let Some(following) = input.mode.following {
+                    let (panel, _) = build_panel(
+                        &PanelInput {
+                            following,
+                            colors,
+                            size: (PANEL_WIDTH, window.1),
+                            reduce_motion: false,
+                        },
+                        measure,
+                    );
+                    svg = with_panel(
+                        svg,
+                        &panel,
+                        room.0 + PANEL_GAP,
+                        window.1,
+                        crate::canvas::parts_frame::color(theme.surface_sheet),
+                    );
+                }
+                if let Some(p) = self.pointer {
+                    let hand = state.over_button();
+                    let glyph = if hand {
+                        "<path d=\"M5 0 C6.2 0 7 .9 7 2 L7 9.2 L7.8 9.2 C8.6 8.7 9.8 9 10 10 L11 10 C11.8 9.7 13 10.1 13.1 11.1 L14 11.1 C14.8 10.8 16 11.2 16 12.2 L16 17 C16 20 14.2 22.6 11.6 22.6 L7.6 22.6 C5.8 22.6 4.6 21.7 3.6 20.3 L.4 14.9 C-.2 13.9 1 12.7 2 13.5 L3.2 14.6 L3.2 2 C3.2 .9 4 0 5 0 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>"
+                    } else {
+                        "<path d=\"M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>"
+                    };
+                    let shift = if hand { -5.0 } else { 0.0 };
+                    let end = svg.rfind("</svg>").unwrap();
+                    svg.insert_str(
+                        end,
+                        &format!(
+                            "<g transform=\"translate({} {})\">{glyph}</g>\n",
+                            p.x + shift,
+                            p.y
+                        ),
+                    );
+                }
+                let n = self.times.len();
+                std::fs::write(self.frames_dir.join(format!("f{n:05}.svg")), svg).unwrap();
+                self.times.push(self.began.elapsed().as_secs_f32());
+            }
+
+            /// Frames for `secs` seconds.
+            fn hold(&mut self, state: &mut PartsState, root: &Path, secs: f32) {
+                for _ in 0..(secs * FPS).round() as usize {
+                    self.frame(state, root);
+                }
+            }
+
+            /// The pointer glides to `to` in `secs` seconds, eased.
+            fn glide(&mut self, state: &mut PartsState, root: &Path, to: Pt, secs: f32) {
+                let from = self.pointer.unwrap_or(point(to.x - 160.0, to.y + 90.0));
+                let count = (secs * FPS).round().max(1.0) as usize;
+                for i in 1..=count {
+                    let a = i as f32 / count as f32;
+                    let k = a * a * (3.0 - 2.0 * a);
+                    let at = point(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k);
+                    self.pointer = Some(at);
+                    state.pointer_moved(point(px(at.x), px(at.y)), false);
+                    self.frame(state, root);
+                }
+            }
+
+            /// Frames until the button of `key` has arrived (and can be
+            /// clicked), then a moment more.
+            fn until(&mut self, state: &mut PartsState, root: &Path, key: ActionKey) {
+                for _ in 0..600 {
+                    if self.centre(state, key).is_some() {
+                        break;
+                    }
+                    self.frame(state, root);
+                }
+                assert!(self.centre(state, key).is_some(), "{key:?} never arrived");
+                self.hold(state, root, 0.7);
+            }
+
+            /// The middle of the target in the last frame.
+            fn centre_of(&self, state: &PartsState, target: Target) -> Option<Pt> {
+                let memo = state.memo.borrow();
+                let hit = memo.hits.iter().find(|hit| hit.target == target)?;
+                Some(point(
+                    hit.area.origin.x + hit.area.size.width / 2.0,
+                    hit.area.origin.y + hit.area.size.height / 2.0,
+                ))
+            }
+
+            /// A block of the picture on screen, near the middle: where
+            /// to point at it, and which it is.
+            fn block_near_middle(
+                &self,
+                state: &PartsState,
+                scene: &und_core::layout_parts::PartsScene,
+                window: (f32, f32),
+            ) -> (Pt, Target) {
+                for r in 0..60 {
+                    for k in 0..36 {
+                        let a = k as f32 * std::f32::consts::TAU / 36.0;
+                        let p: Pt = point(
+                            window.0 * 0.5 + a.cos() * r as f32 * 8.0,
+                            window.1 * 0.5 + a.sin() * r as f32 * 8.0,
+                        );
+                        let view = state.memo.borrow().view;
+                        if let Some(PartsItem::Block(at)) =
+                            view.and_then(|view| view.item_at(scene, p))
+                        {
+                            return (p, Target::Block(at));
+                        }
+                    }
+                }
+                panic!("a block on screen");
+            }
+
+            /// The middle of the button of `key` in the last frame.
+            fn centre(&self, state: &PartsState, key: ActionKey) -> Option<Pt> {
+                let memo = state.memo.borrow();
+                let hit = memo
+                    .hits
+                    .iter()
+                    .find(|hit| hit.target == Target::Key(key))?;
+                Some(point(
+                    hit.area.origin.x + hit.area.size.width / 2.0,
+                    hit.area.origin.y + hit.area.size.height / 2.0,
+                ))
+            }
+
+            /// The mouse button goes down on the pointer, stays `down`
+            /// seconds and comes up: a click, as `parts_released` and
+            /// `press_action` handle it.
+            fn click(&mut self, state: &mut PartsState, root: &Path, down: f32) {
+                let at = self.pointer.expect("a pointer");
+                let place = point(px(at.x), px(at.y));
+                state.press_at(place);
+                self.hold(state, root, down);
+                match state.release(place) {
+                    PartsClick::Target(Some(Target::Key(key))) => {
+                        if !state.can_press(key) {
+                            state.button_cannot(key);
+                        } else if matches!(key, ActionKey::Next | ActionKey::Back) {
+                            state.key_down(key);
+                            run(state, root, key);
+                        } else if state.key_down(key) {
+                            self.pending = Some((key, Instant::now()));
+                        }
+                    }
+                    PartsClick::Target(Some(Target::Bridge(bridge))) => {
+                        // One click on a bridge: what happens along it.
+                        state.start_following(bridge);
+                    }
+                    PartsClick::Target(target) => {
+                        state.click_feature(target);
+                    }
+                    PartsClick::Drag => {}
+                }
+            }
+        }
+
+        /// What a button's action does, as `run_action` does it.
+        fn run(state: &mut PartsState, root: &Path, key: ActionKey) {
+            match key {
+                ActionKey::Main | ActionKey::FollowCommand => {
+                    let first = state.picture(root).and_then(|p| p.first_way());
+                    if let Some(bridge) = first {
+                        state.start_following(bridge);
+                    }
+                }
+                ActionKey::FollowThis => {
+                    if let Some(Target::Bridge(bridge)) = state.selected {
+                        state.start_following(bridge);
+                    }
+                }
+                ActionKey::Next => {
+                    state.step(1);
+                }
+                ActionKey::Back => {
+                    state.step(-1);
+                }
+                _ => {}
+            }
+        }
+
+        let mut reel = Reel {
+            frames_dir: frames_dir.clone(),
+            began: Instant::now(),
+            times: Vec::new(),
+            pending: None,
+            pointer: None,
+            reel: (&colors, &theme, &fonts, &measure),
+            windows: (window, narrow),
+        };
+
+        // The picture of a web app and a server (or of a command-line
+        // tool): the main button pointed at and pressed, then a walk
+        // (back at the first stop cannot be pressed, then next, next,
+        // back); on the first, a chosen block with its code button beside
+        // it.
+        let play = |reel: &mut Reel,
+                    root: &Path,
+                    picture: PartsPicture,
+                    other: Option<ActionKey>,
+                    block: bool| {
+            let mut state = PartsState::new();
+            state.open(root, Some(picture));
+            let main = |reel: &Reel, state: &PartsState| {
+                reel.centre(state, ActionKey::Main)
+                    .or_else(|| reel.centre(state, ActionKey::FollowCommand))
+                    .expect("a main button")
+            };
+            reel.pointer = None;
+            // The picture builds, and its buttons arrive after it.
+            let first = if other.is_some() {
+                ActionKey::FollowCommand
+            } else {
+                ActionKey::Main
+            };
+            reel.until(&mut state, root, first);
+            if let Some(other) = other {
+                let at = reel.centre(&state, other).expect("the other button");
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 0.9);
+            }
+            let at = main(reel, &state);
+            reel.glide(&mut state, root, at, 0.7);
+            reel.hold(&mut state, root, 1.0);
+            // Away from it and back: the light goes and comes.
+            reel.glide(&mut state, root, point(at.x - 140.0, at.y - 110.0), 0.5);
+            reel.hold(&mut state, root, 0.3);
+            let at = main(reel, &state);
+            reel.glide(&mut state, root, at, 0.4);
+            reel.hold(&mut state, root, 0.4);
+            reel.click(&mut state, root, 0.3);
+            reel.hold(&mut state, root, 1.8);
+            // The walk.
+            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            reel.glide(&mut state, root, at, 0.6);
+            reel.hold(&mut state, root, 0.5);
+            reel.click(&mut state, root, 0.2);
+            reel.hold(&mut state, root, 0.9);
+            for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
+                let at = reel.centre(&state, key).expect("a step button");
+                reel.glide(&mut state, root, at, 0.5);
+                reel.hold(&mut state, root, 0.4);
+                reel.click(&mut state, root, 0.2);
+                reel.hold(&mut state, root, 1.0);
+            }
+            reel.hold(&mut state, root, 0.6);
+            if block {
+                // Out of the walk, a block chosen with an arrow key: its
+                // code button stands beside it.
+                state.leave(false);
+                reel.pointer = None;
+                reel.hold(&mut state, root, 1.4);
+                let scene = state.picture(root).expect("the picture").clone();
+                let (_, target) = reel.block_near_middle(&state, &scene.scene, window);
+                state.selected = Some(target);
+                reel.until(&mut state, root, ActionKey::Open);
+                let at = reel
+                    .centre(&state, ActionKey::Open)
+                    .expect("its code button");
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 1.0);
+                reel.click(&mut state, root, 0.25);
+                reel.hold(&mut state, root, 1.0);
+                // A chosen bridge: its follow button stands beside its
+                // label, and a click follows its request.
+                state.selected = Some(Target::Bridge(1));
+                reel.until(&mut state, root, ActionKey::FollowThis);
+                let at = reel
+                    .centre(&state, ActionKey::FollowThis)
+                    .expect("its follow button");
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 1.0);
+                reel.click(&mut state, root, 0.25);
+                reel.hold(&mut state, root, 2.0);
+            }
+        };
+
+        // The picture by feature: a chosen feature has its actions beside
+        // its name, a chosen block its action beside the block.
+        let features = |reel: &mut Reel, root: &Path, picture: PartsPicture| {
+            let mut state = PartsState::new();
+            state.open(root, Some(picture));
+            assert!(state.show_by_feature(), "the picture by feature");
+            reel.pointer = None;
+            reel.until(&mut state, root, ActionKey::Walk);
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            reel.glide(&mut state, root, name, 0.8);
+            reel.hold(&mut state, root, 0.5);
+            reel.click(&mut state, root, 0.15);
+            reel.hold(&mut state, root, 1.0);
+            for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
+                let at = reel.centre(&state, key).expect("a button beside the name");
+                reel.glide(&mut state, root, at, 0.6);
+                reel.hold(&mut state, root, 0.9);
+            }
+            // A block of the feature chosen with a click: Move beside it.
+            let scene = state.picture(root).expect("the picture").clone();
+            let scene = &scene.features.as_ref().expect("features").scene;
+            let (at, target) = reel.block_near_middle(&state, scene, window);
+            reel.glide(&mut state, root, at, 0.8);
+            reel.hold(&mut state, root, 0.4);
+            state.click_feature(Some(target));
+            reel.hold(&mut state, root, 1.2);
+            if let Some(at) = reel.centre(&state, ActionKey::Move) {
+                reel.glide(&mut state, root, at, 0.6);
+                reel.hold(&mut state, root, 1.2);
+            }
+        };
+
+        // The glass alive, for the owner: one scene on the picture by
+        // feature (`UND_BUTTONS_ALIVE` set): the pointer sweeps over the
+        // picture (the light on the buttons turns toward it, the glass and
+        // the words float against the picture), rests on a feature's name
+        // (its buttons grow out of one drop of glass), leaves (they merge
+        // back), and presses "How it works" (it stretches before the walk).
+        if std::env::var("UND_BUTTONS_ALIVE").is_ok() {
+            let (root, picture) = crate::canvas::parts::sample::explained("buttons-alive", |_| {});
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            assert!(state.show_by_feature());
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Walk);
+            reel.hold(&mut state, &root, 0.4);
+            for (x, y, secs) in [
+                (180.0, 700.0, 0.9),
+                (700.0, 640.0, 1.2),
+                (1150.0, 420.0, 1.4),
+                (820.0, 150.0, 1.2),
+                (250.0, 330.0, 1.4),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            reel.glide(&mut state, &root, name, 0.9);
+            reel.hold(&mut state, &root, 1.5);
+            let rename = reel
+                .centre(&state, ActionKey::Rename)
+                .expect("rename beside the name");
+            reel.glide(&mut state, &root, rename, 0.6);
+            reel.hold(&mut state, &root, 0.8);
+            reel.glide(&mut state, &root, point(160.0, 640.0), 0.8);
+            reel.hold(&mut state, &root, 0.9);
+            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            reel.glide(&mut state, &root, walk, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.5);
+            reel.hold(&mut state, &root, 1.4);
+            let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+            std::fs::write(out.join("times.txt"), times).unwrap();
+            eprintln!(
+                "wrote {} frames in {:.1} s",
+                reel.times.len(),
+                reel.times.last().copied().unwrap_or(0.0)
+            );
+            return;
+        }
+
+        // The whole of it, for the owner to watch before the merge
+        // (`UND_BUTTONS_FINAL` set): the picture of a web app and a server
+        // (hover and one click on a bridge, hover on a block, the walk with
+        // its back and next), then the picture by feature (hover on a
+        // name, rename and hide splitting out and being reached), then a
+        // command-line tool.
+        if std::env::var("UND_BUTTONS_FINAL").is_ok() {
+            let find = |reel: &Reel,
+                        state: &PartsState,
+                        scene: &und_core::layout_parts::PartsScene,
+                        pick: &dyn Fn(&PartsItem) -> bool,
+                        from_x: f32|
+             -> Pt {
+                let view = state.memo.borrow().view.expect("a view");
+                let _ = reel;
+                for y in (0..window.1 as i32).step_by(4) {
+                    for x in (from_x as i32..window.0 as i32).step_by(4) {
+                        let at = point(x as f32, y as f32);
+                        let hit = state.memo.borrow().hits.iter().any(|hit| {
+                            at.x >= hit.area.origin.x
+                                && at.x < hit.area.origin.x + hit.area.size.width
+                                && at.y >= hit.area.origin.y
+                                && at.y < hit.area.origin.y + hit.area.size.height
+                        });
+                        if !hit && view.item_at(scene, at).is_some_and(|item| pick(&item)) {
+                            return at;
+                        }
+                    }
+                }
+                panic!("nothing to point at");
+            };
+            // The picture of a web app and a server.
+            let (root, picture) = crate::canvas::parts::sample::picture("buttons-final");
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Main);
+            let scene = state.picture(&root).unwrap().scene.clone();
+            for (x, y, secs) in [
+                (200.0, 640.0, 1.0),
+                (760.0, 560.0, 1.3),
+                (1050.0, 300.0, 1.2),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            // A block: what a click does.
+            let block = find(
+                &reel,
+                &state,
+                &scene,
+                &|i| matches!(i, PartsItem::Block(_)),
+                500.0,
+            );
+            reel.glide(&mut state, &root, block, 1.0);
+            reel.hold(&mut state, &root, 1.6);
+            // A bridge: what a click does, and one click does it.
+            let bridge = find(
+                &reel,
+                &state,
+                &scene,
+                &|i| matches!(i, PartsItem::Bridge(1)),
+                500.0,
+            );
+            reel.glide(&mut state, &root, bridge, 1.0);
+            reel.hold(&mut state, &root, 1.6);
+            reel.click(&mut state, &root, 0.15);
+            reel.hold(&mut state, &root, 2.2);
+            // The walk: back cannot be pressed at the first stop.
+            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            reel.glide(&mut state, &root, at, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.2);
+            reel.hold(&mut state, &root, 1.0);
+            for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
+                let at = reel.centre(&state, key).expect("a step button");
+                reel.glide(&mut state, &root, at, 0.7);
+                reel.hold(&mut state, &root, 0.5);
+                reel.click(&mut state, &root, 0.2);
+                reel.hold(&mut state, &root, 1.2);
+            }
+            // The picture by feature.
+            let (root, picture) =
+                crate::canvas::parts::sample::explained("buttons-final-features", |_| {});
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            assert!(state.show_by_feature());
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Walk);
+            for (x, y, secs) in [
+                (180.0, 700.0, 0.9),
+                (800.0, 600.0, 1.2),
+                (420.0, 330.0, 1.2),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            for _ in 0..2 {
+                // Onto the name: the drop grows into two buttons; on to
+                // rename, then hide; away, and the buttons merge back.
+                reel.glide(&mut state, &root, name, 0.9);
+                reel.hold(&mut state, &root, 1.4);
+                for key in [ActionKey::Rename, ActionKey::Hide] {
+                    let at = reel.centre(&state, key).expect("a button beside the name");
+                    reel.glide(&mut state, &root, at, 0.7);
+                    reel.hold(&mut state, &root, 0.9);
+                    reel.glide(&mut state, &root, name, 0.5);
+                }
+                reel.glide(&mut state, &root, point(200.0, 620.0), 0.9);
+                reel.hold(&mut state, &root, 1.2);
+            }
+            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            reel.glide(&mut state, &root, walk, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.5);
+            reel.hold(&mut state, &root, 1.4);
+            // A command-line tool.
+            let root = folder("und");
+            let picture = picture_of(&root, "und");
+            play(
+                &mut reel,
+                &root,
+                picture,
+                Some(ActionKey::OtherCommands),
+                false,
+            );
+            let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+            std::fs::write(out.join("times.txt"), times).unwrap();
+            eprintln!(
+                "wrote {} frames in {:.1} s",
+                reel.times.len(),
+                reel.times.last().copied().unwrap_or(0.0)
+            );
+            return;
+        }
+
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-clip");
+        play(&mut reel, &root, picture, None, true);
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-clip-features", |_| {});
+        features(&mut reel, &root, picture);
+        let root = folder("und");
+        let picture = picture_of(&root, "und");
+        play(
+            &mut reel,
+            &root,
+            picture,
+            Some(ActionKey::OtherCommands),
+            false,
+        );
+
+        let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+        std::fs::write(out.join("times.txt"), times).unwrap();
+        eprintln!(
+            "wrote {} frames in {:.1} s",
+            reel.times.len(),
+            reel.times.last().copied().unwrap_or(0.0)
+        );
+    }
+
+    /// Stills of the buttons for the owner's look at the glass, into
+    /// `UND_BUTTONS_OUT/stills`: the picture by feature with a chosen
+    /// feature (its buttons beside its name, over the picture), and the
+    /// walk's back and next, each at rest and with one button pressed, as
+    /// SVG, with `crops.json` naming the boxes to look at. Also times what
+    /// the lenses cost a frame.
+    #[test]
+    #[ignore]
+    fn buttons_svg_writes_the_glass_stills() {
+        use crate::anim::button::ButtonBeat;
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::{build_frame, ActionKey, FrameInput, Target};
+
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
+            return;
+        };
+        let dir = PathBuf::from(out).join("stills");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let beat = |sink: f32| ButtonBeat {
+            lit: 1.0,
+            sink,
+            cannot_since: None,
+        };
+        let mut crops = Vec::new();
+
+        let write = |name: &str,
+                     state: &PartsState,
+                     root: &Path,
+                     pressed: Option<(ActionKey, f32)>,
+                     crops: &mut Vec<String>,
+                     watch: &[ActionKey]| {
+            let picture = state.picture(root).unwrap();
+            let room = if state.follow.is_some() {
+                narrow
+            } else {
+                window
+            };
+            let mut mode = state.mode_now();
+            mode.buttons = pressed
+                .map(|(key, sink)| vec![(key, beat(sink))])
+                .unwrap_or_default();
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: state.camera_now(),
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, room.0, true),
+            };
+            let frame = build_frame(&input, &measure);
+            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            if let Some(following) = input.mode.following {
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (PANEL_WIDTH, window.1),
+                        reduce_motion: true,
+                    },
+                    &measure,
+                );
+                svg = with_panel(
+                    svg,
+                    &panel,
+                    room.0 + PANEL_GAP,
+                    window.1,
+                    crate::canvas::parts_frame::color(theme.surface_sheet),
+                );
+            }
+            std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+            let mut boxes = Vec::new();
+            for hit in &frame.hits {
+                if let Target::Key(key) = hit.target {
+                    if watch.contains(&key) {
+                        boxes.push(hit.area);
+                    }
+                }
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for b in &boxes {
+                x0 = x0.min(b.origin.x);
+                y0 = y0.min(b.origin.y);
+                x1 = x1.max(b.origin.x + b.size.width);
+                y1 = y1.max(b.origin.y + b.size.height);
+            }
+            crops.push(format!(
+                "{{\"name\":\"{name}\",\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0}}}",
+                x0 - 40.0,
+                y0 - 50.0,
+                x1 - x0 + 80.0,
+                y1 - y0 + 100.0
+            ));
+            frame
+        };
+
+        // The picture by feature, a feature chosen.
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-glass-features", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let g = 0;
+        assert!(state.click_feature(Some(Target::Feature(g))));
+        let row = [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide];
+        let t = Instant::now();
+        let frame = write("feature-rest", &state, &root, None, &mut crops, &row);
+        eprintln!(
+            "frame {} ms, {} ops",
+            t.elapsed().as_millis(),
+            frame.ops.len()
+        );
+        write(
+            "feature-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Rename, 1.0)),
+            &mut crops,
+            &row,
+        );
+        write(
+            "feature-pressed-main",
+            &state,
+            &root,
+            Some((ActionKey::WalkThis, 1.0)),
+            &mut crops,
+            &row,
+        );
+
+        // The plain picture, a block chosen: its code button beside it,
+        // over the picture.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-glass-block");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        let blocks: Vec<_> = picture
+            .scene
+            .items()
+            .into_iter()
+            .filter_map(|item| match item {
+                und_core::layout_parts::PartsItem::Block(at) => Some(at),
+                _ => None,
+            })
+            .collect();
+        state.selected = Some(Target::Block(blocks[blocks.len() / 2]));
+        write(
+            "block-rest",
+            &state,
+            &root,
+            None,
+            &mut crops,
+            &[ActionKey::Open],
+        );
+        write(
+            "block-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Open, 1.0)),
+            &mut crops,
+            &[ActionKey::Open],
+        );
+
+        // The walk's back and next.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-glass-walk");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        let way = picture.first_way().expect("a way");
+        assert!(state.start_following(way));
+        state.step(1);
+        let walk = [ActionKey::Back, ActionKey::Next];
+        write("walk-rest", &state, &root, None, &mut crops, &walk);
+        write(
+            "walk-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Next, 1.0)),
+            &mut crops,
+            &walk,
+        );
+        std::fs::write(dir.join("crops.json"), format!("[{}]", crops.join(","))).unwrap();
+
+        // What the lenses cost: frames of the picture with its buttons.
+        let colors2 = PartsColors::of(&theme);
+        let (root, picture) = crate::canvas::parts::sample::explained("buttons-glass-cost", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        state.show_by_feature();
+        state.click_feature(Some(Target::Feature(0)));
+        let picture = state.picture(&root).unwrap();
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(&picture);
+        let time = |lens_on: bool| {
+            crate::canvas::draw::lens::OFF.store(!lens_on, std::sync::atomic::Ordering::Relaxed);
+            let runs = 200;
+            let mut best = f64::MAX;
+            for _ in 0..runs {
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors2,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                };
+                let at = Instant::now();
+                let frame = build_frame(&input, &measure);
+                best = best.min(at.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(frame);
+            }
+            crate::canvas::draw::lens::OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+            best
+        };
+        let with = time(true);
+        let without = time(false);
+        let drawn_lens: usize = {
+            let input = FrameInput {
+                scene,
+                words,
+                camera: state.camera_now(),
+                colors: &colors2,
+                size: window,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, window.0, true),
+            };
+            build_frame(&input, &measure)
+                .ops
+                .iter()
+                .filter(|op| matches!(op.what(), crate::canvas::parts_frame::Thing::KeyLens(_)))
+                .count()
+        };
+        eprintln!("lens cost: frame {with:.3} ms with the lenses, {without:.3} ms without, {:.3} ms for {drawn_lens} lens commands", with - without);
+    }
+
+    /// Stills of the hover state for the owner: the pointer on a bridge, on
+    /// a block and on a feature's name, into `UND_BUTTONS_OUT/hover` as SVG
+    /// (a plain arrow or hand drawn at the pointer), with `crops.json`.
+    #[test]
+    #[ignore]
+    fn buttons_svg_writes_the_hover_stills() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::{build_frame, FrameInput, Target};
+        use gpui::point;
+        use und_core::layout_parts::PartsItem;
+
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
+            return;
+        };
+        let dir = PathBuf::from(out).join("hover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let mut crops = Vec::new();
+        let hand = "<path d=\"M5 0 C6.2 0 7 .9 7 2 L7 9.2 L7.8 9.2 C8.6 8.7 9.8 9 10 10 L11 10 C11.8 9.7 13 10.1 13.1 11.1 L14 11.1 C14.8 10.8 16 11.2 16 12.2 L16 17 C16 20 14.2 22.6 11.6 22.6 L7.6 22.6 C5.8 22.6 4.6 21.7 3.6 20.3 L.4 14.9 C-.2 13.9 1 12.7 2 13.5 L3.2 14.6 L3.2 2 C3.2 .9 4 0 5 0 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>";
+
+        let mut still =
+            |name: &str, state: &PartsState, root: &Path, at: Pt, hover: Option<usize>| {
+                let picture = state.picture(root).unwrap();
+                let mut mode = state.mode_now();
+                mode.hover_feature = hover;
+                let (scene, words) = mode.scene(&picture);
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: Some(at),
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                };
+                let frame = build_frame(&input, &measure);
+                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+                let end = svg.rfind("</svg>").unwrap();
+                svg.insert_str(
+                    end,
+                    &format!(
+                        "<g transform=\"translate({} {})\">{hand}</g>\n",
+                        at.x - 5.0,
+                        at.y
+                    ),
+                );
+                std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+                crops.push(format!(
+                    "{{\"name\":\"{name}\",\"x\":{:.0},\"y\":{:.0},\"w\":560,\"h\":330}}",
+                    (at.x - 200.0).max(0.0),
+                    (at.y - 150.0).max(0.0)
+                ));
+                frame
+            };
+
+        // The plain picture: a bridge, then a block.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-hover-plain");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        let picture = state.picture(&root).unwrap();
+        let base = {
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                },
+                &measure,
+            )
+        };
+        let view = base.view.unwrap();
+        let (mut bridge_at, mut block_at) = (None, None);
+        for y in (0..window.1 as i32).step_by(4) {
+            for x in (0..window.0 as i32).step_by(4) {
+                let at = point(x as f32, y as f32);
+                if base.hits.iter().any(|hit| {
+                    at.x >= hit.area.origin.x
+                        && at.x < hit.area.origin.x + hit.area.size.width
+                        && at.y >= hit.area.origin.y
+                        && at.y < hit.area.origin.y + hit.area.size.height
+                }) {
+                    continue;
+                }
+                match view.item_at(&picture.scene, at) {
+                    Some(PartsItem::Bridge(1)) if bridge_at.is_none() && x > 500 => {
+                        bridge_at = Some(at)
+                    }
+                    Some(PartsItem::Block(_)) if block_at.is_none() && x > 500 && y > 250 => {
+                        block_at = Some(at)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        still("bridge", &state, &root, bridge_at.expect("a bridge"), None);
+        still("block", &state, &root, block_at.expect("a block"), None);
+
+        // The picture by feature: the pointer on a feature's name.
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-hover-feature", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let g = 0;
+        let rest = still("feature-probe", &state, &root, point(5.0, 5.0), None);
+        let name = rest
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Feature(g))
+            .expect("a feature's name")
+            .area;
+        let at = point(
+            name.origin.x + name.size.width / 2.0,
+            name.origin.y + name.size.height / 2.0,
+        );
+        still("feature", &state, &root, at, Some(g));
+        crops.retain(|c| !c.contains("feature-probe"));
+        let _ = std::fs::remove_file(dir.join("feature-probe.svg"));
+        std::fs::write(dir.join("crops.json"), format!("[{}]", crops.join(","))).unwrap();
     }
 }

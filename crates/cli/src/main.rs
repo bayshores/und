@@ -18,6 +18,7 @@ mod explain;
 mod mcp;
 mod pins;
 mod prompt;
+mod screens;
 #[cfg(test)]
 mod testing;
 mod trail;
@@ -56,8 +57,8 @@ enum Command {
         /// project defines that name. Useful for finding gaps.
         #[arg(long)]
         unlinked: bool,
-        /// Delete the map first and make a new one of your own, for a
-        /// project that came with a map someone else made.
+        /// Delete the map that came with the project and make your own.
+        /// Use it when someone else made the map.
         #[arg(long)]
         fresh: bool,
     },
@@ -306,6 +307,12 @@ enum Command {
         #[command(subcommand)]
         command: TrailCommand,
     },
+    /// Screenshots of your app, each showing one function. und takes
+    /// none itself; they are kept in your settings folder.
+    Screenshot {
+        #[command(subcommand)]
+        command: ScreenshotCommand,
+    },
     /// Ask the map a question.
     Query {
         /// What to ask.
@@ -351,6 +358,36 @@ enum PinCommand {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScreenshotCommand {
+    /// Add a PNG, JPEG or WebP image as a screenshot of one function. und
+    /// keeps a clean copy in your settings folder, never in the project.
+    Add {
+        /// The image file.
+        image: PathBuf,
+        /// The function or class it shows: a name (`createScan`) or a full
+        /// id as `und query` prints it (`src/api.ts#createScan`).
+        #[arg(long)]
+        at: String,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Show the screenshots of this project, with their numbers.
+    List {
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Take a screenshot away, by the number `und screenshot list` shows.
+    Remove {
+        id: i64,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -434,6 +471,7 @@ fn command() -> ExitCode {
             json,
         } => run_pack(&task, &path, db, tokens, json),
         Command::Pin { command } => run_pin(command),
+        Command::Screenshot { command } => run_screenshot(command),
         Command::PromptPack { path, always } => {
             if always || prompt::is_on(std::env::var(prompt::SWITCH).ok().as_deref()) {
                 // A hook must never stop the agent: say why on standard
@@ -577,6 +615,7 @@ fn run_scan(
     if store.take_dropped_words()? {
         println!("\n{}", und_core::trust::DROPPED_WORDS);
     }
+    screens::sweep_after_scan();
     Ok(())
 }
 
@@ -746,6 +785,16 @@ fn run_pin(command: PinCommand) -> Result<()> {
     Ok(())
 }
 
+fn run_screenshot(command: ScreenshotCommand) -> Result<()> {
+    let said = match command {
+        ScreenshotCommand::Add { image, at, path } => screens::add(&image, &at, &path)?,
+        ScreenshotCommand::List { path } => screens::list(&path)?,
+        ScreenshotCommand::Remove { id, path } => screens::remove(id, &path)?,
+    };
+    print!("{said}");
+    Ok(())
+}
+
 fn run_trail(command: TrailCommand) -> Result<()> {
     match command {
         TrailCommand::Record { path, agent } => {
@@ -801,7 +850,7 @@ fn run_trail(command: TrailCommand) -> Result<()> {
 fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     let file = agents_note::target(path);
     let shown = file.display();
-    if agents_note::has_note(&file) {
+    if agents_note::has_note(&file)? {
         println!("{shown} already has the note about und's map. Nothing to do.");
         return Ok(());
     }
@@ -1176,8 +1225,18 @@ fn run_export(
     let store = Store::open(&report.db_path)?;
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
+    // A file in the project folder under the format's own name may have
+    // come with the project as a link: it is never written through. A
+    // place the person named with --out is theirs, and written as given:
+    // they typed the path, so a link there is followed.
+    let default_place = out.is_none();
     let write = |file: &PathBuf, text: &str| {
-        std::fs::write(file, text).with_context(|| format!("could not write {}", file.display()))
+        if default_place {
+            und_core::project_file::write(file, text)
+        } else {
+            std::fs::write(file, text)
+                .with_context(|| format!("could not write {}", file.display()))
+        }
     };
 
     match format {

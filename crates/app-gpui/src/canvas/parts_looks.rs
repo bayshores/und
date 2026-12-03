@@ -200,8 +200,9 @@ const LEAST_NAME_SIZE: f32 = 16.0;
 
 /// The features' names: lying on their strips or islands at the far end
 /// (`parts_features::feature_name_ops`), or beside the building, one per
-/// floor. Returns where each name is, by ground, for the clicks that
-/// walk a feature.
+/// floor. `typed` is a name being typed in place of ground's. Returns
+/// where each name is, by ground, for the clicks that walk a feature.
+#[allow(clippy::too_many_arguments)]
 pub fn feature_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -209,13 +210,15 @@ pub fn feature_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, Bounds<f32>)> {
     if is_building(scene) {
-        return floor_name_ops(ops, scene, view, words, colors, measure, alpha);
+        return floor_name_ops(ops, scene, view, words, colors, measure, typed, alpha);
     }
     let from = ops.len();
-    let mut boxes = features::feature_name_ops(ops, scene, view, words, colors, measure, alpha);
+    let mut boxes =
+        features::feature_name_ops(ops, scene, view, words, colors, measure, typed, alpha);
     if !shows_part_names(scene) {
         at_least_least_size(&mut ops[from..], &mut boxes, measure);
     }
@@ -253,6 +256,13 @@ fn at_least_least_size(
     }
 }
 
+/// Where a note's dot stands on a floor of the building (`a`): on the
+/// corner at the right end of its right face, half way up, the side
+/// across from the floor names. Its windows end a gap before the corner.
+pub fn floor_dot(view: &FrameView, a: &Box3) -> Pt {
+    view.at(a.x + a.width, a.y + a.height / 2.0, a.z)
+}
+
 /// Most a floor's name grows to, in pixels.
 const MOST_NAME_SIZE: f32 = 26.0;
 
@@ -262,6 +272,7 @@ const MOST_NAME_SIZE: f32 = 26.0;
 /// and shrinks with the picture, as the names on strips do, but never past
 /// the height of the lowest floor on the screen or `MOST_NAME_SIZE`, nor
 /// below `LEAST_NAME_SIZE`.
+#[allow(clippy::too_many_arguments)]
 fn floor_name_ops(
     ops: &mut Vec<DrawOp>,
     scene: &PartsScene,
@@ -269,6 +280,7 @@ fn floor_name_ops(
     words: &FeatureWords,
     colors: &PartsColors,
     measure: &dyn Measure,
+    typed: Option<(usize, &str)>,
     alpha: impl Fn(usize) -> f32,
 ) -> Vec<(usize, Bounds<f32>)> {
     const LINE: f32 = 1.3;
@@ -321,7 +333,13 @@ fn floor_name_ops(
         if opacity <= 0.0 {
             continue;
         }
-        let name = feature.name.to_lowercase();
+        // A name being typed stands where the name stands; a name the
+        // person gave is in the accent color, as on strips.
+        let (name, color) = match typed {
+            Some((at, text)) if at == g => (text.to_string(), colors.text),
+            _ if features::renamed(feature) => (feature.name.to_lowercase(), colors.accent),
+            _ => (feature.name.to_lowercase(), colors.text),
+        };
         let width = measure.width(&name, size, FontWeight::BOLD, false);
         let at = point(right - width, (low.y + high.y) / 2.0 - size * LINE / 2.0);
         boxes.push((
@@ -336,7 +354,7 @@ fn floor_name_ops(
             at,
             size,
             line_height: size * LINE,
-            color: colors.text.opacity(opacity),
+            color: color.opacity(opacity),
             weight: FontWeight::BOLD,
             mono: false,
             halo: None,
@@ -349,7 +367,8 @@ fn floor_name_ops(
 /// `view`, made smaller and moved right where the building's floor
 /// names would reach out of `across` (the left and right ends of the room
 /// on the screen), so the names and the building fit in it side by side,
-/// in its middle. Any other picture keeps `view`.
+/// in its middle, with `right_room` pixels free at the building's right
+/// (for the gold notes of board B6). Any other picture keeps `view`.
 pub fn room_for_floor_names(
     mut view: FrameView,
     scene: &PartsScene,
@@ -357,6 +376,7 @@ pub fn room_for_floor_names(
     colors: &PartsColors,
     measure: &dyn Measure,
     across: (f32, f32),
+    right_room: f32,
 ) -> FrameView {
     if !is_building(scene) {
         return view;
@@ -365,7 +385,16 @@ pub fn room_for_floor_names(
     // than the building: a few rounds find the scale.
     for _ in 0..6 {
         let mut probe = Vec::new();
-        let names = feature_name_ops(&mut probe, scene, &view, words, colors, measure, |_| 1.0);
+        let names = feature_name_ops(
+            &mut probe,
+            scene,
+            &view,
+            words,
+            colors,
+            measure,
+            None,
+            |_| 1.0,
+        );
         let (mut low, mut high) = (f32::MAX, f32::MIN);
         let (mut up, mut down) = (f32::MAX, f32::MIN);
         for (_, area) in &names {
@@ -381,6 +410,8 @@ pub fn room_for_floor_names(
                 down = down.max(at.y);
             }
         }
+        // And room at the right, beside the building, as wide as asked.
+        high += right_room;
         let room = across.1 - across.0;
         let k = (room / (high - low).max(1.0)).min(1.0);
         if k > 0.999 && low >= across.0 - 0.5 {
@@ -416,9 +447,26 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
         .filter_map(|op| {
             let stays = matches!(
                 op,
-                DrawOp::Key { .. }
+                DrawOp::Button { .. }
+                    | DrawOp::Polygon {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Line {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Rect {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
                     | DrawOp::Text {
-                        what: Thing::TopLine | Thing::Mark | Thing::LeftOut | Thing::KeyWords(_),
+                        what: Thing::TopLine
+                            | Thing::Mark
+                            | Thing::LeftOut
+                            | Thing::KeyWords(_)
+                            | Thing::KeyHint(_)
+                            | Thing::PointerHint,
                         ..
                     }
             );
@@ -511,7 +559,7 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     halo: halo.map(|h| h.opacity(k)),
                     what,
                 },
-                key @ DrawOp::Key { .. } => key,
+                button @ DrawOp::Button { .. } => button,
             })
         })
         .collect()
@@ -762,7 +810,8 @@ mod tests {
     use super::*;
     use crate::canvas::parts_features::{ExplainedMode, Progress};
     use crate::canvas::parts_frame::{
-        build_frame, Frame, FrameInput, NoteKind, PartsMode, FIRST_CAMERA,
+        box_meets_outline, build_frame, ActionKey, Frame, FrameInput, NoteKind, PartsMode, Target,
+        FIRST_CAMERA,
     };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
@@ -1074,6 +1123,34 @@ mod tests {
     }
 
     #[test]
+    fn the_buttons_of_every_look_are_where_they_are_drawn_and_none_overlap() {
+        use crate::canvas::parts_buttons::button_faults;
+        let mut buttons = 0;
+        let mut faults = Vec::new();
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    buttons += frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, DrawOp::Button { .. }))
+                        .count();
+                    faults.extend(button_faults(
+                        &frame.hits,
+                        &frame.ops,
+                        size,
+                        colors().canvas,
+                        &format!("{project:?} in {look} at {}", size.0),
+                    ));
+                }
+            }
+        }
+        assert!(buttons >= 20, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    #[test]
     fn floor_names_stand_in_one_column_beside_the_building() {
         for (project, picture) in all("building") {
             for size in SIZES {
@@ -1104,7 +1181,10 @@ mod tests {
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        DrawOp::Polygon { points, .. } => {
+                        // (Not the glass of the buttons.)
+                        DrawOp::Polygon { points, what, .. }
+                            if !matches!(what, Thing::KeyLens(_)) =>
+                        {
                             points.iter().map(|p| p.x).reduce(f32::min)
                         }
                         _ => None,
@@ -1373,6 +1453,136 @@ mod tests {
         }
     }
 
+    /// The frame of `picture` with the feature of ground `g` selected.
+    fn selected_frame(picture: &InLook, g: usize, size: (f32, f32)) -> Frame {
+        let colors = colors();
+        let features = &picture.features;
+        build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.can_follow,
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    edit: Some(crate::canvas::parts_frame::EditView {
+                        ground: g,
+                        typing: None,
+                        refused: None,
+                        block: None,
+                        lift: 0.0,
+                        carrying: false,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            measure(),
+        )
+    }
+
+    #[test]
+    fn the_keys_of_a_selected_feature_cover_nothing_on_any_look() {
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                let scene = &picture.features.scene;
+                let building = is_building(scene);
+                for size in [(1424.0, 838.0), (1100.0, 720.0)] {
+                    for (g, ground) in scene.grounds.iter().enumerate() {
+                        if ground.feature.is_none() {
+                            continue;
+                        }
+                        let frame = selected_frame(picture, g, size);
+                        let mut keys: Vec<Bounds<f32>> = text_boxes(&frame)
+                            .into_iter()
+                            .filter(|(_, what, _)| {
+                                matches!(
+                                    what,
+                                    Thing::KeyWords(
+                                        ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide
+                                    )
+                                )
+                            })
+                            .map(|(_, _, area)| area)
+                            .collect();
+                        // Each key with its words: the band its hit covers,
+                        // without the room the hit adds above and below.
+                        keys.extend(
+                            frame
+                                .hits
+                                .iter()
+                                .filter(|hit| {
+                                    matches!(
+                                        hit.target,
+                                        Target::Key(
+                                            ActionKey::WalkThis
+                                                | ActionKey::Rename
+                                                | ActionKey::Hide
+                                        )
+                                    )
+                                })
+                                .map(|hit| Bounds {
+                                    origin: point(hit.area.origin.x, hit.area.origin.y + 15.0),
+                                    size: gpui::size(hit.area.size.width, 30.0),
+                                }),
+                        );
+                        assert!(!keys.is_empty(), "{look} {project:?}: no keys");
+                        let words: Vec<(String, Thing, Bounds<f32>)> = text_boxes(&frame)
+                            .into_iter()
+                            .filter(|(_, what, _)| match what {
+                                Thing::BlockName(_)
+                                | Thing::FileName(_)
+                                | Thing::GroundName(_)
+                                | Thing::Tag(_)
+                                | Thing::Note(_)
+                                | Thing::TopLine
+                                | Thing::Mark => true,
+                                Thing::FeatureName(other) => *other != g,
+                                _ => false,
+                            })
+                            .collect();
+                        for key in &keys {
+                            for (text, what, area) in &words {
+                                assert!(
+                                    !meet(key, area),
+                                    "{look} {project:?} at {size:?}, feature {g}: a key covers {what:?} {text}"
+                                );
+                            }
+                            for op in &frame.ops {
+                                let DrawOp::Polygon {
+                                    points, fill, what, ..
+                                } = op
+                                else {
+                                    continue;
+                                };
+                                let hard = match what {
+                                    Thing::Block(_) | Thing::Bridge(_) | Thing::Stub(_) => true,
+                                    Thing::Ground(_) | Thing::Slab(_) => building,
+                                    _ => false,
+                                };
+                                if hard && fill.a > 0.05 && box_meets_outline(key, points) {
+                                    panic!(
+                                        "{look} {project:?} at {size:?}, feature {g}: a key covers {what:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn with_less_motion_the_first_frame_is_the_settled_one() {
         for look in ["islands", "building"] {
@@ -1444,7 +1654,12 @@ mod tests {
         let later = fading(frame.ops.clone(), LOOK_FADE + 0.1);
         assert!(later.iter().all(|op| matches!(
             op.what(),
-            Thing::TopLine | Thing::Mark | Thing::Key(_) | Thing::KeyWords(_)
+            Thing::TopLine
+                | Thing::Mark
+                | Thing::Key(_)
+                | Thing::KeyWords(_)
+                | Thing::KeyLens(_)
+                | Thing::KeyHint(_)
         )));
         assert!(!later.is_empty());
         assert!(fading(frame.ops, LOOK_CHANGE).is_empty());
@@ -1483,6 +1698,31 @@ mod tests {
                     let name = format!("{}-{look}-{}.svg", project.name(), size.0);
                     std::fs::write(folder.join(name), svg).unwrap();
                 }
+                // The web app sample with "looking at past scans" selected,
+                // its keys where there is room.
+                for size in SIZES
+                    .into_iter()
+                    .filter(|size| *project == Project::Webapp && size.0 <= 1424.0)
+                {
+                    let features = &picture.features;
+                    let g = features.scene.grounds.iter().position(|ground| {
+                        ground.feature.is_some_and(|f| {
+                            features.said.explained.features[f].key == "looking-at-past-scans"
+                        })
+                    });
+                    if let Some(g) = g {
+                        let frame = selected_frame(picture, g, size);
+                        let svg = crate::canvas::parts_svg::to_svg(
+                            &frame.ops,
+                            size.0,
+                            size.1,
+                            colors.canvas,
+                            &fonts,
+                        );
+                        let name = format!("{}-{look}-{}-selected.svg", project.name(), size.0);
+                        std::fs::write(folder.join(name), svg).unwrap();
+                    }
+                }
             }
         }
     }
@@ -1512,7 +1752,7 @@ mod tests {
         let looks = ["strips", "islands", "building"];
         const FPS: f32 = 30.0;
         // Each look shows this long; a change takes `CHANGE` of it.
-        const HOLD: f32 = 5.0;
+        const HOLD: f32 = 8.0;
         const CHANGE: f32 = LOOK_CHANGE;
         // The camera comes round in this long.
         const SWING_TIME: f32 = 1.2;

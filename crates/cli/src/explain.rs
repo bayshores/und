@@ -509,6 +509,9 @@ fn stop_on_ctrl_c(name: &str) -> Arc<AtomicBool> {
     let stopping = name.to_string();
     let handler = ctrlc::set_handler(move || {
         if flag.swap(true, Ordering::Relaxed) {
+            // The second press ends und at once; the agents and what they
+            // started end first, and their task folders go.
+            agents::stop_all();
             std::process::exit(130);
         }
         eprintln!("\nStopping {stopping}. What und stored so far stays.");
@@ -676,7 +679,7 @@ fn or_list(items: &[&str]) -> String {
 /// one line: no terminal escape codes or other control signs. A `.und`
 /// folder can come with a cloned project, so stored text is not trusted
 /// either. Every print of such text in this file goes through here.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     strip_controls(text).replace('\n', " ")
 }
 

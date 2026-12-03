@@ -23,22 +23,20 @@ use und_core::requests::Requests;
 use und_core::view::GraphIndex;
 
 use crate::anim::ease_out_cubic;
-use crate::anim::motion::{
-    breathing, key_drop, keycap_press, span, word_arrival, WordTiming, IDLE_START,
-};
-use crate::canvas::draw::key::{Faces, KeyState, KEY_DEPTH};
+use crate::anim::motion::{key_drop, span, word_arrival, WordTiming};
+use crate::canvas::draw::button::{HEIGHT as BUTTON_HEIGHT, WORDS_PAD, WORDS_SIZE as BUTTON_WORDS};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::FeaturePicture;
+use crate::canvas::parts_buttons::{button_commands, key_press_beat, ButtonLook};
 use crate::canvas::parts_frame::{
-    brighten, build_frame, faded, lay_out, mix, piece_boxes, text_ops, DrawOp, FrameInput, Measure,
-    PartsColors, PartsMode, Piece, Thing, FIRST_CAMERA, KEY_AXES,
+    build_frame, lay_out, mix, piece_boxes, text_ops, DrawOp, FrameInput, Measure, PartsColors,
+    PartsMode, Piece, Thing, FIRST_CAMERA,
 };
-use crate::canvas::ways_in::key_place_of;
 use crate::theme::ThemeMode;
 
 pub const HEADLINE: &str = "make it yours, it stays when the AI updates";
 /// The words of the three looks, under their keys.
-pub const LOOK_WORDS: [&str; 3] = ["strips", "islands", "building"];
+pub const LOOK_WORDS: [&str; 3] = ["Strips", "Islands", "Building"];
 pub const LOOKS: [Arrangement; 3] = [
     Arrangement::Strips,
     Arrangement::Islands,
@@ -427,6 +425,8 @@ pub enum Part {
     Tokens,
     RowKey(&'static str),
     RowWords(&'static str),
+    /// The quiet words after a button: what asking costs.
+    RowTail(&'static str),
 }
 
 /// A worked out screen.
@@ -572,23 +572,26 @@ fn tokens_pieces(used: u64, colors: &PartsColors) -> Vec<Piece> {
 
 /// The keys of the bottom row with their words. `Enter` is the main key
 /// when it is there, else `Tab`.
-fn row_keys(screen: &MakeYours) -> Vec<(&'static str, String)> {
-    let about = |cost: Option<u64>| {
-        cost.map(|cost| format!(", about {} tokens", with_commas(cost)))
-            .unwrap_or_default()
-    };
-    let mut row = vec![("Tab", "next word".to_string())];
+fn row_keys(screen: &MakeYours) -> Vec<(&'static str, String, Option<String>)> {
+    let about = |cost: Option<u64>| cost.map(|cost| format!("about {} tokens", with_commas(cost)));
+    let mut row = vec![("Tab", "Next word".to_string(), None)];
     if !screen.typed.trim().is_empty() {
-        let words = format!("ask {}{}", screen.agent, about(screen.estimate));
-        row.push(("Enter", words));
+        row.push((
+            "Enter",
+            format!("Ask {}", screen.agent),
+            about(screen.estimate),
+        ));
     } else {
-        row.push(("Space", "change it".to_string()));
+        row.push(("Space", "Change it".to_string(), None));
         if let Some(cost) = screen.ask_again {
-            let words = format!("ask {} again{}", screen.agent, about(Some(cost)));
-            row.push(("Enter", words));
+            row.push((
+                "Enter",
+                format!("Ask {} again", screen.agent),
+                about(Some(cost)),
+            ));
         }
     }
-    row.push(("Esc", "done".to_string()));
+    row.push(("Esc", "Done".to_string(), None));
     row
 }
 
@@ -619,7 +622,7 @@ impl Layout {
         let row_y = height - ROW_FROM_BOTTOM;
         // The lines end a key's depth above the row; the keys and the
         // pictures stand above them.
-        let lines_bottom = row_y - KEY_DEPTH * 0.75 - LINE_GAP * 2.0;
+        let lines_bottom = row_y - BUTTON_HEIGHT * 0.85 - LINE_GAP * 2.0;
         let lines_top = lines_bottom - lines;
         let key_y = lines_top - KEY_TO_SENTENCE;
         let picture_bottom = key_y - PICTURE_TO_KEY;
@@ -806,48 +809,53 @@ fn polygon_bounds(ops: &[DrawOp]) -> Option<Bounds<f32>> {
     })
 }
 
-/// A key of the screen as it drops in; the main key brighter while it
-/// breathes or goes down.
-fn key_op(
+/// A button of the screen as it arrives: its glass, its words and, on
+/// point, its key. The commands come with the glass first and the button
+/// next, then the words (`ways_in::split_at_button`). Returns them and the
+/// button's width.
+#[allow(clippy::too_many_arguments, reason = "what one button needs")]
+fn word_button(
+    under: &[DrawOp],
     label: &'static str,
-    origin: Pt,
+    words: &str,
+    at: (f32, f32),
     main: bool,
     input: &MakeYoursInput,
     arrival: (f32, f32),
-    breath: (f32, f32),
-) -> DrawOp {
-    let (opacity, drop_px) = arrival;
-    let pressed = match input.press {
-        Some((down, since)) if down == label => keycap_press(since, 0.0, input.reduce_motion),
-        _ => 0.0,
+    measure: &dyn Measure,
+) -> (Vec<DrawOp>, f32) {
+    let words_width = measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false);
+    let width = (words_width + 2.0 * WORDS_PAD).max(BUTTON_HEIGHT);
+    let beat = match input.press {
+        Some((down, since)) if down == label => key_press_beat(since, input.reduce_motion),
+        _ => Default::default(),
     };
-    let mut palette = input.colors.keys;
-    if main {
-        palette.main.cap = brighten(palette.main.cap, breath.1 + 0.06 * pressed);
-    }
-    let fade = |faces: Faces| faded(faces, opacity);
-    palette.main.base = fade(palette.main.base);
-    palette.main.cap = fade(palette.main.cap);
-    palette.main.label = palette.main.label.opacity(opacity);
-    palette.plain.base = fade(palette.plain.base);
-    palette.plain.cap = fade(palette.plain.cap);
-    palette.plain.label = palette.plain.label.opacity(opacity);
-    DrawOp::Key {
-        axes: KEY_AXES,
-        origin: point(origin.x, origin.y - drop_px),
+    let look = ButtonLook {
         label,
-        state: KeyState {
-            main,
-            pressed,
-            lift: if main && pressed <= 0.0 {
-                breath.0
-            } else {
-                0.0
-            },
-        },
-        palette: Box::new(palette),
+        words,
+        words_width,
+        mark: None,
+        width,
+        main,
+        can: true,
+        beat,
+        reduce_motion: input.reduce_motion,
+        colors: &input.colors.buttons,
         what: Thing::TopLine,
-    }
+        words_what: Thing::TopLine,
+        hint_what: Thing::TopLine,
+        lens_what: Thing::TopLine,
+        light: crate::canvas::draw::button::ButtonLight::REST,
+        stretch: 0.0,
+    };
+    let mut ops = Vec::new();
+    button_commands(&mut ops, Some(under), &look, at.0, at.1, arrival, measure);
+    (ops, width)
+}
+
+/// The width of the quiet words after a button, with the gap before them.
+fn tail_width_of(words: &str, measure: &dyn Measure) -> f32 {
+    WORDS_AFTER_KEY + measure.width(words, ROW_WORDS_SIZE, FontWeight::NORMAL, false)
 }
 
 /// A text run of one line.
@@ -1022,8 +1030,8 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         pictures[column] = landed;
     }
 
-    // The keys of the looks and their words, on one baseline.
-    let breath = breathing(t - 2.4 + IDLE_START, rm);
+    // The buttons of the looks, on one baseline: the key of each shows on
+    // point.
     let key_arrival = |index: usize| {
         let arrival = key_drop(t - KEYS_START + PRESET_KEYS_START, index, rm);
         (arrival.opacity, arrival.drop_px)
@@ -1039,27 +1047,20 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     for column in 0..3 {
         let label = KEY_LABELS[column];
         let current = LOOKS[column] == screen.look;
-        let (origin, right) = key_place_of(label, layout.columns[column], layout.key_y);
-        ops.push(key_op(
+        let (button, _) = word_button(
+            &ops,
             label,
-            origin,
+            LOOK_WORDS[column],
+            (layout.columns[column], layout.key_y),
             current,
             input,
             key_arrival(column),
-            (0.0, 0.0),
-        ));
+            measure,
+        );
+        let (shapes, words) = crate::canvas::ways_in::split_at_button(button);
+        ops.extend(shapes);
         tag(&ops, &mut parts, Part::LookKey(column));
-        let alpha = fade_in(KEYS_START + KEY_STEP * column as f32 + 0.08);
-        if alpha > 0.0 {
-            ops.push(text_op(
-                LOOK_WORDS[column],
-                point(right + WORDS_AFTER_KEY, layout.key_y - LOOK_HEIGHT / 2.0),
-                LOOK_SIZE,
-                LOOK_HEIGHT,
-                colors.text.opacity(alpha),
-                current,
-            ));
-        }
+        ops.extend(words);
         tag(&ops, &mut parts, Part::LookWords(column));
     }
 
@@ -1115,17 +1116,22 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     );
     tag(&ops, &mut parts, Part::Tokens);
 
-    // The key row. On a narrow window the gaps close up a little, and if
-    // that is not enough "Space change it" leaves while `Enter` is there.
+    // The row of buttons. On a narrow window the gaps close up a little,
+    // and if that is not enough "Change it" leaves while "Ask" is there.
+    // What asking costs stands after its button, in quiet words.
     let mut row = row_keys(screen);
-    let has_enter = row.iter().any(|(label, _)| *label == "Enter");
-    let row_width = |row: &[(&'static str, String)], gap: f32| {
+    let has_enter = row.iter().any(|(label, ..)| *label == "Enter");
+    let tail_width = |tail: &Option<String>| {
+        tail.as_ref().map_or(0.0, |words| {
+            WORDS_AFTER_KEY + measure.width(words, ROW_WORDS_SIZE, FontWeight::NORMAL, false)
+        })
+    };
+    let row_width = |row: &[(&'static str, String, Option<String>)], gap: f32| {
         row.iter()
-            .map(|(label, words)| {
-                let (_, right) = key_place_of(label, 0.0, 0.0);
-                right
-                    + WORDS_AFTER_KEY
-                    + measure.width(words, ROW_WORDS_SIZE, FontWeight::BOLD, false)
+            .map(|(_, words, tail)| {
+                let width =
+                    measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false) + 2.0 * WORDS_PAD;
+                width.max(BUTTON_HEIGHT) + tail_width(tail)
             })
             .sum::<f32>()
             + gap * (row.len() - 1) as f32
@@ -1134,47 +1140,49 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     if row_width(&row, gap) > text_width {
         gap = MIN_ROW_GAP;
         if row_width(&row, gap) > text_width && has_enter {
-            row.retain(|(label, _)| *label != "Space");
+            row.retain(|(label, ..)| *label != "Space");
         }
     }
     let mut x = LEFT;
-    for (number, (label, words)) in row.into_iter().enumerate() {
+    for (number, (label, words, tail)) in row.into_iter().enumerate() {
         let main = if has_enter {
             label == "Enter"
         } else {
             number == 0
         };
-        let (origin, right) = key_place_of(label, x, layout.row_y);
         let index = 3 + number;
-        ops.push(key_op(
+        let (button, width) = word_button(
+            &ops,
             label,
-            origin,
+            &words,
+            (x, layout.row_y),
             main,
             input,
             key_arrival(index),
-            (breath.lift_px, breath.brighten),
-        ));
+            measure,
+        );
+        let (shapes, inside) = crate::canvas::ways_in::split_at_button(button);
+        ops.extend(shapes);
         tag(&ops, &mut parts, Part::RowKey(label));
-        let words_x = right + WORDS_AFTER_KEY;
-        let weight = if main {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let word_width = measure.width(&words, ROW_WORDS_SIZE, weight, false);
-        let alpha = fade_in(KEYS_START + KEY_STEP * index as f32 + 0.08);
-        if alpha > 0.0 {
-            ops.push(text_op(
-                &words,
-                point(words_x, layout.row_y - ROW_WORDS_HEIGHT / 2.0),
-                ROW_WORDS_SIZE,
-                ROW_WORDS_HEIGHT,
-                colors.text.opacity(alpha),
-                main,
-            ));
-        }
+        ops.extend(inside);
         tag(&ops, &mut parts, Part::RowWords(label));
-        x = words_x + word_width + gap;
+        x += width;
+        if let Some(tail) = tail {
+            let alpha = fade_in(KEYS_START + KEY_STEP * index as f32 + 0.08);
+            if alpha > 0.0 {
+                ops.push(text_op(
+                    &tail,
+                    point(x + WORDS_AFTER_KEY, layout.row_y - ROW_WORDS_HEIGHT / 2.0),
+                    ROW_WORDS_SIZE,
+                    ROW_WORDS_HEIGHT,
+                    colors.text_quiet.opacity(alpha),
+                    false,
+                ));
+            }
+            tag(&ops, &mut parts, Part::RowTail(label));
+            x += tail_width_of(&tail, measure);
+        }
+        x += gap;
     }
 
     MakeYoursFrame {
@@ -1455,13 +1463,16 @@ mod tests {
             .ops
             .iter()
             .zip(&frame.parts)
-            .filter_map(|(op, part)| match op {
-                DrawOp::Key {
-                    label,
-                    origin,
-                    state,
-                    ..
-                } => Some((*label, *origin, state.main, *part)),
+            .filter_map(|(op, part)| match (op, part) {
+                (DrawOp::Button { drawing, .. }, Part::LookKey(column)) => Some((
+                    ["1", "2", "3"][*column],
+                    drawing.ring.bounds.origin,
+                    drawing.main,
+                    *part,
+                )),
+                (DrawOp::Button { drawing, .. }, Part::RowKey(label)) => {
+                    Some((*label, drawing.ring.bounds.origin, drawing.main, *part))
+                }
                 _ => None,
             })
             .collect()
@@ -1471,7 +1482,16 @@ mod tests {
         keys(frame)
             .into_iter()
             .filter_map(|(label, _, _, part)| match part {
-                Part::RowKey(_) => Some((label, said(frame, |p| p == Part::RowWords(label)))),
+                Part::RowKey(_) => {
+                    let words = said(frame, |p| p == Part::RowWords(label));
+                    let tail = said(frame, |p| p == Part::RowTail(label));
+                    let words = if tail.is_empty() {
+                        words
+                    } else {
+                        format!("{words}, {tail}")
+                    };
+                    Some((label, words))
+                }
                 _ => None,
             })
             .collect()
@@ -1520,6 +1540,64 @@ mod tests {
     }
 
     #[test]
+    fn the_buttons_are_visible_inside_the_window_overlap_nothing_and_start_with_a_capital() {
+        let mut buttons = 0;
+        let mut faults = Vec::new();
+        for (name, screen, project) in cases() {
+            for size in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let frame = frame_of(&screen, project, size, 8.0, true);
+                let shown: Vec<(Part, Bounds<f32>, f32)> = frame
+                    .ops
+                    .iter()
+                    .zip(&frame.parts)
+                    .filter_map(|(op, part)| match op {
+                        DrawOp::Button { drawing, .. } => Some((
+                            *part,
+                            drawing.ring.bounds,
+                            crate::canvas::parts_buttons::stands_out(drawing, colors().canvas),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                buttons += shown.len();
+                for (n, (part, a, seen)) in shown.iter().enumerate() {
+                    let what = format!("{name} at {size:?}: {part:?}");
+                    if *seen < 0.05 {
+                        faults.push(format!("{what} cannot be told from the canvas"));
+                    }
+                    if a.origin.x < 0.0
+                        || a.origin.y < 0.0
+                        || a.origin.x + a.size.width > size.0
+                        || a.origin.y + a.size.height > size.1
+                    {
+                        faults.push(format!("{what} is outside the window"));
+                    }
+                    for (other, b, _) in &shown[n + 1..] {
+                        let apart = a.origin.x + a.size.width <= b.origin.x
+                            || b.origin.x + b.size.width <= a.origin.x
+                            || a.origin.y + a.size.height <= b.origin.y
+                            || b.origin.y + b.size.height <= a.origin.y;
+                        if !apart {
+                            faults.push(format!("{what} overlaps {other:?}"));
+                        }
+                    }
+                }
+                for (words, _, _, _, _) in runs(&frame, |p| {
+                    matches!(p, Part::LookWords(_) | Part::RowWords(_))
+                }) {
+                    if !words.chars().next().is_some_and(char::is_uppercase) {
+                        faults.push(format!(
+                            "{name}: the label {words:?} starts with a small letter"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(buttons >= 20, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    #[test]
     fn the_default_screen_shows_three_looks_the_sentence_the_tokens_and_the_keys() {
         let screen = webapp();
         let frame = settled(&screen, Project::Webapp);
@@ -1540,8 +1618,8 @@ mod tests {
         assert!(area(&pictures[0]) > area(&other.pictures[0].unwrap()) * 1.1);
         assert!(area(&other.pictures[1].unwrap()) > area(&pictures[1]) * 1.1);
 
-        // The look keys 1 2 3 on one baseline with equal gaps, their
-        // words on one baseline, the current one bold.
+        // The look buttons (keys 1 2 3) on one baseline with equal gaps, their
+        // words on one baseline, the current one the light (main) button.
         let look_keys: Vec<_> = keys(&frame)
             .into_iter()
             .filter(|k| matches!(k.3, Part::LookKey(_)))
@@ -1563,15 +1641,13 @@ mod tests {
             assert_eq!(look_keys[c].1.y, look_keys[0].1.y);
             assert_eq!(words[c].0, LOOK_WORDS[c]);
             assert_eq!(words[c].1.y, words[0].1.y);
-            let after = words[c].1.x - look_keys[c].1.x;
-            assert!((after - (words[0].1.x - look_keys[0].1.x)).abs() < 0.01);
+            // The words are on their button, in its middle.
+            assert!(words[c].1.x > look_keys[c].1.x);
         }
-        assert_eq!(words[0].4, FontWeight::BOLD);
-        assert_eq!(words[1].4, FontWeight::NORMAL);
         // Each key and its words sit under their own picture.
         let columns = Layout::of(ROOM, 0.0).columns;
         for (key, column) in look_keys.iter().zip(columns) {
-            assert!(key.1.x > column && key.1.x < column + 60.0);
+            assert!(key.1.x >= column && key.1.x < column + 60.0);
         }
 
         assert_eq!(
@@ -1608,9 +1684,9 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "next word".to_string()),
-                ("Space", "change it".to_string()),
-                ("Esc", "done".to_string())
+                ("Tab", "Next word".to_string()),
+                ("Space", "Change it".to_string()),
+                ("Esc", "Done".to_string())
             ]
         );
     }
@@ -1671,9 +1747,9 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "next word".to_string()),
-                ("Enter", "ask Claude Code, about 800 tokens".to_string()),
-                ("Esc", "done".to_string())
+                ("Tab", "Next word".to_string()),
+                ("Enter", "Ask Claude Code, about 800 tokens".to_string()),
+                ("Esc", "Done".to_string())
             ]
         );
     }
@@ -1731,13 +1807,13 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "next word".to_string()),
-                ("Space", "change it".to_string()),
+                ("Tab", "Next word".to_string()),
+                ("Space", "Change it".to_string()),
                 (
                     "Enter",
-                    "ask Claude Code again, about 2,400 tokens".to_string()
+                    "Ask Claude Code again, about 2,400 tokens".to_string()
                 ),
-                ("Esc", "done".to_string())
+                ("Esc", "Done".to_string())
             ]
         );
     }

@@ -169,7 +169,12 @@ pub fn apply_said_recipe_in_run(
             reason: reason.to_string(),
         })
     };
-    for key in answer.keys().filter(|key| key.as_str() != "recipe") {
+    // In one order on purpose, sorted: the app and the command line list
+    // the same lines. See `json_order`.
+    for key in crate::json_order::keys(&answer)
+        .into_iter()
+        .filter(|key| key.as_str() != "recipe")
+    {
         leave_out(key.clone(), "an answer to this task has only a recipe");
     }
     let Some(Value::Object(raw)) = answer.get("recipe") else {
@@ -179,7 +184,7 @@ pub fn apply_said_recipe_in_run(
     let is_shown = |key: &str| explained.features.iter().any(|f| f.key == key);
     let mut edits = store.recipe_edits()?;
     let mut changed: Vec<&str> = Vec::new();
-    for (field, value) in raw {
+    for (field, value) in crate::json_order::entries(raw) {
         let what = format!("recipe {field}");
         match field.as_str() {
             "arrangement" => match value.as_str().and_then(Arrangement::from_str) {

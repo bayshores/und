@@ -12,8 +12,10 @@
 //! program again and pick one of its tests by its exact name, which would
 //! change inside a module.
 
+mod body_hash;
 mod busy_writer;
 mod cli_words;
+mod commands;
 mod enrich;
 mod explain;
 mod explain_choices;
@@ -25,6 +27,11 @@ mod explain_update;
 mod export;
 mod fixtures;
 mod impact;
+mod lights;
+mod own_file;
 mod rehearse;
+mod screen_sweep;
+mod screens;
 mod trust;
+mod und_files;
 mod webapp;

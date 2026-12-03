@@ -16,9 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::config::DbConfig;
-use rusqlite::limits::Limit;
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::explain::{
@@ -27,104 +25,14 @@ use crate::explain::{
 };
 use crate::extract::EXTRACTOR_VERSION;
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
-use crate::trust::{is_map_id, key_for_store, new_map_id, LinkedMap, NotYours, PersonKey};
+use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
+use crate::und_folder::{
+    make_folder, open_database, refuse_links, remove, set_disk_wait, switch_to_wal, DiskWait,
+    NoDiskWait,
+};
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
-
-/// The largest value read or written, in bytes: far above the facts of
-/// any source file und reads.
-const VALUE_LIMIT: i32 = 64 << 20;
-
-/// An error when the database, its `-wal` or `-shm` file, or (in a `.und`
-/// folder) the folder or its `.gitignore` is a link, or when `.und` is not
-/// a plain folder. Nothing is written before this is checked.
-fn refuse_links(db_path: &Path) -> Result<()> {
-    let is_link = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-    };
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = db_path.as_os_str().to_owned();
-        path.push(suffix);
-        if is_link(Path::new(&path)) {
-            return Err(LinkedMap.into());
-        }
-    }
-    if let Some(dir) = db_path
-        .parent()
-        .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
-    {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if !meta.is_dir() {
-                return Err(LinkedMap.into());
-            }
-        }
-        if is_link(&dir.join(".gitignore")) {
-            return Err(LinkedMap.into());
-        }
-    }
-    Ok(())
-}
-
-/// The database file, opened without following a link, and whether this
-/// open made it. A file that was there, also an empty one, may come from
-/// someone else. On systems without a way to refuse a link while opening,
-/// the check of `refuse_links` before it is what there is.
-fn open_no_link(db_path: &Path) -> Result<(std::fs::File, bool)> {
-    let failed = |error: std::io::Error| -> anyhow::Error {
-        if refuse_links(db_path).is_err() {
-            LinkedMap.into()
-        } else {
-            anyhow::Error::new(error)
-                .context(format!("could not open the database {}", db_path.display()))
-        }
-    };
-    // `create_new` never follows a link, also not one that points nowhere.
-    let made = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(db_path);
-    let (file, made_now) = match made {
-        Ok(file) => (file, true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            (options.open(db_path).map_err(failed)?, false)
-        }
-        Err(error) => return Err(failed(error)),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(LinkedMap.into());
-    }
-    Ok((file, made_now))
-}
-
-/// True when `path`, not followed if it is a link, is the file `file`.
-fn same_file(file: &std::fs::File, path: &Path) -> bool {
-    let Ok(now) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if now.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        file.metadata()
-            .is_ok_and(|held| held.dev() == now.dev() && held.ino() == now.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        true
-    }
-}
 
 /// The keys of `meta` whose values an agent or a person wrote (`und
 /// enrich`'s tour among them). In a database someone else made they read
@@ -152,6 +60,14 @@ pub struct Store {
     /// When not, what an agent or a person wrote in it reads as nothing,
     /// and nothing of the kind is written to it.
     mine: bool,
+    /// The `screens` table has the `label` column. When a map from before
+    /// it cannot be given the column (another program kept it busy for
+    /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
+    /// without it.
+    screens_label: bool,
+    /// The file is in WAL mode. Only then may a commit skip waiting for
+    /// the disk (`DiskWait`).
+    wal: bool,
 }
 
 /// A file's cached facts, still as JSON text.
@@ -197,18 +113,13 @@ impl Store {
         let key = key_for_store()?;
         // Through a linked `.und`, the files deleted would be elsewhere.
         refuse_links(db_path)?;
+        // The old map's screenshots may go later, once und can prove the
+        // map is gone everywhere (`screen_sweep`).
+        crate::screen_sweep::note_fresh(db_path);
         for suffix in ["", "-wal", "-shm"] {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("could not delete {}", PathBuf::from(&path).display())
-                    })
-                }
-            }
+            remove(Path::new(&path))?;
         }
         Store::open_as(db_path, &key)
     }
@@ -224,64 +135,21 @@ impl Store {
     pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
         // A `.und` folder that came with a project could point und, through
         // a link, at any file of the person.
-        refuse_links(db_path)?;
         if let Some(dir) = db_path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("could not create the folder {}", dir.display()))?;
-            refuse_links(db_path)?;
-            // Keep our data out of the user's git history. `create_new`
-            // never follows a link, also not one that points nowhere.
-            if dir.file_name().is_some_and(|n| n == DATA_DIR) {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dir.join(".gitignore"))
-                    .and_then(|mut file| std::io::Write::write_all(&mut file, b"*\n"));
-            }
+            make_folder(dir)?;
         }
-        // The database file is opened, or made, without following a link,
-        // and SQLite must then open that same file. (SQLite's own
-        // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
-        // as macOS's `/var`, so it cannot be used.)
-        let (file, made_now) = open_no_link(db_path)?;
-        // A `-wal` file next to a database with nothing in it is not this
-        // database's: SQLite would read the pages in it as the database.
-        // (A database und uses holds its first page in the file itself.)
-        if made_now || file.metadata()?.len() == 0 {
-            for suffix in ["-wal", "-shm"] {
-                let mut path = db_path.as_os_str().to_owned();
-                path.push(suffix);
-                // `refuse_links` checked these are not links.
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("could not delete {}", PathBuf::from(&path).display())
-                        })
-                    }
-                }
-            }
-        }
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("could not open the database {}", db_path.display()))?;
-        if !same_file(&file, db_path) {
-            return Err(LinkedMap.into());
-        }
-        drop(file);
-        // The file may come from someone else: no writing to the schema by
-        // hand, no functions called from it, no triggers or views (und
-        // makes none), and no value larger than und ever writes.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LIMIT)?;
+        let (conn, made_now) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        set_disk_wait(&conn, DiskWait::Full)?;
+        let wal = switch_to_wal(&conn)?;
+        // Making the tables and the upgrades below can be done again: in
+        // WAL mode they do not wait for the disk. See `DiskWait`.
+        if wal {
+            set_disk_wait(&conn, DiskWait::Normal)?;
+        }
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS files (
                  path TEXT PRIMARY KEY,
                  hash TEXT NOT NULL,
@@ -300,7 +168,8 @@ impl Store {
                  exported INTEGER NOT NULL,
                  signature TEXT,
                  doc TEXT,
-                 loc INTEGER
+                 loc INTEGER,
+                 body_hash TEXT
              );
              CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent);
@@ -355,6 +224,16 @@ impl Store {
                  used_exact INTEGER NOT NULL DEFAULT 0,
                  outcome TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS screens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 image_hash TEXT NOT NULL,
+                 function TEXT NOT NULL,
+                 file TEXT NOT NULL,
+                 file_hash TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 label TEXT,
+                 added_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS feature_edits (
                  key TEXT NOT NULL,
                  field TEXT NOT NULL,
@@ -372,6 +251,8 @@ impl Store {
             conn,
             path: db_path.to_path_buf(),
             mine: false,
+            screens_label: true,
+            wal,
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -388,12 +269,35 @@ impl Store {
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
         }
 
+        // Upgrade older databases that predate `nodes.body_hash`. The
+        // column is empty until the next scan, which writes every node
+        // again; an empty hash means "not known", never "changed".
+        let has_body_hash = {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "body_hash")
+        };
+        if !has_body_hash {
+            store
+                .conn
+                .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
+        }
+
+        // Upgrade a `screens` table from before `screens.label`.
+        store.screens_label = store.give_screens_a_label()?;
+
         // Facts made by an older extractor are no longer trusted.
         let current = EXTRACTOR_VERSION.to_string();
         if store.meta("extractor_version")?.as_deref() != Some(current.as_str()) {
             store.conn.execute("DELETE FROM files", [])?;
             store.set_meta("extractor_version", &current)?;
         }
+        // From here on, every commit waits until it is on the disk, except
+        // the scan's own (`save_scan`): the words, edits, screenshots and
+        // choices in this file cannot be made again by a scan.
+        set_disk_wait(&store.conn, DiskWait::Full)?;
         store.mine = store.whose(key, made_now)?;
         Ok(store)
     }
@@ -434,15 +338,36 @@ impl Store {
     /// Before a database of unknown origin is sealed: keep the exact map,
     /// and drop what a scan does not check. The file cache is emptied (the
     /// next scan reads every file again), and the words of `und enrich`
-    /// (summaries, lessons, names, tour) are deleted; when there were any,
-    /// `take_dropped_words` says so once. A trail next to it (`trail.db`)
-    /// is started fresh too. (A trail next to a database und makes new is
-    /// kept: und may have written it a moment before.)
+    /// (summaries, lessons, names, tour) are deleted. So are the trail, the
+    /// pins and the marks next to it in `.und` (`trail.db`, `pins.json`,
+    /// `understood.json`): they hold no map id, so nothing tells whose
+    /// they are. When any of these was there, `take_dropped_words` says so
+    /// once. (Next to a database und makes new, the folder is left as it
+    /// is: und may have written a trail a moment before.)
     fn drop_unknown_words(&mut self) -> Result<()> {
+        const BESIDE: [&str; 5] = [
+            "trail.db",
+            "trail.db-wal",
+            "trail.db-shm",
+            "pins.json",
+            "understood.json",
+        ];
+        let beside: Vec<PathBuf> = match self
+            .path
+            .parent()
+            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
+        {
+            Some(dir) => BESIDE.iter().map(|name| dir.join(name)).collect(),
+            None => Vec::new(),
+        };
+        let files_there = beside
+            .iter()
+            .any(|path| std::fs::symlink_metadata(path).is_ok());
         let words: i64 = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
                   + (SELECT COUNT(*) FROM group_names)
-                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')",
+                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour')
+                  + (SELECT COUNT(*) FROM screens)",
             [],
             |row| row.get(0),
         )?;
@@ -451,32 +376,19 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
-             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';",
+             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';
+             DELETE FROM screens;",
         )?;
-        if words > 0 {
+        if words > 0 || files_there {
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
                 [],
             )?;
         }
         tx.commit()?;
-        if let Some(dir) = self
-            .path
-            .parent()
-            .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
-        {
-            for name in ["trail.db", "trail.db-wal", "trail.db-shm"] {
-                // A link is removed itself; what it points at stays.
-                match std::fs::remove_file(dir.join(name)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("could not start {} fresh", dir.join(name).display())
-                        })
-                    }
-                }
-            }
+        for path in &beside {
+            // A link is removed itself; what it points at stays.
+            remove(path)?;
         }
         Ok(())
     }
@@ -584,15 +496,34 @@ impl Store {
     /// written or none of it. The transaction takes the write lock at its
     /// start (immediate), so another und program that is writing makes
     /// this one wait for the busy timeout, instead of failing halfway.
+    ///
+    /// The next scan makes all of it again, so in WAL mode this commit
+    /// does not wait for the disk (`DiskWait::Normal`).
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !self.wal {
+            return Self::write_scan(&mut self.conn, changed, removed, graph);
+        }
+        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+        let saved = Self::write_scan(no_wait.conn(), changed, removed, graph);
+        let back = no_wait.end();
+        saved?;
+        back
+    }
+
+    fn write_scan(
+        conn: &mut Connection,
+        changed: &[FileToSave],
+        removed: &[String],
+        graph: &Graph,
+    ) -> Result<()> {
+        #[cfg(test)]
+        tests::in_write_scan(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
@@ -621,8 +552,8 @@ impl Store {
             tx.execute("DELETE FROM edges", [])?;
             let mut insert_node = tx.prepare(
                 "INSERT INTO nodes (id, kind, subkind, name, path, start_line, end_line,
-                                    parent, exported, signature, doc, loc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                    parent, exported, signature, doc, loc, body_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for node in &graph.nodes {
                 insert_node.execute(params![
@@ -638,6 +569,7 @@ impl Store {
                     node.signature,
                     node.doc,
                     node.loc,
+                    node.body_hash,
                 ])?;
             }
             let mut insert_edge = tx.prepare(
@@ -696,7 +628,7 @@ impl Store {
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
         let sql = format!(
             "SELECT id, kind, subkind, name, path, start_line, end_line, parent, exported,
-                    signature, doc, loc
+                    signature, doc, loc, body_hash
              FROM nodes {where_clause}"
         );
         let mut statement = self.conn.prepare(&sql)?;
@@ -716,6 +648,7 @@ impl Store {
                 doc: row.get(10)?,
                 summary: None,
                 loc: row.get(11)?,
+                body_hash: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -747,6 +680,119 @@ impl Store {
     }
 
     /// Source file path -> the hash of its content at the last scan.
+    /// The file of the function or class `id` on the map, and the hash
+    /// that file has now. `None` when the map has no such function.
+    pub(crate) fn function_file(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT n.path, f.hash FROM nodes n JOIN files f ON f.path = n.path
+             WHERE n.id = ?1 AND n.kind IN ('function', 'class')",
+        )?;
+        let mut rows = statement.query(params![id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    }
+
+    /// Adds `screens.label` to a table from before it. `false` when the
+    /// table has no such column and cannot be given one now: then it is
+    /// read without it.
+    fn give_screens_a_label(&self) -> Result<bool> {
+        let has_label = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(screens)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            cols.iter().any(|col| col == "label")
+        };
+        Ok(has_label
+            || self
+                .conn
+                .execute("ALTER TABLE screens ADD COLUMN label TEXT", [])
+                .is_ok())
+    }
+
+    /// Stores a screenshot's row (`screens::add`); its number.
+    pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
+        self.own()?;
+        self.conn.execute(
+            "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                screen.image_hash,
+                screen.function,
+                screen.file,
+                screen.file_hash,
+                screen.source.as_str(),
+                screen.label,
+                screen.added_at
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.mark_changed()?;
+        Ok(id)
+    }
+
+    /// Every screenshot row, oldest first; none in a map someone else
+    /// made. Rows with a source und does not know are left out.
+    pub(crate) fn screen_rows(&self) -> Result<Vec<crate::screens::Screen>> {
+        if !self.mine {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(if self.screens_label {
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at
+                 FROM screens ORDER BY id"
+        } else {
+            "SELECT id, image_hash, function, file, file_hash, source, NULL, added_at
+                 FROM screens ORDER BY id"
+        })?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut screens = Vec::new();
+        for row in rows {
+            let ((id, image_hash, function, file), file_hash, source, label, added_at) = row?;
+            let Some(source) = crate::screens::Source::from_name(&source) else {
+                continue;
+            };
+            screens.push(crate::screens::Screen {
+                id,
+                image_hash,
+                function,
+                file,
+                file_hash,
+                source,
+                label: label.as_deref().and_then(crate::screens::label),
+                added_at,
+                image: PathBuf::new(),
+            });
+        }
+        Ok(screens)
+    }
+
+    /// Deletes the screenshot row `id`; `false` when there was none.
+    pub(crate) fn remove_screen(&self, id: i64) -> Result<bool> {
+        self.own()?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM screens WHERE id = ?1", params![id])?;
+        if removed > 0 {
+            self.mark_changed()?;
+        }
+        Ok(removed > 0)
+    }
+
     pub fn file_hashes(&self) -> Result<HashMap<String, String>> {
         let mut statement = self.conn.prepare("SELECT path, hash FROM files")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -1418,7 +1464,8 @@ impl Store {
         if let Some(ways) = edits.ways {
             raw.insert("ways".into(), ways.as_str().into());
         }
-        self.set_meta("recipe_edits", &serde_json::Value::Object(raw).to_string())?;
+        let raw = crate::json_order::sorted(serde_json::Value::Object(raw));
+        self.set_meta("recipe_edits", &raw.to_string())?;
         self.mark_changed()
     }
 
@@ -1800,6 +1847,43 @@ fn escape_like(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A map from before `screens.label` that cannot be written (here a
+    /// connection that may only read) is read without the column.
+    #[test]
+    fn screens_without_the_label_are_read_when_it_cannot_be_added() {
+        let db = std::env::temp_dir().join(format!("und-store-label-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE screens (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, image_hash TEXT NOT NULL,
+                     function TEXT NOT NULL, file TEXT NOT NULL, file_hash TEXT NOT NULL,
+                     source TEXT NOT NULL, added_at INTEGER NOT NULL);
+                 INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
+                 VALUES ('ab', 'src/a.ts#f', 'src/a.ts', 'cd', 'agent', 1);",
+            )
+            .unwrap();
+        drop(writer);
+        let reader =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut store = Store {
+            conn: reader,
+            path: db.clone(),
+            mine: true,
+            screens_label: true,
+            wal: false,
+        };
+        store.screens_label = store.give_screens_a_label().unwrap();
+        assert!(!store.screens_label);
+        let rows = store.screen_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, None);
+        assert_eq!(rows[0].function, "src/a.ts#f");
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
     #[test]
     fn every_connection_waits_for_the_busy_timeout_of_the_store() {
         let db = std::env::temp_dir().join(format!("und-store-busy-{}.db", std::process::id()));
@@ -1815,6 +1899,139 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
+    }
+
+    use std::cell::Cell;
+
+    use crate::und_folder::{disk_wait, NO_WAL};
+
+    thread_local! {
+        /// The disk wait `write_scan` ran with, on this thread.
+        static SEEN: Cell<Option<DiskWait>> = const { Cell::new(None) };
+        /// How the next `write_scan` on this thread ends: 0 as it should,
+        /// 1 with an error, 2 with a panic.
+        static SCAN_ENDS: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Called at the start of `write_scan`.
+    pub(super) fn in_write_scan(conn: &Connection) -> Result<()> {
+        SEEN.set(Some(disk_wait(conn)?));
+        match SCAN_ENDS.replace(0) {
+            1 => bail!("a scan that fails"),
+            2 => panic!("a scan that panics"),
+            _ => Ok(()),
+        }
+    }
+
+    fn fresh_db(name: &str) -> PathBuf {
+        let db = std::env::temp_dir().join(format!("und-store-{name}-{}.db", std::process::id()));
+        remove_db(&db);
+        db
+    }
+
+    fn remove_db(db: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    /// The scan runs without the disk wait, and every other write waits
+    /// again right after it: on a new database and on one opened again.
+    #[test]
+    fn only_the_scan_does_not_wait_for_the_disk() {
+        let db = fresh_db("wait");
+        for _ in 0..2 {
+            let mut store = Store::open(&db).unwrap();
+            assert!(store.wal);
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+            SEEN.set(None);
+            store.save_scan(&[], &[], &Graph::default()).unwrap();
+            assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+            assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        }
+        remove_db(&db);
+    }
+
+    /// A scan that fails or panics leaves the wait on for what comes next.
+    #[test]
+    fn a_failed_scan_leaves_the_disk_wait_on() {
+        let db = fresh_db("wait-fail");
+        let mut store = Store::open(&db).unwrap();
+        SCAN_ENDS.set(1);
+        assert!(store.save_scan(&[], &[], &Graph::default()).is_err());
+        assert_eq!(SEEN.get(), Some(DiskWait::Normal));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SCAN_ENDS.set(2);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.save_scan(&[], &[], &Graph::default())
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// The writes of what a scan cannot make again wait for the disk, also
+    /// right after a scan.
+    #[test]
+    fn words_screens_and_features_wait_for_the_disk() {
+        let db = fresh_db("wait-words");
+        let mut store = Store::open(&db).unwrap();
+        assert!(store.is_mine());
+        let graph = Graph::default();
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.set_meta("shown_by", "feature").unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        let screen = crate::screens::Screen {
+            id: 0,
+            image_hash: "ab".to_string(),
+            function: "src/a.ts#f".to_string(),
+            file: "src/a.ts".to_string(),
+            file_hash: "cd".to_string(),
+            source: crate::screens::Source::Person,
+            label: None,
+            added_at: 1,
+            image: PathBuf::new(),
+        };
+        store.add_screen(&screen).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        store.save_scan(&[], &[], &graph).unwrap();
+        store.save_features(1, "agent", "about", "{}", &[]).unwrap();
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// Where SQLite cannot use WAL, nothing skips the disk wait: a commit
+    /// that does not wait could break the whole file there.
+    #[test]
+    fn without_wal_every_commit_waits_for_the_disk() {
+        let db = fresh_db("no-wal");
+        NO_WAL.set(true);
+        let mut store = Store::open(&db).unwrap();
+        NO_WAL.set(false);
+        assert!(!store.wal);
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        SEEN.set(None);
+        store.save_scan(&[], &[], &Graph::default()).unwrap();
+        assert_eq!(SEEN.get(), Some(DiskWait::Full));
+        assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
+        drop(store);
+        remove_db(&db);
+    }
+
+    /// SQLite keeps another mode, without an error, when WAL is not
+    /// possible (here a database in memory): `switch_to_wal` says so.
+    #[test]
+    fn switch_to_wal_reads_the_mode_sqlite_kept() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!switch_to_wal(&conn).unwrap());
     }
 
     #[test]
@@ -1890,6 +2107,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(42),
+                    body_hash: None,
                 },
                 Node {
                     id: "src/Button.tsx".to_string(),
@@ -1905,6 +2123,7 @@ mod tests {
                     doc: None,
                     summary: None,
                     loc: Some(15),
+                    body_hash: None,
                 },
             ],
             edges: vec![Edge {
