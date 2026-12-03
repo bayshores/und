@@ -161,8 +161,9 @@ fn javascript_text(node: Node, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// The `method` of an options object: `{ method: "POST" }`.
-fn method_option(node: Node, bytes: &[u8]) -> Option<String> {
+/// A string or template property of an options object: `{ method: "POST" }`,
+/// `{ url: "/api/v1/items/" }`.
+fn string_option(node: Node, name: &str, bytes: &[u8]) -> Option<String> {
     if node.kind() != "object" {
         return None;
     }
@@ -170,12 +171,21 @@ fn method_option(node: Node, bytes: &[u8]) -> Option<String> {
     let pairs: Vec<Node> = node.named_children(&mut cursor).collect();
     pairs.into_iter().find_map(|pair| {
         let key = pair.child_by_field_name("key")?;
-        if text(key, bytes).trim_matches(['"', '\'']) != "method" {
+        if text(key, bytes).trim_matches(['"', '\'']) != name {
             return None;
         }
-        let value = javascript_text(pair.child_by_field_name("value")?, bytes)?;
-        Some(value.to_uppercase())
+        javascript_text(pair.child_by_field_name("value")?, bytes)
     })
+}
+
+/// The `method` of an options object: `{ method: "POST" }`.
+fn method_option(node: Node, bytes: &[u8]) -> Option<String> {
+    Some(string_option(node, "method", bytes)?.to_uppercase())
+}
+
+/// The `url` of an options object: `{ url: "/api/v1/items/" }`.
+fn url_option(node: Node, bytes: &[u8]) -> Option<String> {
+    string_option(node, "url", bytes)
 }
 
 fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
@@ -213,16 +223,9 @@ fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
         };
         let mut cursor = arguments.walk();
         let args: Vec<Node> = arguments.named_children(&mut cursor).collect();
-        let Some(path) = args
-            .first()
-            .and_then(|first| javascript_text(*first, bytes))
-            .and_then(|raw| normal_path(&raw))
-        else {
-            continue;
-        };
         let name_words = words(name);
         let lower = name.to_lowercase();
-        let handler = args[1..].iter().any(|arg| {
+        let handler = args.get(1..).unwrap_or(&[]).iter().any(|arg| {
             matches!(
                 arg.kind(),
                 "arrow_function" | "function_expression" | "function"
@@ -230,7 +233,43 @@ fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
         });
         let server = receiver.is_some_and(|receiver| SERVER_NAMES.contains(&receiver));
         let route_method = METHODS.contains(&lower.as_str()) || lower == "all";
-        if route_method && (handler || (server && args.len() >= 2)) {
+        let is_route = route_method && (handler || (server && args.len() >= 2));
+        let positional_path = args
+            .first()
+            .and_then(|first| javascript_text(*first, bytes))
+            .and_then(|raw| {
+                if let Some(path) = normal_path(&raw) {
+                    Some(path)
+                } else if is_route
+                    && server
+                    && !raw.is_empty()
+                    && !raw.starts_with('/')
+                    && !raw.contains("://")
+                    && !raw.chars().any(char::is_whitespace)
+                {
+                    normal_path(&format!("/{raw}"))
+                } else {
+                    None
+                }
+            });
+        let (path, from_object, options_arg) = if let Some(path) = positional_path {
+            (path, false, args.get(1).copied())
+        } else if let Some(path) = args
+            .first()
+            .and_then(|first| url_option(*first, bytes))
+            .and_then(|raw| normal_path(&raw))
+        {
+            (path, true, args.first().copied())
+        } else if let Some(path) = args
+            .get(1)
+            .and_then(|second| url_option(*second, bytes))
+            .and_then(|raw| normal_path(&raw))
+        {
+            (path, true, args.get(1).copied())
+        } else {
+            continue;
+        };
+        if !from_object && is_route {
             found.push(RawHttp {
                 found: HttpUse {
                     method: (lower != "all").then(|| lower.to_uppercase()),
@@ -250,9 +289,7 @@ fn javascript(root: Node, bytes: &[u8]) -> Vec<RawHttp> {
             continue;
         }
         let method = method_in(&name_words).or_else(|| {
-            let options = args
-                .get(1)
-                .and_then(|options| method_option(*options, bytes));
+            let options = options_arg.and_then(|options| method_option(options, bytes));
             match (lower.as_str(), options) {
                 (_, Some(method)) => Some(method),
                 // `fetch` asks with GET unless it says otherwise.
@@ -1186,6 +1223,80 @@ func register(mux *http.ServeMux, r chi.Router, g *gin.Engine) {
                 (Some("POST"), "/scans/*", Some("updateScan")),
                 (Some("GET"), "/api/items/*", Some("getItem")),
                 (Some("POST"), "/v1/items/*", Some("createItem")),
+            ]
+        );
+    }
+
+    #[test]
+    fn javascript_koa_routes_without_leading_slash_are_found() {
+        let source = r#"
+router.post("documents.list", auth(), async (ctx) => {
+    ctx.body = [];
+});
+$.get("data/items.json", function(d){});
+cache.get("session", (e,v)=>{});
+chrome.storage.local.get("settings", cb);
+export function helper() {
+    return api.get("not-a-path");
+}
+"#;
+        assert_eq!(
+            routes(Grammar::TypeScript, source),
+            [(Some("POST".to_string()), "/documents.list".to_string())]
+        );
+        assert!(requests(source).is_empty());
+    }
+
+    #[test]
+    fn javascript_object_options_requests_are_found() {
+        let source = r#"
+export function loginAccessToken(options) {
+    return (options.client ?? client).post<Res, Err>({
+        ...urlSearchParamsBodySerializer,
+        responseType: 'json',
+        url: '/api/v1/login/access-token',
+        ...options,
+    });
+}
+export function readItems(options) {
+    return (options?.client ?? client).get<Res>({
+        url: '/api/v1/items/',
+    });
+}
+export function deleteItem(options) {
+    return (options.client ?? client).delete({
+        url: '/api/v1/items/{id}',
+    });
+}
+export function customPut() {
+    return request({ method: 'put', url: '/api/v1/items/{id}' });
+}
+export function openApiPost() {
+    return request(OpenAPI, { method: 'POST', url: '/api/v1/users/' });
+}
+export function notARoute() {
+    return server.post({ url: '/api/v1/items/' }, handler);
+}
+"#;
+        let facts = extract(Grammar::TypeScript, source).unwrap();
+        assert!(facts.routes.is_empty(), "routes: {:?}", facts.routes);
+        let found: Vec<(Option<String>, String)> = facts
+            .requests
+            .into_iter()
+            .map(|r| (r.method, r.path))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    Some("POST".to_string()),
+                    "/api/v1/login/access-token".to_string()
+                ),
+                (Some("GET".to_string()), "/api/v1/items".to_string()),
+                (Some("DELETE".to_string()), "/api/v1/items/*".to_string()),
+                (Some("PUT".to_string()), "/api/v1/items/*".to_string()),
+                (Some("POST".to_string()), "/api/v1/users".to_string()),
+                (Some("POST".to_string()), "/api/v1/items".to_string()),
             ]
         );
     }

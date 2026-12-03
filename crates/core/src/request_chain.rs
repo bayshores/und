@@ -136,26 +136,27 @@ impl GraphIndex {
     }
 
     /// The way of `request`, from the function `start` (where its part
-    /// starts) to the function that answers it. `source` reads a file's
-    /// text by its path, to find the line that sends a request inside a
-    /// helper. `None` when the request has no answering function or is
-    /// not sent from inside a function.
+    /// starts) to the function or file that answers it. `source` reads a
+    /// file's text by its path, to find the line that sends a request inside
+    /// a helper. `None` when the request has no linked route.
     pub fn request_chain(
         &self,
         start: Option<usize>,
         request: &Request,
         source: &dyn Fn(&str) -> Option<String>,
     ) -> Option<RequestChain> {
-        let sender = request.from.function?;
+        let sender = request.from.function.unwrap_or(request.from.file);
         let route = request.route.as_ref()?;
-        let answer = route.place.function?;
+        let answer = route.place.function.unwrap_or(route.place.file);
         let file = |node: usize| self.file_of(node).unwrap_or(node);
         let calls = self.calls_from();
 
         let mut stops = Vec::new();
-        let way = start
-            .filter(|&start| self.is_function(start))
-            .and_then(|start| Self::call_path(&calls, start, sender));
+        let way = request.from.function.and_then(|sender_fn| {
+            start
+                .filter(|&start| self.is_function(start))
+                .and_then(|start| Self::call_path(&calls, start, sender_fn))
+        });
         let from_start = way.is_some();
         for (node, line) in way.unwrap_or_default() {
             stops.push(ChainStop {
@@ -168,13 +169,15 @@ impl GraphIndex {
 
         // A request written in one function and sent by a helper it calls
         // on the same line: `postJson('/scans')`.
-        let helper = calls
-            .get(&sender)
-            .and_then(|list| {
-                list.iter()
-                    .find(|&&(to, line)| line == request.from.line && self.is_function(to))
-            })
-            .map(|&(to, _)| to);
+        let helper = request.from.function.and_then(|sender_fn| {
+            calls
+                .get(&sender_fn)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|&&(to, line)| line == request.from.line && self.is_function(to))
+                })
+                .map(|&(to, _)| to)
+        });
         match helper {
             Some(helper) => {
                 stops.push(ChainStop {
@@ -207,11 +210,15 @@ impl GraphIndex {
             }),
         }
 
-        let answer_node = &self.nodes()[answer];
+        let line = route
+            .place
+            .function
+            .and_then(|node| self.nodes()[node].start_line)
+            .unwrap_or(route.place.line);
         stops.push(ChainStop {
             node: answer,
             file: file(answer),
-            line: answer_node.start_line.unwrap_or(route.place.line),
+            line,
             leads: Leads::Answers,
         });
         Some(RequestChain { stops, from_start })
@@ -370,6 +377,59 @@ mod tests {
             said(&index, &chain)[1],
             "postJson src/client.ts:6 Sends",
             "the line where postJson begins"
+        );
+    }
+
+    #[test]
+    fn top_level_route_without_named_function_can_be_followed() {
+        let sources = [
+            (
+                "app/stores/docs.ts",
+                "export async function listDocs() {\n  return await client.post('/documents.list');\n}\n",
+            ),
+            (
+                "server/routes/documents.ts",
+                "import Router from '@koa/router';\nconst router = new Router();\n\n\
+                 router.post(\"documents.list\", async (ctx) => {\n  ctx.body = [];\n});\n",
+            ),
+        ];
+        let mut files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, source)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, grammar) => Some(extract(grammar, source).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(source)),
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let facts: Vec<_> = files
+            .iter()
+            .filter_map(|file| Some((file.path.clone(), file.facts.clone()?)))
+            .collect();
+        let index = GraphIndex::new(build_graph(Path::new("/none"), &files).graph);
+        let reqs: Vec<Request> = find_requests(&index, &facts)
+            .requests
+            .into_iter()
+            .filter(|request| request.status == RequestStatus::Linked)
+            .collect();
+        assert_eq!(reqs.len(), 1);
+        let chain = index
+            .request_chain(None, &reqs[0], &|_| None)
+            .expect("top-level koa route can be followed");
+        assert_eq!(
+            said(&index, &chain),
+            [
+                "listDocs app/stores/docs.ts:2 Sends",
+                "documents.ts server/routes/documents.ts:4 Answers",
+            ]
         );
     }
 }

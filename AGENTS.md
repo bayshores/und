@@ -74,7 +74,8 @@ these issues, not only into a local file that nobody else can read.
 **When you finish**
 
 - Mark the pull request ready (`gh pr ready`). It goes into `main`, and
-  merging it closes the issue.
+  merging it closes the issue. The checks on GitHub start only now, so
+  run them on your own computer before (see `CONTRIBUTING.md`).
 - One pull request per issue where you can. A pull request for a parent
   issue's step closes that step's sub-issue.
 - After the merge, remove the folder and its build folder:
@@ -137,7 +138,8 @@ check is a bug, and it is fixed like one.
 4. Do not do the same work twice in one run, and do not run a job that
    cannot fail. A pull request with text files only runs two small jobs
    and compiles nothing: "Find what changed" and "CI result", a few
-   seconds each.
+   seconds each. A draft pull request runs one small job; the full
+   checks wait until it is marked ready.
 5. A newer push stops the older run of the same workflow (`concurrency`
    with `cancel-in-progress`). Keep that in every workflow.
 6. A check that needs more than its budget does not go into CI. It goes

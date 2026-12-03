@@ -292,6 +292,9 @@ pub fn is_settings_code(path: &str) -> bool {
 enum Place {
     /// The program of this manifest (its number in the list).
     Program(usize),
+    /// A separate program subfolder inside a shared manifest (e.g. `server/`
+    /// in a single-`package.json` full-stack app).
+    SubProgram(usize, PartKind, String),
     /// Code with no manifest, by its top folder.
     Code(String),
     /// One of `EXTRA_FOLDERS`, by its number, and the folder found first.
@@ -375,7 +378,15 @@ fn place_of(file: &PartFile, manifests: &[Manifest]) -> Place {
             .filter(|(_, manifest)| file.path.starts_with(&manifest.folder))
             .max_by_key(|(_, manifest)| manifest.folder.len())
     };
-    let owner = around(true).or_else(|| around(false));
+    let owner = around(true).or_else(|| around(false)).or_else(|| {
+        matches!(file.language, Some("html" | "css")).then(|| {
+            manifests
+                .iter()
+                .enumerate()
+                .filter(|(_, manifest)| manifest.folder.is_empty())
+                .max_by_key(|(_, manifest)| manifest.program)
+        })?
+    });
     let base = owner.map_or("", |(_, manifest)| manifest.folder.as_str());
     let first = file.path[base.len()..]
         .split_once('/')
@@ -397,9 +408,38 @@ fn place_of(file: &PartFile, manifests: &[Manifest]) -> Place {
         }
     }
     match owner {
-        Some((number, _)) => Place::Program(number),
+        Some((number, manifest)) => {
+            if program_kind(manifest).0 == PartKind::WebApp
+                && server_framework(manifest).is_some()
+                && first.is_some_and(|dir| {
+                    matches!(dir.to_ascii_lowercase().as_str(), "server" | "backend")
+                })
+            {
+                return Place::SubProgram(
+                    number,
+                    PartKind::Server,
+                    format!("{}{}/", manifest.folder, first.expect("checked")),
+                );
+            }
+            Place::Program(number)
+        }
         None => Place::Code(first.map_or(String::new(), |folder| format!("{folder}/"))),
     }
+}
+
+/// Server framework named in `manifest`'s dependencies, if any.
+fn server_framework(manifest: &Manifest) -> Option<&'static str> {
+    let has = |package: &str| {
+        manifest
+            .deps
+            .iter()
+            .any(|dep| dep == package || dep.starts_with(&format!("{package}/")))
+    };
+    TELLING_PACKAGES
+        .iter()
+        .find(|(kind, _)| *kind == PartKind::Server)
+        .and_then(|(_, packages)| packages.iter().find(|(package, _)| has(package)))
+        .map(|(_, known_as)| *known_as)
 }
 
 /// The kind of program a manifest holds, and what it is made with.
@@ -515,6 +555,22 @@ fn make_part(
                 ),
                 kind,
                 folder,
+                made_with,
+                manifest: Some(manifest.file.clone()),
+                named_by_ai: false,
+            }
+        }
+        Place::SubProgram(number, kind, folder) => {
+            let manifest = &manifests[*number];
+            let made_with = (*kind == PartKind::Server)
+                .then(|| server_framework(manifest))
+                .flatten();
+            Part {
+                id: kind.slug().to_string(),
+                name: kind.name().to_string(),
+                description: with_readme(program_description(*kind, made_with), folder, readmes),
+                kind: *kind,
+                folder: folder.clone(),
                 made_with,
                 manifest: Some(manifest.file.clone()),
                 named_by_ai: false,
@@ -953,5 +1009,21 @@ mod tests {
         assert_eq!(spoken_part_name("Frontend/"), "Frontend/");
         assert_eq!(spoken_part_name("Scan server"), "Scan server");
         assert_eq!(spoken_part_name("Servers"), "Servers");
+    }
+
+    #[test]
+    fn single_manifest_with_react_and_koa_splits_server_folder() {
+        let manifests = [manifest("", Family::Js, &["react", "koa"], false)];
+        let files = [
+            file("app/stores/DocumentsStore.ts"),
+            file("server/routes/api/documents.ts"),
+            file("server/routes/api/documents.test.ts"),
+        ];
+        let (parts, part_of) = find_parts(&files, &manifests, &BTreeMap::new());
+        assert_eq!(parts[part_of[0]].kind, PartKind::WebApp);
+        assert_eq!(parts[part_of[1]].kind, PartKind::Server);
+        assert_eq!(parts[part_of[1]].folder, "server/");
+        assert_eq!(parts[part_of[1]].made_with, Some("Koa"));
+        assert_eq!(parts[part_of[2]].kind, PartKind::Tests);
     }
 }

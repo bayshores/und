@@ -109,7 +109,7 @@ const LINES_START: f32 = 1.4;
 const LINE_STEP: f32 = 0.14;
 const LINE_LEN: f32 = 0.3;
 /// How much of its tint the button of the chosen look shows.
-const CHOSEN_TINT: f32 = 0.5;
+use crate::canvas::draw::button::CHOSEN_TINT;
 /// The time a picture takes to light when its look is chosen.
 const CHOOSE_LEN: f32 = 0.25;
 
@@ -576,7 +576,7 @@ fn tokens_pieces(used: u64, colors: &PartsColors) -> Vec<Piece> {
 /// when it is there, else `Tab`.
 fn row_keys(screen: &MakeYours) -> Vec<(&'static str, String, Option<String>)> {
     let about = |cost: Option<u64>| cost.map(|cost| format!("about {} tokens", with_commas(cost)));
-    let mut row = vec![("Tab", "Next word".to_string(), None)];
+    let mut row = vec![("Tab", "Next choice".to_string(), None)];
     if !screen.typed.trim().is_empty() {
         row.push((
             "Enter",
@@ -1781,7 +1781,7 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "Next word".to_string()),
+                ("Tab", "Next choice".to_string()),
                 ("Space", "Change it".to_string()),
                 ("Esc", "Done".to_string())
             ]
@@ -1844,7 +1844,7 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "Next word".to_string()),
+                ("Tab", "Next choice".to_string()),
                 ("Enter", "Ask Claude Code, about 800 tokens".to_string()),
                 ("Esc", "Done".to_string())
             ]
@@ -1904,7 +1904,7 @@ mod tests {
         assert_eq!(
             row(&frame),
             [
-                ("Tab", "Next word".to_string()),
+                ("Tab", "Next choice".to_string()),
                 ("Space", "Change it".to_string()),
                 (
                     "Enter",

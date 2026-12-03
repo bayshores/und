@@ -69,7 +69,7 @@ fn a_screenshot_is_added_listed_and_taken_away() {
     assert!(added.status.success(), "{}", text(&added.stderr));
     assert_eq!(
         text(&added.stdout),
-        "und added the screenshot as number 1 for src/api.ts#createScan. `und screenshot list` shows all of them\n"
+        "Added the screenshot as number 1 for src/api.ts#createScan. `und screenshot list` shows all of them.\n"
     );
     // The full id as `und query` prints it works the same.
     let again = und(
@@ -98,22 +98,22 @@ fn a_screenshot_is_added_listed_and_taken_away() {
         "{listed}"
     );
     assert!(
-        listed.contains("they never leave your computer"),
+        listed.contains("They never leave your computer."),
         "{listed}"
     );
 
     let removed = und(&root, &settings, &["screenshot", "remove", "1"]);
-    assert_eq!(text(&removed.stdout), "und took screenshot 1 away\n");
+    assert_eq!(text(&removed.stdout), "Removed screenshot 1.\n");
     let gone = und(&root, &settings, &["screenshot", "remove", "1"]);
     assert_eq!(gone.status.code(), Some(1));
     assert_eq!(
         text(&gone.stderr),
-        "error: this map has no screenshot 1. `und screenshot list` shows their numbers\n"
+        "error: this map has no screenshot 1. `und screenshot list` shows their numbers.\n"
     );
     und(&root, &settings, &["screenshot", "remove", "2"]);
     assert_eq!(
         text(&und(&root, &settings, &["screenshot", "list"]).stdout),
-        "this project has no screenshots yet. add one with `und screenshot add <image> --at <function>`\n"
+        "This project has no screenshots yet. Add one with `und screenshot add <image> --at <function>`.\n"
     );
     let _ = fs::remove_dir_all(root.parent().unwrap());
 }
@@ -148,7 +148,7 @@ fn a_wrong_function_name_gets_the_nearest_real_names() {
     assert_eq!(refused.status.code(), Some(1));
     let said = text(&refused.stderr);
     assert!(
-        said.starts_with("error: nothing on the map is called `createScna`. the nearest names are `src/api.ts#createScan`"),
+        said.starts_with("error: nothing on the map is called `createScna`. The nearest names are `src/api.ts#createScan`"),
         "{said}"
     );
     assert!(said.contains("`und query def <name>`"), "{said}");
