@@ -162,6 +162,8 @@ pub enum Thing {
     PanelBand,
     /// The glass tray of a walked step's code (`parts_tray`).
     Tray,
+    /// The line from a block to the tray that shows its code.
+    TrayLeader,
     /// A feature's name lying on its strip, by ground.
     FeatureName(usize),
     /// The stub of the agent's warning number `n`.
@@ -1369,6 +1371,8 @@ pub struct Frame {
     /// its name over the gap to its two buttons, where the pointer keeps
     /// them shown.
     pub hover_hull: Option<(usize, Bounds<f32>)>,
+    /// The tray of code at rest, where the wheel scrolls its code.
+    pub tray: Option<Bounds<f32>>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -3257,8 +3261,15 @@ fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
 }
 
 /// The tray of a walked step's code as it is now (`parts_tray`).
+/// Where a tray comes from and goes back to.
+#[derive(Clone, Copy)]
+enum TrayFrom<'a> {
+    Way(&'a Way),
+    Block(und_core::layout_parts::BlockRef),
+}
+
 struct TrayNow<'a> {
-    way: &'a Way,
+    from: TrayFrom<'a>,
     content: parts_tray::TrayContent,
     /// The stop before's code while it crossfades into this one's.
     before: Option<parts_tray::TrayContent>,
@@ -3302,7 +3313,15 @@ impl TrayNow<'_> {
 
 /// Where the drop of a way's tray comes from: the middle of its bridge,
 /// or the first stop on the picture of a feature's way.
-fn tray_origin(way: &Way, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
+fn tray_origin(from: TrayFrom, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
+    let way = match from {
+        TrayFrom::Way(way) => way,
+        TrayFrom::Block(at) => {
+            let slab = scene.grounds.get(at.ground)?.slabs.get(at.slab)?;
+            slab.blocks.get(at.block)?;
+            return Some(flag_foot(view, &scene.block(at).area));
+        }
+    };
     if let Some(bridge) = way.bridge().and_then(|b| scene.bridges.get(b)) {
         let (x, y, z) = bridge_point(bridge.area, 0.5);
         return Some(view.at(x, y, z));
@@ -3318,20 +3337,26 @@ fn tray_origin(way: &Way, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
 /// walk's, as the camera's glides.
 const TRAY_GLIDE: f32 = 0.45;
 
+#[allow(clippy::too_many_arguments, reason = "what the tray needs")]
 fn tray_now<'a>(
     following: Option<&Following<'a>>,
     mode: parts_tray::TrayMode<'a>,
     key_places: &[KeyPlace],
     room: (f32, f32),
+    row_top: f32,
     rm: bool,
     colors: &PartsColors,
     measure: &dyn Measure,
 ) -> Option<TrayNow<'a>> {
+    if following.is_none() && mode.leaving.is_none() {
+        return block_tray(mode, room, row_top, rm, colors, measure);
+    }
     let (way, stop, leaving, since) = match (following, mode.leaving) {
         (Some(f), _) => (f.way, f.stop, false, mode.since_begin.unwrap_or(f32::MAX)),
         (None, Some((way, stop, since))) => (way, stop, true, since),
         (None, None) => return None,
     };
+    let from = TrayFrom::Way(way);
     if stop >= way.stops.len() {
         return None;
     }
@@ -3400,7 +3425,7 @@ fn tray_now<'a>(
         1.0
     };
     Some(TrayNow {
-        way,
+        from,
         content,
         target,
         drawn,
@@ -3417,6 +3442,57 @@ fn tray_now<'a>(
         leaving,
         share,
         reserve,
+    })
+}
+
+/// The tray of a clicked block's code, above the key row.
+fn block_tray<'a>(
+    mode: parts_tray::TrayMode<'a>,
+    room: (f32, f32),
+    row_top: f32,
+    rm: bool,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> Option<TrayNow<'a>> {
+    let (code, scroll, since, leaving) = mode.block?;
+    let content = parts_tray::block_content(code, scroll, room, colors, measure);
+    let target = parts_tray::tray_box_above(content.width, content.height, room, row_top - 10.0);
+    let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
+    let (glass, code_alpha, share) = if leaving {
+        if rm {
+            let k = fade(since, parts_tray::LESS_FADE);
+            (1.0 - k, 1.0 - k, if k >= 1.0 { 0.0 } else { 1.0 })
+        } else {
+            (
+                1.0,
+                1.0 - fade(since, 0.12),
+                1.0 - crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+            )
+        }
+    } else if rm {
+        let k = fade(since, parts_tray::LESS_FADE);
+        (k, k, 1.0)
+    } else {
+        (
+            1.0,
+            fade(since - parts_tray::MORPH_IN, parts_tray::CODE_IN),
+            crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+        )
+    };
+    Some(TrayNow {
+        from: TrayFrom::Block(code.at),
+        reserve: room.1 - target.origin.y + 16.0,
+        content,
+        before: None,
+        target,
+        drawn: target,
+        glass,
+        code: code_alpha,
+        old_code: 0.0,
+        buttons: parts_tray::NO_BUTTONS,
+        since,
+        leaving,
+        share,
     })
 }
 
@@ -3836,6 +3912,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         mode.tray,
         &key_places,
         room,
+        row_y - ROW_ABOVE,
         rm,
         colors,
         measure,
@@ -4527,7 +4604,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
         _ => false,
     };
-    let chosen = |target: Target| pointed == Some(target) || mode.selected == Some(target);
+    // The block whose code is in the tray stays chosen while it shows.
+    let coded = mode
+        .tray
+        .block
+        .filter(|(_, _, _, closing)| !closing)
+        .map(|(code, _, _, _)| Target::Block(code.at));
+    let chosen = |target: Target| {
+        pointed == Some(target) || mode.selected == Some(target) || coded == Some(target)
+    };
     let lit_bridge = |b: usize| bridge_lit(pointed, b) || mode.selected == Some(Target::Bridge(b));
 
     let Some(view) = view else {
@@ -4540,6 +4625,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             carry: None,
             cannot,
             hover_hull: None,
+            tray: None,
         };
     };
 
@@ -4752,6 +4838,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             carry: None,
             cannot,
             hover_hull: None,
+            tray: None,
         };
     }
 
@@ -5503,13 +5590,41 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The tray of the step's code: glass over the picture, then the code.
     let tray_code = match &tray {
         Some(tray) => {
-            let origin = tray_origin(tray.way, scene, &view).unwrap_or_else(|| {
+            let origin = tray_origin(tray.from, scene, &view).unwrap_or_else(|| {
                 point(
                     tray.target.origin.x + tray.target.size.width / 2.0,
                     tray.target.origin.y,
                 )
             });
             let shape = tray.shape(origin, rm);
+            // A block's code keeps a thin line from the block to the tray's
+            // top edge, as the notes do, once the drop has landed.
+            if let (TrayFrom::Block(_), Some((shape, _, glass))) = (tray.from, shape) {
+                let landed = (tray.code * glass).min(1.0);
+                if landed > 0.0 && origin.y < shape.origin.y {
+                    let to = point(
+                        origin.x.clamp(
+                            shape.origin.x + 12.0,
+                            shape.origin.x + shape.size.width - 12.0,
+                        ),
+                        shape.origin.y,
+                    );
+                    ops.push(DrawOp::Line {
+                        from: origin,
+                        to,
+                        width: 1.0,
+                        color: colors.note_line.opacity(landed),
+                        what: Thing::TrayLeader,
+                    });
+                    ops.push(DrawOp::Ellipse {
+                        center: origin,
+                        rx: DOT_RADIUS,
+                        ry: DOT_RADIUS,
+                        color: colors.text.opacity(landed),
+                        what: Thing::TrayLeader,
+                    });
+                }
+            }
             if let Some((shape, radius, glass)) = shape {
                 parts_tray::glass_ops(&mut ops, shape, radius, glass, colors);
                 if let Some(before) = &tray.before {
@@ -6145,7 +6260,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // Over words the agent wrote, who wrote them and when, under what a
     // click does.
     if let (Some(at), Some(ex)) = (pointer, explained.as_ref()) {
-        lines.extend(wrote_hint(&ops, ex, scene, at, mode.now_ms, measure));
+        // While a feature is walked, the title is the agent's sentence for
+        // the step: the hint names that feature's agent and time.
+        let walked = following.as_ref().and_then(|following| {
+            let said = following.way.stops.get(following.stop)?.said.as_ref();
+            match &following.way.source {
+                crate::canvas::parts_follow::WaySource::Feature(key) => {
+                    said.map(|_| Some(key.as_str()))
+                }
+                _ => Some(None),
+            }
+        });
+        if walked != Some(None) {
+            lines.extend(wrote_hint(
+                &ops,
+                ex,
+                scene,
+                at,
+                mode.now_ms,
+                walked.flatten(),
+                measure,
+            ));
+        }
     }
     if let Some(at) = pointer {
         hint_ops(&mut ops, &lines, at, room, button_by, measure, colors);
@@ -6160,6 +6296,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         carry: carry_place,
         cannot,
         hover_hull,
+        tray: tray.as_ref().map(|tray| tray.target),
     }
 }
 
@@ -6172,11 +6309,15 @@ fn wrote_hint(
     scene: &PartsScene,
     at: Pt,
     now_ms: i64,
+    walked: Option<&str>,
     measure: &dyn Measure,
 ) -> Option<String> {
     let words = ex.words.filter(|_| ex.progress == Progress::Shown)?;
     let features = &words.explained.features;
-    let newest = features.iter().max_by_key(|feature| feature.made_at)?;
+    let newest = match walked {
+        Some(key) => features.iter().find(|feature| feature.key == key)?,
+        None => features.iter().max_by_key(|feature| feature.made_at)?,
+    };
     let on = ops.iter().find(|op| {
         matches!(
             op.what(),

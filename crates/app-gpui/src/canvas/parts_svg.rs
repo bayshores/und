@@ -1286,6 +1286,7 @@ mod tests {
                 hover_morph: None,
                 glass: Glass::default(),
                 tray: (None, None),
+                block_code: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1445,6 +1446,7 @@ mod tests {
                 hover_morph: None,
                 glass: Glass::default(),
                 tray: (None, None),
+                block_code: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1688,6 +1690,7 @@ mod tests {
                     left.map(|(way, stop, at)| (way, stop, t - at))
                         .filter(|(_, _, since)| *since < 1.0),
                 ),
+                block_code: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
