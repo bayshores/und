@@ -1866,6 +1866,52 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// A project whose `.und` folder is read-only says so in one sentence,
+/// with no SQLite words. Unix only: there a folder can be made read-only
+/// for its owner.
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    let project = SampleProject::new("read-only-und");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.path().to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let und_folder = project.path().join(".und");
+    let mode = |m| std::fs::set_permissions(&und_folder, std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    let path = project.path().to_path_buf();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+    });
+    wait_for(&window, cx, "the error shows", |window| {
+        window.error_message.is_some()
+    });
+    mode(0o755).unwrap();
+    // The scan names the folder by its real path (`/private/var` on macOS).
+    let db = und_core::store::Store::default_path(&project.path().canonicalize().unwrap());
+    window.read_with(cx, |window, _| {
+        assert_eq!(
+            window.error_message.as_deref(),
+            Some(und_core::trust::ReadOnlyMap::at(&db).to_string().as_str())
+        );
+        assert!(window.project.is_none());
+    });
+}
+
 /// Opens the explained `project` on the picture by feature (way 1).
 fn open_by_feature<'a>(
     project: &SampleProject,
