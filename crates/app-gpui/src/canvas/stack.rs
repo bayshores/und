@@ -1068,7 +1068,10 @@ pub fn legend_entries(marks: &StackMarks) -> Vec<LegendEntry> {
         }
     }
     if !marks.way.is_empty() {
-        add(LegendSample::UsesLine, "the way here from the start");
+        add(
+            LegendSample::UsesLine,
+            "the path from where the program starts to here",
+        );
     }
     // The signs in one fixed order, whatever block comes first.
     let mut signs: Vec<(u8, &'static str, FlagSign)> = marks
@@ -1344,7 +1347,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                         div()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
-                            .child("back"),
+                            .child("Back"),
                     )
                     .child(
                         div()
@@ -1414,9 +1417,9 @@ fn render_legend(
                         .child("what the colors mean"),
                 )
                 .child(div().text_color(rgb(theme.text_muted)).child(if open {
-                    "hide"
+                    "Hide"
                 } else {
-                    "show"
+                    "Show"
                 })),
         )
         .into_any_element()
@@ -1505,7 +1508,7 @@ pub fn render_view_switch(flat: bool, theme: &ThemeTokens, on_pick: PickAction) 
         .border_1()
         .border_color(rgba(theme.border_subtle))
         .child(option("3D", false))
-        .child(option("flat", true))
+        .child(option("Flat", true))
         .into_any_element()
 }
 
@@ -2711,7 +2714,10 @@ mod tests {
         };
         assert_eq!(
             legend_words(&story),
-            ["the way here from the start", "on this page of the story"]
+            [
+                "the path from where the program starts to here",
+                "on this page of the story"
+            ]
         );
     }
 

@@ -571,7 +571,7 @@ pub fn top_line_pieces(
     let agent = mode.agent;
     match (mode.progress, mode.words) {
         (Progress::Lights(_), _) => vec![Piece::plain(
-            "lit means you explained it in your own words",
+            "a lit feature is one you explained in your own words",
             colors.text,
             size,
         )
@@ -645,14 +645,17 @@ pub fn warning_pieces(
 }
 
 /// The notes of the agent at work: "reading this now" in the accent
-/// color, and "uploading a video, done. click it to look".
+/// color, and "uploading a video is explained. click it to see how it works".
 pub fn reading_pieces(colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![Piece::plain("reading this now", colors.accent, size)]
 }
 
 pub fn done_pieces(name: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![Piece::plain(
-        &format!("{}, done. click it to look", name.to_lowercase()),
+        &format!(
+            "{} is explained. click it to see how it works",
+            name.to_lowercase()
+        ),
         colors.text,
         size,
     )]
@@ -683,10 +686,14 @@ pub fn unchanged_pieces(mode: &ExplainedMode, colors: &PartsColors, size: f32) -
     // Two sentences, each on its own row, broken where a person pauses.
     let kept = match mode.kept() {
         Kept::Nothing => None,
-        Kept::Renamed => Some("and anything you renamed stays"),
-        Kept::Changed => Some("and anything you changed stays"),
+        Kept::Renamed => Some("and the names you gave them stay"),
+        Kept::Changed => Some("and your changes to them stay"),
     };
-    let mut pieces = vec![Piece::plain("these didn't change", colors.text, size)];
+    let mut pieces = vec![Piece::plain(
+        "these features didn't change",
+        colors.text,
+        size,
+    )];
     if let Some(kept) = kept {
         pieces.push(Piece::plain(kept, colors.text, size).on_new_row());
     }
@@ -1662,7 +1669,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| what == Thing::Note(NoteKind::Finished)).join(" "),
-            "uploading a video, done. click it to look"
+            "uploading a video is explained. click it to see how it works"
         );
         assert!(drawn(&frame, Thing::Check(finished)));
         assert!(!drawn(&frame, Thing::Check(reading)));
@@ -2409,7 +2416,7 @@ mod tests {
         // One note for the two that did not change, a line to each.
         assert_eq!(
             joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
-            "these didn't change"
+            "these features didn't change"
         );
         assert_eq!(lines_of(&frame, NoteKind::Unchanged), 2);
         assert_eq!(lines_of(&frame, NoteKind::Changed(0)), 1);
@@ -2482,7 +2489,7 @@ mod tests {
         });
         assert_eq!(
             joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
-            "these didn't change and anything you renamed stays"
+            "these features didn't change and the names you gave them stay"
         );
         // Broken where a person pauses, each part on its own row.
         let rows: std::collections::BTreeSet<i32> = frame

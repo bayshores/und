@@ -572,7 +572,7 @@ mod tests {
             );
             assert_eq!(
                 texts(&frame, |w| w == Thing::TopLine).join(" "),
-                "lit means you explained it in your own words"
+                "a lit feature is one you explained in your own words"
             );
         }
     }

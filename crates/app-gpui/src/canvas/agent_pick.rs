@@ -38,10 +38,12 @@ pub const NONE_FOUND: &str = "und found no coding agent on this computer";
 pub const OTHER: &str = "Other command";
 pub const NO_AGENT: &str = "No agent, show me the exact picture";
 /// Under the typed line of "other command".
-pub const HOW_IT_RUNS: &str = "und sends the task on standard input and reads JSON back";
+pub const HOW_IT_RUNS: &str =
+    "und sends the task to this program and reads its answer back as JSON";
 pub const DONE: &str = "Done";
 /// Under a typed program that is neither a full path nor found here.
-pub const REFUSED_RELATIVE: &str = "und can't find this program, type its full path";
+pub const REFUSED_RELATIVE: &str =
+    "und can't find this program. type its full path, like /usr/local/bin/my-agent";
 
 /// The most agents with a number key.
 pub const MOST_AGENTS: usize = 9;
@@ -103,7 +105,7 @@ impl AgentKey {
 
 /// The spend rules, in the order of their keys.
 pub const SPEND_RULES: [(SpendRule, &str); 3] = [
-    (SpendRule::AskOncePerProject, "Ask me once for each project"),
+    (SpendRule::AskOncePerProject, "Ask once per project"),
     (SpendRule::AskEveryTime, "Ask me every time"),
     (SpendRule::GoAhead, "Go ahead without asking"),
 ];
