@@ -2662,3 +2662,94 @@ fn a_click_on_the_tray_keeps_a_block_s_code_open(cx: &mut TestAppContext) {
         "a click on empty canvas closes it"
     );
 }
+
+/// After a failed run, the agent chosen since is the one offered and run,
+/// not the one that failed; "no agent" takes the failed run away.
+#[gpui::test]
+fn after_a_failed_run_the_agent_chosen_since_is_the_one_run(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("retry-new-agent");
+    let fails = project.root.with_extension("fails");
+    let answers = project.root.with_extension("answers");
+    let command = |folder: &Path, does: fake::Step| {
+        let _ = std::fs::remove_dir_all(folder);
+        match fake::agent(folder, &[does], &[]) {
+            und_core::agents::AgentCommand::Other(words) => words,
+            _ => unreachable!(),
+        }
+    };
+    let (failing, answering) = (
+        command(&fails, fake::Step::Fail),
+        command(&answers, fake::Step::Answer),
+    );
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(failing));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+    let step_of = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        })
+    };
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the first agent fails", |window| {
+        matches!(
+            window.parts.explain.as_ref().map(|run| &run.step),
+            Some(Step::Failed(_))
+        )
+    });
+
+    // Another agent, chosen on the agent screen: the failed row makes
+    // room for the offer of the new one, and Enter runs it.
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ChooseAgent), cx));
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(answering.clone()));
+    });
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    let agent = window.read_with(cx, |window, _| {
+        window.parts.explain.as_ref().map(|run| run.agent.clone())
+    });
+    assert!(
+        matches!(agent, Some(und_core::agents::AgentCommand::Other(words)) if words == answering),
+        "the offer is for the agent chosen since"
+    );
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "the new agent explains the project",
+        |window| window.parts.explain.is_none() && window.parts.shows_by_feature(),
+    );
+
+    // "no agent" after a failed run: the failed row goes away.
+    let _ = std::fs::remove_file(und_core::store::Store::default_path(&project.root));
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(command(&fails, fake::Step::Fail)));
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the agent fails again", |window| {
+        matches!(
+            window.parts.explain.as_ref().map(|run| &run.step),
+            Some(Step::Failed(_))
+        )
+    });
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+    assert_eq!(step_of(&window, cx), None, "no failed run with no agent");
+    let _ = std::fs::remove_dir_all(&fails);
+    let _ = std::fs::remove_dir_all(&answers);
+}
