@@ -3779,7 +3779,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.push(ActionKey::GotIt);
         }
         (None, _) if commands.is_some() => {
-            keys.push(ActionKey::FollowCommand);
+            // Only when a command can be followed: else the button would
+            // do nothing.
+            if mode.can_follow {
+                keys.push(ActionKey::FollowCommand);
+            }
             if commands.is_some_and(|said| said.left_out > 0) {
                 keys.push(ActionKey::OtherCommands);
             }
