@@ -1518,8 +1518,10 @@ impl PartsState {
         if !self.shows_by_feature() || self.follow.is_some() {
             return false;
         }
+        // While a block is carried, a click selects nothing; its buttons
+        // ("put it here", "put it back") still answer as their keys.
         if self.edit.carrying() {
-            return true;
+            return !matches!(target, Some(Target::Key(_)));
         }
         let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
             return false;
