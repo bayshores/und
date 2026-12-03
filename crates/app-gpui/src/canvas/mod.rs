@@ -3,6 +3,7 @@
 pub mod agent_pick;
 pub mod agent_runs;
 pub mod draw;
+pub mod lights;
 pub mod make_yours;
 pub mod overview;
 pub mod parts;
