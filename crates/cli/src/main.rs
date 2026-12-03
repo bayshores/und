@@ -11,6 +11,26 @@ use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
 
+// Every print goes through `terminal::safe`, so escape codes in a
+// project's file names never reach the person's terminal. Defined before
+// the modules, so they use these too.
+macro_rules! println {
+    () => { std::println!() };
+    ($($arg:tt)*) => { std::println!("{}", $crate::terminal::safe(&format!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { std::print!("{}", $crate::terminal::safe(&format!($($arg)*))) };
+}
+macro_rules! eprintln {
+    () => { std::eprintln!() };
+    ($($arg:tt)*) => { std::eprintln!("{}", $crate::terminal::safe(&format!($($arg)*))) };
+}
+// Unused today; here so a later `eprint!` is safe too.
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { std::eprint!("{}", $crate::terminal::safe(&format!($($arg)*))) };
+}
+
 mod agents_note;
 mod answers;
 mod closed_pipe;
@@ -19,6 +39,7 @@ mod mcp;
 mod pins;
 mod prompt;
 mod screens;
+mod terminal;
 #[cfg(test)]
 mod testing;
 mod trail;
