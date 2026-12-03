@@ -175,6 +175,9 @@ pub enum Thing {
     /// While a feature is walked, the call that leads to its stop number
     /// `n`, as a line on the ground.
     Call(usize),
+    /// The way of feature `n` drawn as a line, with the rings on its stops
+    /// (`ways_lines`).
+    WayLine(usize),
     /// The gold edge of a feature that uses a changed file, by ground.
     Edge(usize),
     /// Under the headline of board B6: the features whose code is gone.
