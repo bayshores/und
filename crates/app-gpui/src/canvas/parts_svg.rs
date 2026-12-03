@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{FontWeight, Hsla, Rgba};
 
-use crate::canvas::draw::key::key_drawing;
+use crate::canvas::draw::button::{ButtonDrawing, RoundShape};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{DrawOp, Measure};
 use crate::canvas::parts_paint::ellipse_points;
@@ -36,23 +36,6 @@ fn points(list: &[Pt]) -> String {
         .map(|p| format!("{:.2},{:.2}", p.x, p.y))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn path_of(rings: &[&[Pt]]) -> String {
-    let mut d = String::new();
-    for ring in rings {
-        for (index, p) in ring.iter().enumerate() {
-            let _ = write!(
-                d,
-                "{}{:.2},{:.2} ",
-                if index == 0 { "M" } else { "L" },
-                p.x,
-                p.y
-            );
-        }
-        d.push_str("Z ");
-    }
-    d
 }
 
 fn escape(text: &str) -> String {
@@ -204,35 +187,46 @@ fn write_op(svg: &mut String, op: &DrawOp) {
                 escape(text)
             );
         }
-        DrawOp::Key {
-            axes,
-            origin,
-            label,
-            state,
-            palette,
-            ..
-        } => {
-            let drawing = key_drawing(axes, *origin, label, *state, palette.as_ref());
-            for ((quad, color), (_, edge)) in drawing.faces.iter().zip(&drawing.edges) {
-                let _ = writeln!(
-                    svg,
-                    "<polygon points=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/>",
-                    points(quad),
-                    css(*color),
-                    css(*edge)
-                );
-            }
-            for shape in &drawing.label {
-                let mut rings: Vec<&[Pt]> = vec![shape.outer.as_slice()];
-                rings.extend(shape.holes.iter().map(Vec::as_slice));
-                let _ = writeln!(
-                    svg,
-                    "<path d=\"{}\" fill=\"{}\" fill-rule=\"evenodd\"/>",
-                    path_of(&rings),
-                    css(drawing.label_color)
-                );
-            }
-        }
+        DrawOp::Button { drawing, .. } => write_button(svg, drawing),
+    }
+}
+
+/// A rounded shape with a vertical gradient, as SVG: the edge under a
+/// button, its border, its face.
+fn write_round(svg: &mut String, shape: &RoundShape, id: &str) {
+    if shape.top.a <= 0.0 && shape.bottom.a <= 0.0 {
+        return;
+    }
+    let b = shape.bounds;
+    let _ = writeln!(
+        svg,
+        "<defs><linearGradient id=\"{id}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient></defs>\n<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\" fill=\"url(#{id})\"/>",
+        css(shape.top),
+        css(shape.bottom),
+        b.origin.x,
+        b.origin.y,
+        b.size.width,
+        b.size.height,
+        shape.radius
+    );
+}
+
+/// A button as SVG: the same shapes the painter hands to GPUI.
+fn write_button(svg: &mut String, drawing: &ButtonDrawing) {
+    // One gradient name for each button on the page.
+    let n = svg.len();
+    if let Some(under) = &drawing.under {
+        write_round(svg, under, &format!("bu{n}"));
+    }
+    write_round(svg, &drawing.ring, &format!("br{n}"));
+    write_round(svg, &drawing.face, &format!("bf{n}"));
+    for piece in &drawing.marks {
+        let _ = writeln!(
+            svg,
+            "<polygon points=\"{}\" fill=\"{}\"/>",
+            points(piece),
+            css(drawing.ink)
+        );
     }
 }
 
@@ -349,22 +343,6 @@ impl Measure for FontMeasure {
 pub fn fonts_folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts")
 }
-
-#[cfg(test)]
-mod round3;
-
-#[cfg(test)]
-mod round4;
-#[cfg(test)]
-mod round5;
-#[cfg(test)]
-mod round5_marks;
-#[cfg(test)]
-mod round6;
-#[cfg(test)]
-mod round7;
-#[cfg(test)]
-mod round8;
 
 #[cfg(test)]
 mod tests {
@@ -527,6 +505,7 @@ mod tests {
                 closing: None,
                 held_fit: None,
                 commands: None,
+                buttons: &[],
             },
         };
         let at_rest = |name, t| Moment {
@@ -1148,6 +1127,7 @@ mod tests {
                 lift_times: (None, None),
                 held: None,
                 carrying: false,
+                buttons: Vec::new(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1319,6 +1299,7 @@ mod tests {
                 lift_times: (None, None),
                 held: None,
                 carrying: false,
+                buttons: Vec::new(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1514,8 +1495,8 @@ mod tests {
                 state.pointer_moved(point(px(at.x), px(at.y)), false);
             }
 
-            // 2. The keys: Enter follows the first request when its cap
-            // is down, the right arrow walks on, Esc leaves.
+            // 2. The keys: Enter follows the first request when its
+            // button is down, the right arrow walks on, Esc leaves.
             if once(t, enter_at) {
                 state.key_down(ActionKey::Main);
                 press = Some((ActionKey::Main, enter_at));
@@ -1565,6 +1546,7 @@ mod tests {
                 lift_times: (None, None),
                 held: None,
                 carrying: false,
+                buttons: Vec::new(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1652,871 +1634,118 @@ mod tests {
         eprintln!("wrote {total} frames");
     }
 
-    /// One action of a row, as the frame draws it today.
-    pub(super) struct RowAction {
-        pub(super) key: ActionKey,
-        pub(super) words: String,
-        pub(super) main: bool,
-        /// Where the old keycap began, and the middle of the row.
-        pub(super) left: f32,
-        pub(super) middle: f32,
-    }
-
-    /// The actions of the frame, with the keycap and words ops taken out
-    /// of `ops`.
-    pub(super) fn take_actions(ops: &mut Vec<DrawOp>) -> Vec<RowAction> {
-        use crate::canvas::parts_frame::Thing;
-        let mut found: Vec<RowAction> = Vec::new();
-        let mut lefts: HashMap<ActionKey, f32> = HashMap::new();
-        for op in ops.iter() {
-            if let (DrawOp::Key { origin, .. }, Thing::Key(key)) = (op, op.what()) {
-                lefts.insert(key, origin.x - 46.0 * 0.866);
-            }
-        }
-        for op in ops.iter() {
-            if let (
-                DrawOp::Text {
-                    text,
-                    at,
-                    line_height,
-                    weight,
-                    ..
-                },
-                Thing::KeyWords(key),
-            ) = (op, op.what())
-            {
-                found.push(RowAction {
-                    key,
-                    words: text.clone(),
-                    main: *weight == FontWeight::BOLD,
-                    left: lefts.get(&key).copied().unwrap_or(at.x),
-                    middle: at.y + line_height / 2.0,
-                });
-            }
-        }
-        ops.retain(|op| !matches!(op.what(), Thing::Key(_) | Thing::KeyWords(_)));
-        found
-    }
-
-    /// Where an action stands in a variant: its left edge and right edge
-    /// (the key and the words, with the outline of variant C), and the
-    /// middle of its row.
-    #[derive(Clone, Copy, Debug)]
-    struct Placed {
-        key: ActionKey,
-        left: f32,
-        right: f32,
-        middle: f32,
-    }
-
-    impl Placed {
-        /// Where a click counts: the words and the key, with room around.
-        fn hit(&self) -> (f32, f32, f32, f32) {
-            use crate::anim::button::{HIT_MIN_HEIGHT_PX, HIT_PAD_X_PX};
-            (
-                self.left - HIT_PAD_X_PX,
-                self.middle - HIT_MIN_HEIGHT_PX / 2.0,
-                self.right + HIT_PAD_X_PX,
-                self.middle + HIT_MIN_HEIGHT_PX / 2.0,
-            )
-        }
-    }
-
-    /// The action under `at`, if any.
-    fn action_at(placed: &[Placed], at: Pt) -> Option<ActionKey> {
-        placed
-            .iter()
-            .find(|p| {
-                let (x0, y0, x1, y1) = p.hit();
-                at.x >= x0 && at.x < x1 && at.y >= y0 && at.y < y1
-            })
-            .map(|p| p.key)
-    }
-
-    /// The rows of `actions` in a variant, as SVG, and where each action
-    /// stands. `look` gives how each action looks now.
-    fn variant_svg(
-        variant: char,
-        actions: &[RowAction],
-        look: &dyn Fn(ActionKey) -> crate::anim::button::ButtonLook,
-        colors: &PartsColors,
-        measure: &dyn Measure,
-        pointer: Option<Pt>,
-    ) -> (String, Vec<Placed>) {
-        use crate::canvas::parts_frame::mix;
-        if matches!(variant, 'D' | 'E' | 'F') {
-            return button_svg(variant, actions, look, colors, measure, pointer);
-        }
-        const KEY_SIZE: f32 = 16.0;
-        const WORDS_SIZE: f32 = 18.0;
-        let mut svg = String::new();
-        let mut placed = Vec::new();
-        let text = |svg: &mut String,
-                    x: f32,
-                    base: f32,
-                    mono: bool,
-                    size: f32,
-                    bold: bool,
-                    color: Hsla,
-                    text: &str| {
-            let family = if mono { "'JetBrains Mono'" } else { "B612" };
-            let _ = writeln!(
-                svg,
-                "<text x=\"{x:.2}\" y=\"{base:.2}\" font-family=\"{family}\" font-size=\"{size}\" font-weight=\"{}\" fill=\"{}\" xml:space=\"preserve\">{}</text>",
-                if bold { 700 } else { 400 },
-                css(color),
-                escape(text)
-            );
-        };
-        let mut rows: Vec<f32> = Vec::new();
-        for action in actions {
-            if !rows.iter().any(|m| (m - action.middle).abs() < 1.0) {
-                rows.push(action.middle);
-            }
-        }
-        for middle in rows {
-            let row: Vec<&RowAction> = actions
-                .iter()
-                .filter(|a| (a.middle - middle).abs() < 1.0)
-                .collect();
-            let gap = if row.len() == 3 { 32.0 } else { 44.0 };
-            let mut x = row[0].left;
-            let base = middle + 6.0;
-            for action in row {
-                let look = look(action.key);
-                let key = action.key.label();
-                let key_w = measure.width(key, KEY_SIZE, FontWeight::NORMAL, true);
-                let words_w = measure.width(
-                    &action.words,
-                    WORDS_SIZE,
-                    if action.main {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    },
-                    false,
-                );
-                // The main action is the one to see at a glance: bold
-                // words and an accent key. The others are quieter.
-                let words_rest = if action.main {
-                    colors.text
-                } else {
-                    mix(colors.text, colors.canvas, 0.15)
-                };
-                let words_color = mix(
-                    mix(words_rest, colors.accent, look.lit),
-                    colors.white,
-                    look.flash,
-                );
-                let key_rest = if action.main {
-                    colors.accent
-                } else {
-                    colors.text_quiet
-                };
-                let key_color = mix(key_rest, colors.white, (look.lit * 0.5).max(look.flash));
-                let box_pad = if variant == 'C' { 8.0 } else { 0.0 };
-                let (key_x, words_x, end) = match variant {
-                    'A' => (x, x + key_w + 10.0, x + key_w + 10.0 + words_w),
-                    'B' => (x + words_w + 12.0, x, x + words_w + 12.0 + key_w),
-                    _ => {
-                        let words_x = x + key_w + 2.0 * box_pad + 10.0;
-                        (x + box_pad, words_x, words_x + words_w)
-                    }
-                };
-                placed.push(Placed {
-                    key: action.key,
-                    left: x,
-                    right: end,
-                    middle,
-                });
-                let _ = writeln!(svg, "<g transform=\"translate(0 {:.2})\">", look.dy_px);
-                if variant == 'C' {
-                    let rest = if action.main {
-                        colors.accent
-                    } else {
-                        mix(colors.text_quiet, colors.canvas, 0.35)
-                    };
-                    let edge = mix(mix(rest, colors.accent, look.lit), colors.white, look.flash);
-                    let _ = writeln!(
-                        svg,
-                        "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"26\" rx=\"3\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
-                        x + 0.5,
-                        middle - 13.0,
-                        key_w + 2.0 * box_pad - 1.0,
-                        css(edge),
-                        1.0 + 0.5 * look.edge
-                    );
-                }
-                text(&mut svg, key_x, base, true, KEY_SIZE, false, key_color, key);
-                text(
-                    &mut svg,
-                    words_x,
-                    base,
-                    false,
-                    WORDS_SIZE,
-                    action.main,
-                    words_color,
-                    &action.words,
-                );
-                if look.reveal > 0.0 {
-                    let _ = writeln!(
-                        svg,
-                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"{:.2}\"/>",
-                        words_x,
-                        base + 5.0,
-                        words_x + words_w * look.reveal,
-                        base + 5.0,
-                        css(mix(colors.accent, colors.white, look.flash)),
-                        look.edge_px()
-                    );
-                }
-                svg.push_str("</g>\n");
-                x = end + gap + box_pad;
-            }
-        }
-        (svg, placed)
-    }
-
-    /// The bodies of round 2 of #311: `D` a slab, `E` a wipe, `F` a tile
-    /// on the ground. Words at 20, keys at 16, buttons 40 high.
-    fn button_svg(
-        variant: char,
-        actions: &[RowAction],
-        look: &dyn Fn(ActionKey) -> crate::anim::button::ButtonLook,
-        colors: &PartsColors,
-        measure: &dyn Measure,
-        pointer: Option<Pt>,
-    ) -> (String, Vec<Placed>) {
-        use crate::anim::button::FLOURISH_MS;
-        use crate::canvas::parts_frame::mix;
-        const KEY_SIZE: f32 = 16.0;
-        const WORDS_SIZE: f32 = 20.0;
-        const HEIGHT: f32 = 40.0;
-        let black: Hsla = gpui::black();
-        let mut svg = String::new();
-        let mut placed = Vec::new();
-        let mut clips = 0;
-        let text = |svg: &mut String,
-                    x: f32,
-                    base: f32,
-                    mono: bool,
-                    bold: bool,
-                    color: Hsla,
-                    text: &str,
-                    clip: Option<&str>| {
-            let (family, size) = if mono {
-                ("'JetBrains Mono'", KEY_SIZE)
-            } else {
-                ("B612", WORDS_SIZE)
-            };
-            let clip = clip.map_or(String::new(), |id| format!(" clip-path=\"url(#{id})\""));
-            let _ = writeln!(
-                svg,
-                "<text x=\"{x:.2}\" y=\"{base:.2}\" font-family=\"{family}\" font-size=\"{size}\" font-weight=\"{}\" fill=\"{}\" xml:space=\"preserve\"{clip}>{}</text>",
-                if bold { 700 } else { 400 },
-                css(color),
-                escape(text)
-            );
-        };
-        let mut rows: Vec<f32> = Vec::new();
-        for action in actions {
-            if !rows.iter().any(|m| (m - action.middle).abs() < 1.0) {
-                rows.push(action.middle);
-            }
-        }
-        for middle in rows {
-            let row: Vec<&RowAction> = actions
-                .iter()
-                .filter(|a| (a.middle - middle).abs() < 1.0)
-                .collect();
-            let mut x = match variant {
-                'E' => row[0].left - 14.0,
-                _ => row[0].left,
-            };
-            for action in row {
-                let look = look(action.key);
-                let key = action.key.label();
-                let main = action.main;
-                let key_w = measure.width(key, KEY_SIZE, FontWeight::NORMAL, true);
-                let words_w = measure.width(
-                    &action.words,
-                    WORDS_SIZE,
-                    if main {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    },
-                    false,
-                );
-                let top = middle - HEIGHT / 2.0;
-                let ink = colors.canvas;
-                match variant {
-                    'D' => {
-                        let width = 16.0 + words_w + 14.0 + key_w + 16.0;
-                        let (rest, hot, edge_rest, edge_hot) = if main {
-                            (
-                                colors.accent,
-                                mix(colors.accent, colors.white, 0.15),
-                                mix(colors.accent, colors.white, 0.3),
-                                mix(colors.accent, colors.white, 0.6),
-                            )
-                        } else {
-                            (
-                                mix(colors.canvas, colors.white, 0.09),
-                                mix(colors.canvas, colors.white, 0.15),
-                                mix(colors.canvas, colors.white, 0.2),
-                                mix(colors.canvas, colors.white, 0.5),
-                            )
-                        };
-                        let fill = mix(mix(rest, hot, look.lit), black, 0.35 * look.flash);
-                        let edge = mix(edge_rest, edge_hot, look.lit);
-                        let base_color = mix(rest, black, 0.6);
-                        // The dark edge below: the base, which the face
-                        // covers when it is pressed down.
-                        let _ = writeln!(
-                            svg,
-                            "<rect x=\"{x:.2}\" y=\"{top:.2}\" width=\"{width:.2}\" height=\"{HEIGHT}\" rx=\"3\" fill=\"{}\"/>",
-                            css(base_color)
-                        );
-                        let face_y = top + look.dy_px;
-                        let _ = writeln!(
-                            svg,
-                            "<rect x=\"{x:.2}\" y=\"{face_y:.2}\" width=\"{width:.2}\" height=\"{}\" rx=\"3\" fill=\"{}\"/>",
-                            HEIGHT - 2.0,
-                            css(fill)
-                        );
-                        let _ = writeln!(
-                            svg,
-                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{}\" stroke-width=\"1\"/>",
-                            x + 3.0,
-                            face_y + 0.5,
-                            x + width - 3.0,
-                            face_y + 0.5,
-                            css(edge)
-                        );
-                        if let Some(p) = look.flourish {
-                            clips += 1;
-                            let id = format!("sweep{clips}");
-                            let _ = writeln!(
-                                svg,
-                                "<clipPath id=\"{id}\"><rect x=\"{x:.2}\" y=\"{face_y:.2}\" width=\"{width:.2}\" height=\"{}\" rx=\"3\"/></clipPath>\n<rect x=\"{:.2}\" y=\"{face_y:.2}\" width=\"46\" height=\"{}\" fill=\"#ffffff\" fill-opacity=\"{:.3}\" clip-path=\"url(#{id})\"/>",
-                                HEIGHT - 2.0,
-                                x - 46.0 + p * (width + 46.0),
-                                HEIGHT - 2.0,
-                                0.22 * (1.0 - (2.0 * p - 1.0).abs())
-                            );
-                        }
-                        let _ = FLOURISH_MS;
-                        let base = face_y + (HEIGHT - 2.0) / 2.0 + 7.0;
-                        let (words_color, key_color) = if main {
-                            (ink, mix(ink, colors.accent, 0.4))
-                        } else {
-                            (mix(colors.text, colors.white, look.lit), colors.text_quiet)
-                        };
-                        text(
-                            &mut svg,
-                            x + 16.0,
-                            base,
-                            false,
-                            main,
-                            words_color,
-                            &action.words,
-                            None,
-                        );
-                        text(
-                            &mut svg,
-                            x + 16.0 + words_w + 14.0,
-                            base,
-                            true,
-                            false,
-                            key_color,
-                            key,
-                            None,
-                        );
-                        placed.push(Placed {
-                            key: action.key,
-                            left: x,
-                            right: x + width,
-                            middle,
-                        });
-                        x += width + 16.0;
-                    }
-                    'E' => {
-                        let width = 14.0 + words_w + 12.0 + key_w + 14.0;
-                        let base = middle + 7.0;
-                        let words_x = x + 14.0;
-                        let key_x = words_x + words_w + 12.0;
-                        let quiet = colors.text_quiet;
-                        let words_color = colors.text;
-                        // The block: the bar of the main action at rest, the
-                        // grown block when pointed at, drained to the right
-                        // after a release.
-                        let grown = if main {
-                            3.0 + (width - 3.0) * look.reveal
-                        } else {
-                            width * look.reveal
-                        };
-                        let (block_x, block_w) = match look.flourish {
-                            Some(p) => (x + width * p, width * (1.0 - p)),
-                            None => (x, grown),
-                        };
-                        let squeeze = look.dy_px;
-                        let fill = mix(colors.accent, colors.white, 0.25 * look.flash);
-                        if block_w > 0.5 {
-                            let _ = writeln!(
-                                svg,
-                                "<rect x=\"{block_x:.2}\" y=\"{:.2}\" width=\"{block_w:.2}\" height=\"{:.2}\" fill=\"{}\"/>",
-                                top + squeeze / 2.0,
-                                HEIGHT - squeeze,
-                                css(fill)
-                            );
-                        } else if main && look.flourish.is_none() {
-                            let _ = writeln!(
-                                svg,
-                                "<rect x=\"{x:.2}\" y=\"{top:.2}\" width=\"3\" height=\"{HEIGHT}\" fill=\"{}\"/>",
-                                css(colors.accent)
-                            );
-                        }
-                        let dy = squeeze / 2.0;
-                        text(
-                            &mut svg,
-                            words_x,
-                            base + dy,
-                            false,
-                            main,
-                            words_color,
-                            &action.words,
-                            None,
-                        );
-                        text(&mut svg, key_x, base + dy, true, false, quiet, key, None);
-                        if block_w > 0.5 {
-                            clips += 1;
-                            let id = format!("block{clips}");
-                            let _ = writeln!(
-                                svg,
-                                "<clipPath id=\"{id}\"><rect x=\"{block_x:.2}\" y=\"{top:.2}\" width=\"{block_w:.2}\" height=\"{HEIGHT}\"/></clipPath>"
-                            );
-                            text(
-                                &mut svg,
-                                words_x,
-                                base + dy,
-                                false,
-                                main,
-                                ink,
-                                &action.words,
-                                Some(&id),
-                            );
-                            text(
-                                &mut svg,
-                                key_x,
-                                base + dy,
-                                true,
-                                false,
-                                mix(ink, colors.accent, 0.4),
-                                key,
-                                Some(&id),
-                            );
-                        }
-                        placed.push(Placed {
-                            key: action.key,
-                            left: x,
-                            right: x + width,
-                            middle,
-                        });
-                        x += width + 16.0;
-                    }
-                    _ => {
-                        // F: a flat tile on the ground angle of the picture.
-                        // A square lying on the ground: its side is as long
-                        // as the key's print needs, so the print fits
-                        // inside the slanted tile.
-                        let side = ((key_w + 6.0) / 1.732 + 11.0).max(26.0);
-                        let (depth, along) = (side, side);
-                        let tile_w = 0.866 * (along + depth);
-                        let tile_h = 0.5 * (along + depth);
-                        let words_x = x;
-                        let tile_x = words_x + words_w + 14.0;
-                        let origin = Pt {
-                            x: tile_x + 0.866 * depth,
-                            y: middle - tile_h / 2.0 + look.dy_px * 0.0,
-                        };
-                        let corners = [
-                            origin,
-                            Pt {
-                                x: origin.x + 0.866 * along,
-                                y: origin.y + 0.5 * along,
-                            },
-                            Pt {
-                                x: origin.x + 0.866 * (along - depth),
-                                y: origin.y + 0.5 * (along + depth),
-                            },
-                            Pt {
-                                x: origin.x - 0.866 * depth,
-                                y: origin.y + 0.5 * depth,
-                            },
-                        ];
-                        let (rest, edge_rest) = if main {
-                            (colors.accent, mix(colors.accent, colors.white, 0.3))
-                        } else {
-                            (
-                                mix(colors.canvas, colors.white, 0.08),
-                                mix(colors.canvas, colors.white, 0.22),
-                            )
-                        };
-                        let fill = mix(
-                            mix(rest, colors.white, 0.08 * look.lit),
-                            black,
-                            0.4 * look.flash,
-                        );
-                        let edge = mix(edge_rest, mix(colors.white, colors.accent, 0.35), look.lit);
-                        let _ = writeln!(
-                            svg,
-                            "<polygon points=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linejoin=\"round\"/>",
-                            points(&corners),
-                            css(fill),
-                            css(edge),
-                            1.0 + 0.8 * look.lit
-                        );
-                        if let Some(p) = look.ring {
-                            let centre = pointer.unwrap_or(Pt {
-                                x: tile_x + tile_w / 2.0,
-                                y: middle,
-                            });
-                            let r = 6.0 + 52.0 * crate::anim::ease_out_cubic(p);
-                            let _ = writeln!(
-                                svg,
-                                "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{r:.2}\" ry=\"{:.2}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-opacity=\"{:.3}\"/>",
-                                centre.x,
-                                centre.y,
-                                r * 0.577,
-                                css(colors.accent),
-                                1.0 - p
-                            );
-                        }
-                        let base = middle + 7.0;
-                        let words_color = mix(colors.text, colors.white, look.lit);
-                        text(
-                            &mut svg,
-                            words_x,
-                            base,
-                            false,
-                            main,
-                            words_color,
-                            &action.words,
-                            None,
-                        );
-                        let key_color = if main { ink } else { colors.text_quiet };
-                        text(
-                            &mut svg,
-                            tile_x + (tile_w - key_w) / 2.0,
-                            middle + 5.5,
-                            true,
-                            false,
-                            key_color,
-                            key,
-                            None,
-                        );
-                        placed.push(Placed {
-                            key: action.key,
-                            left: x,
-                            right: tile_x + tile_w,
-                            middle,
-                        });
-                        x = tile_x + tile_w + 40.0;
-                    }
-                }
-            }
-        }
-        (svg, placed)
-    }
-
-    /// The picture by feature in the three ways to draw an action, into
-    /// `UND_PARTS_OUT/variants`: screen `b3` (nothing selected) and
-    /// `sel` (the first feature selected), each idle, pointed at and
-    /// pressed, for the look now (`N`, idle only) and the variants `A`,
-    /// `B` and `C`.
+    /// The buttons of the real app at real speed, for the clip the owner
+    /// sees: the picture's state, frame code and button timing run on the
+    /// wall clock, with a scripted pointer. Writes one SVG for each frame
+    /// into `UND_BUTTONS_OUT/frames` and `times.txt` (the seconds each
+    /// frame was made at). The picture of a web app and a server shows the
+    /// main button pointed at and pressed, a walk along a request with a
+    /// back button that cannot be pressed at the first stop, and the
+    /// picture of a command-line tool the same.
     #[test]
     #[ignore]
-    fn parts_svg_writes_the_action_variants() {
-        use crate::anim::button::{ButtonLook, PRESS_DEPTH_PX};
-        use crate::canvas::parts::{sample, PartsState};
-        use crate::canvas::parts_edit::EditKey;
-
-        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
-            eprintln!("UND_PARTS_OUT is not set: nothing to write");
-            return;
-        };
-        let out = PathBuf::from(out).join("variants");
-        std::fs::create_dir_all(&out).unwrap();
-        let theme = ThemeTokens::static_noir();
-        let colors = PartsColors::of(&theme);
-        let fonts = fonts_folder();
-        let measure = FontMeasure::new(&fonts);
-        let window = (1424.0_f32, 838.0_f32);
-        let (root, picture) = sample::explained("svg-variants", |_| {});
-        let mut state = PartsState::new();
-        state.open(&root, Some(picture.clone()));
-        assert!(state.show_by_feature());
-        let ratio = crate::theme_import::contrast_ratio(theme.text_secondary, theme.canvas_bg);
-        eprintln!("quiet text on the canvas: {ratio:.2}");
-        for screen in ["b3", "sel"] {
-            if screen == "sel" {
-                use crate::canvas::parts_edit::Answer;
-                assert!(matches!(state.edit_key(EditKey::Tab), Answer::Took));
-            }
-            let mode = state.mode_now();
-            let (scene, words) = mode.scene(&picture);
-            let input = FrameInput {
-                scene,
-                words,
-                camera: FIRST_CAMERA,
-                colors: &colors,
-                size: window,
-                t: 30.0,
-                reduce_motion: true,
-                pointer: None,
-                press: None,
-                follow: [None; 3],
-                mode: mode.with(&picture, window.0, true),
-            };
-            let frame = build_frame(&input, &measure);
-            let aim = if screen == "b3" {
-                ActionKey::Walk
-            } else {
-                ActionKey::Rename
-            };
-            let wanted = std::env::var("UND_PARTS_VARIANTS").unwrap_or("NABC".to_string());
-            for variant in wanted.chars() {
-                for status in ["idle", "pointed", "pressed"] {
-                    if variant == 'N' && status != "idle" {
-                        continue;
-                    }
-                    let mut ops = frame.ops.clone();
-                    let actions = take_actions(&mut ops);
-                    let look = |key: ActionKey| {
-                        if key != aim {
-                            return ButtonLook::default();
-                        }
-                        match status {
-                            "pointed" => ButtonLook {
-                                lit: 1.0,
-                                reveal: 1.0,
-                                ..ButtonLook::default()
-                            },
-                            "pressed" => ButtonLook {
-                                lit: 1.0,
-                                reveal: 1.0,
-                                flash: 1.0,
-                                edge: 1.0,
-                                dy_px: PRESS_DEPTH_PX,
-                                flourish: None,
-                                ring: Some(0.4),
-                            },
-                            _ => ButtonLook::default(),
-                        }
-                    };
-                    let extra = if variant == 'N' {
-                        ops = frame.ops.clone();
-                        String::new()
-                    } else {
-                        variant_svg(variant, &actions, &look, &colors, &measure, None).0
-                    };
-                    let svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts)
-                        .replace("</svg>\n", &format!("{extra}</svg>\n"));
-                    std::fs::write(out.join(format!("{screen}-{variant}-{status}.svg")), svg)
-                        .unwrap();
-                }
-            }
-        }
-    }
-
-    /// One press of a button, played through the app's own state, frame
-    /// code and `ButtonTracker`, 30 frames a second, one SVG a frame into
-    /// `UND_PARTS_OUT/press-<variant>`. The pointer arrives at "walk me
-    /// through it", presses and lets go; the walk starts in the frame of
-    /// the release. Then the pointer goes to "next", presses and lets go;
-    /// the stop changes in the frame of the release, and the button comes
-    /// back with its settle in view (the button that starts the walk is
-    /// replaced by the walk's own row).
-    #[test]
-    #[ignore]
-    fn parts_svg_writes_the_press_clips() {
-        use crate::anim::button::{ButtonEvent, ButtonFeel, ButtonTracker, WIPE_IN_MS};
-        use crate::anim::{ease_out_cubic, CAMERA_GLIDE_MS};
-        use crate::canvas::parts::WayAt;
-        use crate::canvas::parts::{sample, ModeNow, PartsState};
+    fn buttons_svg_writes_the_clip() {
+        use crate::canvas::parts::{PartsClick, PartsState, PRESS_DOWN};
+        use crate::canvas::parts_commands::tests::{folder, picture_of};
+        use crate::canvas::parts_frame::{build_frame, ActionKey, FrameInput, Target};
         use gpui::{point, px};
+        use std::time::Duration;
 
-        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
-            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
             return;
         };
+        let out = PathBuf::from(out);
+        let frames_dir = out.join("frames");
+        let _ = std::fs::remove_dir_all(&frames_dir);
+        std::fs::create_dir_all(&frames_dir).unwrap();
         let theme = ThemeTokens::static_noir();
         let colors = PartsColors::of(&theme);
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
         let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
-        let (root, picture) = sample::explained("svg-press", |_| {});
+
         const FPS: f32 = 30.0;
-        let glide = CAMERA_GLIDE_MS as f32 / 1000.0;
-        // Seconds: the pointer goes to the first button, presses, lets
-        // go; then goes to the second, presses, lets go.
-        let (move1, down1, up1) = (0.15_f32, 0.95_f32, 1.07_f32);
-        let (move2, down2, up2) = (1.85_f32, 2.55_f32, 2.67_f32);
-        let total = (4.0 * FPS) as usize;
-        let ease = |a: f32| {
-            let a = a.clamp(0.0, 1.0);
-            a * a * (3.0 - 2.0 * a)
-        };
-        let once = |t: f32, at: f32| (t * FPS).round() == (at * FPS).round();
 
-        let wanted = std::env::var("UND_PARTS_VARIANTS").unwrap_or("ABC".to_string());
-        for variant in wanted.chars() {
-            let frames_dir = PathBuf::from(&out).join(format!("press-{variant}"));
-            let _ = std::fs::remove_dir_all(&frames_dir);
-            std::fs::create_dir_all(&frames_dir).unwrap();
-            let mut state = PartsState::new();
-            state.open(&root, Some(picture.clone()));
-            assert!(state.show_by_feature());
-            let mut tracker: ButtonTracker<ActionKey> =
-                ButtonTracker::with_feel(if variant == 'E' {
-                    ButtonFeel {
-                        point_in_ms: WIPE_IN_MS,
-                        spent_by_release: true,
+        /// The reel: the wall clock, the frames made, and what the pointer
+        /// and the buttons are doing.
+        struct Reel<'a> {
+            frames_dir: PathBuf,
+            began: Instant,
+            times: Vec<f32>,
+            pending: Option<(ActionKey, Instant)>,
+            pointer: Option<Pt>,
+            reel: (&'a PartsColors, &'a ThemeTokens, &'a Path, &'a FontMeasure),
+            windows: ((f32, f32), (f32, f32)),
+        }
+
+        impl Reel<'_> {
+            /// The frame of `state` now, at its time on the wall clock.
+            fn frame(&mut self, state: &mut PartsState, root: &Path) {
+                let (colors, theme, fonts, measure) = self.reel;
+                let (window, narrow) = self.windows;
+                let picture = state.picture(root).expect("the picture");
+                // The wall clock sets the pace: a frame every 1/30 s.
+                let due = self.began + Duration::from_secs_f32(self.times.len() as f32 / FPS);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                // An action runs when its button has gone down.
+                if let Some((key, at)) = self.pending {
+                    if at.elapsed() >= PRESS_DOWN {
+                        self.pending = None;
+                        run(state, root, key);
                     }
+                }
+                let t = state.seconds();
+                let room = if state.follow.is_some() {
+                    narrow
                 } else {
-                    ButtonFeel::default()
-                });
-            let mut placed: Vec<Placed> = Vec::new();
-            let mut pointer: Pt = point(window.0 * 0.66, window.1 * 0.52);
-            let mut from = pointer;
-            let mut aim: Option<Pt> = None;
-            let mut step: Option<(f32, Option<usize>)> = None;
-            let mut reframe: Option<(f32, f32)> = None;
-            let mut walked: Option<(WayAt, f32)> = None;
-            let mut events: Vec<String> = Vec::new();
-            let center_of = |placed: &[Placed], key: ActionKey| {
-                placed.iter().find(|p| p.key == key).map(|p| {
-                    let (x0, y0, x1, y1) = p.hit();
-                    point((x0 + x1) / 2.0, (y0 + y1) / 2.0)
-                })
-            };
-
-            for i in 0..total {
-                let t = i as f32 / FPS;
-                let now_ms = t * 1000.0;
-                // The hand.
-                for (begin, key) in [(move1, ActionKey::Walk), (move2, ActionKey::Next)] {
-                    if once(t, begin) {
-                        from = pointer;
-                        aim = center_of(&placed, key);
-                        assert!(aim.is_some(), "the button {key:?} is on the screen");
-                    }
-                    if t >= begin && t < begin + 0.6 {
-                        if let Some(to) = aim {
-                            let k = ease((t - begin) / 0.55);
-                            pointer =
-                                point(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k);
-                        }
-                    }
-                }
-                let over = action_at(&placed, pointer);
-                let mut fired = tracker.pointer_moved(over, now_ms, false);
-                if once(t, down1) || once(t, down2) {
-                    fired.extend(tracker.mouse_down(over, now_ms, |_| true));
-                }
-                if once(t, up1) || once(t, up2) {
-                    fired.extend(tracker.mouse_up(over, now_ms));
-                }
-                for event in fired {
-                    events.push(format!("{t:.2}s {event:?}"));
-                    match event {
-                        ButtonEvent::Released(ActionKey::Walk) => {
-                            assert!(state.run_feature_action(ActionKey::Walk));
-                            step = Some((t, None));
-                            reframe = Some((window.0, t));
-                            walked = state.follow.map(|follow| (follow.way, t));
-                        }
-                        ButtonEvent::Released(ActionKey::Next) => {
-                            let before = state.follow.map(|follow| follow.stop);
-                            assert!(state.step(1));
-                            step = Some((t, before));
-                        }
-                        _ => {}
-                    }
-                }
-                let following = state.follow.is_some();
-                let room = if following { narrow } else { window };
-                let mode = ModeNow {
-                    selected: None,
-                    by_feature: state.by_feature,
-                    follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
-                        (follow.way, follow.stop, t - since, came_from)
-                    }),
-                    reframe: reframe
-                        .map(|(from, since)| (from, (t - since) / glide))
-                        .filter(|(_, share)| *share < 1.0),
-                    next_request: false,
-                    found: None,
-                    walk_view: walked.map(|(at, since)| {
-                        (
-                            at,
-                            state.follow.map_or(0, |follow| follow.stop),
-                            ease_out_cubic((t - since) / glide),
-                        )
-                    }),
-                    edit: None,
-                    hiding: None,
-                    closing: None,
+                    window
                 };
+                let mode = state.mode_now();
                 let (scene, words) = mode.scene(&picture);
                 let follow = state.memo.borrow().follow();
                 let input = FrameInput {
                     scene,
                     words,
                     camera: state.camera_now(),
-                    colors: &colors,
+                    colors,
                     size: room,
-                    t: 30.0 + t,
+                    t,
                     reduce_motion: false,
-                    pointer: None,
-                    press: None,
+                    pointer: state
+                        .pointer_for_frame()
+                        .map(|p| point(f32::from(p.x), f32::from(p.y))),
+                    press: state.press_now(),
                     follow,
                     mode: mode.with(&picture, room.0, false),
                 };
-                let frame = build_frame(&input, &measure);
-                let dt = if i == 0 { 0.0 } else { 1.0 / FPS };
-                state.memo.borrow_mut().take_dt(
-                    frame.view,
-                    frame.hits.clone(),
-                    frame.notes.clone(),
-                    point(0.0, 0.0),
-                    false,
-                    room,
-                    dt,
-                );
-                let mut ops = frame.ops.clone();
-                let actions = take_actions(&mut ops);
-                let (extra, now_placed) = variant_svg(
-                    variant,
-                    &actions,
-                    &|key| tracker.look(key, now_ms, false),
-                    &colors,
-                    &measure,
-                    Some(pointer),
-                );
-                placed = now_placed;
-                let mut svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts);
+                let frame = build_frame(&input, measure);
+                {
+                    let mut memo = state.memo.borrow_mut();
+                    memo.cannot = frame.cannot.clone();
+                    memo.take_dt(
+                        frame.view,
+                        frame.hits.clone(),
+                        frame.notes.clone(),
+                        point(0.0, 0.0),
+                        false,
+                        room,
+                        1.0 / FPS,
+                    );
+                }
+                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, fonts);
                 if let Some(following) = input.mode.following {
                     let (panel, _) = build_panel(
                         &PanelInput {
                             following,
-                            colors: &colors,
+                            colors,
                             size: (PANEL_WIDTH, window.1),
                             reduce_motion: false,
                         },
-                        &measure,
+                        measure,
                     );
                     svg = with_panel(
                         svg,
@@ -2526,22 +1755,171 @@ mod tests {
                         crate::canvas::parts_frame::color(theme.surface_sheet),
                     );
                 }
-                // The pointer is a hand over a button and only there.
-                let cursor = if over.is_some() {
-                    "M-1 -1 C-1 -3 1 -3 1 -1 L1 6 L1 4 C1 2.5 3.5 2.5 3.5 4 L3.5 5 C3.5 3.5 6 3.5 6 5 L6 6 C6 4.6 8.5 4.6 8.5 6 L8.5 14 C8.5 17.5 6.5 19.5 3.5 19.5 L1 19.5 C-1.5 19.5 -2.6 18 -3.6 16 L-6.5 10.5 C-7.2 9 -5.6 8.2 -4.6 9.2 L-1 12.5 Z"
-                } else {
-                    "M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z"
-                };
-                let arrow = format!(
-                    "<g transform=\"translate({:.1} {:.1}) scale(1.1)\"><path d=\"{cursor}\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/></g>\n",
-                    pointer.x, pointer.y
-                );
-                let end = svg.rfind("</svg>").unwrap();
-                svg.insert_str(end, &format!("{extra}{arrow}"));
-                std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
-                let _ = px(0.0);
+                if let Some(p) = self.pointer {
+                    let hand = state.over_button();
+                    let glyph = if hand {
+                        "<path d=\"M5 0 C6.2 0 7 .9 7 2 L7 9.2 L7.8 9.2 C8.6 8.7 9.8 9 10 10 L11 10 C11.8 9.7 13 10.1 13.1 11.1 L14 11.1 C14.8 10.8 16 11.2 16 12.2 L16 17 C16 20 14.2 22.6 11.6 22.6 L7.6 22.6 C5.8 22.6 4.6 21.7 3.6 20.3 L.4 14.9 C-.2 13.9 1 12.7 2 13.5 L3.2 14.6 L3.2 2 C3.2 .9 4 0 5 0 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>"
+                    } else {
+                        "<path d=\"M0 0 L0 17 L4.5 13 L8 20.5 L10.6 19.4 L7.2 12 L12.5 12 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>"
+                    };
+                    let shift = if hand { -5.0 } else { 0.0 };
+                    let end = svg.rfind("</svg>").unwrap();
+                    svg.insert_str(
+                        end,
+                        &format!(
+                            "<g transform=\"translate({} {})\">{glyph}</g>\n",
+                            p.x + shift,
+                            p.y
+                        ),
+                    );
+                }
+                let n = self.times.len();
+                std::fs::write(self.frames_dir.join(format!("f{n:05}.svg")), svg).unwrap();
+                self.times.push(self.began.elapsed().as_secs_f32());
             }
-            std::fs::write(frames_dir.join("events.txt"), events.join("\n")).unwrap();
+
+            /// Frames for `secs` seconds.
+            fn hold(&mut self, state: &mut PartsState, root: &Path, secs: f32) {
+                for _ in 0..(secs * FPS).round() as usize {
+                    self.frame(state, root);
+                }
+            }
+
+            /// The pointer glides to `to` in `secs` seconds, eased.
+            fn glide(&mut self, state: &mut PartsState, root: &Path, to: Pt, secs: f32) {
+                let from = self.pointer.unwrap_or(point(to.x - 160.0, to.y + 90.0));
+                let count = (secs * FPS).round().max(1.0) as usize;
+                for i in 1..=count {
+                    let a = i as f32 / count as f32;
+                    let k = a * a * (3.0 - 2.0 * a);
+                    let at = point(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k);
+                    self.pointer = Some(at);
+                    state.pointer_moved(point(px(at.x), px(at.y)), false);
+                    self.frame(state, root);
+                }
+            }
+
+            /// The middle of the button of `key` in the last frame.
+            fn centre(&self, state: &PartsState, key: ActionKey) -> Option<Pt> {
+                let memo = state.memo.borrow();
+                let hit = memo
+                    .hits
+                    .iter()
+                    .find(|hit| hit.target == Target::Key(key))?;
+                Some(point(
+                    hit.area.origin.x + hit.area.size.width / 2.0,
+                    hit.area.origin.y + hit.area.size.height / 2.0,
+                ))
+            }
+
+            /// The mouse button goes down on the pointer, stays `down`
+            /// seconds and comes up: a click, as `parts_released` and
+            /// `press_action` handle it.
+            fn click(&mut self, state: &mut PartsState, root: &Path, down: f32) {
+                let at = self.pointer.expect("a pointer");
+                let place = point(px(at.x), px(at.y));
+                state.press_at(place);
+                self.hold(state, root, down);
+                if let PartsClick::Target(Some(Target::Key(key))) = state.release(place) {
+                    if !state.can_press(key) {
+                        state.button_cannot(key);
+                    } else if matches!(key, ActionKey::Next | ActionKey::Back) {
+                        state.key_down(key);
+                        run(state, root, key);
+                    } else if state.key_down(key) {
+                        self.pending = Some((key, Instant::now()));
+                    }
+                }
+            }
         }
+
+        /// What a button's action does, as `run_action` does it.
+        fn run(state: &mut PartsState, root: &Path, key: ActionKey) {
+            match key {
+                ActionKey::Main | ActionKey::FollowCommand => {
+                    let first = state.picture(root).and_then(|p| p.first_way());
+                    if let Some(bridge) = first {
+                        state.start_following(bridge);
+                    }
+                }
+                ActionKey::Next => {
+                    state.step(1);
+                }
+                ActionKey::Back => {
+                    state.step(-1);
+                }
+                _ => {}
+            }
+        }
+
+        let mut reel = Reel {
+            frames_dir: frames_dir.clone(),
+            began: Instant::now(),
+            times: Vec::new(),
+            pending: None,
+            pointer: None,
+            reel: (&colors, &theme, &fonts, &measure),
+            windows: (window, narrow),
+        };
+
+        // One walk along a request: the main button pointed at and
+        // pressed, then back at the first stop (it cannot be pressed),
+        // next, next, back.
+        let play =
+            |reel: &mut Reel, root: &Path, picture: PartsPicture, other: Option<ActionKey>| {
+                let mut state = PartsState::new();
+                state.open(root, Some(picture));
+                let main = |reel: &Reel, state: &PartsState| {
+                    reel.centre(state, ActionKey::Main)
+                        .or_else(|| reel.centre(state, ActionKey::FollowCommand))
+                        .expect("a main button")
+                };
+                reel.pointer = None;
+                reel.hold(&mut state, root, 1.6);
+                if let Some(other) = other {
+                    let at = reel.centre(&state, other).expect("the other button");
+                    reel.glide(&mut state, root, at, 0.7);
+                    reel.hold(&mut state, root, 0.9);
+                }
+                let at = main(reel, &state);
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 1.0);
+                // Away from it and back: the light goes and comes.
+                reel.glide(&mut state, root, point(at.x - 140.0, at.y - 110.0), 0.5);
+                reel.hold(&mut state, root, 0.3);
+                let at = main(reel, &state);
+                reel.glide(&mut state, root, at, 0.4);
+                reel.hold(&mut state, root, 0.4);
+                reel.click(&mut state, root, 0.3);
+                reel.hold(&mut state, root, 1.8);
+                // The walk.
+                let at = reel.centre(&state, ActionKey::Back).expect("back");
+                reel.glide(&mut state, root, at, 0.6);
+                reel.hold(&mut state, root, 0.5);
+                reel.click(&mut state, root, 0.2);
+                reel.hold(&mut state, root, 0.9);
+                for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
+                    let at = reel.centre(&state, key).expect("a step button");
+                    reel.glide(&mut state, root, at, 0.5);
+                    reel.hold(&mut state, root, 0.4);
+                    reel.click(&mut state, root, 0.2);
+                    reel.hold(&mut state, root, 1.0);
+                }
+                reel.hold(&mut state, root, 0.6);
+            };
+
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-clip");
+        play(&mut reel, &root, picture, None);
+        let root = folder("und");
+        let picture = picture_of(&root, "und");
+        play(&mut reel, &root, picture, Some(ActionKey::OtherCommands));
+
+        let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+        std::fs::write(out.join("times.txt"), times).unwrap();
+        eprintln!(
+            "wrote {} frames in {:.1} s",
+            reel.times.len(),
+            reel.times.last().copied().unwrap_or(0.0)
+        );
     }
 }

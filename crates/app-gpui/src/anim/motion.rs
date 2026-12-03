@@ -8,7 +8,7 @@
 //! that moves also takes `reduce_motion`. With "Motion: Less" on:
 //! - an arrival (rise, line, words, count, keys, flash) is at its end state
 //!   at any time,
-//! - the two idle moves (breathing, bridge light) stay still,
+//! - the idle move (the bridge light) stays still,
 //! - nothing counts as still moving.
 //!
 //! The caller reads the switch (`platform::reduce_motion_enabled()`) and
@@ -275,7 +275,7 @@ impl Timeline {
 // The clip's timing
 // ---------------------------------------------------------------------------
 
-/// When the idle moves (breathing, bridge light) begin.
+/// When the idle moves (the bridge light) begin.
 pub const IDLE_START: f32 = 4.7;
 /// When the build is done: the last key has arrived.
 pub const BUILD_END: f32 = 4.68;
@@ -644,63 +644,9 @@ pub fn key_drop(t: f32, index: usize, reduce_motion: bool) -> KeyArrival {
     }
 }
 
-const PRESS_DOWN_LEN: f32 = 0.09;
-const PRESS_UP_LEN: f32 = 0.16;
-/// How far a pressed cap goes down, in pixels.
-pub const PRESS_DEPTH_PX: f32 = 3.0;
-
-/// A keycap pressed at `start`: goes down in 90 ms, comes back in 160 ms
-/// (both ease-out). Returns 0 (up) to 1 (all the way down). Multiply by
-/// `PRESS_DEPTH_PX` for the cap's offset. With `reduce_motion` it stays 0:
-/// the end state of a press is the key up again.
-pub fn keycap_press(t: f32, start: f32, reduce_motion: bool) -> f32 {
-    if reduce_motion || t <= start {
-        return 0.0;
-    }
-    let u = t - start;
-    if u < PRESS_DOWN_LEN {
-        out(u / PRESS_DOWN_LEN)
-    } else {
-        1.0 - out(span(u, PRESS_DOWN_LEN, PRESS_UP_LEN))
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Idle: breathing and bridge light
+// Idle: bridge light
 // ---------------------------------------------------------------------------
-
-/// Seconds for one breath of the main key.
-pub const BREATH_PERIOD: f32 = 2.6;
-/// How far the cap lifts at the top of a breath, in pixels.
-pub const BREATH_LIFT_PX: f32 = 1.5;
-/// How much the cap mixes toward white at the top of a breath.
-pub const BREATH_BRIGHTEN: f32 = 0.07;
-
-/// The main key's breath at one moment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Breath {
-    /// Pixels the cap is lifted, 0 to 1.5.
-    pub lift_px: f32,
-    /// Share to mix the cap color toward white, 0 to 0.07.
-    pub brighten: f32,
-}
-
-/// The slow breathing of the main key, from `IDLE_START`: a smooth cycle of
-/// 2.6 s (cosine, so it starts and ends at rest and has no jump). Before the
-/// idle start, and with `reduce_motion`, it is 0 lift and normal brightness.
-pub fn breathing(t: f32, reduce_motion: bool) -> Breath {
-    if reduce_motion || t < IDLE_START {
-        return Breath {
-            lift_px: 0.0,
-            brighten: 0.0,
-        };
-    }
-    let b = (1.0 - (2.0 * PI * (t - IDLE_START) / BREATH_PERIOD).cos()) / 2.0;
-    Breath {
-        lift_px: BREATH_LIFT_PX * b,
-        brighten: BREATH_BRIGHTEN * b,
-    }
-}
 
 /// Seconds for one trip of a light along a bridge.
 pub const LIGHT_TRIP: f32 = 1.4;
@@ -1141,64 +1087,6 @@ mod tests {
     }
 
     #[test]
-    fn keycap_goes_down_in_90_ms_and_back_in_160_ms() {
-        let s = 1.0;
-        assert!(near(keycap_press(s - 1.0, s, false), 0.0));
-        assert!(near(keycap_press(s, s, false), 0.0));
-        let half = keycap_press(s + 0.045, s, false);
-        assert!(half > 0.5 && half < 1.0);
-        assert!(near(keycap_press(s + 0.09, s, false), 1.0));
-        let back = keycap_press(s + 0.09 + 0.08, s, false);
-        assert!(back > 0.0 && back < 0.5);
-        assert!(near(keycap_press(s + 0.25, s, false), 0.0));
-        assert!(near(keycap_press(s + 9.0, s, false), 0.0));
-        // Down goes up in value, then back goes down in value.
-        let mut last = 0.0;
-        for i in 0..=90 {
-            let v = keycap_press(s + i as f32 * 0.001, s, false);
-            assert!(v >= last - 1e-4);
-            last = v;
-        }
-        for i in 90..=250 {
-            let v = keycap_press(s + i as f32 * 0.001, s, false);
-            assert!(v <= last + 1e-4);
-            last = v;
-        }
-        assert!(near(keycap_press(s + 0.09, s, true), 0.0));
-    }
-
-    #[test]
-    fn breathing_is_a_2_6_second_cycle_with_the_stated_size() {
-        let at = |dt: f32| breathing(IDLE_START + dt, false);
-        let rest = at(0.0);
-        assert!(near(rest.lift_px, 0.0) && near(rest.brighten, 0.0));
-        let top = at(1.3);
-        assert!(near(top.lift_px, 1.5) && near(top.brighten, 0.07));
-        let back = at(2.6);
-        assert!(near(back.lift_px, 0.0));
-        let again = at(2.6 + 1.3);
-        assert!(near(again.lift_px, 1.5));
-        let mut max = 0.0f32;
-        for i in 0..=520 {
-            let b = at(i as f32 * 0.01);
-            assert!(b.lift_px >= -EPS && b.lift_px <= 1.5 + EPS);
-            assert!(b.brighten >= -EPS && b.brighten <= 0.07 + EPS);
-            max = max.max(b.lift_px);
-        }
-        assert!(max > 1.49);
-        // Before idle it is still.
-        assert!(near(breathing(1.0, false).lift_px, 0.0));
-    }
-
-    #[test]
-    fn breathing_with_less_motion_stays_still_at_normal_brightness() {
-        for i in 0..100 {
-            let b = breathing(IDLE_START + i as f32 * 0.1, true);
-            assert!(near(b.lift_px, 0.0) && near(b.brighten, 0.0));
-        }
-    }
-
-    #[test]
     fn bridge_light_travels_then_pauses() {
         // Not before idle.
         assert!(bridge_light(IDLE_START - 0.01, 0, false).is_none());
@@ -1266,7 +1154,6 @@ mod tests {
             assert!(near(note_arrival(t, true).words.opacity, 1.0));
             assert!(near(key_drop(t, 0, true).drop_px, 0.0));
             assert!(near(bridge_flash(t, 0, true), 0.0));
-            assert!(near(keycap_press(t, 0.0, true), 0.0));
             assert_eq!(count_up(t, 4, true).shown, 4);
             assert!(!build_still_moving(t, true));
             assert!(!picture_still_moving(t, true));

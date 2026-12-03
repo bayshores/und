@@ -19,8 +19,8 @@ use und_core::view::GraphIndex;
 
 use crate::anim::motion::{bridge_light, key_drop, span, BridgeLight, IDLE_START, LIGHT_TRIP};
 use crate::anim::{ease_out_cubic, lerp};
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_frame::{
     brighten, lay_out, mix, request_words, text_ops, DrawOp, Measure, PartsColors, Piece, Thing,
 };

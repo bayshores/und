@@ -72,6 +72,7 @@ impl ShellWindow {
             reduce_motion,
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
+            over_button: self.parts.over_button(),
             mode: self.parts.mode_now(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
@@ -590,11 +591,18 @@ impl ShellWindow {
         PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
-    /// A key of the action row goes down: its cap goes down at once, and
-    /// its action runs when the cap is down.
-    /// Its sound plays as the cap goes down, not when the action runs a
-    /// moment later.
+    /// A button is pressed, by its key or by a click: it goes down at once,
+    /// and its action runs when it is down. One code path for both, so a
+    /// click does what the key does. Its sound plays as the button goes
+    /// down, not when the action runs a moment later. An action that
+    /// cannot be done shakes its button and plays the "cannot" sound.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        if !self.parts.can_press(key) {
+            self.parts.button_cannot(key);
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
         let fresh = self.parts.key_down(key);
         // A step along the way runs at once, also while the key is held:
         // the step has motion of its own.

@@ -713,6 +713,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_button_of_the_commands_picture_is_where_it_is_drawn_and_none_overlap() {
+        use crate::canvas::parts_buttons::button_faults;
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let mut faults = Vec::new();
+        let mut buttons = 0;
+        for (name, picture) in pictures() {
+            for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let frame = frame_of(&picture, room, 12.0, false, &colors, &measure);
+                buttons += frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, DrawOp::Button { .. }))
+                    .count();
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    &format!("{name} at {room:?}"),
+                ));
+            }
+        }
+        assert!(buttons >= 2, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
     fn the_picture_says_what_board_a3_says() {
         let colors = PartsColors::of(&ThemeTokens::static_noir());
         let measure = FontMeasure::new(&fonts_folder());
@@ -863,7 +890,7 @@ pub(crate) mod tests {
                 // The grounds' names.
                 assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
                 assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
-                // The main key: Enter, "follow one command".
+                // The main key: Enter, "follow".
                 let keys: Vec<Thing> = frame
                     .ops
                     .iter()
@@ -878,7 +905,7 @@ pub(crate) mod tests {
                 assert_eq!(keys, want, "{name}");
                 assert_eq!(
                     said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),
-                    "follow one command"
+                    "follow"
                 );
                 assert_eq!(ActionKey::FollowCommand.label(), "Enter");
                 // The notes, each with its place in the mono face.

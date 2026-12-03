@@ -14,8 +14,6 @@ use crate::state::ActiveTab;
 pub mod motion;
 
 // How a button feels: pointing, pressing, letting go, and its events.
-// Only the tests and the clips use it until the buttons take it (#311).
-#[allow(dead_code)]
 pub mod button;
 
 /// Fixed width of each tab button inside the centered toolbar capsule so

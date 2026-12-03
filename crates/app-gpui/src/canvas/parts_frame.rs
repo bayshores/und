@@ -20,17 +20,21 @@ use und_core::layout_stack::StackProjection;
 use und_core::parts::PartKind;
 use und_core::view::GraphIndex;
 
+use crate::anim::button::ButtonBeat;
 use crate::anim::motion::{
-    accent_sweep, block_rise, block_rise_start, breathing, bridge_grow, bridge_light,
-    ground_settle, key_drop, keycap_press, note_arrival, span, word_arrival, GROUND_SETTLE_PX,
-    TOP_LINE_WORDS,
+    accent_sweep, block_rise, block_rise_start, bridge_grow, bridge_light, ground_settle, key_drop,
+    note_arrival, span, word_arrival, GROUND_SETTLE_PX, TOP_LINE_WORDS,
 };
-use crate::canvas::draw::key::{
-    key_width, Axes, Faces, KeyColors, KeyPalette, KeyState, KEY_DEPTH,
+use crate::canvas::draw::button::{
+    ButtonColors, ButtonDrawing, EDGE as BUTTON_EDGE, HEIGHT as BUTTON_HEIGHT,
 };
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
+use crate::canvas::draw::Faces;
+use crate::canvas::parts_buttons::{
+    button_ops, ButtonPlan, ButtonsNow, GAP as BUTTON_GAP, ROW_ABOVE, ROW_BELOW,
+};
 use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
@@ -134,8 +138,12 @@ pub enum Thing {
     Tag(usize),
     Note(NoteKind),
     TopLine,
+    /// A button of the action row (`canvas::parts_buttons`).
     Key(ActionKey),
+    /// The short words on a button that has no mark.
     KeyWords(ActionKey),
+    /// The key shown above a button while it is pointed at.
+    KeyHint(ActionKey),
     /// The quiet words after a key's own: the agent and the tokens.
     KeyTail(ActionKey),
     /// The numbered flag on stop number `n` of a followed request.
@@ -297,8 +305,41 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 }
 
 impl ActionKey {
-    /// Its sound, played as its cap goes down: what the action is about
-    /// to do.
+    /// Every action, in the order they are declared.
+    #[cfg(test)]
+    pub const ALL: [ActionKey; 28] = [
+        ActionKey::Main,
+        ActionKey::Open,
+        ActionKey::FollowThis,
+        ActionKey::Quiz,
+        ActionKey::Building,
+        ActionKey::Next,
+        ActionKey::Back,
+        ActionKey::Done,
+        ActionKey::NextRequest,
+        ActionKey::NextCommand,
+        ActionKey::OpenFound,
+        ActionKey::Pin,
+        ActionKey::Unpin,
+        ActionKey::Update,
+        ActionKey::Later,
+        ActionKey::Walk,
+        ActionKey::Exact,
+        ActionKey::ByFeature,
+        ActionKey::GotIt,
+        ActionKey::WalkThis,
+        ActionKey::Rename,
+        ActionKey::Hide,
+        ActionKey::KeepName,
+        ActionKey::Move,
+        ActionKey::PutHere,
+        ActionKey::PutBack,
+        ActionKey::FollowCommand,
+        ActionKey::OtherCommands,
+    ];
+
+    /// Its sound, played as its button goes down: what the action is
+    /// about to do.
     pub fn sound(self) -> crate::sound::Moment {
         use crate::sound::Moment;
         match self {
@@ -357,9 +398,9 @@ impl ActionKey {
 
     pub fn words(self) -> &'static str {
         match self {
-            ActionKey::Main => "follow one request",
+            ActionKey::Main => "follow",
             ActionKey::Open => "show me its code",
-            ActionKey::FollowThis => "follow this request",
+            ActionKey::FollowThis => "follow",
             ActionKey::Quiz => "quiz me",
             ActionKey::Building => "show the building",
             ActionKey::Next => "next",
@@ -372,23 +413,23 @@ impl ActionKey {
             ActionKey::Unpin => "unpin it",
             ActionKey::Update => "update it",
             ActionKey::Later => "later",
-            ActionKey::Walk => "walk me through it",
+            ActionKey::Walk => "how it works",
             ActionKey::Exact => "show the exact picture",
             ActionKey::ByFeature => "show what it does",
             ActionKey::GotIt => "got it",
-            ActionKey::WalkThis => "walk me through it",
+            ActionKey::WalkThis => "how it works",
             ActionKey::Rename => "rename it",
             ActionKey::Hide => "hide it",
             ActionKey::KeepName => "keep this name",
-            ActionKey::Move => "move it to another feature",
+            ActionKey::Move => "move",
             ActionKey::PutHere => "put it here",
-            ActionKey::PutBack => "put it back",
-            ActionKey::FollowCommand => "follow one command",
+            ActionKey::PutBack => "put back",
+            ActionKey::FollowCommand => "follow",
             ActionKey::OtherCommands => "show the other commands",
         }
     }
 
-    /// The key of the row that is bold and breathes.
+    /// The main action of its row: a light button in place of a dark one.
     pub fn is_main(self) -> bool {
         matches!(
             self,
@@ -469,13 +510,10 @@ pub enum DrawOp {
         halo: Option<Hsla>,
         what: Thing,
     },
-    /// An angled keycap (`canvas::draw::key`).
-    Key {
-        axes: Axes,
-        origin: Pt,
-        label: &'static str,
-        state: KeyState,
-        palette: Box<KeyPalette>,
+    /// A round or capsule button (`canvas::draw::button`): the shapes are
+    /// worked out here, the painter only hands them on.
+    Button {
+        drawing: Box<ButtonDrawing>,
         what: Thing,
     },
 }
@@ -489,7 +527,7 @@ impl DrawOp {
             | DrawOp::Ellipse { what, .. }
             | DrawOp::Rect { what, .. }
             | DrawOp::Text { what, .. }
-            | DrawOp::Key { what, .. } => *what,
+            | DrawOp::Button { what, .. } => *what,
         }
     }
 }
@@ -940,7 +978,7 @@ pub struct PartsColors {
     pub white: Hsla,
     /// A stop already passed while following a request.
     pub success: Hsla,
-    pub keys: KeyPalette,
+    pub buttons: ButtonColors,
 }
 
 pub(crate) fn color(value: u32) -> Hsla {
@@ -1039,43 +1077,9 @@ impl PartsColors {
             ThemeMode::Dark => white.opacity(alpha),
             ThemeMode::Light => color(0x000000).opacity(alpha * 0.6),
         };
-        // The keys: the main one light, the others dark, both with the
-        // cool tint of the picture.
-        let cap_main = mix(text, web_app, 0.3);
-        let base_main = mix(cap_main, canvas, 0.3);
-        let plain = |share: f32| mix(canvas, web_app, share);
-        let keys = KeyPalette {
-            main: KeyColors {
-                base: Faces {
-                    top: base_main,
-                    left: mix(cap_main, canvas, 0.43),
-                    right: mix(cap_main, canvas, 0.55),
-                    edge: edge(0.33),
-                },
-                cap: Faces {
-                    top: cap_main,
-                    left: mix(cap_main, canvas, 0.15),
-                    right: mix(cap_main, canvas, 0.27),
-                    edge: edge(0.6),
-                },
-                label: canvas,
-            },
-            plain: KeyColors {
-                base: Faces {
-                    top: plain(0.12),
-                    left: plain(0.09),
-                    right: plain(0.05),
-                    edge: edge(0.16),
-                },
-                cap: Faces {
-                    top: plain(0.2),
-                    left: plain(0.15),
-                    right: plain(0.11),
-                    edge: edge(0.22),
-                },
-                label: text,
-            },
-        };
+        // The buttons: the main one light, the others the canvas with a
+        // white edge, as the tag pills.
+        let buttons = ButtonColors::of(canvas, text, color(theme.text_secondary), mode);
         // The grounds and slabs take the cool tint of the board for every
         // part: a server ground in its warm color would compete with its
         // blocks. A bridge carries the web app's blue with the bridge's
@@ -1102,7 +1106,7 @@ impl PartsColors {
             light: mix(bridge_word, white, 0.7),
             white,
             success: color(theme.accent_success),
-            keys,
+            buttons,
         }
     }
 
@@ -1182,6 +1186,9 @@ pub struct PartsMode<'a> {
     /// The picture of a command-line tool, with its words
     /// (`parts_commands`).
     pub commands: Option<&'a CommandWords>,
+    /// What the pointer is doing to each button it has touched lately
+    /// (`anim::button::ButtonTracker`).
+    pub buttons: &'a [(ActionKey, ButtonBeat)],
 }
 
 /// The selected feature as the frame draws it.
@@ -1213,6 +1220,8 @@ pub struct Frame {
     /// Where a carried block hovers and its keys stand, so that the same
     /// place holds while the picture glides to it.
     pub carry: Option<CarryPlace>,
+    /// The actions shown that cannot be done now: their buttons are dim.
+    pub cannot: Vec<ActionKey>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -2473,15 +2482,13 @@ fn underline_ops(
     }
 }
 
-/// The key row: each key's origin on screen, and its words' left edge.
+/// The button row: each button, where its left edge is, and the quiet
+/// words after it.
 struct KeyPlace {
-    key: ActionKey,
-    origin: Pt,
-    words: String,
-    words_x: f32,
-    words_width: f32,
-    /// Quiet words after the key's own, where they begin: on the row, or
-    /// under the key's words when the row would not fit the window.
+    plan: ButtonPlan,
+    left: f32,
+    /// Quiet words after the button, where they begin: on the row, or
+    /// under the button when the row would not fit the window.
     tail: Vec<Piece>,
     tail_at: Pt,
 }
@@ -2988,80 +2995,64 @@ fn key_row(
         if tail.is_empty() {
             0.0
         } else {
-            14.0 + lay_out(&tail, f32::MAX, KEY_WORDS_HEIGHT, measure).size().0
+            lay_out(&tail, f32::MAX, KEY_WORDS_HEIGHT, measure).size().0
         }
     };
-    // The whole row, with the quiet words on it.
-    let wide: f32 = keys
+    let plans: Vec<ButtonPlan> = keys
         .iter()
-        .map(|&key| {
-            let weight = if key.is_main() {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            };
-            KEY_DEPTH * 0.866
-                + key_width(key.label()) * 0.866
-                + 14.0
-                + measure.width(&words_of(key), KEY_WORDS_SIZE, weight, false)
-                + tail_width(key)
-                + 44.0
+        .map(|&key| ButtonPlan::new(key, words_of(key), measure))
+        .collect();
+    // The whole row, with the quiet words on it.
+    let wide: f32 = plans
+        .iter()
+        .map(|plan| {
+            let tail = tail_width(plan.key);
+            plan.width
+                + if tail > 0.0 {
+                    14.0 + tail + 24.0
+                } else {
+                    BUTTON_GAP
+                }
         })
         .sum();
-    let tails_below = LEFT + wide - 44.0 > room.0 - LEFT;
+    let tails_below = LEFT + wide - 24.0 > room.0 - LEFT;
     let mut x = LEFT;
     let mut places = Vec::new();
-    for &key in keys {
-        let width = key_width(key.label());
-        let depth = KEY_DEPTH;
-        let origin_x = x + depth * 0.866;
-        let origin_y = row_y
-            - ((width + depth) / 2.0
-                - crate::canvas::draw::key::BASE_HEIGHT
-                - crate::canvas::draw::key::CAP_BOX_HEIGHT)
-                / 2.0;
-        x = origin_x + width * 0.866;
-        let words_x = x + 14.0;
-        let weight = if key.is_main() {
-            FontWeight::BOLD
+    for plan in plans {
+        let left = x;
+        x += plan.width;
+        let tail = tail_of(plan.key);
+        let tail_width = tail_width(plan.key);
+        let tail_at = if tails_below {
+            point(left, row_y + ROW_BELOW + 4.0)
         } else {
-            FontWeight::NORMAL
+            point(x + 14.0, row_y - KEY_WORDS_HEIGHT / 2.0)
         };
-        let words = words_of(key);
-        let words_width = measure.width(&words, KEY_WORDS_SIZE, weight, false);
-        let tail = tail_of(key);
-        let (tail_at, beside) = if tails_below {
-            (
-                point(words_x, row_y + KEY_WORDS_HEIGHT / 2.0 - 2.0),
-                (tail_width(key) - 14.0 - words_width).max(0.0),
-            )
+        if tail_width > 0.0 {
+            x = if tails_below {
+                x.max(left + tail_width)
+            } else {
+                x + 14.0 + tail_width
+            };
+            x += 24.0;
         } else {
-            (
-                point(words_x + words_width + 14.0, row_y - KEY_WORDS_HEIGHT / 2.0),
-                tail_width(key),
-            )
-        };
+            x += BUTTON_GAP;
+        }
         places.push(KeyPlace {
-            key,
-            origin: point(origin_x, origin_y),
-            words,
-            words_x,
-            words_width: words_width + beside,
+            plan,
+            left,
             tail,
             tail_at,
         });
-        x = x + 14.0 + words_width + beside + 44.0;
     }
     (places, row_y)
 }
 
-/// The axes of the keys: those of board A1, which do not turn with the
-/// picture.
-pub const KEY_AXES: Axes = Axes {
-    x: Pt { x: 0.866, y: 0.5 },
-    y: Pt { x: -0.866, y: 0.5 },
-    up: Pt { x: 0.0, y: -1.0 },
-};
+/// Whether an action can be done now: the first stop has no stop before
+/// it to go back to.
+pub(crate) fn can_press(key: ActionKey, following: Option<&Following>) -> bool {
+    !(key == ActionKey::Back && following.is_some_and(|following| following.stop == 0))
+}
 
 /// Builds the whole frame.
 pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
@@ -3250,9 +3241,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if bare {
         keys.clear();
     }
-    let words_of = |key: ActionKey| match (key, mode.walk) {
-        (ActionKey::Walk, Some(name)) => format!("walk me through {}", name.to_lowercase()),
-        (ActionKey::OtherCommands, _) if commands.is_some() => {
+    // An action that cannot be done now keeps its button, dimmed.
+    let cannot: Vec<ActionKey> = keys
+        .iter()
+        .copied()
+        .filter(|&key| !can_press(key, following.as_ref()))
+        .collect();
+    let words_of = |key: ActionKey| match key {
+        ActionKey::OtherCommands if commands.is_some() => {
             commands.map(CommandWords::next_words).unwrap_or_default()
         }
         _ => key.words().to_string(),
@@ -3263,19 +3259,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     };
     let (key_places, row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
     for place in &key_places {
-        let left = place.origin.x - KEY_DEPTH * 0.866;
-        hits.push(Hit {
-            target: Target::Key(place.key),
-            area: Bounds {
-                origin: point(left, row_y - 30.0),
-                size: size(place.words_x + place.words_width - left, 60.0),
-            },
-            group: 0,
-        });
+        hits.push(place.plan.hit(place.left, row_y));
     }
+    // The buttons' own room, and above them the key a pointed one shows.
     let row_bounds = Bounds {
-        origin: point(0.0, row_y - 34.0),
-        size: size(room.0, room.1 - (row_y - 34.0)),
+        origin: point(0.0, row_y - ROW_ABOVE),
+        size: size(room.0, room.1 - (row_y - ROW_ABOVE)),
     };
 
     // A headline of two lines and the mark push the picture down.
@@ -3814,6 +3803,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             view: None,
             pointed,
             carry: None,
+            cannot,
         };
     };
 
@@ -3991,6 +3981,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             view: Some(view),
             pointed,
             carry: None,
+            cannot,
         };
     }
 
@@ -4679,77 +4670,43 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     );
 
     // The key row.
-    let breath = breathing(t, rm);
+    let buttons_now = ButtonsNow {
+        colors: &colors.buttons,
+        beats: mode.buttons,
+        cannot: &cannot,
+        press,
+        reduce_motion: rm,
+    };
     for (number, place) in key_places.iter().enumerate() {
         let drop = key_drop(t, number, rm);
         if drop.opacity <= 0.0 {
             continue;
         }
-        let main = place.key.is_main();
-        let pressed = match press {
-            Some((key, since)) if key == place.key => keycap_press(since, 0.0, rm),
-            _ => 0.0,
-        };
-        let mut palette = colors.keys;
-        if main {
-            palette.main.cap = brighten(palette.main.cap, breath.brighten + 0.06 * pressed);
-        }
-        let fade = |faces: Faces| faded(faces, drop.opacity);
-        palette.main.base = fade(palette.main.base);
-        palette.main.cap = fade(palette.main.cap);
-        palette.main.label = palette.main.label.opacity(drop.opacity);
-        palette.plain.base = fade(palette.plain.base);
-        palette.plain.cap = fade(palette.plain.cap);
-        palette.plain.label = palette.plain.label.opacity(drop.opacity);
-        ops.push(DrawOp::Key {
-            axes: KEY_AXES,
-            origin: point(place.origin.x, place.origin.y - drop.drop_px),
-            label: place.key.label(),
-            state: KeyState {
-                main,
-                pressed,
-                lift: if main && pressed <= 0.0 {
-                    breath.lift_px
-                } else {
-                    0.0
-                },
-            },
-            palette: Box::new(palette),
-            what: Thing::Key(place.key),
-        });
+        button_ops(
+            &mut ops,
+            &place.plan,
+            place.left,
+            row_y,
+            (drop.opacity, drop.drop_px),
+            &buttons_now,
+            measure,
+        );
         let words_in = if rm {
             1.0
         } else {
             let start = KEY_FIRST_START + KEY_STEP * number as f32;
             crate::anim::ease_out_cubic(span(t, start + 0.08, 0.26))
         };
-        if words_in > 0.0 {
-            ops.push(DrawOp::Text {
-                text: place.words.clone(),
-                at: point(place.words_x, row_y - KEY_WORDS_HEIGHT / 2.0),
-                size: KEY_WORDS_SIZE,
-                line_height: KEY_WORDS_HEIGHT,
-                color: colors.text.opacity(words_in),
-                weight: if main {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                },
-                mono: false,
-                halo: None,
-                what: Thing::KeyWords(place.key),
-            });
-            if !place.tail.is_empty() {
-                let laid = lay_out(&place.tail, f32::MAX, KEY_WORDS_HEIGHT, measure);
-                text_ops(
-                    &mut ops,
-                    &laid,
-                    &place.tail,
-                    place.tail_at,
-                    |_| (words_in, 0.0),
-                    Thing::KeyTail(place.key),
-                );
-            }
+        if words_in > 0.0 && !place.tail.is_empty() {
+            let laid = lay_out(&place.tail, f32::MAX, KEY_WORDS_HEIGHT, measure);
+            text_ops(
+                &mut ops,
+                &laid,
+                &place.tail,
+                place.tail_at,
+                |_| (words_in, 0.0),
+                Thing::KeyTail(place.plan.key),
+            );
         }
     }
 
@@ -4854,7 +4811,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             for op in ops.iter().chain(&shadow) {
                 let kind = match op {
                     _ if matches!(op.what(), Thing::Light(_)) => continue,
-                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Key { .. } => 0,
+                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Button { .. } => 0,
                     _ if is_edge(op.what()) => 2,
                     _ => 1,
                 };
@@ -5057,7 +5014,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             &obstacles,
             width_now,
             colors,
-            press,
+            &buttons_now,
             t,
             rm,
             measure,
@@ -5105,6 +5062,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         view: Some(view),
         pointed,
         carry: carry_place,
+        cannot,
     }
 }
 
@@ -5325,32 +5283,8 @@ fn to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
     ((p.x - a.x - dx * f).powi(2) + (p.y - a.y - dy * f).powi(2)).sqrt()
 }
 
-/// The outline of a keycap whose top corner is at `origin`: the six
-/// corners of a low box seen at `KEY_AXES`.
-fn key_outline(origin: Pt, label: &str) -> Vec<Mark> {
-    let width = key_width(label);
-    let up = crate::canvas::draw::key::BASE_HEIGHT + crate::canvas::draw::key::CAP_BOX_HEIGHT;
-    let at = |x: f32, y: f32, z: f32| {
-        point(
-            origin.x + KEY_AXES.x.x * x + KEY_AXES.y.x * y,
-            origin.y + KEY_AXES.x.y * x + KEY_AXES.y.y * y - z,
-        )
-    };
-    let corners = [
-        at(0.0, 0.0, up),
-        at(width, 0.0, up),
-        at(width, 0.0, 0.0),
-        at(width, KEY_DEPTH, 0.0),
-        at(0.0, KEY_DEPTH, 0.0),
-        at(0.0, KEY_DEPTH, up),
-    ];
-    (0..corners.len())
-        .map(|n| Mark::Line(corners[n], corners[(n + 1) % corners.len()]))
-        .collect()
-}
-
-/// Where the keys of a row stand and what they leave on the screen, for
-/// a row whose pieces start at `starts` on a line through `middle`. The
+/// Where the buttons of a row stand and what they leave on the screen, for
+/// a row whose buttons start at `starts` on a line through `middle`. The
 /// same sums as `beside_name_ops`.
 fn beside_key_marks(
     keys: &[ActionKey],
@@ -5360,37 +5294,8 @@ fn beside_key_marks(
 ) -> Vec<Mark> {
     keys.iter()
         .zip(starts)
-        .flat_map(|(key, &x)| {
-            let width = key_width(key.label());
-            let origin = point(x + KEY_DEPTH * 0.866, key_origin_y(width, middle));
-            let weight = if key.is_main() {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            };
-            let words = Mark::Box(Bounds {
-                origin: point(
-                    origin.x + width * 0.866 + 14.0,
-                    middle - KEY_WORDS_HEIGHT / 2.0,
-                ),
-                size: size(
-                    measure.width(key.words(), KEY_WORDS_SIZE, weight, false),
-                    KEY_WORDS_HEIGHT,
-                ),
-            });
-            key_outline(origin, key.label()).into_iter().chain([words])
-        })
+        .map(|(&key, &x)| Mark::Box(ButtonPlan::plain(key, measure).bounds(x, middle)))
         .collect()
-}
-
-/// The top corner of a key of `width` centered on a line through
-/// `middle`.
-fn key_origin_y(width: f32, middle: f32) -> f32 {
-    middle
-        - ((width + KEY_DEPTH) / 2.0
-            - crate::canvas::draw::key::BASE_HEIGHT
-            - crate::canvas::draw::key::CAP_BOX_HEIGHT)
-            / 2.0
 }
 
 /// The marks of a drawing command: the edges of a ground, slab, bridge
@@ -5414,24 +5319,21 @@ pub(crate) fn marks_of(op: &DrawOp, measure: &dyn Measure) -> Vec<Mark> {
             origin: point(center.x - rx, center.y - ry),
             size: size(rx * 2.0, ry * 2.0),
         })],
-        DrawOp::Key { origin, label, .. } => key_outline(*origin, label),
+        DrawOp::Button { drawing, .. } => {
+            let ring = drawing.ring.bounds;
+            vec![Mark::Box(Bounds {
+                origin: ring.origin,
+                size: size(ring.size.width, ring.size.height + BUTTON_EDGE),
+            })]
+        }
         _ => op_bounds(op, measure).map(Mark::Box).into_iter().collect(),
     }
 }
 
-/// The width of each key with its words, as one piece on a line.
+/// The width of each button, as one piece on a line.
 fn key_pieces(keys: &[ActionKey], measure: &dyn Measure) -> Vec<f32> {
     keys.iter()
-        .map(|key| {
-            let weight = if key.is_main() {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            };
-            (KEY_DEPTH + key_width(key.label())) * 0.866
-                + 14.0
-                + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
-        })
+        .map(|&key| ButtonPlan::plain(key, measure).width)
         .collect()
 }
 
@@ -5471,7 +5373,7 @@ fn block_key_spot(
     };
     let middle = rect.origin.y + rect.size.height / 2.0;
     // Only what lies near the places can matter.
-    let far = reach + total + 2.0 * BLOCK_KEYS_ROOM + KEY_DEPTH;
+    let far = reach + total + 2.0 * BLOCK_KEYS_ROOM + BUTTON_HEIGHT;
     let around = Bounds {
         origin: point(rect.origin.x - far, middle - 112.0 - far),
         size: size(rect.size.width + 2.0 * far, 224.0 + 2.0 * far),
@@ -5580,9 +5482,9 @@ fn union(a: &Bounds<f32>, b: &Bounds<f32>) -> Bounds<f32> {
 const SINK_PX: f32 = 28.0;
 /// Between a feature's name and the keys next to it, and between them.
 const BESIDE_GAP: f32 = 18.0;
-const BESIDE_KEY_GAP: f32 = 26.0;
-/// The height a key with its words takes on the line.
-const BESIDE_BAND: f32 = 30.0;
+const BESIDE_KEY_GAP: f32 = BUTTON_GAP;
+/// The height a button takes on the line, with its edge.
+const BESIDE_BAND: f32 = BUTTON_HEIGHT + BUTTON_EDGE + 4.0;
 /// Room kept around the keys next to a block or name, when a free spot
 /// is looked for.
 const BESIDE_PAD: f32 = 6.0;
@@ -5700,19 +5602,8 @@ fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
             halo,
             what,
         },
-        DrawOp::Key {
-            axes,
-            origin,
-            label,
-            state,
-            palette,
-            what,
-        } => DrawOp::Key {
-            axes,
-            origin: at(origin),
-            label,
-            state,
-            palette,
+        DrawOp::Button { drawing, what } => DrawOp::Button {
+            drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
         },
     }
@@ -5859,7 +5750,7 @@ fn beside_name_ops(
     obstacles: &[Bounds<f32>],
     room: f32,
     colors: &PartsColors,
-    press: Option<(ActionKey, f32)>,
+    now: &ButtonsNow,
     t: f32,
     rm: bool,
     measure: &dyn Measure,
@@ -5898,20 +5789,12 @@ fn beside_name_ops(
         }
     }
     x += BESIDE_GAP;
-    // Each key with its words, as one piece on the line.
-    let pieces: Vec<f32> = keys
+    // Each button, as one piece on the line.
+    let plans: Vec<ButtonPlan> = keys
         .iter()
-        .map(|key| {
-            let weight = if key.is_main() {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            };
-            (KEY_DEPTH + key_width(key.label())) * 0.866
-                + 14.0
-                + measure.width(key.words(), KEY_WORDS_SIZE, weight, false)
-        })
+        .map(|&key| ButtonPlan::plain(key, measure))
         .collect();
+    let pieces: Vec<f32> = plans.iter().map(|plan| plan.width).collect();
     let band = |x: f32, width: f32, middle: f32| Bounds {
         origin: point(x, middle - BESIDE_BAND / 2.0),
         size: size(width, BESIDE_BAND),
@@ -6026,58 +5909,9 @@ fn beside_name_ops(
         }
         None => places,
     };
-    for (&key, &x) in keys.iter().zip(&places) {
-        let width = key_width(key.label());
-        let origin_x = x + KEY_DEPTH * 0.866;
-        let origin_y = key_origin_y(width, middle);
-        let pressed = match press {
-            Some((down, since)) if down == key => keycap_press(since, 0.0, rm),
-            _ => 0.0,
-        };
-        let main = key.is_main();
-        let mut palette = colors.keys;
-        if main {
-            palette.main.cap = brighten(palette.main.cap, 0.06 * pressed);
-        }
-        ops.push(DrawOp::Key {
-            axes: KEY_AXES,
-            origin: point(origin_x, origin_y),
-            label: key.label(),
-            state: KeyState {
-                main,
-                pressed,
-                lift: 0.0,
-            },
-            palette: Box::new(palette),
-            what: Thing::Key(key),
-        });
-        let words_x = origin_x + width * 0.866 + 14.0;
-        let weight = if main {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let words = key.words();
-        let words_width = measure.width(words, KEY_WORDS_SIZE, weight, false);
-        ops.push(DrawOp::Text {
-            text: words.to_string(),
-            at: point(words_x, middle - KEY_WORDS_HEIGHT / 2.0),
-            size: KEY_WORDS_SIZE,
-            line_height: KEY_WORDS_HEIGHT,
-            color: colors.text,
-            weight,
-            mono: false,
-            halo: None,
-            what: Thing::KeyWords(key),
-        });
-        hits.push(Hit {
-            target: Target::Key(key),
-            area: Bounds {
-                origin: point(x, middle - 30.0),
-                size: size(words_x + words_width - x, 60.0),
-            },
-            group: 0,
-        });
+    for (plan, &x) in plans.iter().zip(&places) {
+        button_ops(ops, plan, x, middle, (1.0, 0.0), now, measure);
+        hits.push(plan.hit(x, middle));
     }
     covered
 }
@@ -6345,39 +6179,44 @@ mod tests {
     }
 
     #[test]
-    fn the_action_row_has_three_keys_and_only_the_main_words_are_bold() {
+    fn the_action_row_has_three_buttons_and_only_the_main_one_is_light() {
         let picture = picture();
         let frame = idle(&picture);
-        let keys: Vec<&str> = frame
+        let buttons: Vec<(ActionKey, bool)> = frame
             .ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::Key { label, .. } => Some(*label),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(keys, ["Enter", "Q", "B"]);
-        let words: Vec<(String, FontWeight)> = frame
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                DrawOp::Text {
-                    text,
-                    weight,
-                    what: Thing::KeyWords(_),
-                    ..
-                } => Some((text.clone(), *weight)),
+                DrawOp::Button {
+                    drawing,
+                    what: Thing::Key(key),
+                } => Some((*key, drawing.main)),
                 _ => None,
             })
             .collect();
         assert_eq!(
-            words,
+            buttons,
             [
-                ("follow one request".to_string(), FontWeight::BOLD),
-                ("quiz me".to_string(), FontWeight::NORMAL),
-                ("show the building".to_string(), FontWeight::NORMAL),
+                (ActionKey::Main, true),
+                (ActionKey::Quiz, false),
+                (ActionKey::Building, false)
             ]
         );
+        assert_eq!(
+            texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
+            ["follow", "quiz me", "show the building"]
+        );
+        // The words are plain, not bold, and sit in the middle of their
+        // button.
+        for op in &frame.ops {
+            if let DrawOp::Text {
+                weight,
+                what: Thing::KeyWords(_),
+                ..
+            } = op
+            {
+                assert_eq!(*weight, FontWeight::NORMAL);
+            }
+        }
     }
 
     #[test]
@@ -6538,12 +6377,13 @@ mod tests {
     }
 
     #[test]
-    fn while_idle_only_the_main_key_and_the_bridge_lights_move() {
+    fn while_idle_only_the_bridge_lights_move() {
         let picture = picture();
         let room = (1424.0, 838.0);
         let one = frame_of(&picture, FIRST_CAMERA, room, 6.0, false, None);
         let two = frame_of(&picture, FIRST_CAMERA, room, 7.3, false, None);
         assert_eq!(still_part(&one), still_part(&two));
+        // The main button stands still: it does not breathe.
         let main = |frame: &Frame| {
             frame
                 .ops
@@ -6552,7 +6392,7 @@ mod tests {
                 .map(|op| format!("{op:?}"))
                 .collect::<Vec<_>>()
         };
-        assert_ne!(main(&one), main(&two), "the main key breathes");
+        assert_eq!(main(&one), main(&two));
     }
 
     #[test]
@@ -6703,6 +6543,7 @@ mod tests {
                 closing: None,
                 held_fit: None,
                 commands: None,
+                buttons: &[],
             },
         };
         build_frame(&input, &CharMeasure)
@@ -6785,6 +6626,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_button_is_where_it_is_drawn_and_none_overlap_at_both_sizes() {
+        use crate::canvas::parts_buttons::button_faults;
+        let picture = picture();
+        let count = way_said(&picture).len();
+        let mut faults = Vec::new();
+        let mut buttons = 0;
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let mut frames = vec![(
+                "idle".to_string(),
+                frame_of(&picture, FIRST_CAMERA, room, 30.0, true, None),
+            )];
+            for at in 0..count {
+                frames.push((
+                    format!("following stop {at}"),
+                    following_frame(&picture, at, room),
+                ));
+            }
+            for (name, frame) in &frames {
+                buttons += frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, DrawOp::Button { .. }))
+                    .count();
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    &format!("{name} at {room:?}"),
+                ));
+            }
+        }
+        assert!(buttons >= 10, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{faults:#?}");
     }
 
     #[test]
@@ -6924,12 +6801,29 @@ mod tests {
                 texts(&frame, |what| what == Thing::TopLine).join(" "),
                 "following POST /scans from start to the server"
             );
+            // Next and back are marks; only "done" has words.
             let words = texts(&frame, |what| matches!(what, Thing::KeyWords(_)));
+            let buttons: Vec<ActionKey> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        what: Thing::Key(key),
+                        ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect();
             if at + 1 < count {
-                assert_eq!(words, ["next", "back"]);
+                assert!(words.is_empty(), "{words:?}");
+                assert_eq!(buttons, [ActionKey::Next, ActionKey::Back]);
             } else {
-                assert_eq!(words, ["done", "back"]);
+                assert_eq!(words, ["done"]);
+                assert_eq!(buttons, [ActionKey::Done, ActionKey::Back]);
             }
+            // There is no stop before the first: back is dim there.
+            let cannot: &[ActionKey] = if at == 0 { &[ActionKey::Back] } else { &[] };
+            assert_eq!(frame.cannot, cannot, "stop {at}");
         }
     }
 
@@ -6963,6 +6857,7 @@ mod tests {
                     view: None,
                     pointed: None,
                     carry: None,
+                    cannot: Vec::new(),
                 };
                 let stop = &way.stops[at];
                 assert_eq!(

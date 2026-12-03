@@ -996,3 +996,126 @@ fn each_key_on_the_picture_asks_for_its_sound_once(cx: &mut TestAppContext) {
     assert_eq!(heard_after("escape", &heard, cx), [View]);
     drop(window);
 }
+
+/// Where, in the window, the button of `key` is drawn now: the middle of
+/// its click box in the last painted picture.
+fn button_place(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    key: crate::canvas::parts_frame::ActionKey,
+) -> gpui::Point<gpui::Pixels> {
+    use crate::canvas::parts_frame::Target;
+    window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let origin = memo.origin.expect("the picture was painted");
+        let hit = memo
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Key(key))
+            .unwrap_or_else(|| panic!("the button {key:?} is on the picture"));
+        gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        )
+    })
+}
+
+/// A click on a button does what its key does, with the same sound: the
+/// main button follows the request as Enter does, the next and back
+/// buttons walk it as the arrow keys do, and a button that cannot be
+/// pressed (back at the first stop) answers "cannot" as its key does.
+#[gpui::test]
+fn a_click_on_a_button_does_what_its_key_does(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::sound::{Heard, Moment::*};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("click-is-key");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for _ in 0..6 {
+        step(cx);
+    }
+    heard.take();
+
+    // A click at the middle of each button on the picture lands on that
+    // button, which `press_action` then treats as its key.
+    let keys: Vec<ActionKey> = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                crate::canvas::parts_frame::Target::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(!keys.is_empty(), "the picture has buttons");
+    for key in keys {
+        let place = button_place(&window, cx, key);
+        let found = window.read_with(cx, |window, _| window.parts.target_at(place));
+        assert_eq!(found, Some(crate::canvas::parts_frame::Target::Key(key)));
+    }
+
+    // Enter follows the first request; so does a click on the main button.
+    let follow = button_place(&window, cx, ActionKey::Main);
+    cx.simulate_click(follow, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [View]);
+    wait_for(&window, cx, "following", |window| {
+        window.parts.reading().is_some()
+    });
+    for _ in 0..6 {
+        step(cx);
+    }
+    heard.take();
+
+    // Back at the first stop cannot be done: a click shakes it and says so.
+    let back = button_place(&window, cx, ActionKey::Back);
+    cx.simulate_click(back, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [Cannot]);
+    assert!(window.read_with(cx, |w, _| w.parts.reading().is_some()));
+
+    // Next walks one stop, as the right arrow does.
+    let stop = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let first = stop(&window, cx);
+    let next = button_place(&window, cx, ActionKey::Next);
+    cx.simulate_click(next, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    let second = stop(&window, cx);
+    assert_ne!(first, second, "the click went on to the next stop");
+
+    // The same stop by the key, from the first stop.
+    let back = button_place(&window, cx, ActionKey::Back);
+    cx.simulate_click(back, Modifiers::none());
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    assert_eq!(stop(&window, cx), first, "back goes to the stop before");
+    cx.simulate_keystrokes("right");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [WalkStep]);
+    assert_eq!(stop(&window, cx), second, "the key goes to the same stop");
+    drop(window);
+}

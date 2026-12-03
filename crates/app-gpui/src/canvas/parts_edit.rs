@@ -909,6 +909,7 @@ mod frames {
         notes_were: [Option<gpui::Point<f32>>; 3],
         t: f32,
         reduce_motion: bool,
+        room: (f32, f32),
     }
 
     impl<'a> Moment<'a> {
@@ -922,6 +923,7 @@ mod frames {
                 notes_were: [None; 3],
                 t: 30.0,
                 reduce_motion: true,
+                room: ROOM,
             }
         }
     }
@@ -934,7 +936,7 @@ mod frames {
                 words: &f.words,
                 camera: FIRST_CAMERA,
                 colors: colors(),
-                size: ROOM,
+                size: m.room,
                 t: m.t,
                 reduce_motion: m.reduce_motion,
                 pointer: None,
@@ -1014,14 +1016,27 @@ mod frames {
             .ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::Key {
-                    origin,
+                DrawOp::Button {
+                    drawing,
                     what: Thing::Key(key),
-                    ..
-                } => Some((*key, *origin)),
+                } => Some((*key, drawing.ring.bounds.origin)),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The box of the button of `key`, its edge included.
+    fn button_of(frame: &Frame, key: ActionKey) -> Option<Bounds<f32>> {
+        frame.ops.iter().find_map(|op| match op {
+            DrawOp::Button { drawing, what } if *what == Thing::Key(key) => {
+                let ring = drawing.ring.bounds;
+                Some(Bounds {
+                    origin: ring.origin,
+                    size: gpui::size(ring.size.width, ring.size.height + 2.0),
+                })
+            }
+            _ => None,
+        })
     }
 
     fn has_rim(frame: &Frame, g: usize) -> bool {
@@ -1084,18 +1099,18 @@ mod frames {
         assert!(!feature.ops.iter().any(|op| op.what() == Thing::Shadow));
         // Its feature stays lit by its edge.
         assert!(has_rim(&frame, at.ground));
-        // Next to it, and only there: Space "move it to another feature".
+        // Next to it, and only there: Space "move".
         let said = text_of(&frame, Thing::KeyWords(ActionKey::Move));
         assert_eq!(said.len(), 1);
-        let said = &said[0];
-        assert_eq!(said.0, "move it to another feature");
+        assert_eq!(said[0].0, "move");
+        let button = button_of(&frame, ActionKey::Move).expect("the button is drawn");
         // Within reach of the block, on its right.
-        let middle = said.1.origin.y + said.1.size.height / 2.0;
+        let middle = button.origin.y + button.size.height / 2.0;
         assert!(middle > now.origin.y - 60.0 && middle < now.origin.y + now.size.height + 60.0);
-        assert!(said.1.origin.x > now.origin.x + now.size.width);
-        assert!(said.1.origin.x + said.1.size.width < ROOM.0);
+        assert!(button.origin.x > now.origin.x + now.size.width);
+        assert!(button.origin.x + button.size.width < ROOM.0);
         for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-            assert!(text_of(&frame, Thing::KeyWords(key)).is_empty(), "{key:?}");
+            assert!(button_of(&frame, key).is_none(), "{key:?}");
         }
         assert_eq!(
             keys(&frame)
@@ -1158,16 +1173,17 @@ mod frames {
             .position(|op| op.what() == Thing::Block(at))
             .unwrap();
         assert!(shadow < first_mine);
-        // Next to it: Enter "put it here", then Esc "put it back".
+        // Next to it: Enter "put it here", then Esc "put back".
         let mut x = now.origin.x + now.size.width;
         for (key, words) in [
             (ActionKey::PutHere, "put it here"),
-            (ActionKey::PutBack, "put it back"),
+            (ActionKey::PutBack, "put back"),
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
-            assert!(said.1.origin.x > x - 400.0, "{words} comes after");
-            x = said.1.origin.x + said.1.size.width;
+            let button = button_of(&frame, key).expect("the button is drawn");
+            assert!(button.origin.x > x - 400.0, "{words} comes after");
+            x = button.origin.x + button.size.width;
         }
         assert!(x < ROOM.0);
         assert!(text_of(&frame, Thing::KeyWords(ActionKey::Move)).is_empty());
@@ -1361,6 +1377,43 @@ mod frames {
     ];
 
     #[test]
+    fn every_button_of_a_selected_feature_block_and_carry_is_where_it_is_drawn() {
+        use crate::canvas::parts_buttons::button_faults;
+        let picture = landed();
+        let mut faults = Vec::new();
+        let mut buttons = 0;
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let moments = [
+                ("feature selected", selected(picture, UPLOAD)),
+                ("block selected", on_block(picture, PAST, MOVED, 0.4, false)),
+                ("block carried", on_block(picture, PAST, MOVED, 1.0, true)),
+                ("name being typed", {
+                    selected(picture, UPLOAD).map(|edit| EditView {
+                        typing: Some("sending a video in"),
+                        ..edit
+                    })
+                }),
+            ];
+            for (name, edit) in moments {
+                let frame = frame(&Moment {
+                    edit,
+                    room,
+                    ..Moment::of(picture)
+                });
+                buttons += keys(&frame).len();
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    &format!("{name} at {room:?}"),
+                ));
+            }
+        }
+        assert!(buttons >= 8, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
     fn a_carried_block_and_its_keys_cover_no_name_wherever_it_hovers() {
         let mut carries = sample::explained_with(
             "edit-every-carry",
@@ -1536,33 +1589,34 @@ mod frames {
             beside.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
         );
-        // Their words sit on the name's line, right of it, one after the
-        // other, in plain lowercase words.
+        // Their buttons sit on the name's line, right of it, one after the
+        // other: "how it works" in words, rename and hide as marks.
         let middle = name.1.origin.y + name.1.size.height / 2.0;
         let mut x = name.1.origin.x + name.1.size.width;
         for (key, words) in [
-            (ActionKey::WalkThis, "walk me through it"),
-            (ActionKey::Rename, "rename it"),
-            (ActionKey::Hide, "hide it"),
+            (ActionKey::WalkThis, Some("how it works")),
+            (ActionKey::Rename, None),
+            (ActionKey::Hide, None),
         ] {
-            let said = &text_of(&frame, Thing::KeyWords(key))[0];
-            assert_eq!(said.0, words);
-            let own = said.1.origin.y + said.1.size.height / 2.0;
-            assert!((own - middle).abs() < 0.5, "{words} is on the name's line");
-            assert!(said.1.origin.x > x, "{words} comes after");
-            x = said.1.origin.x + said.1.size.width;
+            let said = text_of(&frame, Thing::KeyWords(key));
+            assert_eq!(said.first().map(|said| said.0.as_str()), words);
+            let button = button_of(&frame, key).expect("the button is drawn");
+            let own = button.origin.y + (button.size.height - 2.0) / 2.0;
+            assert!((own - middle).abs() < 0.5, "{key:?} is on the name's line");
+            assert!(button.origin.x > x, "{key:?} comes after");
+            x = button.origin.x + button.size.width;
         }
         // The walk key left the bottom row; `E` stays.
         let row: Vec<ActionKey> = keys(&frame).into_iter().map(|(key, _)| key).collect();
         assert!(!row.contains(&ActionKey::Walk));
         assert!(row.contains(&ActionKey::Exact));
-        // The keys' words cover no block and stay in the window.
+        // The buttons cover no block and stay in the window.
         let tops = block_tops(&frame);
         for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-            let said = &text_of(&frame, Thing::KeyWords(key))[0].1;
+            let said = button_of(&frame, key).expect("the button is drawn");
             assert!(said.origin.x + said.size.width < ROOM.0);
             for top in &tops {
-                assert!(!overlap(said, top), "{key:?} covers a block");
+                assert!(!overlap(&said, top), "{key:?} covers a block");
             }
         }
     }
@@ -1578,11 +1632,10 @@ mod frames {
             });
             let tops = block_tops(&frame);
             for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-                let said = text_of(&frame, Thing::KeyWords(key));
-                let said = &said.first().expect("the keys are drawn").1;
+                let said = button_of(&frame, key).expect("the keys are drawn");
                 assert!(said.origin.x + said.size.width < ROOM.0, "{}", shown.key);
                 for top in &tops {
-                    assert!(!overlap(said, top), "{} {key:?} covers a block", shown.key);
+                    assert!(!overlap(&said, top), "{} {key:?} covers a block", shown.key);
                 }
             }
         }
@@ -1604,11 +1657,10 @@ mod frames {
                 assert!(has_rim(&frame, g), "{name} {}", feature.key);
                 let tops = block_tops(&frame);
                 for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-                    let said = text_of(&frame, Thing::KeyWords(key));
-                    let said = &said.first().expect("the keys are drawn").1;
+                    let said = button_of(&frame, key).expect("the keys are drawn");
                     assert!(said.origin.x + said.size.width < ROOM.0, "{name}");
                     for top in &tops {
-                        assert!(!overlap(said, top), "{name} {} {key:?}", feature.key);
+                        assert!(!overlap(&said, top), "{name} {} {key:?}", feature.key);
                     }
                 }
                 let typed = frame_typed(&picture, g);
@@ -2240,6 +2292,7 @@ mod frames {
                 notes_were: [None; 3],
                 t: t + 6.0,
                 reduce_motion: false,
+                room: ROOM,
             };
             write(&folder, &format!("f{i:04}"), &frame(&moment));
         }

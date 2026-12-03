@@ -17,6 +17,7 @@ use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
+use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
@@ -33,8 +34,8 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
-/// A key's action runs when its cap has gone down: the down stroke of
-/// `motion::keycap_press`.
+/// A button's action runs when it has gone down: the down stroke of a
+/// press (`anim::button`).
 pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
 /// The picture of one project: its layout, its words, and the way of
@@ -383,6 +384,8 @@ pub struct ModeNow {
     /// fitted to all at once.
     pub held: Option<Vec<Rc<PartsPicture>>>,
     pub carrying: bool,
+    /// What the pointer is doing to each button it touched lately.
+    pub buttons: Vec<(ActionKey, ButtonBeat)>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -534,6 +537,7 @@ impl ModeNow {
                 .as_ref()
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
+            buttons: &self.buttons,
         }
     }
 
@@ -582,6 +586,9 @@ pub struct PartsMemo {
     pub following: bool,
     /// The size of the picture in the last frame.
     pub room: Option<(f32, f32)>,
+    /// The actions of the last frame that could not be done: their
+    /// buttons were dim.
+    pub cannot: Vec<ActionKey>,
 }
 
 impl PartsMemo {
@@ -676,6 +683,11 @@ pub struct PartsState {
     pub pointed: Option<Target>,
     /// A key that went down, and when.
     pub press: Option<(ActionKey, Instant)>,
+    /// What the pointer does to the buttons: on, down, up, and the ones
+    /// that could not do their action.
+    buttons: ButtonTracker<ActionKey>,
+    /// Where the tracker's clock starts.
+    clock: Instant,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
@@ -745,6 +757,8 @@ impl PartsState {
             pointer: None,
             pointed: None,
             press: None,
+            buttons: ButtonTracker::new(),
+            clock: Instant::now(),
             memo: Rc::new(RefCell::new(PartsMemo::default())),
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
@@ -782,6 +796,7 @@ impl PartsState {
         self.pointer = None;
         self.pointed = None;
         self.press = None;
+        self.buttons = ButtonTracker::new();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -1068,7 +1083,7 @@ impl PartsState {
         since.elapsed().as_secs_f32()
     }
 
-    /// The pressed key and seconds since it went down, while its cap
+    /// The pressed key and seconds since it went down, while its button
     /// still moves.
     pub fn press_now(&self) -> Option<(ActionKey, f32)> {
         self.press
@@ -1087,6 +1102,7 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
+        let buttons = self.buttons.moving(self.now_ms());
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
                 && follow.came_from.is_some()
@@ -1095,6 +1111,7 @@ impl PartsState {
         build
             || idle
             || press
+            || buttons
             || step
             || self.reframe_share().is_some()
             || self.glide_running()
@@ -1597,7 +1614,39 @@ impl PartsState {
                 })
                 .filter(|pictures| !pictures.is_empty()),
             carrying: self.edit.carrying(),
+            buttons: self
+                .buttons
+                .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
         }
+    }
+
+    /// The tracker's clock, in milliseconds.
+    fn now_ms(&self) -> Ms {
+        self.clock.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// The action whose button is at this place of the window.
+    fn button_at(&self, position: Point<Pixels>) -> Option<ActionKey> {
+        match self.target_at(position) {
+            Some(Target::Key(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// `false` for an action whose button was dim in the last frame.
+    pub fn can_press(&self, key: ActionKey) -> bool {
+        !self.memo.borrow().cannot.contains(&key)
+    }
+
+    /// An action could not be done: its button shakes and dims.
+    pub fn button_cannot(&mut self, key: ActionKey) {
+        let now = self.now_ms();
+        self.buttons.cannot_do(key, now);
+    }
+
+    /// `true` while the pointer is on a button.
+    pub fn over_button(&self) -> bool {
+        matches!(self.pointed, Some(Target::Key(_)))
     }
 
     /// How far a glide that began at `began` has come, 0 to 1, before
@@ -1690,6 +1739,12 @@ impl PartsState {
 
     pub fn press_at(&mut self, position: Point<Pixels>) {
         self.drag = Some((position, position, false));
+        // A button goes down under the mouse button; one that cannot do
+        // its action does not sink (a click on it shakes it).
+        let (over, now) = (self.button_at(position), self.now_ms());
+        let cannot = self.memo.borrow().cannot.clone();
+        self.buttons
+            .mouse_down(over, now, |key| !cannot.contains(&key));
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -1702,7 +1757,15 @@ impl PartsState {
             let under = self.target_at(position);
             let changed = under != self.pointed;
             self.pointed = under;
-            return changed;
+            let over = match under {
+                Some(Target::Key(key)) => Some(key),
+                _ => None,
+            };
+            let now = self.now_ms();
+            let rm = crate::platform::reduce_motion_enabled();
+            // Pointing at a button, or leaving it, starts its light.
+            let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
+            return changed || lights || self.buttons.moving(now);
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -1734,10 +1797,15 @@ impl PartsState {
     /// The pointer left the picture.
     pub fn pointer_left(&mut self) -> bool {
         self.pointer = None;
-        self.pointed.take().is_some()
+        let now = self.now_ms();
+        let rm = crate::platform::reduce_motion_enabled();
+        self.buttons.pointer_moved(None, now, rm);
+        self.pointed.take().is_some() || self.buttons.moving(now)
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
+        let (over, now) = (self.button_at(position), self.now_ms());
+        self.buttons.mouse_up(over, now);
         match self.drag.take() {
             Some((_, _, false)) => PartsClick::Target(self.target_at(position)),
             _ => PartsClick::Drag,
@@ -2310,7 +2378,7 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::Key {
+                DrawOp::Button {
                     what: Thing::Key(key),
                     ..
                 } => Some(*key),
@@ -2457,7 +2525,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "walk me through uploading a video show the exact picture"
+            "how it works show the exact picture"
         );
         assert!(frame
             .ops
@@ -2488,10 +2556,7 @@ mod feature_screens {
             .iter()
             .any(|op| matches!(op.what(), Thing::FeatureName(_))));
         let keys = texts(&exact.ops, |what| matches!(what, Thing::KeyWords(_)));
-        assert!(
-            keys.starts_with("follow one request show what it does"),
-            "{keys}"
-        );
+        assert!(keys.starts_with("follow show what it does"), "{keys}");
         assert!(run(&mut state, "e"));
         assert!(state.shows_by_feature());
         let back = frame(&state, picture);
@@ -2534,9 +2599,25 @@ mod feature_screens {
             .count();
         assert_eq!(flags.len(), standing);
         assert!(standing >= 5, "{standing} stops stand on the picture");
+        // Next and back are marks, so only "got it" has words.
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "next back got it"
+            "got it"
+        );
+        let buttons: Vec<ActionKey> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Button {
+                    what: Thing::Key(key),
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            buttons,
+            [ActionKey::Next, ActionKey::Back, ActionKey::GotIt]
         );
 
         // The panel at the server's stop: the agent's sentence, the mark,

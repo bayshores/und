@@ -21,8 +21,8 @@ use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_follow::{faces_for, Look, StopOn};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
