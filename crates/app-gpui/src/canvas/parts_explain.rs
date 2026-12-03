@@ -50,6 +50,19 @@ pub fn agent_id(agent: &AgentCommand) -> String {
     }
 }
 
+/// `true` when `a` and `b` start the same program with the same words.
+/// Two other commands can share a program's name and still differ.
+fn same_command(a: &AgentCommand, b: &AgentCommand) -> bool {
+    match (a, b) {
+        (
+            AgentCommand::Known { agent: a, path: at },
+            AgentCommand::Known { agent: b, path: bt },
+        ) => a.id == b.id && at == bt,
+        (AgentCommand::Other(a), AgentCommand::Other(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// und's estimate of the tokens `agent` spends on the project, the
 /// agent's own instructions included. 0 when the map cannot be read.
 pub fn estimate_for(root: &Path, db: Option<&Path>, agent: &AgentCommand) -> usize {
@@ -153,10 +166,12 @@ impl ExplainRun {
         }
     }
 
-    /// Another agent was chosen while the offer shows: the offer names it.
+    /// Another agent was chosen while the offer or a failed run shows: the
+    /// offer names it, so "try again" never runs the agent that failed
+    /// when the person chose another one since. A run that works keeps
+    /// its agent.
     pub fn change_agent(&mut self, agent: AgentCommand) {
-        let other = agent_id(&agent) != agent_id(&self.agent) || agent.name() != self.agent.name();
-        if self.step == Step::Offer && other {
+        if self.step != Step::Running && !same_command(&agent, &self.agent) {
             *self = Self::offer(&self.root, self.db.as_deref(), agent);
         }
     }
