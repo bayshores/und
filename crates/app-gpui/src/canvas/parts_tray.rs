@@ -1716,6 +1716,49 @@ mod tests {
     }
 
     #[test]
+    fn the_leader_to_the_tray_crosses_no_ground_name() {
+        // On a real picture the line from the chosen block ran straight
+        // down through the name of the ground below it (#507).
+        let measure = FontMeasure::new(&fonts_folder());
+        let (picture, codes) = sample_blocks();
+        for room in [(1100.0_f32, 720.0_f32), (1424.0, 838.0), (1920.0, 1080.0)] {
+            for code in &codes {
+                let shown = block_frame(&picture, code, 0, 30.0, false, room, true, &measure);
+                let Some((from, to)) = shown.ops.iter().find_map(|op| match op {
+                    DrawOp::Line {
+                        from,
+                        to,
+                        what: Thing::TrayLeader,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                for op in &shown.ops {
+                    if !matches!(op.what(), Thing::GroundName(_)) {
+                        continue;
+                    }
+                    let b = crate::canvas::parts_frame::op_bounds(op, &measure).unwrap();
+                    // Sample the line: no point of it inside the name.
+                    for k in 0..=100 {
+                        let s = k as f32 / 100.0;
+                        let p = (from.x + (to.x - from.x) * s, from.y + (to.y - from.y) * s);
+                        assert!(
+                            !(p.0 > b.origin.x
+                                && p.0 < b.origin.x + b.size.width
+                                && p.1 > b.origin.y
+                                && p.1 < b.origin.y + b.size.height),
+                            "{} {room:?}: the leader runs through {op:?}",
+                            code.path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn while_a_walk_s_tray_flows_back_the_buttons_wait_for_it() {
         let measure = FontMeasure::new(&fonts_folder());
         let (_, picture) = crate::canvas::parts::sample::picture("tray-leaving");
