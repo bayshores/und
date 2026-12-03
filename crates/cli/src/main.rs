@@ -670,7 +670,15 @@ fn open_in_browser(url: &str) {
 }
 
 fn print_report(report: &ScanReport) {
-    println!(
+    print!("{}", format_report(report));
+}
+
+fn format_report(report: &ScanReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "Read {} files in {:.2} s: {} read again, {} unchanged, {} removed",
         with_commas(report.files_total),
         report.elapsed.as_secs_f64(),
@@ -680,18 +688,21 @@ fn print_report(report: &ScanReport) {
     );
 
     for (language, stats) in &report.stats {
-        println!(
+        let _ = writeln!(
+            out,
             "\n{language}: {} files, {} named pieces of code",
             with_commas(stats.files),
             with_commas(stats.symbols)
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  import lines    {} lead to a file of the project, {} lead nowhere, {} lead to outside libraries",
             with_commas(stats.imports_resolved),
             with_commas(stats.imports_missing),
             with_commas(stats.imports_external)
         );
-        println!(
+        let _ = writeln!(
+            out,
             "  uses of a name  {} linked ({} exact, {} likely), {} not linked, {} of names the project does not define",
             with_commas(stats.refs_exact + stats.refs_inferred),
             with_commas(stats.refs_exact),
@@ -702,17 +713,44 @@ fn print_report(report: &ScanReport) {
     }
 
     if !report.problems.is_empty() {
-        println!("\n{} files could not be read:", report.problems.len());
+        let _ = writeln!(out, "\n{} files could not be read:", report.problems.len());
         for (path, reason) in &report.problems {
-            println!("  {path}: {reason}");
+            let _ = writeln!(out, "  {path}: {reason}");
         }
     }
 
-    println!(
+    if let Some(line) = format_skipped_large(&report.skipped_large) {
+        let _ = writeln!(out, "\n{line}");
+    }
+
+    if report.files.is_empty() && report.problems.is_empty() {
+        let _ = writeln!(out, "\nund found no code it reads in this folder.");
+    }
+
+    let _ = writeln!(
+        out,
         "\n{}, saved to {}",
         map_line(report),
         report.db_path.display()
     );
+    out
+}
+
+fn format_skipped_large(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
+    let mut list = shown.join(", ");
+    if paths.len() > 3 {
+        let rest = paths.len() - 3;
+        list.push_str(&format!(", and {} more", with_commas(rest)));
+    }
+    let noun = if paths.len() == 1 { "file" } else { "files" };
+    Some(format!(
+        "und left out {} {noun} over 1 MB: {list} (generated code and data dumps are usually this large)",
+        with_commas(paths.len()),
+    ))
 }
 
 /// "Map: 144 files, 2,093 named pieces of code, 4,936 links".
@@ -1314,4 +1352,87 @@ fn run_export(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_when_scan_finds_no_code() {
+        let root = std::env::temp_dir().join(format!("und-no-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("photo.png"), [0_u8, 1, 2, 3]).unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let text = format_report(&report);
+        assert!(
+            text.contains("und found no code it reads in this folder."),
+            "got:\n{text}"
+        );
+
+        // An empty folder gets the same message.
+        let empty = std::env::temp_dir().join(format!("und-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty_report = scan(&ScanOptions {
+            root: empty.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert!(format_report(&empty_report).contains("und found no code it reads in this folder."));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn reports_one_file_and_many_files_left_out_for_size() {
+        let root = std::env::temp_dir().join(format!("und-large-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("huge.ts"), vec![b'a'; 1_050_000]).unwrap();
+
+        let one = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let one_text = format_report(&one);
+        assert!(
+            one_text.contains(
+                "und left out 1 file over 1 MB: huge.ts (generated code and data dumps are usually this large)"
+            ),
+            "got:\n{one_text}"
+        );
+        assert!(!one_text.contains("und found no code it reads in this folder."));
+
+        for extra in ["b.ts", "c.ts", "d.ts", "e.ts"] {
+            std::fs::write(root.join(extra), vec![b'a'; 1_050_000]).unwrap();
+        }
+        let many = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let many_text = format_report(&many);
+        assert!(
+            many_text.contains(
+                "und left out 5 files over 1 MB: b.ts, c.ts, d.ts, and 2 more (generated code and data dumps are usually this large)"
+            ),
+            "got:\n{many_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
