@@ -3,13 +3,16 @@
 name: CI
 
 # A change to text files only (the README, docs, the license), or to the
-# visitor log job, cannot break the build, so it does not start a run.
+# visitor log job, cannot break the build. A push to main with only such
+# files does not start a run. A pull request always starts one, because
+# main accepts a pull request only after the job "CI result" has passed;
+# with only such files, the jobs that compile are skipped and the run
+# takes a few seconds.
 on:
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "bench/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "bench/**", "LICENSE", "NOTICE", ".github/workflows/traffic.yml"]
 
 permissions:
   contents: read
@@ -19,8 +22,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Says whether the pull request changes anything but text files. It
+  # asks GitHub for the list of changed files and downloads no code.
+  # Keep the pattern below the same as `paths-ignore` above.
+  changes:
+    name: Find what changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.find.outputs.code }}
+    steps:
+      - name: List the changed files
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+            --paginate --jq '.[] | .filename, (.previous_filename // empty)')
+          code=$(printf '%s\n' "$files" \
+            | grep -Ev '(\.md$|^docs/|^bench/|^LICENSE$|^NOTICE$|^\.github/workflows/traffic\.yml$)' \
+            || true)
+          if [ -n "$code" ]; then
+            echo "These files need the full checks:"
+            printf '%s\n' "$code"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Text files only: the jobs that compile are skipped."
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -119,6 +160,8 @@ jobs:
   # (see AGENTS.md Rule 6).
   gpui-check:
     name: GPUI desktop app (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -206,3 +249,23 @@ jobs:
         run: cargo clippy -p und-app-gpui --all-targets -- -D warnings
       - name: Tests
         run: cargo test -p und-app-gpui
+
+  # The one check that main requires (ruleset "Protect main"). It runs
+  # after every other job, also when they were skipped, and fails when one
+  # of them failed or was stopped. A required check must report on every
+  # pull request, and the jobs above do not run for text files.
+  result:
+    name: CI result
+    needs: [changes, test, gpui-check]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read the results of the other jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results of the other jobs: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) exit 1 ;;
+          esac
