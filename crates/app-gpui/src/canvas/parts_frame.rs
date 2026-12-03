@@ -5374,7 +5374,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let alpha = if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+            // Under the headline: after its words have come.
+            crate::anim::ease_out_cubic(span(t, crate::anim::motion::TOP_LINE_WORDS.end, 0.4))
         };
         text_ops(
             &mut ops,
@@ -5393,7 +5394,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let alpha = if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+            // Under the headline: after its words have come.
+            crate::anim::ease_out_cubic(span(t, crate::anim::motion::TOP_LINE_WORDS.end, 0.4))
         };
         text_ops(
             &mut ops,
