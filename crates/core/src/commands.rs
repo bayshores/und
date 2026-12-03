@@ -267,11 +267,30 @@ fn library_side(index: &GraphIndex, part: usize, file: usize) -> BTreeSet<usize>
     if !others.is_empty() {
         return others;
     }
+    fn path_of(index: &GraphIndex, node: usize) -> &str {
+        index.nodes()[node].path.as_deref().unwrap_or("")
+    }
+    fn folder_of(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
+    let file_path = path_of(index, file);
+    let go_folder = file_path.ends_with(".go").then(|| folder_of(file_path));
     index
         .files_of_part(part)
         .iter()
         .copied()
-        .filter(|&other| other != file)
+        .filter(|&other| {
+            if other == file {
+                return false;
+            }
+            if let Some(folder) = go_folder {
+                let other_path = path_of(index, other);
+                if other_path.ends_with(".go") && folder_of(other_path) == folder {
+                    return false;
+                }
+            }
+            true
+        })
         .collect()
 }
 
