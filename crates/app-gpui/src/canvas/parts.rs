@@ -1641,6 +1641,27 @@ impl PartsState {
         true
     }
 
+    /// Page Down, Page Up and Space while the tray shows: the code
+    /// scrolls a page (all its rows but one). `false` when nothing moved.
+    pub fn scroll_block_code_by_page(&mut self, down: bool) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let page = crate::canvas::parts_tray::block_rows(room)
+            .saturating_sub(1)
+            .max(1) as i32;
+        self.scroll_block_code(if down { page } else { -page })
+    }
+
+    /// Home and End over the tray: to the first or the last row.
+    pub fn scroll_block_code_to_end(&mut self, bottom: bool) -> bool {
+        self.scroll_block_code(if bottom { i32::MAX / 2 } else { i32::MIN / 2 })
+    }
+
+    /// How far the code in the tray is scrolled, in rows, for the tests.
+    #[cfg(test)]
+    pub fn block_code_scroll(&self) -> Option<usize> {
+        self.block_code.as_ref().map(|(_, scroll, _, _)| *scroll)
+    }
+
     /// The file whose block's code shows in the tray, for the tests.
     #[cfg(test)]
     pub fn block_code_path(&self) -> Option<String> {

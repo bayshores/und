@@ -111,6 +111,9 @@ pub struct TrayContent {
     pub height: f32,
     /// Every line shows its number (a block's code), not only the lit one.
     pub numbers: bool,
+    /// The keys of the tray in a plain sentence, at the left of its top
+    /// row (a block's code).
+    pub hint: Option<String>,
 }
 
 /// The step's line and at most `AROUND` lines on either side of it, from
@@ -255,6 +258,7 @@ pub fn content(
         lines,
         place,
         numbers: false,
+        hint: None,
     }
 }
 
@@ -361,10 +365,17 @@ pub fn block_content(
         .iter()
         .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
         .fold(0.0, f32::max);
+    let hint = if all.len() > rows {
+        "use up and down to scroll, and esc to close"
+    } else {
+        "use esc to close"
+    };
+    let hint_w = measure.width(hint, PLACE_SIZE, FontWeight::NORMAL, true);
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w)
+        .max(2.0 * WELL_PAD + place_w + 2.0 * WELL_PAD + hint_w)
         + 8.0;
     TrayContent {
+        hint: Some(hint.to_string()),
         lines: all.into_iter().skip(scroll).take(rows).collect(),
         place,
         side: colors.accent,
@@ -467,6 +478,22 @@ pub fn inside_ops(
         halo: None,
         what: Thing::PanelPlace,
     });
+    if let Some(hint) = &content.hint {
+        ops.push(DrawOp::Text {
+            text: hint.clone(),
+            at: point(
+                well.origin.x + WELL_PAD + EDGE_WIDTH,
+                well.origin.y + WELL_PAD - 4.0,
+            ),
+            size: PLACE_SIZE,
+            line_height: PLACE_ROW,
+            color: a(colors.text_quiet),
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: None,
+            what: Thing::PanelPlace,
+        });
+    }
     let numbers = number_width(measure);
     let x0 = well.origin.x + WELL_PAD + numbers + 14.0;
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
@@ -1357,6 +1384,16 @@ mod tests {
         let top = block_content(&code, 0, room, &colors, &measure);
         assert_eq!(top.lines.len(), rows);
         assert_eq!(top.lines[0].number, 10);
+        // The keys are said in a plain sentence, and drawn.
+        let said = top.hint.clone().expect("the tray says its keys");
+        assert!(
+            said.contains("up and down") && said.contains("esc"),
+            "{said}"
+        );
+        let short = BlockCode::of(at, "src/short.ts", "let a = 1;\n", None, None);
+        let short = block_content(&short, 0, room, &colors, &measure);
+        assert_eq!(short.hint.as_deref(), Some("use esc to close"));
+        assert!(short.hint.as_deref().is_some_and(|h| !h.contains("scroll")));
         assert!(top.height <= room.1 / 3.0 + 0.5);
         let down = block_content(&code, 5, room, &colors, &measure);
         assert_eq!(down.lines[0].number, 15);

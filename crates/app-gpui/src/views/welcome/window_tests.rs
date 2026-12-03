@@ -1692,3 +1692,92 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// The code in the tray of a block can be read with the keyboard: the arrow
+/// keys, Page Up, Page Down, Space, Home and End scroll it, and the arrow
+/// keys never choose another block while the tray shows this one's code.
+#[gpui::test]
+fn the_keyboard_reads_the_code_in_the_tray(cx: &mut TestAppContext) {
+    use crate::canvas::parts_tray::BlockCode;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-keys");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter opens the chosen block", |window| {
+        window.parts.block_code_path().is_some()
+    });
+    // A block with a long code, so that there is something to scroll.
+    let text: String = (1..=150).map(|n| format!("let line{n} = {n};\n")).collect();
+    window.update(cx, |window, _| {
+        let at = window.parts.block_code_at().expect("the tray shows");
+        window
+            .parts
+            .open_block_code(BlockCode::of(at, "src/main.tsx", &text, None, None));
+    });
+    step(cx);
+    let chosen = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            (
+                window.parts.selected,
+                window.parts.block_code_at(),
+                window.parts.block_code_path(),
+            )
+        })
+    };
+    let scrolled = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.block_code_scroll().unwrap())
+    };
+    let before = chosen(&window, cx);
+    assert!(before.1.is_some());
+    assert_eq!(scrolled(&window, cx), 0);
+
+    // Down and up move the code a row.
+    cx.simulate_keystrokes("down");
+    assert_eq!(scrolled(&window, cx), 1);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("up");
+    assert_eq!(scrolled(&window, cx), 1);
+    // Page Down and Space move it a page, Page Up and Shift-Space back.
+    cx.simulate_keystrokes("pagedown");
+    let page = scrolled(&window, cx) - 1;
+    assert!(page >= 2, "a page is more than a row: {page}");
+    cx.simulate_keystrokes("space");
+    assert_eq!(scrolled(&window, cx), 1 + 2 * page);
+    cx.simulate_keystrokes("pageup");
+    assert_eq!(scrolled(&window, cx), 1 + page);
+    cx.simulate_keystrokes("shift-space");
+    assert_eq!(scrolled(&window, cx), 1);
+    // End and Home go to the last and the first row.
+    cx.simulate_keystrokes("end");
+    let last = scrolled(&window, cx);
+    assert!(last > 100, "{last}");
+    cx.simulate_keystrokes("down");
+    assert_eq!(scrolled(&window, cx), last, "never past the end");
+    cx.simulate_keystrokes("home");
+    assert_eq!(scrolled(&window, cx), 0);
+    cx.simulate_keystrokes("up");
+    assert_eq!(scrolled(&window, cx), 0, "never before the start");
+
+    // The other keys do not choose another block: what is chosen and the
+    // code in the tray stay the same.
+    for key in ["left", "right", "tab", "shift-tab", "down", "up"] {
+        cx.simulate_keystrokes(key);
+        step(cx);
+        let now = chosen(&window, cx);
+        assert_eq!(now.0, before.0, "{key} left the chosen block");
+        assert_eq!(now.2, before.2, "{key} changed the code in the tray");
+    }
+    // Esc closes the tray; then the arrow keys choose blocks again.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    wait_for(&window, cx, "the tray closes", |window| {
+        window.parts.block_code_at().is_none()
+    });
+}
