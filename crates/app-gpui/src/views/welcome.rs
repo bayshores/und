@@ -640,13 +640,13 @@ impl ShellWindow {
                     );
                 }
                 (
-                    format!("und {} is ready to install.", release.version),
+                    format!("und {} is ready to install", release.version),
                     news,
                     true,
                 )
             }
             Phase::Installing(version) => (
-                format!("und is downloading and checking {version}."),
+                format!("und is downloading and checking {version}"),
                 Vec::new(),
                 false,
             ),
@@ -1500,6 +1500,7 @@ impl ShellWindow {
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
+        self.broken_map = None;
         self.folder_gone = false;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
@@ -1891,6 +1892,7 @@ impl ShellWindow {
         // First away: the sentence that another project could not be read.
         let error_shows = self.project.is_some() && self.agent_screen.is_none();
         if error_shows && self.error_message.take().is_some() {
+            self.broken_map = None;
             sound::play(Moment::View);
             cx.notify();
             return;
@@ -1937,6 +1939,9 @@ impl ShellWindow {
             ActiveTab::Map => {
                 self.stack.close_folder();
                 proj.set_stack_folders(self.stack.opened_folders());
+            }
+            ActiveTab::Changes if proj.changes.commit_picker_open => {
+                proj.changes.commit_picker_open = false;
             }
             ActiveTab::Changes => {
                 proj.changes.selected_file = None;
@@ -2358,7 +2363,9 @@ impl ShellWindow {
             .w_full()
             .flex_shrink_0()
             .px(px(20.0))
-            .py(px(10.0))
+            // Room above glass buttons so their hover key hint ("Esc") never clips.
+            .pt(px(26.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -2408,14 +2415,37 @@ impl ShellWindow {
                     )
                     .child(scan_progress_bar(theme, scan.fraction))
             }
-            (None, Some(message)) => strip
-                .debug_selector(|| "scan-error-over-project".to_string())
-                .child(scan_error_line(theme, message))
-                .children(
-                    self.broken_map
-                        .as_ref()
-                        .map(|_| make_new_map_row(theme, cx)),
-                ),
+            (None, Some(message)) => {
+                let dismiss = glass_button(
+                    "dismiss-scan-error-btn",
+                    "Dismiss",
+                    "Esc",
+                    false,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.error_message = None;
+                        this.broken_map = None;
+                        sound::play(Moment::View);
+                        cx.notify();
+                    }),
+                );
+                strip
+                    .debug_selector(|| "scan-error-over-project".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(scan_error_line(theme, message).flex_1().min_w_0())
+                            .child(dismiss),
+                    )
+                    .children(
+                        self.broken_map
+                            .as_ref()
+                            .map(|_| make_new_map_row(theme, cx)),
+                    )
+            }
             (None, None) => {
                 let name = self.project.as_ref()?.name.clone();
                 let back = glass_button(

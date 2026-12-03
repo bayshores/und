@@ -175,28 +175,48 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             Some(("Back to the map", actions.on_return_to_map)),
         ),
         ChangesViewKind::EmptyCleanTree => {
+            let is_head = props.state.since == "HEAD";
             let can_compare_prev = props
                 .state
                 .recent_commits
                 .iter()
                 .any(|c| c.rev == "HEAD~1");
-            let secondary = if can_compare_prev && props.state.since == "HEAD" {
-                let cb = Rc::clone(&actions.on_select_commit);
-                Some((
-                    "Compare with commit before",
-                    Rc::new(move |w: &mut Window, cx: &mut gpui::App| {
-                        cb("HEAD~1".to_string(), w, cx);
-                    }) as ChangesUnitAction,
-                ))
+            let title = clean_tree_title(&props.state.since);
+            let (primary_label, primary_action, secondary) = if is_head {
+                let secondary = if can_compare_prev {
+                    let cb = Rc::clone(&actions.on_select_commit);
+                    Some((
+                        "Compare with commit before",
+                        Rc::new(move |w: &mut Window, cx: &mut gpui::App| {
+                            cb("HEAD~1".to_string(), w, cx);
+                        }) as ChangesUnitAction,
+                    ))
+                } else {
+                    Some(("Back to the map", actions.on_return_to_map))
+                };
+                ("Refresh", actions.on_refresh, secondary)
             } else {
-                Some(("Back to the map", actions.on_return_to_map))
+                (
+                    "Pick a commit",
+                    actions.on_toggle_commit_picker,
+                    Some(("Refresh", actions.on_refresh)),
+                )
             };
-            render_status_card(
-                "nothing changed since your last commit",
+            let picker = props.state.commit_picker_open.then(|| {
+                render_commit_picker(
+                    &props.state.recent_commits,
+                    &props.state.since,
+                    theme,
+                    Rc::clone(&actions.on_select_commit),
+                )
+            });
+            render_status_card_with_extra(
+                &title,
                 "change any file and you'll see it here, with the files that use it",
                 theme,
-                Some(("Refresh", actions.on_refresh)),
+                Some((primary_label, primary_action)),
                 secondary,
+                picker,
             )
         }
         ChangesViewKind::HasChanges => {
@@ -659,6 +679,15 @@ fn render_commit_picker(
         .into_any_element()
 }
 
+/// Headline for an empty diff against `since`.
+pub(crate) fn clean_tree_title(since: &str) -> String {
+    match since {
+        "HEAD" => "nothing changed since your last commit".to_string(),
+        "HEAD~1" => "nothing changed since the commit before".to_string(),
+        other => format!("nothing changed since {other}"),
+    }
+}
+
 /// Renders a clean centered status card for empty working tree, non-Git folder, or loading.
 fn render_status_card(
     title: &str,
@@ -666,6 +695,17 @@ fn render_status_card(
     theme: &ThemeTokens,
     primary_action: Option<(&str, ChangesUnitAction)>,
     secondary_action: Option<(&str, ChangesUnitAction)>,
+) -> AnyElement {
+    render_status_card_with_extra(title, body, theme, primary_action, secondary_action, None)
+}
+
+fn render_status_card_with_extra(
+    title: &str,
+    body: &str,
+    theme: &ThemeTokens,
+    primary_action: Option<(&str, ChangesUnitAction)>,
+    secondary_action: Option<(&str, ChangesUnitAction)>,
+    extra: Option<AnyElement>,
 ) -> AnyElement {
     let has_actions = primary_action.is_some() || secondary_action.is_some();
 
@@ -753,7 +793,8 @@ fn render_status_card(
                                 .on_click(move |_: &ClickEvent, window, cx| cb(window, cx))
                                 .child(label.to_string())
                         }))
-                })),
+                }))
+                .children(extra),
         )
         .into_any_element()
 }

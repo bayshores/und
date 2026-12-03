@@ -1205,10 +1205,10 @@ fn with_no_agent_found_the_number_keys_do_nothing(cx: &mut TestAppContext) {
     assert_eq!(agent_settings(cx).0, AgentChoice::Auto);
     assert_eq!(
         cx.update(|_, cx| agent_view::agent_said(cx)),
-        "no agent found"
+        "No agent found"
     );
     cx.simulate_keystrokes("n");
-    assert_eq!(cx.update(|_, cx| agent_view::agent_said(cx)), "no agent");
+    assert_eq!(cx.update(|_, cx| agent_view::agent_said(cx)), "No agent");
     cx.simulate_keystrokes("escape");
     assert!(!agent_screen_shows(&window, cx));
 }
@@ -4126,4 +4126,111 @@ fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppC
     assert!(checked, "a block with its code showing was pointed at");
     point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
     assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
+}
+
+/// The error strip over an open project has a clickable Dismiss button, and
+/// dismissing it (by click, Esc, or returning to Welcome) clears `broken_map`
+/// so no orphaned "Make a new map" button leaks onto the Welcome screen (#522).
+#[gpui::test]
+fn error_strip_dismiss_and_esc_clear_broken_map(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let good = SampleProject::new("strip-good");
+    let broken = SampleProject::new("strip-broken");
+    let db = und_core::store::Store::default_path(broken.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, b"not a sqlite file").unwrap();
+
+    let (window, cx) = open_window(&good, true, cx);
+    step(cx);
+
+    let trigger_broken = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.update(cx, |w, cx| w.start_scan(broken.path().to_path_buf(), cx));
+        wait_for(window, cx, "broken map error shows", |w| {
+            w.error_message.is_some() && w.broken_map.is_some()
+        });
+        step(cx);
+    };
+
+    // 1. Clicking the Dismiss button clears both error_message and broken_map.
+    trigger_broken(&window, cx);
+    let dismiss_bounds = cx
+        .debug_bounds("dismiss-scan-error-btn")
+        .expect("Dismiss button is drawn on scan-error-over-project");
+    let center = gpui::point(
+        dismiss_bounds.origin.x + dismiss_bounds.size.width * 0.5,
+        dismiss_bounds.origin.y + dismiss_bounds.size.height * 0.5,
+    );
+    cx.simulate_click(center, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.error_message, None, "Dismiss clears error_message");
+        assert_eq!(w.broken_map, None, "Dismiss clears broken_map");
+    });
+
+    // 2. Pressing Esc also clears broken_map.
+    trigger_broken(&window, cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.error_message, None, "Esc clears error_message");
+        assert_eq!(w.broken_map, None, "Esc clears broken_map");
+    });
+
+    // 3. Returning to Welcome also clears broken_map.
+    trigger_broken(&window, cx);
+    window.update(cx, |w, cx| w.return_to_welcome(cx));
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert!(w.project.is_none());
+        assert_eq!(w.broken_map, None, "Welcome has no orphaned broken_map");
+    });
+}
+
+/// Esc closes the Changes tab commit picker, clean-tree headings match
+/// non-HEAD comparisons, and sound/agent labels use sentence case (#522).
+#[gpui::test]
+fn changes_commit_picker_esc_and_sentence_case_labels(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("changes-picker-esc");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(&window, cx, "changes loaded", |w| {
+        w.project.as_ref().unwrap().changes.impact.is_some()
+    });
+    window.update(cx, |w, cx| {
+        w.project.as_mut().unwrap().changes.commit_picker_open = true;
+        cx.notify();
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(
+        !window.read_with(cx, |w, _| w
+            .project
+            .as_ref()
+            .unwrap()
+            .changes
+            .commit_picker_open),
+        "Esc closes the commit picker"
+    );
+
+    // Clean-tree heading matches the comparison base.
+    assert_eq!(
+        crate::views::changes::clean_tree_title("HEAD"),
+        "nothing changed since your last commit"
+    );
+    assert_eq!(
+        crate::views::changes::clean_tree_title("HEAD~1"),
+        "nothing changed since the commit before"
+    );
+    assert_eq!(
+        crate::views::changes::clean_tree_title("abc1234"),
+        "nothing changed since abc1234"
+    );
+
+    // Sound loudness words use sentence case.
+    assert_eq!(crate::sound::Loudness::Quiet.word(), "Quiet");
+    assert_eq!(crate::sound::Loudness::Medium.word(), "Medium");
+    assert_eq!(crate::sound::Loudness::Loud.word(), "Loud");
 }

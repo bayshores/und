@@ -63,15 +63,15 @@ pub(crate) fn found_agents(cx: &App) -> Option<&[Found]> {
 pub(crate) fn agent_said(cx: &App) -> String {
     let settings = &cx.global::<ThemeStore>().settings;
     match &settings.agent {
-        AgentChoice::Off => "no agent".to_string(),
-        AgentChoice::Command(_) => "other command".to_string(),
+        AgentChoice::Off => "No agent".to_string(),
+        AgentChoice::Command(_) => "Other command".to_string(),
         AgentChoice::Known(id) => {
             agents::known(id).map_or(id.clone(), |agent| agent.name.to_string())
         }
         AgentChoice::Auto => match found_agents(cx) {
-            None => "looking for agents".to_string(),
+            None => "Looking for agents".to_string(),
             Some(found) => chosen_agent(settings, found)
-                .map_or("no agent found".to_string(), |command| command.name()),
+                .map_or("No agent found".to_string(), |command| command.name()),
         },
     }
 }

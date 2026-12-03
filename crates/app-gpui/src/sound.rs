@@ -139,9 +139,9 @@ impl Loudness {
     /// Its word in the settings.
     pub fn word(self) -> &'static str {
         match self {
-            Loudness::Quiet => "quiet",
-            Loudness::Medium => "medium",
-            Loudness::Loud => "loud",
+            Loudness::Quiet => "Quiet",
+            Loudness::Medium => "Medium",
+            Loudness::Loud => "Loud",
         }
     }
 }
