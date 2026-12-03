@@ -102,7 +102,13 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        Store::open_as(db_path, &key_for_store()?)
+        Store::open_as(db_path, &key_for_store()?).map_err(|error| {
+            if crate::trust::is_read_only(&error) {
+                crate::trust::ReadOnlyMap::at(db_path).into()
+            } else {
+                error
+            }
+        })
     }
 
     /// Delete the database at `db_path`, someone else's map, and make a

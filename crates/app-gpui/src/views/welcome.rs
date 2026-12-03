@@ -719,6 +719,12 @@ impl ShellWindow {
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
                     }
+                    // A read-only map says what is read-only and what to do
+                    // on its own.
+                    Err(err) if err.is::<und_core::trust::ReadOnlyMap>() => {
+                        sound::play(Moment::Error);
+                        view.error_message = Some(err.to_string());
+                    }
                     Err(err) => {
                         sound::play(Moment::Error);
                         view.error_message = Some(format!("couldn't read this project. {err}"));
