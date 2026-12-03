@@ -1,6 +1,8 @@
 use super::extract;
 use crate::lang::Grammar;
-use crate::model::{DataAccess, DataShape, DefKind, FileFacts, ImportKind, RefKind};
+use crate::model::{
+    CommandHandler, DataAccess, DataShape, DefKind, FileFacts, ImportKind, RefKind,
+};
 
 #[test]
 fn finds_definitions_and_nesting() {
@@ -1003,4 +1005,577 @@ fn count() -> usize {
             ("count", "SCANS".to_string(), Read),
         ]
     );
+}
+
+/// The commands of a file as `name line handler`, where the handler is
+/// `def:<name>` or `call:<qualifier>::<name>`.
+fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
+    let path = if grammar == Grammar::Go {
+        "cmd/x.go"
+    } else {
+        "x"
+    };
+    let (mut listed, left_out) = package_commands(grammar, &[(path, source)]);
+    let listed = listed.remove(path).unwrap_or_default();
+    (listed, left_out)
+}
+
+/// The commands of several files of one project, as `name line handler`
+/// for each path, and how many were left out in all.
+fn package_commands(
+    grammar: Grammar,
+    sources: &[(&str, &str)],
+) -> (std::collections::BTreeMap<String, Vec<String>>, u32) {
+    let facts: Vec<(String, FileFacts)> = sources
+        .iter()
+        .map(|(path, source)| (path.to_string(), extract(grammar, source).unwrap()))
+        .collect();
+    let joined = crate::commands::by_file(&facts);
+    let reversed: Vec<(String, FileFacts)> = facts.iter().rev().cloned().collect();
+    assert_eq!(
+        joined,
+        crate::commands::by_file(&reversed),
+        "the same whatever order the files are read in"
+    );
+    let mut listed = std::collections::BTreeMap::new();
+    let mut left_out = 0;
+    for (path, found) in joined {
+        let facts = &facts.iter().find(|(p, _)| *p == path).unwrap().1;
+        left_out += found.left_out;
+        if !found.commands.is_empty() {
+            listed.insert(path, describe(facts, &found.commands));
+        }
+    }
+    (listed, left_out)
+}
+
+fn describe(facts: &FileFacts, commands: &[crate::model::CliCommand]) -> Vec<String> {
+    commands
+        .iter()
+        .map(|command| {
+            let handler = match &command.handler {
+                CommandHandler::Def(def) => format!("def:{}", facts.defs[*def].name),
+                CommandHandler::Inline {
+                    def,
+                    first_line,
+                    last_line,
+                } => {
+                    let around = def.map_or("(file)", |def| facts.defs[def].name.as_str());
+                    format!("in:{around}:{first_line}-{last_line}")
+                }
+                CommandHandler::Named {
+                    name, qualifier, ..
+                } => match qualifier {
+                    Some(qualifier) => format!("call:{qualifier}::{name}"),
+                    None => format!("call:{name}"),
+                },
+            };
+            format!("{} {} {handler}", command.name, command.line)
+        })
+        .collect()
+}
+
+#[test]
+fn clap_derive_names_follow_rename_rules_and_self_arms() {
+    let source = r#"
+use clap::Subcommand;
+
+#[derive(Subcommand)]
+#[command(rename_all = "snake_case")]
+enum Command {
+    EnrichPlan,
+    #[command(name = "ls")]
+    ListAll,
+    #[command(name = NAME)]
+    Hidden,
+    Twice,
+}
+
+impl Command {
+    fn run(self) -> Result<()> {
+        match self {
+            Self::EnrichPlan => plan::make(),
+            Self::ListAll => { list(); Ok(()) }
+            Self::Hidden => hidden(),
+            Self::Twice => once(),
+        }
+    }
+    fn again(&self) {
+        match self {
+            Command::Twice => twice(),
+            _ => {}
+        }
+    }
+    fn label(&self) -> &str {
+        match self {
+            Command::EnrichPlan => "plan",
+            _ => "other",
+        }
+    }
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Rust, source);
+    assert_eq!(listed, ["enrich_plan 7 call:plan::make", "ls 9 call:list"]);
+    // A name from a constant, and a command picked by two `match`es.
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn clap_builder_commands_lead_to_the_arm_that_picks_them() {
+    let source = r#"
+use clap::Command;
+
+fn cli() -> Command {
+    Command::new("tool")
+        .subcommand(Command::new("scan").about("Read the code."))
+        .subcommand(
+            Command::new("remote")
+                .subcommand(Command::new("add"))
+                .subcommand(Command::new(name)),
+        )
+}
+
+fn main() {
+    let matches = cli().get_matches();
+    match matches.subcommand() {
+        Some(("scan", sub)) => scan::run(sub),
+        Some(("remote", sub)) => {
+            if let Some(m) = sub.subcommand_matches("add") {
+                remote_add(m);
+            }
+        }
+        _ => {}
+    }
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Rust, source);
+    assert_eq!(
+        listed,
+        ["scan 6 call:scan::run", "remote add 9 call:remote_add"]
+    );
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn argparse_commands_need_a_name_and_a_func() {
+    let source = r#"
+import argparse
+from tool import handlers
+
+def scan(args):
+    pass
+
+def build(subparsers):
+    subparsers.add_parser("lost").set_defaults(func=scan)
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers()
+    commands.add_parser("scan").set_defaults(func=scan)
+    remote = commands.add_parser("remote")
+    remote_commands = remote.add_subparsers()
+    add = remote_commands.add_parser("add")
+    add.set_defaults(func=handlers.remote_add)
+    commands.add_parser(f"x{1}").set_defaults(func=scan)
+    commands.add_parser("quiet")
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert_eq!(
+        listed,
+        [
+            "scan 14 def:scan",
+            "remote add 17 call:handlers::remote_add"
+        ]
+    );
+    // Under subparsers handed in from elsewhere, an f-string name, and a
+    // parser with no `func`.
+    assert_eq!(left_out, 3);
+}
+
+#[test]
+fn click_and_typer_commands_are_their_functions() {
+    let source = r#"
+import click
+import typer
+
+@click.group()
+def cli():
+    pass
+
+@cli.group()
+def remote():
+    pass
+
+@remote.command()
+def add_url():
+    pass
+
+@cli.command()
+def sync_cmd():
+    pass
+
+@click.command(name="prune")
+def prune_old():
+    pass
+
+cli.add_command(prune_old)
+
+app = typer.Typer()
+pins = typer.Typer()
+app.add_typer(pins, name="pin")
+
+@app.command()
+def show_all():
+    pass
+
+@pins.command("rm")
+def remove():
+    pass
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert_eq!(
+        listed,
+        [
+            "remote add-url 14 def:add_url",
+            "prune 22 def:prune_old",
+            "show-all 32 def:show_all",
+            "pin rm 36 def:remove",
+        ]
+    );
+    // `sync_cmd` is `sync-cmd` before click 8.2 and `sync` after it.
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_typer_app_with_one_command_runs_it_without_a_name() {
+    let source = r#"
+import typer
+
+app = typer.Typer()
+
+@app.command()
+def main(name: str):
+    print(name)
+"#;
+    let (listed, left_out) = commands(Grammar::Python, source);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn clap_derive_splits_names_like_clap() {
+    let source = r#"
+#[derive(Subcommand)]
+enum Command {
+    HTTPServer,
+    PromptPack,
+    V2Import,
+}
+
+fn main() {
+    match Cli::parse().command {
+        Command::HTTPServer => serve(),
+        Command::PromptPack => prompt(),
+        Command::V2Import => import(),
+    }
+}
+"#;
+    let (listed, _) = commands(Grammar::Rust, source);
+    assert_eq!(
+        listed,
+        [
+            "http-server 4 call:serve",
+            "prompt-pack 5 call:prompt",
+            "v2-import 6 call:import",
+        ]
+    );
+}
+
+#[test]
+fn commander_commands_nest_through_names() {
+    let source = r#"
+import { program } from "commander";
+import { pull } from "./pull";
+
+const remote = program.command("remote").description("Other copies.");
+remote.command("add <url>").action(async (url) => {
+  await pull(url);
+});
+remote.command("rm").action(handlers.remove);
+program.command("serve", "Run from its own file.");
+program.command("quiet");
+other.command("lost").action(pull);
+"#;
+    let (listed, left_out) = commands(Grammar::TypeScript, source);
+    assert_eq!(
+        listed,
+        [
+            "remote add 6 in:(file):6-8",
+            "remote rm 9 call:handlers::remove"
+        ]
+    );
+    // A command with no action, and one of an object we cannot see.
+    // (`.command("serve", "..")` runs another file: not commander's
+    // form, and yargs' check counts it as it has no handler.)
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn yargs_commands_nest_through_builders() {
+    let source = r#"
+import yargs from "yargs";
+
+function list() {}
+
+yargs(process.argv.slice(2))
+  .command("remote", "Other copies.", (y) =>
+    y.command(["add <url>", "a"], "Add one.", () => {}, (argv) => {
+      list();
+    }),
+  )
+  .command({ command: "list", describe: "All.", handler: list })
+  .command("$0", "The default.", () => {}, list)
+  .command("about", "No handler.")
+  .parse();
+"#;
+    let (listed, left_out) = commands(Grammar::TypeScript, source);
+    assert_eq!(listed, ["remote add 8 in:(file):8-10", "list 12 def:list"]);
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn cobra_commands_nest_and_need_their_parent_in_the_package() {
+    let source = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+var remoteCmd = &cobra.Command{Use: "remote"}
+
+func init() {
+	addCmd := &cobra.Command{Use: "add <url>", RunE: remote.Add}
+	remoteCmd.AddCommand(addCmd)
+	rootCmd.AddCommand(remoteCmd)
+	otherCmd.AddCommand(&cobra.Command{Use: "lost", Run: lost})
+}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+"#;
+    let (listed, left_out) = commands(Grammar::Go, source);
+    assert_eq!(listed, ["remote add 11 call:remote::Add"]);
+    // Added to a command that no file of the package defines.
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_cobra_command_added_nowhere_is_counted() {
+    let source = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var scanCmd = &cobra.Command{Use: "scan", RunE: runScan}
+
+func runScan(cmd *cobra.Command, args []string) error { return nil }
+"#;
+    let (listed, left_out) = commands(Grammar::Go, source);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn cobra_commands_spread_over_the_files_of_a_package_are_joined() {
+    // The layout `cobra-cli` makes: the program's command in `root.go`,
+    // one file for each command, added to its parent in `init`.
+    let root = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+"#;
+    let remote = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var remoteCmd = &cobra.Command{Use: "remote"}
+
+func init() {
+	rootCmd.AddCommand(remoteCmd)
+}
+"#;
+    let remote_add = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var remoteAddCmd = &cobra.Command{
+	Use:  "add <url>",
+	RunE: addRemote,
+}
+
+func init() {
+	remoteCmd.AddCommand(remoteAddCmd)
+}
+
+func addRemote(cmd *cobra.Command, args []string) error { return nil }
+"#;
+    let version = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{Use: "version", Run: printVersion}
+}
+
+func init() {
+	rootCmd.AddCommand(newVersionCmd())
+}
+"#;
+    // Another package in the same folder: its names are its own.
+    let other = r#"
+package tools
+
+import "github.com/spf13/cobra"
+
+var lostCmd = &cobra.Command{Use: "lost", Run: lost}
+
+func init() {
+	rootCmd.AddCommand(lostCmd)
+}
+"#;
+    // A test makes a program of its own; Go never builds it into the tool.
+    let test = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func TestRoot(t *testing.T) {
+	root := &cobra.Command{Use: "test"}
+	root.AddCommand(&cobra.Command{Use: "one", Run: one})
+}
+"#;
+    // Two functions that both call their command `cmd`; one makes two
+    // commands and gives back the one it adds the other to.
+    let config = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func newConfigCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "config"}
+	show := &cobra.Command{Use: "show", RunE: showConfig}
+	cmd.AddCommand(show)
+	return cmd
+}
+
+func newResetCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "reset", RunE: resetConfig}
+	return cmd
+}
+
+func init() {
+	rootCmd.AddCommand(newConfigCmd(), newResetCmd())
+}
+"#;
+    // Never added, in a package with a program command: counted.
+    let stray = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var strayCmd = &cobra.Command{Use: "stray", Run: stray}
+"#;
+    let (listed, left_out) = package_commands(
+        Grammar::Go,
+        &[
+            ("cmd/root.go", root),
+            ("cmd/remote.go", remote),
+            ("cmd/remote_add.go", remote_add),
+            ("cmd/version.go", version),
+            ("cmd/tools.go", other),
+            ("cmd/root_test.go", test),
+            ("cmd/config.go", config),
+            ("cmd/stray.go", stray),
+        ],
+    );
+    let listed: Vec<String> = listed
+        .into_iter()
+        .flat_map(|(path, found)| found.into_iter().map(move |c| format!("{path}: {c}")))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "cmd/config.go: config show 8 call:showConfig",
+            "cmd/config.go: reset 14 call:resetConfig",
+            "cmd/remote_add.go: remote add 6 def:addRemote",
+            "cmd/version.go: version 7 call:printVersion",
+        ]
+    );
+    // `lostCmd`: no `rootCmd` in its package. `strayCmd`: added nowhere.
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn a_cobra_name_two_files_define_is_not_followed() {
+    // One file for Linux, one for Windows, both with `var shellCmd`.
+    let root = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+var listCmd = &cobra.Command{Use: "list", Run: list}
+
+func init() {
+	rootCmd.AddCommand(listCmd, shellCmd)
+}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+
+func list(cmd *cobra.Command, args []string) {}
+"#;
+    let shell = |word: &str| {
+        format!(
+            r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var shellCmd = &cobra.Command{{Use: "{word}", Run: shell}}
+
+func shell(cmd *cobra.Command, args []string) {{}}
+"#
+        )
+    };
+    let (linux, windows) = (shell("sh"), shell("cmd"));
+    let (listed, left_out) = package_commands(
+        Grammar::Go,
+        &[
+            ("cmd/root.go", root),
+            ("cmd/shell_linux.go", &linux),
+            ("cmd/shell_windows.go", &windows),
+        ],
+    );
+    assert_eq!(
+        listed.into_iter().collect::<Vec<_>>(),
+        [(
+            "cmd/root.go".to_string(),
+            vec!["list 8 def:list".to_string()]
+        )]
+    );
+    assert_eq!(left_out, 2);
 }

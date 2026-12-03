@@ -6,7 +6,9 @@
 //! stop the agent from reading any other file with its own tools.
 //!
 //! The pins of a project are the file `.und/pins.json` inside it. It
-//! never leaves the computer, and git ignores the `.und` folder.
+//! never leaves the computer, and git ignores the `.und` folder. It names
+//! the map it was written for, and is used only next to that map, when
+//! the map is the person's own (`und_folder`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -15,10 +17,14 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::store::DATA_DIR;
+use crate::und_folder::{map_if_mine, own_map, read_text, remove, write_text};
 
 /// What is written to `pins.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PinsFile {
+    /// The id of the map the pins were written for.
+    #[serde(default)]
+    map: Option<String>,
     #[serde(default)]
     pins: Vec<String>,
 }
@@ -37,52 +43,40 @@ impl Pins {
     }
 
     /// The pins of the project in `root`. A project without the file
-    /// has none.
+    /// has none, and so has one whose map is not the person's own or is
+    /// not the map the pins were written for.
     pub fn load(root: &Path) -> Result<Pins> {
+        let Some(map) = map_if_mine(root)? else {
+            return Ok(Pins::default());
+        };
         let path = Pins::default_path(root);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Pins::default()),
-            Err(err) => {
-                return Err(err).with_context(|| format!("could not read {}", path.display()))
-            }
+        let Some(text) = read_text(&path)? else {
+            return Ok(Pins::default());
         };
         let file: PinsFile = serde_json::from_str(&text)
             .with_context(|| format!("{} is not a list of pins", path.display()))?;
+        if file.map.as_deref() != Some(map.as_str()) {
+            return Ok(Pins::default());
+        }
         Ok(Pins {
             paths: file.pins.into_iter().collect(),
         })
     }
 
-    /// Writes the pins. The file is written beside its place first and
-    /// then moved there, so a reader never sees half of it.
+    /// Writes the pins, for the person's own map of the project. The
+    /// file is written beside its place first and then moved there, so a
+    /// reader never sees half of it.
     pub fn save(&self, root: &Path) -> Result<()> {
+        let map = own_map(root)?;
         let path = Pins::default_path(root);
         if self.paths.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    Err(err).with_context(|| format!("could not remove {}", path.display()))
-                }
-                _ => Ok(()),
-            };
-        }
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)
-                .with_context(|| format!("could not make {}", folder.display()))?;
-            // Keep our data out of the user's git history, as the map does.
-            let ignore_file = folder.join(".gitignore");
-            if !ignore_file.exists() {
-                let _ = std::fs::write(&ignore_file, "*\n");
-            }
+            return remove(&path);
         }
         let file = PinsFile {
+            map: Some(map),
             pins: self.paths.iter().cloned().collect(),
         };
-        let beside = path.with_extension("json.new");
-        std::fs::write(&beside, serde_json::to_string_pretty(&file)? + "\n")
-            .with_context(|| format!("could not write {}", beside.display()))?;
-        std::fs::rename(&beside, &path)
-            .with_context(|| format!("could not write {}", path.display()))
+        write_text(&path, &(serde_json::to_string_pretty(&file)? + "\n"))
     }
 
     /// Pins a file or folder. `false` when it was pinned already.
@@ -130,8 +124,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        // A project without the file has no pins.
+        // A project without the file has no pins, and one without a map
+        // keeps none.
         assert!(Pins::load(&root).unwrap().is_empty());
+        let mut pins = Pins::default();
+        pins.add("src/cart.ts");
+        assert!(pins.save(&root).is_err());
+        crate::store::Store::open(&crate::store::Store::default_path(&root)).unwrap();
 
         let mut pins = Pins::default();
         assert!(pins.add("src/cart.ts"));

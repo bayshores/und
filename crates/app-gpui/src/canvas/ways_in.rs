@@ -1,6 +1,6 @@
 //! The first screen of a project: "what did you come for?" and three
-//! ways in, each with a small picture of the project, an angled key and
-//! one line under its words (board C1). Worked out as drawing commands
+//! ways in, each with a small picture of the project, a button with its
+//! words and one line under it (board C1). Worked out as drawing commands
 //! with no window, as the picture of `parts_frame.rs` is, so the painter
 //! (`parts_paint::paint_ops`) and the SVG check draw the same thing.
 //!
@@ -17,26 +17,32 @@ use und_core::find_words::Found;
 use und_core::layout_parts::{BlockRef, Box3, SlabRef};
 use und_core::view::GraphIndex;
 
-use crate::anim::motion::{
-    breathing, key_drop, keycap_press, span, word_arrival, WordTiming, IDLE_START,
-};
-use crate::canvas::draw::key::{
-    key_width, Faces, KeyState, BASE_HEIGHT, CAP_BOX_HEIGHT, KEY_DEPTH,
+use crate::anim::button::ButtonBeat;
+use crate::anim::motion::{key_drop, span, word_arrival, WordTiming};
+use crate::canvas::draw::button::{
+    hit_box, HEIGHT as BUTTON_HEIGHT, WORDS_PAD, WORDS_SIZE as BUTTON_WORDS,
 };
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts::PartsPicture;
+use crate::canvas::parts_buttons::{
+    button_commands, key_press_beat, ButtonLook, GAP as BUTTON_GAP, ROW_ABOVE,
+};
 use crate::canvas::parts_frame::{
-    brighten, build_frame, faded, lay_out, mix, text_ops, DrawOp, FrameInput, Measure, PartsColors,
-    PartsMode, Piece, Thing, FIRST_CAMERA, KEY_AXES,
+    build_frame, lay_out, mix, text_ops, DrawOp, FrameInput, Measure, PartsColors, PartsMode,
+    Piece, Thing, FIRST_CAMERA,
 };
 use crate::theme::ThemeMode;
 
 /// The words of the three ways in.
 pub const CHOICES: [&str; 3] = [
-    "tell me what this project does",
-    "what changed while i was away?",
-    "i want to change something",
+    "Tell me what this project does",
+    "What changed while I was away?",
+    "I want to change something",
 ];
+/// The words of the two buttons of the bottom row.
+pub const GO_WORDS: &str = "Go";
+pub const MAP_WORDS: &str = "Just show me the map";
 pub const QUESTION: &str = "what did you come for?";
 /// Said under the typed words when no name in the code matches them.
 pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
@@ -49,22 +55,14 @@ pub(crate) const TITLE_SIZE: f32 = 26.0;
 pub(crate) const TITLE_HEIGHT: f32 = 32.5;
 /// The gap between two columns.
 const COLUMN_GAP: f32 = 44.0;
-pub(crate) const WORDS_SIZE: f32 = 20.0;
-pub(crate) const WORDS_HEIGHT: f32 = 28.0;
 pub(crate) const LINE_SIZE: f32 = 16.0;
 pub(crate) const LINE_HEIGHT: f32 = 23.0;
-/// From the bottom of a small picture to the middle of its key, and from
-/// there to the middle of the line under the words.
-const PICTURE_TO_KEY: f32 = 94.0;
-const KEY_TO_LINE: f32 = 58.0;
-/// The words start this far right of their key.
-pub(crate) const WORDS_AFTER_KEY: f32 = 14.0;
-/// The middle of the bottom row, up from the bottom edge, and its words.
+/// From the bottom of a small picture to the middle of its button, and
+/// from there to the middle of the line under it.
+const PICTURE_TO_KEY: f32 = 86.0;
+const KEY_TO_LINE: f32 = 46.0;
+/// The middle of the bottom row, up from the bottom edge.
 pub(crate) const ROW_FROM_BOTTOM: f32 = 48.0;
-pub(crate) const ROW_WORDS_SIZE: f32 = 18.0;
-pub(crate) const ROW_WORDS_HEIGHT: f32 = 26.0;
-/// The gap after the words of a key of the bottom row.
-pub(crate) const ROW_GAP: f32 = 44.0;
 /// How much of the window's height a small picture takes, and its limits.
 const PICTURE_SHARE: f32 = 0.26;
 const PICTURE_LOW: f32 = 90.0;
@@ -90,8 +88,8 @@ pub(crate) const QUESTION_WORDS: WordTiming = WordTiming {
 /// column a little after the one before.
 const PICTURE_SPEED: f32 = 1.6;
 const PICTURE_STAGGER: f32 = 0.12;
-/// The keys drop from this time on (the third key of the columns, then
-/// the bottom row), and their words come right after each key.
+/// The buttons drop from this time on (the third one of the columns, then
+/// the bottom row), and the lines under them come right after.
 pub(crate) const KEYS_START: f32 = 1.1;
 /// When `motion::key_drop` drops its first key: the keys here are moved
 /// to `KEYS_START`.
@@ -99,8 +97,6 @@ pub(crate) const PRESET_KEYS_START: f32 = 4.1;
 pub(crate) const KEY_STEP: f32 = 0.12;
 /// The outlines of what changed come when the blocks stand.
 const OUTLINE_START: f32 = 1.6;
-/// The main key breathes from this time on.
-const BREATH_START: f32 = 2.2;
 
 /// A key of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,6 +215,8 @@ pub struct WaysInput<'a> {
     pub was: Option<(usize, f32)>,
     /// A key going down: which, and seconds since it was pressed.
     pub press: Option<(WayKey, f32)>,
+    /// What the pointer is doing to each button it touched lately.
+    pub buttons: &'a [(WayKey, ButtonBeat)],
     /// What was typed into the line of way 3.
     pub typed: &'a str,
     /// Something was typed and nothing in the code matches it.
@@ -231,7 +229,12 @@ pub struct WaysFrame {
     /// What each command of `ops` is part of.
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
     pub parts: Vec<Part>,
+    /// The buttons: where a click counts is the drawn shape plus a few
+    /// pixels.
     pub hits: Vec<WayHit>,
+    /// The whole of each column (its picture, its button and its line): a
+    /// click there chooses the way as its button does.
+    pub zones: Vec<WayHit>,
 }
 
 /// The places of the screen, from its size alone.
@@ -259,7 +262,7 @@ impl Layout {
         // question and the bottom row.
         let row_y = height - ROW_FROM_BOTTOM;
         let free_top = TITLE_TOP + TITLE_HEIGHT;
-        let free_bottom = row_y - KEY_DEPTH * 0.75;
+        let free_bottom = row_y - ROW_ABOVE;
         let tall = picture_height + PICTURE_TO_KEY + KEY_TO_LINE + LINE_HEIGHT / 2.0;
         let picture_top = (free_top + (free_bottom - free_top - tall) / 2.0).max(free_top);
         let key_y = picture_top + picture_height + PICTURE_TO_KEY;
@@ -424,19 +427,8 @@ pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
             halo,
             what,
         },
-        DrawOp::Key {
-            axes,
-            origin,
-            label,
-            state,
-            palette,
-            what,
-        } => DrawOp::Key {
-            axes,
-            origin: at(origin),
-            label,
-            state,
-            palette,
+        DrawOp::Button { drawing, what } => DrawOp::Button {
+            drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
         },
     }
@@ -618,87 +610,68 @@ fn lit_share(input: &WaysInput, column: usize) -> f32 {
     }
 }
 
-/// The colors of the keys as they drop in, the main one brighter by
-/// `lift` while it breathes or goes down.
-fn key_op(
+/// The commands of a button cut after its glass and shapes (the lens and
+/// the `Button`): those, and the words and key on it.
+fn split_at_button(mut button: Vec<DrawOp>) -> (Vec<DrawOp>, Vec<DrawOp>) {
+    let at = button
+        .iter()
+        .position(|op| matches!(op, DrawOp::Button { .. }))
+        .map_or(0, |at| at + 1);
+    let words = button.split_off(at);
+    (button, words)
+}
+
+/// The button of a key of this screen: its commands, and its width. A
+/// button as wide as its words, or no wider than `room`.
+#[allow(clippy::too_many_arguments, reason = "what one button needs")]
+fn key_button(
+    ops: &mut Vec<DrawOp>,
+    under: &[DrawOp],
     key: WayKey,
-    origin: Pt,
+    words: &str,
+    at: (f32, f32),
     main: bool,
     input: &WaysInput,
     arrival: (f32, f32),
-    breath: (f32, f32),
-) -> DrawOp {
-    let pressed = match input.press {
-        Some((down, since)) if down == key => keycap_press(since, 0.0, input.reduce_motion),
-        _ => 0.0,
-    };
-    angled_key(
-        key.label(),
-        origin,
+    measure: &dyn Measure,
+) -> f32 {
+    let words_width = measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false);
+    let width = (words_width + 2.0 * WORDS_PAD).max(BUTTON_HEIGHT);
+    let mut beat = input
+        .buttons
+        .iter()
+        .find(|(of, _)| *of == key)
+        .map(|(_, beat)| *beat)
+        .unwrap_or_default();
+    if let Some((down, since)) = input.press {
+        if down == key {
+            let pressed = key_press_beat(since, input.reduce_motion);
+            beat.sink = beat.sink.max(pressed.sink);
+            beat.lit = beat.lit.max(pressed.lit);
+        }
+    }
+    // Enter on words that match nothing cannot go on.
+    let can = !(key == WayKey::Go && input.chosen == 2 && input.nothing_found);
+    let look = ButtonLook {
+        label: key.label(),
+        words,
+        words_width,
+        mark: None,
+        width,
         main,
-        pressed,
-        input.colors,
-        arrival,
-        breath,
-    )
-}
-
-/// An angled key of a first screen (this one and the agent screen): the
-/// main palette when `main`, `pressed` down (0 to 1), faded in and
-/// dropped by `arrival` (opacity, pixels), and lifted and brightened by
-/// `breath` while it is the main key and up.
-pub(crate) fn angled_key(
-    label: &'static str,
-    origin: Pt,
-    main: bool,
-    pressed: f32,
-    colors: &PartsColors,
-    arrival: (f32, f32),
-    breath: (f32, f32),
-) -> DrawOp {
-    let (opacity, drop_px) = arrival;
-    let mut palette = colors.keys;
-    if main {
-        palette.main.cap = brighten(palette.main.cap, breath.1 + 0.06 * pressed);
-    }
-    let fade = |faces: Faces| faded(faces, opacity);
-    palette.main.base = fade(palette.main.base);
-    palette.main.cap = fade(palette.main.cap);
-    palette.main.label = palette.main.label.opacity(opacity);
-    palette.plain.base = fade(palette.plain.base);
-    palette.plain.cap = fade(palette.plain.cap);
-    palette.plain.label = palette.plain.label.opacity(opacity);
-    DrawOp::Key {
-        axes: KEY_AXES,
-        origin: point(origin.x, origin.y - drop_px),
-        label,
-        state: KeyState {
-            main,
-            pressed,
-            lift: if main && pressed <= 0.0 {
-                breath.0
-            } else {
-                0.0
-            },
-        },
-        palette: Box::new(palette),
+        can,
+        beat,
+        reduce_motion: input.reduce_motion,
+        colors: &input.colors.buttons,
         what: Thing::TopLine,
-    }
-}
-
-/// A key's origin (`canvas::draw::key`) when its left corner is at `x`
-/// and its middle at `y`, and the right end of the key.
-fn key_place(key: WayKey, x: f32, y: f32) -> (Pt, f32) {
-    key_at(key.label(), x, y)
-}
-
-/// The origin of the key labeled `label` whose left corner is at `x` and
-/// middle at `y`, and the right end of the key.
-pub(crate) fn key_at(label: &str, x: f32, y: f32) -> (Pt, f32) {
-    let width = key_width(label);
-    let origin_x = x + KEY_DEPTH * 0.866;
-    let origin_y = y - ((width + KEY_DEPTH) / 2.0 - BASE_HEIGHT - CAP_BOX_HEIGHT) / 2.0;
-    (point(origin_x, origin_y), origin_x + width * 0.866)
+        words_what: Thing::TopLine,
+        hint_what: Thing::TopLine,
+        lens_what: Thing::TopLine,
+        light: crate::canvas::draw::button::ButtonLight::REST,
+        stretch: 0.0,
+    };
+    button_commands(ops, Some(under), &look, at.0, at.1, arrival, measure);
+    width
 }
 
 /// The line of way 3: what was typed, with the caret after it, and the
@@ -751,6 +724,12 @@ fn typed_line(
         });
         parts.resize(ops.len(), Part::NothingFound);
     }
+}
+
+/// `true` while a blinking caret shows, `t` seconds after its line
+/// opened: always with less motion.
+pub(crate) fn caret_on(t: f32, reduce_motion: bool) -> bool {
+    reduce_motion || (t * CARET_BLINKS).fract() < 0.6
 }
 
 /// A line that takes typing, at `at` (its left end and middle): the
@@ -809,11 +788,6 @@ pub(crate) fn typing_ops(
     (!shown.is_empty(), caret)
 }
 
-/// Whether a caret that blinks is showing `t` seconds in.
-pub(crate) fn caret_on(t: f32, reduce_motion: bool) -> bool {
-    reduce_motion || (t * CARET_BLINKS).fract() < 0.6
-}
-
 /// Builds the whole screen.
 pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     let colors = input.colors;
@@ -823,6 +797,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut parts: Vec<Part> = Vec::new();
     let mut hits: Vec<WayHit> = Vec::new();
+    let mut zones: Vec<WayHit> = Vec::new();
     let tag = |ops: &Vec<DrawOp>, parts: &mut Vec<Part>, part: Part| {
         parts.resize(ops.len(), part);
     };
@@ -884,8 +859,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         }
     }
 
-    // Each way: its key, its words beside it, the line under them.
-    let breath = breathing(t - BREATH_START + IDLE_START, rm);
+    // Each way: its button with the words, the line under it.
     let key_arrival = |index: usize| {
         let arrival = key_drop(t - KEYS_START + PRESET_KEYS_START, index, rm);
         (arrival.opacity, arrival.drop_px)
@@ -899,42 +873,37 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     };
     for (column, &left) in layout.columns.iter().enumerate() {
         let key = WayKey::Choice(column);
-        let (origin, right) = key_place(key, left, layout.key_y);
-        ops.push(key_op(
+        let mut button = Vec::new();
+        let width = key_button(
+            &mut button,
+            &ops,
             key,
-            origin,
+            CHOICES[column],
+            (left, layout.key_y),
             column == input.chosen,
             input,
             key_arrival(column),
-            (0.0, 0.0),
-        ));
-        tag(&ops, &mut parts, Part::Key(key));
-        let words_x = right + WORDS_AFTER_KEY;
-        let alpha = words_in(column);
-        let words = [Piece::plain(CHOICES[column], colors.text, WORDS_SIZE).bold()];
-        let laid = lay_out(&words, f32::MAX, WORDS_HEIGHT, measure);
-        text_ops(
-            &mut ops,
-            &laid,
-            &words,
-            point(words_x, layout.key_y - WORDS_HEIGHT / 2.0),
-            |_| (alpha, 0.0),
-            Thing::TopLine,
+            measure,
         );
+        // The glass and the shapes first, then the words on them.
+        let (shapes, words) = split_at_button(button);
+        ops.extend(shapes);
+        tag(&ops, &mut parts, Part::Key(key));
+        ops.extend(words);
         tag(&ops, &mut parts, Part::Words(column));
+        let alpha = words_in(column);
         let line = match column {
             0 => input.minutes.map(|minutes| minutes_pieces(minutes, colors)),
             1 => input.changed.map(|files| changed_pieces(files, colors)),
             _ => None,
         };
         if column == 2 {
-            let room = layout.columns[2] + layout.column_width - words_x;
             typed_line(
                 &mut ops,
                 &mut parts,
                 input,
-                point(words_x, layout.line_y),
-                room,
+                point(left, layout.line_y),
+                layout.column_width,
                 alpha,
                 measure,
             );
@@ -945,13 +914,20 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
                 &mut ops,
                 &laid,
                 &line,
-                point(words_x, layout.line_y - LINE_HEIGHT / 2.0),
+                point(left, layout.line_y - LINE_HEIGHT / 2.0),
                 |_| (alpha, 0.0),
                 Thing::TopLine,
             );
             tag(&ops, &mut parts, Part::Line(column));
         }
-        hits.push(WayHit {
+        // A button that has not arrived yet is not there to click.
+        if key_arrival(column).0 > 0.0 {
+            hits.push(WayHit {
+                key,
+                area: hit_box(left, layout.key_y, width),
+            });
+        }
+        zones.push(WayHit {
             key,
             area: Bounds {
                 origin: point(left, layout.picture_top),
@@ -963,56 +939,44 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         });
     }
 
-    // The bottom row: Enter "go", Esc "just show me the map".
+    // The bottom row: Enter "Go", Esc "Just show me the map".
     let mut x = LEFT;
-    for (number, (key, words)) in [(WayKey::Go, "go"), (WayKey::Map, "just show me the map")]
+    for (number, (key, words)) in [(WayKey::Go, GO_WORDS), (WayKey::Map, MAP_WORDS)]
         .into_iter()
         .enumerate()
     {
-        let main = key == WayKey::Go;
-        let (origin, right) = key_place(key, x, layout.row_y);
-        ops.push(key_op(
+        let mut button = Vec::new();
+        let width = key_button(
+            &mut button,
+            &ops,
             key,
-            origin,
-            main,
+            words,
+            (x, layout.row_y),
+            key == WayKey::Go,
             input,
             key_arrival(3 + number),
-            (breath.lift_px, breath.brighten),
-        ));
+            measure,
+        );
+        let (shapes, words) = split_at_button(button);
+        ops.extend(shapes);
         tag(&ops, &mut parts, Part::Key(key));
-        let weight = if main {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let words_x = right + WORDS_AFTER_KEY;
-        let width = measure.width(words, ROW_WORDS_SIZE, weight, false);
-        let alpha = words_in(3 + number);
-        if alpha > 0.0 {
-            ops.push(DrawOp::Text {
-                text: words.to_string(),
-                at: point(words_x, layout.row_y - ROW_WORDS_HEIGHT / 2.0),
-                size: ROW_WORDS_SIZE,
-                line_height: ROW_WORDS_HEIGHT,
-                color: colors.text.opacity(alpha),
-                weight,
-                mono: false,
-                halo: None,
-                what: Thing::TopLine,
+        ops.extend(words);
+        tag(&ops, &mut parts, Part::RowWords(key));
+        if key_arrival(3 + number).0 > 0.0 {
+            hits.push(WayHit {
+                key,
+                area: hit_box(x, layout.row_y, width),
             });
         }
-        tag(&ops, &mut parts, Part::RowWords(key));
-        hits.push(WayHit {
-            key,
-            area: Bounds {
-                origin: point(x, layout.row_y - 30.0),
-                size: size(words_x + width - x, 60.0),
-            },
-        });
-        x = words_x + width + ROW_GAP;
+        x += width + BUTTON_GAP;
     }
 
-    WaysFrame { ops, parts, hits }
+    WaysFrame {
+        ops,
+        parts,
+        hits,
+        zones,
+    }
 }
 
 #[cfg(test)]
@@ -1074,6 +1038,7 @@ mod tests {
             chosen: 0,
             was: None,
             press: None,
+            buttons: &[],
             typed: "",
             nothing_found: false,
         }
@@ -1112,24 +1077,20 @@ mod tests {
             .join(" ")
     }
 
-    fn key_of(frame: &WaysFrame, key: WayKey) -> (Pt, &'static str, KeyState) {
+    /// Where a button stands: its left edge and the middle of its face, and
+    /// whether it is the main one.
+    fn key_of(frame: &WaysFrame, key: WayKey) -> (f32, f32, bool) {
         frame
             .ops
             .iter()
             .zip(&frame.parts)
             .find_map(|(op, part)| match (op, part) {
-                (
-                    DrawOp::Key {
-                        origin,
-                        label,
-                        state,
-                        ..
-                    },
-                    Part::Key(k),
-                ) if *k == key => Some((*origin, *label, *state)),
+                (DrawOp::Button { drawing, .. }, Part::Key(k)) if *k == key => {
+                    Some((drawing.ring.bounds.origin.x, drawing.center.y, drawing.main))
+                }
                 _ => None,
             })
-            .expect("the key is drawn")
+            .expect("the button is drawn")
     }
 
     #[test]
@@ -1147,46 +1108,40 @@ mod tests {
         let right = ROOM.0 - (layout.columns[2] + layout.column_width);
         assert!((right - layout.columns[0]).abs() < 0.01);
 
-        let keys: Vec<(Pt, &str, KeyState)> = (0..3)
+        let keys: Vec<(f32, f32, bool)> = (0..3)
             .map(|way| key_of(&frame, WayKey::Choice(way)))
             .collect();
         let words: Vec<_> = (0..3).map(|way| texts(&frame, Part::Words(way))).collect();
         for way in 0..3 {
-            // The key's left corner is the column's left edge.
-            let left = keys[way].0.x - KEY_DEPTH * 0.866;
-            assert!((left - layout.columns[way]).abs() < 0.01, "way {way}");
-            // The words start the same distance right of their key.
-            let words_from_key = words[way][0].1.x - keys[way].0.x;
-            let first = words[0][0].1.x - keys[0].0.x;
-            assert!((words_from_key - first).abs() < 0.01, "way {way}");
+            // The button's left edge is the column's left edge.
+            assert!(
+                (keys[way].0 - layout.columns[way]).abs() < 0.01,
+                "way {way}"
+            );
+            // The words are in the middle of their button.
+            assert_eq!(words[way].len(), 1, "way {way}");
         }
-        // One baseline for the keys, one for the words, one for the lines.
+        // One baseline for the buttons, one for the words, one for the lines.
         for way in 1..3 {
-            assert_eq!(keys[way].0.y, keys[0].0.y, "key {way}");
+            assert_eq!(keys[way].1, keys[0].1, "button {way}");
             assert_eq!(words[way][0].1.y, words[0][0].1.y, "words {way}");
-            assert_eq!(words[way][0].2, WORDS_SIZE);
+            assert_eq!(words[way][0].2, BUTTON_WORDS);
         }
         let lines = [texts(&frame, Part::Line(0)), texts(&frame, Part::Line(1))];
         assert_eq!(lines[0][0].1.y, lines[1][0].1.y, "the lines");
-        assert_eq!(
-            lines[0][0].1.x, words[0][0].1.x,
-            "a line starts under its words"
-        );
-        assert_eq!(lines[1][0].1.x, words[1][0].1.x);
+        assert_eq!(lines[0][0].1.x, keys[0].0, "a line starts under its button");
+        assert_eq!(lines[1][0].1.x, keys[1].0);
         // The bottom row: Enter and Esc on one baseline, at the left edge.
         let (go, map) = (key_of(&frame, WayKey::Go), key_of(&frame, WayKey::Map));
-        let middle = |(origin, label, _): (Pt, &str, KeyState)| {
-            origin.y + ((key_width(label) + KEY_DEPTH) / 2.0 - BASE_HEIGHT - CAP_BOX_HEIGHT) / 2.0
-        };
-        assert_eq!(middle(go), middle(map));
-        assert_eq!(middle(go), layout.row_y);
-        assert_eq!(middle(keys[0]), layout.key_y);
-        assert!((go.0.x - KEY_DEPTH * 0.866 - LEFT).abs() < 0.01);
+        assert_eq!(go.1, map.1);
+        assert_eq!(go.1, layout.row_y);
+        assert_eq!(keys[0].1, layout.key_y);
+        assert!((go.0 - LEFT).abs() < 0.01);
         let question = texts(&frame, Part::Question);
         assert_eq!(question[0].1.x, LEFT);
         // The columns stand between the question and the bottom row.
         assert!(layout.picture_top > TITLE_TOP + TITLE_HEIGHT);
-        assert!(layout.line_y + LINE_HEIGHT < layout.row_y - KEY_DEPTH * 0.5);
+        assert!(layout.line_y + LINE_HEIGHT < layout.row_y - BUTTON_HEIGHT / 2.0);
     }
 
     #[test]
@@ -1196,9 +1151,6 @@ mod tests {
         assert_eq!(said(&frame, Part::Question), "what did you come for?");
         for (way, words) in CHOICES.iter().enumerate() {
             assert_eq!(&said(&frame, Part::Words(way)), words);
-            assert!(texts(&frame, Part::Words(way))
-                .iter()
-                .all(|(_, _, _, weight, _)| *weight == FontWeight::BOLD));
         }
         assert_eq!(said(&frame, Part::Line(0)), "about 5 minutes");
         // The number is bold, the rest is not.
@@ -1219,10 +1171,10 @@ mod tests {
             texts(&frame, Part::Line(2)).is_empty(),
             "way 3 has no line yet"
         );
-        assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "go");
+        assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "Go");
         assert_eq!(
             said(&frame, Part::RowWords(WayKey::Map)),
-            "just show me the map"
+            "Just show me the map"
         );
 
         // Nothing changed: the normal color. More than one: "files".
@@ -1255,23 +1207,29 @@ mod tests {
         let labels: Vec<&str> = frame
             .ops
             .iter()
-            .filter_map(|op| match op {
-                DrawOp::Key { label, .. } => Some(*label),
+            .zip(&frame.parts)
+            .filter_map(|(op, part)| match (op, part) {
+                (DrawOp::Button { .. }, Part::Key(key)) => Some(key.label()),
                 _ => None,
             })
             .collect();
         assert_eq!(labels, ["1", "2", "3", "Enter", "Esc"]);
-        assert!(!key_of(&frame, WayKey::Choice(0)).2.main);
-        assert!(key_of(&frame, WayKey::Choice(1)).2.main);
-        assert!(key_of(&frame, WayKey::Go).2.main);
-        assert!(!key_of(&frame, WayKey::Map).2.main);
+        assert!(!key_of(&frame, WayKey::Choice(0)).2);
+        assert!(key_of(&frame, WayKey::Choice(1)).2);
+        assert!(key_of(&frame, WayKey::Go).2);
+        assert!(!key_of(&frame, WayKey::Map).2);
         // No words on the small pictures.
         assert!(frame
             .ops
             .iter()
             .zip(&frame.parts)
             .all(|(op, part)| !matches!((op, part), (DrawOp::Text { .. }, Part::Picture(_)))));
-        // Each column, the Enter row and the Esc row can be clicked.
+        // Each button can be clicked, and each column as a whole too.
+        let zones: Vec<WayKey> = frame.zones.iter().map(|hit| hit.key).collect();
+        assert_eq!(
+            zones,
+            [WayKey::Choice(0), WayKey::Choice(1), WayKey::Choice(2)]
+        );
         let keys: Vec<WayKey> = frame.hits.iter().map(|hit| hit.key).collect();
         assert_eq!(
             keys,
@@ -1283,6 +1241,66 @@ mod tests {
                 WayKey::Map
             ]
         );
+    }
+
+    #[test]
+    fn every_button_of_the_first_screen_is_where_it_is_drawn_and_none_overlap() {
+        let setup = setup();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let mut now = input(&setup, 6.0);
+            now.size = room;
+            now.chosen = 1;
+            let frame = build_ways_in(&now, &measure());
+            let mut shapes: Vec<(WayKey, Bounds<f32>)> = Vec::new();
+            for (op, part) in frame.ops.iter().zip(&frame.parts) {
+                let (DrawOp::Button { drawing, .. }, Part::Key(key)) = (op, part) else {
+                    continue;
+                };
+                assert!(
+                    crate::canvas::parts_buttons::stands_out(drawing, setup.colors.canvas) >= 0.05,
+                    "{key:?} can be told from the canvas at {room:?}"
+                );
+                // The button with its edge, as it stands at rest.
+                let ring = drawing.ring.bounds;
+                let shape = Bounds {
+                    origin: ring.origin,
+                    size: size(ring.size.width, ring.size.height),
+                };
+                let hit = frame
+                    .hits
+                    .iter()
+                    .find(|hit| hit.key == *key)
+                    .unwrap_or_else(|| panic!("{key:?} can be clicked at {room:?}"));
+                assert_eq!(hit.area.origin.x, shape.origin.x, "{key:?} at {room:?}");
+                assert_eq!(hit.area.size.width, shape.size.width, "{key:?} at {room:?}");
+                let above = shape.origin.y - hit.area.origin.y;
+                let below = (hit.area.origin.y + hit.area.size.height)
+                    - (shape.origin.y + shape.size.height);
+                assert!(
+                    (0.0..=4.01).contains(&above) && (0.0..=4.01).contains(&below),
+                    "{key:?} at {room:?}: {above} px above and {below} px below"
+                );
+                assert!(
+                    shape.origin.x >= 0.0
+                        && shape.origin.y >= 0.0
+                        && shape.origin.x + shape.size.width <= room.0
+                        && shape.origin.y + shape.size.height <= room.1,
+                    "{key:?} is inside {room:?}"
+                );
+                shapes.push((*key, shape));
+            }
+            assert_eq!(shapes.len(), 5, "five buttons at {room:?}");
+            assert_eq!(frame.hits.len(), 5, "and five places to click at {room:?}");
+            for (n, (a, shape_a)) in shapes.iter().enumerate() {
+                for (b, shape_b) in &shapes[n + 1..] {
+                    let apart = shape_a.origin.x + shape_a.size.width <= shape_b.origin.x
+                        || shape_b.origin.x + shape_b.size.width <= shape_a.origin.x
+                        || shape_a.origin.y + shape_a.size.height <= shape_b.origin.y
+                        || shape_b.origin.y + shape_b.size.height <= shape_a.origin.y;
+                    assert!(apart, "{a:?} and {b:?} overlap at {room:?}");
+                }
+            }
+        }
     }
 
     fn polygons(frame: &WaysFrame, column: usize) -> Vec<(Thing, Hsla)> {
@@ -1362,8 +1380,10 @@ mod tests {
         let mut now = input(&setup, 0.0);
         let arriving = build_ways_in(&now, &measure());
         assert!(
-            texts(&arriving, Part::Words(0)).is_empty(),
-            "words arrive later"
+            texts(&arriving, Part::Words(0))
+                .iter()
+                .all(|(.., color)| color.a == 0.0),
+            "the button and its words arrive later"
         );
         now.reduce_motion = true;
         let still = build_ways_in(&now, &measure());
@@ -1373,27 +1393,62 @@ mod tests {
             .all(|(.., color)| color.a == 1.0));
         now.t = 9.0;
         let later = build_ways_in(&now, &measure());
-        assert_eq!(key_of(&later, WayKey::Go).2.lift, 0.0, "no breath");
-        // With motion the main key breathes.
+        // The main button does not breathe: it stays where it is.
         now.reduce_motion = false;
-        let lifts: Vec<f32> = [9.0, 9.6, 10.2]
+        now.t = 10.2;
+        let moved = build_ways_in(&now, &measure());
+        assert_eq!(key_of(&later, WayKey::Go), key_of(&moved, WayKey::Go));
+    }
+
+    /// `true` while the glass of the button is squashed.
+    fn is_squashed(frame: &WaysFrame, key: WayKey) -> bool {
+        frame
+            .ops
             .iter()
-            .map(|&t| {
-                now.t = t;
-                key_of(&build_ways_in(&now, &measure()), WayKey::Go).2.lift
+            .zip(&frame.parts)
+            .find_map(|(op, part)| match (op, part) {
+                (DrawOp::Button { drawing, .. }, Part::Key(k)) if *k == key => {
+                    Some(drawing.ring.bounds.size.height < BUTTON_HEIGHT - 0.5)
+                }
+                _ => None,
             })
-            .collect();
-        assert!(lifts.iter().any(|lift| *lift > 0.0), "{lifts:?}");
+            .expect("the button is drawn")
     }
 
     #[test]
-    fn a_pressed_key_goes_down() {
+    fn a_pressed_button_squashes() {
         let setup = setup();
         let mut now = input(&setup, 6.0);
         now.press = Some((WayKey::Choice(2), 0.09));
         let frame = build_ways_in(&now, &measure());
-        assert!(key_of(&frame, WayKey::Choice(2)).2.pressed > 0.9);
-        assert_eq!(key_of(&frame, WayKey::Choice(0)).2.pressed, 0.0);
+        assert!(is_squashed(&frame, WayKey::Choice(2)), "all the way down");
+        assert!(!is_squashed(&frame, WayKey::Choice(0)));
+    }
+
+    #[test]
+    fn enter_on_words_that_match_nothing_dims_its_button() {
+        let setup = setup();
+        let mut now = input(&setup, 6.0);
+        now.chosen = 2;
+        now.typed = "zzz";
+        now.nothing_found = true;
+        let frame = build_ways_in(&now, &measure());
+        let tint = |frame: &WaysFrame| {
+            frame
+                .ops
+                .iter()
+                .zip(&frame.parts)
+                .find_map(|(op, part)| match (op, part) {
+                    (DrawOp::Button { drawing, .. }, Part::Key(k)) if *k == WayKey::Go => {
+                        Some(drawing.face.top.a)
+                    }
+                    _ => None,
+                })
+                .expect("the button is drawn")
+        };
+        assert!(tint(&frame) < 0.08, "a dim button is flat and quiet");
+        now.nothing_found = false;
+        assert!(tint(&build_ways_in(&now, &measure())) > 0.2);
     }
 
     #[test]
@@ -1662,6 +1717,7 @@ mod tests {
                     chosen,
                     was,
                     press: (t >= enter_at).then_some((WayKey::Go, t - enter_at)),
+                    buttons: &[],
                     typed,
                     nothing_found,
                 };
@@ -1723,14 +1779,21 @@ mod tests {
         let DrawOp::Rect { bounds, .. } = &frame.ops[caret] else {
             panic!("the caret is a bar");
         };
-        let words = parts
+        let button = frame
+            .ops
             .iter()
-            .position(|part| *part == Part::Words(2))
+            .zip(&parts)
+            .position(|(op, part)| {
+                matches!(op, DrawOp::Button { .. }) && *part == Part::Key(WayKey::Choice(2))
+            })
             .unwrap();
-        let DrawOp::Text { at, .. } = &frame.ops[words] else {
-            panic!("words are text");
+        let DrawOp::Button { drawing, .. } = &frame.ops[button] else {
+            panic!("the way is a button");
         };
-        assert_eq!(bounds.origin.x, at.x, "the line starts under the words");
+        assert_eq!(
+            bounds.origin.x, drawing.ring.bounds.origin.x,
+            "the line starts under the button"
+        );
         // Typed words, the caret after them.
         now.typed = "make delete really delete";
         let (frame, parts) = line(&now);

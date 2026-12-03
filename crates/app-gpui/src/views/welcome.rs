@@ -42,6 +42,7 @@ use crate::canvas::territory::{
 };
 use crate::catchup::{self, CatchUpRun};
 use crate::platform;
+use crate::sound::{self, Moment};
 use crate::state::{
     ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, QuizSessionSlot,
     RepoPreferencesStore,
@@ -364,6 +365,7 @@ impl ShellWindow {
             self.close_themes(cx);
             return;
         }
+        sound::play(Moment::Press);
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -407,6 +409,7 @@ impl ShellWindow {
             self.close_projects(cx);
             return;
         }
+        sound::play(Moment::Press);
         self.projects_open = true;
         self.projects_closing = false;
         self.projects_open_gen = self.projects_open_gen.wrapping_add(1);
@@ -452,6 +455,7 @@ impl ShellWindow {
         self.projects_closing = false;
         self.search_closing = false;
         self.search_open_gen = self.search_open_gen.wrapping_add(1);
+        sound::play(Moment::View);
         proj.search_open = true;
         proj.search_query.clear();
         proj.search_selected_idx = 0;
@@ -685,6 +689,12 @@ impl ShellWindow {
                             state.set_tab(ActiveTab::Map);
                         }
                         view.ways_in = (!asked_tab).then(ways_view::WaysIn::new);
+                        // The picture plays its own build and "ready"
+                        // when it first shows; the building is there at
+                        // once.
+                        if view.parts.picture(&state.root).is_none() {
+                            sound::play(Moment::Ready);
+                        }
                         view.attach_story_views(&state, cx);
                         view.cached_proof = None;
                         view.expanded_neighbors = None;
@@ -710,6 +720,7 @@ impl ShellWindow {
                         view.refresh_catch_up(cx);
                     }
                     Err(err) => {
+                        sound::play(Moment::Error);
                         view.error_message = Some(format!("couldn't read this project. {err}"));
                     }
                 }
@@ -1037,6 +1048,7 @@ impl ShellWindow {
         self.list_keys = false;
         self.stack.cursor = None;
         self.catch_up = Some(CatchUpRun::start(tour, &proj.index));
+        sound::play(Moment::View);
         self.catch_up_page_changed(cx);
     }
 
@@ -1074,8 +1086,10 @@ impl ShellWindow {
             return;
         };
         let Some(answer) = run.answer(&proj.index, choice) else {
+            sound::play(Moment::Cannot);
             return;
         };
+        sound::play(Moment::Press);
         if let Some(file) = answer {
             if let Some(hash) = self.file_hashes.get(&file) {
                 self.understood.know(&file, hash);
@@ -1111,14 +1125,21 @@ impl ShellWindow {
         match (key, picked) {
             ("right" | "space" | "enter", _) => {
                 if run.page() == catchup::Page::End {
+                    sound::play(Moment::WalkDone);
                     self.leave_catch_up(cx);
                 } else if run.next(&proj.index) {
+                    sound::play(Moment::WalkStep);
                     self.catch_up_page_changed(cx);
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             ("left", _) => {
                 if run.back() {
+                    sound::play(Moment::WalkStep);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             (_, Some(choice)) if asks => self.answer_catch_up(choice, cx),
@@ -1227,6 +1248,7 @@ impl ShellWindow {
         proj.activate_card(&card);
         proj.notice_message = None;
         if proj.selected_file_id != prev_sel {
+            sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
         }
         self.refresh_cached_proof();
@@ -1253,6 +1275,7 @@ impl ShellWindow {
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
         }
         if prev_sel.as_deref() != Some(file_id.as_str()) {
+            sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
         }
         self.refresh_cached_proof();
@@ -1268,6 +1291,7 @@ impl ShellWindow {
         let pref = cx.global::<ThemeStore>().settings.editor;
         match platform::open_in_editor(&full_path, Some(line.max(1)), pref) {
             Ok(cmd) => {
+                sound::play(Moment::Press);
                 proj.notice_message = Some(format!(
                     "opened {}:{} in {}",
                     relative_path,
@@ -1276,6 +1300,7 @@ impl ShellWindow {
                 ));
             }
             Err(err) => {
+                sound::play(Moment::Error);
                 proj.notice_message = Some(format!("couldn't open your editor. {err}"));
             }
         }
@@ -1404,6 +1429,7 @@ impl ShellWindow {
                 .is_some_and(|proj| !proj.changes.loaded && !proj.changes.loading);
 
         if old_tab != tab {
+            sound::play(Moment::View);
             self.prev_tab = old_tab;
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
         }
@@ -1478,6 +1504,9 @@ impl ShellWindow {
         if self.agent_typing(event, cx) || self.ways_in_typing(event, cx) {
             return;
         }
+        if self.parts_typing(event, cx) {
+            return;
+        }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
     }
 
@@ -1514,6 +1543,7 @@ impl ShellWindow {
             // A quarter turn: to the next of the four corner views.
             "r" => {
                 self.stack.turn_by(if back { -90.0 } else { 90.0 }, glides);
+                sound::play(Moment::View);
                 cx.notify();
                 return;
             }
@@ -1565,6 +1595,7 @@ impl ShellWindow {
             }
             ActiveTab::Story | ActiveTab::Quiz => return,
         }
+        sound::play(Moment::View);
         cx.notify();
     }
 
@@ -1592,6 +1623,7 @@ impl ShellWindow {
         match key {
             "f" => {
                 self.map_flat = !self.map_flat;
+                sound::play(Moment::View);
                 cx.notify();
             }
             // Pins the block the keys are at, or the selected file.
@@ -1602,6 +1634,7 @@ impl ShellWindow {
                 }
             }
             "o" => {
+                sound::play(Moment::View);
                 self.list_keys = !self.list_keys;
                 if self.list_keys {
                     // The list is the panel while no file is selected.
@@ -1631,6 +1664,13 @@ impl ShellWindow {
                     (Some(at), _) => (at + 1).min(order.len().saturating_sub(1)),
                 };
                 let to = order.get(to).map(|id| id.to_string());
+                sound::play(
+                    if to.is_some() && to.as_deref() != self.stack.cursor.as_deref() {
+                        Moment::Select
+                    } else {
+                        Moment::Cannot
+                    },
+                );
                 self.move_cursor(to, &scene);
                 cx.notify();
             }
@@ -1645,10 +1685,17 @@ impl ShellWindow {
                 // be selected, so there the keys move a cursor.
                 if scene.grouped {
                     let to = scene.step_from(self.stack.cursor.as_deref(), step);
+                    sound::play(if to.is_some() && to != self.stack.cursor {
+                        Moment::Select
+                    } else {
+                        Moment::Cannot
+                    });
                     self.stack.cursor = to;
                     cx.notify();
                 } else if let Some(to) = scene.step_from(selected.as_deref(), step) {
                     self.select_on_map(&to, cx);
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             "enter" => {
@@ -1665,6 +1712,8 @@ impl ShellWindow {
                 let next = if back { marks.used_by } else { marks.uses };
                 if let Some(to) = next.into_iter().next().filter(|_| !scene.grouped) {
                     self.select_on_map(&to, cx);
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             _ => {}
@@ -1686,6 +1735,8 @@ impl ShellWindow {
         match self.stack.pick(id) {
             StackClick::Block(id) => self.select_on_map(&id, cx),
             _ => {
+                // Into a folder: another building.
+                sound::play(Moment::View);
                 self.remember_stack_folders();
                 cx.notify();
             }
@@ -1712,7 +1763,13 @@ impl ShellWindow {
         } else {
             self.pins.add(id)
         };
-        proj.notice_message = Some(match self.pins.save(&proj.root) {
+        let saved = self.pins.save(&proj.root);
+        sound::play(if saved.is_ok() {
+            Moment::Press
+        } else {
+            Moment::Error
+        });
+        proj.notice_message = Some(match saved {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
             Ok(()) => "unpinned".to_string(),
             Err(err) => format!("couldn't save the pin. {err}"),
@@ -1729,6 +1786,7 @@ impl ShellWindow {
         proj.select_file(id);
         proj.notice_message = None;
         if proj.selected_file_id != before {
+            sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
         }
         self.list_keys = false;
@@ -1756,6 +1814,7 @@ impl ShellWindow {
                 state.prev_step();
                 cx.notify();
             }),
+            "enter" if !at_end => sound::play(Moment::Cannot),
             "enter" if at_end => self.select_tab(ActiveTab::Quiz, cx),
             _ => {}
         }
@@ -1770,6 +1829,7 @@ impl ShellWindow {
         };
         if proj.quiz.finished {
             if key == "enter" {
+                sound::play(Moment::Press);
                 proj.quiz.restart_fresh(&proj.index, &proj.root);
                 cx.notify();
             }
@@ -1822,7 +1882,10 @@ impl ShellWindow {
         };
         if let Some(file) = impact.changed.get(to) {
             if at != Some(to) {
+                sound::play(Moment::Select);
                 self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+            } else {
+                sound::play(Moment::Cannot);
             }
             proj.changes.selected_file = Some(file.path.clone());
             proj.changes.copied_notice = None;
@@ -1898,6 +1961,7 @@ impl ShellWindow {
             return false;
         }
         let last = recent.len() - 1;
+        let before = self.welcome_selected;
         match key {
             "down" => {
                 self.welcome_selected =
@@ -1911,9 +1975,17 @@ impl ShellWindow {
                 let Some(path) = self.welcome_selected.and_then(|i| recent.get(i).cloned()) else {
                     return false;
                 };
+                sound::play(Moment::Press);
                 self.start_scan(path, cx);
             }
             _ => return false,
+        }
+        if key != "enter" {
+            sound::play(if self.welcome_selected != before {
+                Moment::Select
+            } else {
+                Moment::Cannot
+            });
         }
         cx.notify();
         true
@@ -2583,6 +2655,7 @@ impl ShellWindow {
                         }),
                         on_toggle_full_file: Rc::new(move |_window, cx| {
                             let _ = weak_full.update(cx, |this, cx| {
+                                sound::play(Moment::Press);
                                 this.show_full_file = !this.show_full_file;
                                 cx.notify();
                             });
@@ -2865,6 +2938,7 @@ impl ShellWindow {
                 });
                 if let Some(path) = file {
                     if proj.changes.selected_file.as_deref() != Some(path.as_str()) {
+                        sound::play(Moment::Select);
                         self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
                     }
                     proj.changes.selected_file = Some(path);
@@ -2968,6 +3042,7 @@ impl ShellWindow {
                     let _ = weak_show_answer.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
                             if proj.quiz.show_answer(&proj.index) {
+                                sound::play(Moment::Press);
                                 cx.notify();
                             }
                         }
@@ -2984,6 +3059,7 @@ impl ShellWindow {
                 on_skip: Rc::new(move |_window, cx| {
                     let _ = weak_skip.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
+                            sound::play(Moment::Press);
                             proj.quiz.skip_question(&proj.index);
                             cx.notify();
                         }
@@ -2992,6 +3068,7 @@ impl ShellWindow {
                 on_restart: Rc::new(move |_window, cx| {
                     let _ = weak_restart.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
+                            sound::play(Moment::Press);
                             proj.quiz.restart_fresh(&proj.index, &proj.root);
                             cx.notify();
                         }
@@ -3073,6 +3150,7 @@ impl ShellWindow {
                             proj.changes.copied_notice = None;
                         }
                         if changed {
+                            sound::play(Moment::Select);
                             this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
                         }
                         cx.notify();
@@ -3087,6 +3165,7 @@ impl ShellWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
                     let _ = weak_copy_test.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
+                            sound::play(Moment::Press);
                             proj.changes.copied_notice = Some(format!("copied {cmd}"));
                             cx.notify();
                         }

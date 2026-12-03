@@ -1,0 +1,46 @@
+{
+  "key": "looking-at-past-scans",
+  "about": "the web app asks the server for the scans it keeps, finds the ones you search for, and shows them",
+  "functions": [
+    "src/api.ts#listScans",
+    "src/api.ts#searchScans",
+    "src/api.ts#getScan",
+    "src/client.ts#getJson",
+    "backend/app/api/scans.py#list_scans",
+    "backend/app/api/scans.py#get_scan"
+  ],
+  "requests": [
+    "GET /scans",
+    "GET /scans/{scan_id}"
+  ],
+  "way": [
+    {
+      "at": "src/api.ts#listScans",
+      "line": 21,
+      "text": "this is where the web app asks for the last scans"
+    },
+    {
+      "at": "src/api.ts#searchScans",
+      "line": 25,
+      "text": "this is where it asks only for the scans that match what you typed"
+    },
+    {
+      "at": "src/client.ts#getJson",
+      "line": 5,
+      "text": "this is where the question goes to the server"
+    },
+    {
+      "at": "backend/app/api/scans.py#list_scans",
+      "line": 29,
+      "text": "this is where the server answers with the scans it keeps"
+    }
+  ],
+  "notes": [
+    {
+      "at": "backend/app/api/scans.py#get_scan",
+      "line": 24,
+      "kind": "warning",
+      "text": "asking for a scan that does not exist makes the server fail"
+    }
+  ]
+}

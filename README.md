@@ -9,7 +9,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-1f2328?labelColor=0a0b0e" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-1f2328?labelColor=0a0b0e&logo=rust" alt="Built with Rust" /></a>
   <img src="https://img.shields.io/badge/first%20scan-0.07%20s-1f2328?labelColor=0a0b0e" alt="First scan: 0.07 seconds" />
-  <img src="https://img.shields.io/badge/AI%20tokens%20to%20map-0-1f2328?labelColor=0a0b0e" alt="AI tokens to map: 0" />
 </p>
 
 <p><b>Early alpha (v0.1).</b> und works, and parts of it will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>
@@ -192,6 +191,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
 | `und tour my-project` | Prints the tour |
 | `und explain my-project` | Shows what your coding agent would explain and what that would cost; `--run` lets it explain the project |
+| `und explain my-project --update` | Asks your coding agent again only about the features whose files changed |
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
@@ -208,7 +208,7 @@ The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It
 
 1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
-   sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
+   sudo apt-get install libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev pkg-config
    ```
 2. Build and open the app, with the path of your project at the end:
    ```sh
@@ -279,6 +279,7 @@ The map shows how the files link, but not what the project is for. Your own codi
 ```sh
 und explain my-project            # what is stored, which agent would run, and the cost
 und explain my-project --run      # shows the cost, asks, then runs the agent
+und explain my-project --update   # the same, only for features whose files changed
 und explain my-project --agents   # the agents und found on this computer
 ```
 
@@ -308,6 +309,28 @@ The line is split into words the way a shell splits it, but no shell runs it, so
 **The copy-and-paste way.** Without an agent on this computer, `und explain my-project --task` prints the task. Paste it into any AI, save its answer in a file, and hand it in with `und explain my-project --answer --file answer.json`, or pipe it in. und prints what it stored, what it dropped and why, and the command for the next feature.
 
 **From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the ways through them, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
+
+**Make it yours.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, also when its new answer has the same features.
+
+```sh
+und explain my-project --rename looking-at-past-scans "browse scans"   # your own name for a feature
+und explain my-project --rename looking-at-past-scans ""               # the agent's name again
+und explain my-project --hide uploading-a-video                        # leave a feature out of the picture
+und explain my-project --show uploading-a-video                        # bring it back
+und explain my-project --move "src/client.ts#getJson" --to uploading-a-video
+und explain my-project --look islands                                  # strips, islands or building
+und explain my-project --words programmer                              # plain or programmer
+```
+
+A feature is named by its key, which is its first name with dashes, like `looking-at-past-scans`. `und explain my-project --json` lists the key of every feature. A function is named like `src/client.ts#getJson`, as in the map. Each command prints one sentence of what it changed, and `und explain my-project` lists your changes. If a change cannot be made, for example a name that looks like a file or a key that no feature has, und prints the reason and ends with an error.
+
+- **Names.** A name you gave wins over the agent's name for that feature. An empty name gives the agent's name back.
+- **Hidden features.** A hidden feature stays stored. It is not drawn, and `--show` brings it back.
+- **Moved functions.** A moved function stands in the feature you chose, and no longer in the others.
+- **The look.** `strips`, `islands` or `building` is how the picture arranges the features.
+- **The words.** `plain` is for someone new to programming, `programmer` for a programmer who is new to this project. They are what the agent is asked to write in the next time. Features already stored keep the words they were written in.
+
+The agent's tools in und never write these changes. The links between files never change, whatever the agent or you do: they stay the exact map, read from the code.
 
 Without any of this, und shows the exact map, read from the code.
 
@@ -341,6 +364,30 @@ A right answer puts a quiet mark on the block of that file: **"You know this"**.
 > **Never recorded:** what is inside a file, and the text of your prompts.
 
 The trail is the file `.und/trail.db` inside your project. It never leaves your computer, and git ignores the `.und` folder. Nothing is recorded for a project that has no `.und` folder, so und does not appear in projects you never used it on. To delete the trail, run `und trail clear --path my-project` or delete the file.
+
+## Screenshots of your app
+
+You can put a screenshot of your app next to the function that draws it. When that function's file changes, und marks the screenshot as out of date.
+
+und takes no screenshots itself. You give it an image, or your agent gives it one that it saved, for example with a browser tool. und takes PNG, JPEG and WebP files up to 20 MB.
+
+```sh
+und screenshot add login.png --at loginRedirect   # add one, by function name or full id
+und screenshot list                               # the screenshots, with their numbers
+und screenshot remove 2                           # take one away
+```
+
+An agent that uses `und mcp` can do the same with the `add_screenshot` tool.
+
+und keeps a clean copy of each image in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
+
+und deletes the screenshots of an old map only when it can prove that map is gone. und remembers every project folder where it showed a map's screenshots, that is, where you or an agent ran `und screenshot list` or `und screenshot add`, on the command line or through `und mcp`. The screenshots are deleted only when `und scan --fresh` replaced the map in every one of those folders, at least 30 days ago, and each of those folders still holds the new map.
+
+In every other case the screenshots stay. That includes a folder that was moved or deleted, a drive that is not plugged in, and a project whose `.und` folder was deleted.
+
+The check runs at most once a day, after an `und scan` of any project. Each run deletes at most 500 files and prints one line for each map it cleaned up.
+
+There is one case where screenshots are lost. Say you copy a project together with its `.und` folder and never open the copy in und. The copy then shares the map with the original, but und does not know about it. If you run `und scan --fresh` on the original, the copy's screenshots are deleted 30 days later.
 
 ## How the code is laid out
 

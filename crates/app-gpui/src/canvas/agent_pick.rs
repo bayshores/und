@@ -1,30 +1,33 @@
 //! The screen that chooses the coding agent that explains the projects,
 //! or none, and when und may spend its tokens. Worked out as drawing
 //! commands with no window, as the first screen of a project is
-//! (`ways_in.rs`), with the same angled keys, sizes and motion, so the
+//! (`ways_in.rs`), with the same glass buttons, sizes and motion, so the
 //! painter (`parts_paint::paint_ops`) and the SVG check draw the same
-//! thing.
+//! thing. Each button can be clicked; its key shows above it on point.
 //!
-//! Two questions side by side at the top, each over its list of keys:
-//! on the left a numbered key for each agent found on this computer (`1`
-//! to `9`), `O` "other command" and `N` "no agent"; on the right the
-//! spend rules `Q`, `W` and `G`. Under them the picture of what happens
-//! when und runs the chosen agent (`agent_runs`), and at the bottom `Esc`
-//! "done".
+//! Two questions side by side at the top, each over its list of buttons:
+//! on the left one for each agent found on this computer (keys `1` to
+//! `9`), "Other command" (`O`) and "No agent" (`N`); on the right the
+//! spend rules (`Q`, `W` and `G`). Under them the picture of what happens
+//! when und runs the chosen agent (`agent_runs`), and at the bottom
+//! "Done" (`Esc`).
 
 use gpui::{point, size, Bounds, FontWeight};
 use und_core::layout_parts::PartsScene;
 
-use crate::anim::motion::{key_drop, keycap_press, span, word_arrival};
+use crate::anim::button::ButtonBeat;
+use crate::anim::motion::{key_drop, span, word_arrival};
 use crate::canvas::agent_runs::{build_runs, Runs, RunsInput};
-use crate::canvas::draw::key::KEY_DEPTH;
+use crate::canvas::draw::button::{
+    hit_box, ButtonLight, HEIGHT as BUTTON_HEIGHT, WORDS_PAD, WORDS_SIZE as BUTTON_WORDS,
+};
+use crate::canvas::parts_buttons::{button_commands, key_press_beat, ButtonLook};
 use crate::canvas::parts_frame::{
     lay_out, text_ops, DrawOp, Measure, PartsColors, PartsWords, Piece, Thing,
 };
 use crate::canvas::ways_in::{
-    angled_key, caret_on, key_at, typing_ops, KEYS_START, KEY_STEP, LEFT, LINE_HEIGHT, LINE_SIZE,
-    PRESET_KEYS_START, QUESTION_WORDS, ROW_FROM_BOTTOM, ROW_GAP, ROW_WORDS_HEIGHT, ROW_WORDS_SIZE,
-    TITLE_HEIGHT, TITLE_SIZE, TITLE_TOP, WORDS_AFTER_KEY,
+    caret_on, typing_ops, KEYS_START, KEY_STEP, LEFT, LINE_HEIGHT, LINE_SIZE, PRESET_KEYS_START,
+    QUESTION_WORDS, ROW_FROM_BOTTOM, TITLE_HEIGHT, TITLE_SIZE, TITLE_TOP,
 };
 use crate::theme::{SpendRule, ThemeMode};
 
@@ -32,11 +35,11 @@ pub const HEADLINE: &str = "which agent should explain your code?";
 pub const SPEND_QUESTION: &str = "when may it spend tokens?";
 pub const LOOKING: &str = "looking for agents";
 pub const NONE_FOUND: &str = "und found no coding agent on this computer";
-pub const OTHER: &str = "other command";
-pub const NO_AGENT: &str = "no agent, show me the exact picture";
+pub const OTHER: &str = "Other command";
+pub const NO_AGENT: &str = "No agent, show me the exact picture";
 /// Under the typed line of "other command".
 pub const HOW_IT_RUNS: &str = "und sends the task on standard input and reads JSON back";
-pub const DONE: &str = "done";
+pub const DONE: &str = "Done";
 /// Under a typed program that is neither a full path nor found here.
 pub const REFUSED_RELATIVE: &str = "und can't find this program, type its full path";
 
@@ -44,13 +47,13 @@ pub const REFUSED_RELATIVE: &str = "und can't find this program, type its full p
 pub const MOST_AGENTS: usize = 9;
 const NUMBERS: [&str; MOST_AGENTS] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
-/// The words of a row, as the ways of the first screen.
+/// The status line in the place of the agents.
 const NAME_SIZE: f32 = 22.0;
 const NAME_HEIGHT: f32 = 30.0;
-/// The gap between a name and its version.
-const VERSION_GAP: f32 = 10.0;
-/// From the middle of a row's words to the middle of the fact under them.
-const FACT_BELOW: f32 = 30.0;
+/// The gap between a button and the version after it.
+const VERSION_GAP: f32 = 12.0;
+/// From the middle of a row's button to the middle of the fact under it.
+const FACT_BELOW: f32 = 36.0;
 /// From the middle of one row to the next, in both columns.
 const ROW_PITCH: f32 = 74.0;
 /// From the questions to the middle of the first rows.
@@ -61,8 +64,8 @@ const SPEND_SHARE: f32 = 0.5;
 const COLUMN_GAP: f32 = 64.0;
 /// The typed line of "other command" and the sentence under it, down
 /// from the middle of its row.
-const LINE_BELOW: f32 = 34.0;
-const SENTENCE_BELOW: f32 = 60.0;
+const LINE_BELOW: f32 = 40.0;
+const SENTENCE_BELOW: f32 = 66.0;
 /// The room the typed line and its sentence take beyond a row's fact.
 const LINE_ROOM: f32 = 34.0;
 /// The widest the typed line gets.
@@ -100,9 +103,9 @@ impl AgentKey {
 
 /// The spend rules, in the order of their keys.
 pub const SPEND_RULES: [(SpendRule, &str); 3] = [
-    (SpendRule::AskOncePerProject, "ask me once for each project"),
-    (SpendRule::AskEveryTime, "ask me every time"),
-    (SpendRule::GoAhead, "go ahead without asking"),
+    (SpendRule::AskOncePerProject, "Ask me once for each project"),
+    (SpendRule::AskEveryTime, "Ask me every time"),
+    (SpendRule::GoAhead, "Go ahead without asking"),
 ];
 
 /// An agent found on this computer, as the list shows it.
@@ -193,6 +196,8 @@ pub struct AgentInput<'a> {
     pub reduce_motion: bool,
     /// A key going down: which, and seconds since it was pressed.
     pub press: Option<(AgentKey, f32)>,
+    /// What the pointer is doing to each button it touched lately.
+    pub buttons: &'a [(AgentKey, ButtonBeat)],
 }
 
 /// What a drawing command is part of, for the tests.
@@ -200,8 +205,9 @@ pub struct AgentInput<'a> {
 pub enum Part {
     Headline,
     SpendQuestion,
+    /// A button: its glass and shape.
     Key(AgentKey),
-    /// The words of a key (an agent's name, "other command", a rule).
+    /// The words on a button (an agent's name, "Other command", a rule).
     Words(AgentKey),
     /// The quiet version after an agent's name.
     After(AgentKey),
@@ -307,15 +313,11 @@ impl Layout {
         }
         // The second column: half way, or right of the first column's
         // widest words.
-        let (_, key_right) = key_at("1", LEFT, 0.0);
         let widest = [HEADLINE]
             .iter()
             .map(|words| measure.width(words, TITLE_SIZE, FontWeight::BOLD, false))
-            .chain([NO_AGENT, NONE_FOUND].iter().map(|words| {
-                key_right - LEFT
-                    + WORDS_AFTER_KEY
-                    + measure.width(words, NAME_SIZE, FontWeight::BOLD, false)
-            }))
+            .chain([button_width(NO_AGENT, measure)])
+            .chain([measure.width(NONE_FOUND, NAME_SIZE, FontWeight::NORMAL, false)])
             .fold(0.0, f32::max);
         let spend_x = (width * SPEND_SHARE).max(LEFT + widest + COLUMN_GAP);
         let last = rows
@@ -323,7 +325,7 @@ impl Layout {
             .map_or(first, |(_, y)| *y)
             .max(first + 2.0 * ROW_PITCH);
         let picture_top = last + FACT_BELOW + LINE_HEIGHT / 2.0 + PICTURE_GAP;
-        let picture_bottom = bottom_y - KEY_DEPTH * 0.6 - PICTURE_GAP;
+        let picture_bottom = bottom_y - BUTTON_HEIGHT / 2.0 - PICTURE_GAP;
         Layout {
             status_y,
             rows,
@@ -387,10 +389,6 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             crate::anim::ease_out_cubic(span(t, KEYS_START + KEY_STEP * index as f32 + 0.08, 0.26))
         }
     };
-    let pressed = |key: AgentKey| match input.press {
-        Some((down, since)) if down == key => keycap_press(since, 0.0, rm),
-        _ => 0.0,
-    };
     let text =
         |text: &str, x: f32, middle: f32, size: f32, height: f32, color, bold: bool| DrawOp::Text {
             text: text.to_string(),
@@ -414,10 +412,9 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             Listed::Looking => LOOKING,
             Listed::Found(_) => NONE_FOUND,
         };
-        let (_, key_right) = key_at("1", LEFT, y);
         ops.push(text(
             said,
-            key_right + WORDS_AFTER_KEY,
+            LEFT,
             y,
             NAME_SIZE,
             NAME_HEIGHT,
@@ -427,8 +424,8 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         tag(&ops, &mut parts, Part::Status);
     }
 
-    // Both columns: each row a key, its words, quiet words after them and
-    // a fact under them. Only the current choice is bold.
+    // Both columns: each row a button, quiet words after it and a fact
+    // under it. The current choice is the main button.
     let lit = |key: AgentKey| match (key, input.current) {
         (AgentKey::Agent(n), Current::Agent(at)) => n == at,
         (AgentKey::Other, Current::Command) | (AgentKey::Off, Current::Off) => true,
@@ -449,28 +446,13 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
     let left_room = layout.spend_x - COLUMN_GAP;
     for (index, &(key, x, y)) in rows.iter().enumerate() {
         let main = lit(key);
-        let (origin, right) = key_at(key.label(), x, y);
-        ops.push(angled_key(
-            key.label(),
-            origin,
-            main,
-            pressed(key),
-            colors,
-            arrival(index),
-            (0.0, 0.0),
-        ));
-        tag(&ops, &mut parts, Part::Key(key));
-        let words_x = right + WORDS_AFTER_KEY;
         let alpha = words_in(index);
         let (words, after) = match key {
             AgentKey::Agent(n) => match input.listed {
                 Listed::Found(rows) => (rows[n].name.as_str(), rows[n].version.as_deref()),
                 Listed::Looking => continue,
             },
-            AgentKey::Other => {
-                words_x_of_other = words_x;
-                (OTHER, None)
-            }
+            AgentKey::Other => (OTHER, None),
             AgentKey::Spend(rule) => (
                 SPEND_RULES
                     .iter()
@@ -480,30 +462,29 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             ),
             _ => (NO_AGENT, None),
         };
-        ops.push(text(
+        let width = agent_button(
+            &mut ops,
+            &mut parts,
+            key,
             words,
-            words_x,
-            y,
-            NAME_SIZE,
-            NAME_HEIGHT,
-            colors.text.opacity(alpha),
+            (x, y),
             main,
-        ));
-        tag(&ops, &mut parts, Part::Words(key));
-        let weight = if main {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let mut end = words_x + measure.width(words, NAME_SIZE, weight, false);
+            input,
+            arrival(index),
+            measure,
+        );
+        let words_x = x;
+        if key == AgentKey::Other {
+            words_x_of_other = words_x;
+        }
+        let mut end = x + width;
         if let Some(after) = after {
-            // On the same baseline as the words, a step smaller.
+            // Quiet, after the button.
             let x = end + VERSION_GAP;
-            let baseline_shift = (NAME_SIZE - LINE_SIZE) * 0.36;
             ops.push(text(
                 after,
                 x,
-                y + baseline_shift,
+                y,
                 LINE_SIZE,
                 LINE_HEIGHT,
                 colors.text_quiet.opacity(alpha),
@@ -512,6 +493,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             tag(&ops, &mut parts, Part::After(key));
             end = x + measure.width(after, LINE_SIZE, FontWeight::NORMAL, false);
         }
+        let _ = end;
         // The fact under the row: what the agent costs for the open
         // project, or the kept command.
         let fact: Vec<Piece> = match (key, input.listed) {
@@ -555,13 +537,12 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             );
             tag(&ops, &mut parts, Part::Fact(key));
         }
-        hits.push(AgentHit {
-            key,
-            area: Bounds {
-                origin: point(x, y - ROW_PITCH / 2.0 + 6.0),
-                size: size(end - x, ROW_PITCH - 12.0),
-            },
-        });
+        if arrival(index).0 > 0.0 {
+            hits.push(AgentHit {
+                key,
+                area: hit_box(x, y, width),
+            });
+        }
     }
 
     // The typed line of "other command", and its sentence.
@@ -630,20 +611,23 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
     // The bottom row: Esc "done".
     let first_row_key = rows.len();
     let done = AgentKey::Done;
-    side_by_side(
+    let width = agent_button(
         &mut ops,
         &mut parts,
-        &mut hits,
-        (done, DONE, false),
+        done,
+        DONE,
         (LEFT, layout.bottom_y),
-        (
-            pressed(done),
-            arrival(first_row_key),
-            words_in(first_row_key),
-        ),
-        colors,
+        false,
+        input,
+        arrival(first_row_key),
         measure,
     );
+    if arrival(first_row_key).0 > 0.0 {
+        hits.push(AgentHit {
+            key: done,
+            area: hit_box(LEFT, layout.bottom_y, width),
+        });
+    }
 
     AgentFrame { ops, parts, hits }
 }
@@ -664,64 +648,79 @@ fn fit_line(line: &str, room: f32, measure: &dyn Measure) -> String {
     String::new()
 }
 
-/// One key of a row of keys side by side, at `x`: the key, its words, its
-/// hit area. Returns where the next key starts.
-#[allow(clippy::too_many_arguments)]
-fn side_by_side(
+/// The width of the button with `words`: as wide as its words.
+fn button_width(words: &str, measure: &dyn Measure) -> f32 {
+    let words_width = measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false);
+    (words_width + 2.0 * WORDS_PAD).max(BUTTON_HEIGHT)
+}
+
+/// The button of `key` with `words`, its left end and middle at `at`, as
+/// the buttons of the first screen: the main look for the current choice,
+/// sunk while its key is down. Returns its width.
+#[allow(clippy::too_many_arguments, reason = "what one button needs")]
+fn agent_button(
     ops: &mut Vec<DrawOp>,
     parts: &mut Vec<Part>,
-    hits: &mut Vec<AgentHit>,
-    (key, words, main): (AgentKey, &str, bool),
-    (x, y): (f32, f32),
-    (pressed, arrival, alpha): (f32, (f32, f32), f32),
-    colors: &PartsColors,
+    key: AgentKey,
+    words: &str,
+    at: (f32, f32),
+    main: bool,
+    input: &AgentInput,
+    arrival: (f32, f32),
     measure: &dyn Measure,
 ) -> f32 {
-    let (origin, right) = key_at(key.label(), x, y);
-    ops.push(angled_key(
-        key.label(),
-        origin,
+    let words_width = measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false);
+    let width = button_width(words, measure);
+    let mut beat = input
+        .buttons
+        .iter()
+        .find(|(of, _)| *of == key)
+        .map(|(_, beat)| *beat)
+        .unwrap_or_default();
+    if let Some((down, since)) = input.press {
+        if down == key {
+            let pressed = key_press_beat(since, input.reduce_motion);
+            beat.sink = beat.sink.max(pressed.sink);
+            beat.lit = beat.lit.max(pressed.lit);
+        }
+    }
+    let look = ButtonLook {
+        label: key.label(),
+        words,
+        words_width,
+        mark: None,
+        width,
         main,
-        pressed,
-        colors,
-        arrival,
-        (0.0, 0.0),
-    ));
-    parts.resize(ops.len(), Part::Key(key));
-    let weight = if main {
-        FontWeight::BOLD
-    } else {
-        FontWeight::NORMAL
-    };
-    let words_x = right + WORDS_AFTER_KEY;
-    let width = measure.width(words, ROW_WORDS_SIZE, weight, false);
-    ops.push(DrawOp::Text {
-        text: words.to_string(),
-        at: point(words_x, y - ROW_WORDS_HEIGHT / 2.0),
-        size: ROW_WORDS_SIZE,
-        line_height: ROW_WORDS_HEIGHT,
-        color: colors.text.opacity(alpha),
-        weight,
-        mono: false,
-        halo: None,
+        can: true,
+        beat,
+        reduce_motion: input.reduce_motion,
+        colors: &input.colors.buttons,
         what: Thing::TopLine,
-    });
+        words_what: Thing::TopLine,
+        hint_what: Thing::TopLine,
+        lens_what: Thing::TopLine,
+        light: ButtonLight::REST,
+        stretch: 0.0,
+    };
+    let mut button = Vec::new();
+    button_commands(&mut button, Some(ops), &look, at.0, at.1, arrival, measure);
+    // The glass and shapes, then the words on it.
+    let split = button
+        .iter()
+        .position(|op| matches!(op, DrawOp::Button { .. }))
+        .map_or(0, |at| at + 1);
+    let words_ops = button.split_off(split);
+    ops.extend(button);
+    parts.resize(ops.len(), Part::Key(key));
+    ops.extend(words_ops);
     parts.resize(ops.len(), Part::Words(key));
-    hits.push(AgentHit {
-        key,
-        area: Bounds {
-            origin: point(x, y - 30.0),
-            size: size(words_x + width - x, 60.0),
-        },
-    });
-    words_x + width + ROW_GAP
+    width
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::canvas::agent_runs::{self, Piece as Pic};
-    use crate::canvas::draw::key::KeyState;
     use crate::canvas::parts::{sample, PartsPicture};
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
@@ -776,6 +775,7 @@ mod tests {
             t: 30.0,
             reduce_motion: true,
             press: None,
+            buttons: &[],
         }
     }
 
@@ -801,18 +801,28 @@ mod tests {
             .collect()
     }
 
-    fn key(frame: &AgentFrame, key: AgentKey) -> (gpui::Point<f32>, KeyState) {
+    /// The button of `key`: its left end and middle, and whether it is
+    /// the main one.
+    struct Shown {
+        main: bool,
+    }
+
+    fn key(frame: &AgentFrame, key: AgentKey) -> (gpui::Point<f32>, Shown) {
         frame
             .ops
             .iter()
             .zip(&frame.parts)
             .find_map(|(op, part)| match op {
-                DrawOp::Key { origin, state, .. } if *part == Part::Key(key) => {
-                    Some((*origin, *state))
+                DrawOp::Button { drawing, .. } if *part == Part::Key(key) => {
+                    let ring = drawing.ring.bounds;
+                    Some((
+                        gpui::point(ring.origin.x, ring.origin.y + ring.size.height / 2.0),
+                        Shown { main: drawing.main },
+                    ))
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("no key {key:?}"))
+            .unwrap_or_else(|| panic!("no button {key:?}"))
     }
 
     fn all_words(frame: &AgentFrame) -> Vec<String> {
@@ -877,7 +887,8 @@ mod tests {
         }
         for op in &frame.ops {
             if let DrawOp::Text { size, text, .. } = op {
-                assert!(*size >= LINE_SIZE, "{text} is {size} px");
+                // The words on a button are the buttons' size everywhere.
+                assert!(*size >= LINE_SIZE.min(BUTTON_WORDS), "{text} is {size} px");
             }
         }
     }
@@ -908,9 +919,6 @@ mod tests {
         for k in &keys {
             assert!((k.x - keys[0].x).abs() < 0.01);
         }
-        for w in &words {
-            assert!((w.1 - words[0].1).abs() < 0.01, "{words:?}");
-        }
         let gaps: Vec<f32> = words.windows(2).map(|w| w[1].2 - w[0].2).collect();
         for gap in &gaps {
             assert!((gap - gaps[0]).abs() < 0.01, "{gaps:?}");
@@ -923,28 +931,36 @@ mod tests {
             .iter()
             .map(|(rule, _)| texts(&frame, Part::Words(AgentKey::Spend(*rule)))[0].clone())
             .collect();
+        let rule_keys: Vec<_> = SPEND_RULES
+            .iter()
+            .map(|(rule, _)| key(&frame, AgentKey::Spend(*rule)).0)
+            .collect();
         for (k, rule) in rules.iter().enumerate() {
-            assert!((rule.1 - rules[0].1).abs() < 0.01);
+            assert!((rule_keys[k].x - rule_keys[0].x).abs() < 0.01);
             assert!((rule.2 - words[k].2).abs() < 0.01, "{rules:?} {words:?}");
         }
-        let right_key = key(&frame, AgentKey::Spend(SpendRule::AskOncePerProject)).0;
+        let right_key = rule_keys[0];
         assert!((right_key.x - (right_q.1 + keys[0].x - left_q.1)).abs() < 0.01);
-        // Only the current choice is bold.
-        assert_eq!(words[0].3, FontWeight::BOLD);
-        assert!(words[1..].iter().all(|w| w.3 == FontWeight::NORMAL));
-        assert_eq!(rules[0].3, FontWeight::BOLD);
-        assert!(rules[1..].iter().all(|w| w.3 == FontWeight::NORMAL));
+        // Only the current choice is the main button.
+        assert!(key(&frame, list[0]).1.main);
+        assert!(list[1..].iter().all(|k| !key(&frame, *k).1.main));
+        assert!(
+            key(&frame, AgentKey::Spend(SpendRule::AskOncePerProject))
+                .1
+                .main
+        );
+        assert!(!key(&frame, AgentKey::Spend(SpendRule::GoAhead)).1.main);
         // The version: after the name, quiet, not small.
         let version = &texts(&frame, Part::After(AgentKey::Agent(0)))[0];
         assert_eq!(version.0, "2.0.14");
         assert!(version.4 >= LINE_SIZE);
         assert_eq!(version.5, colors.text_quiet);
-        // The cost under each agent, on the words' edge: the number bold,
+        // The cost under each agent, on the button's edge: the number bold,
         // the project in the accent color.
         let fact = texts(&frame, Part::Fact(AgentKey::Agent(0)));
         let said: Vec<&str> = fact.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(said, ["about", "51,400", "tokens", "for", "scan-videos"]);
-        assert!((fact[0].1 - words[0].1).abs() < 0.01);
+        assert!((fact[0].1 - keys[0].x).abs() < 0.5, "{fact:?} {keys:?}");
         assert_eq!(fact[1].3, FontWeight::BOLD);
         assert_eq!(fact[4].5, colors.accent);
         let codex = texts(&frame, Part::Fact(AgentKey::Agent(1)));
@@ -1168,7 +1184,7 @@ mod tests {
         now.current = Current::Nothing;
         let frame = build_agent_pick(&now, &measure);
         assert_eq!(texts(&frame, Part::Status)[0].0, NONE_FOUND);
-        let keys: Vec<AgentKey> = frame
+        let mut keys: Vec<AgentKey> = frame
             .parts
             .iter()
             .filter_map(|part| match part {
@@ -1176,6 +1192,7 @@ mod tests {
                 _ => None,
             })
             .collect();
+        keys.dedup();
         assert_eq!(
             keys,
             [
@@ -1187,12 +1204,13 @@ mod tests {
                 AgentKey::Done,
             ]
         );
-        // The status line stands as one more row, on the words' edge.
+        // The status line stands as one more row, on the buttons' edge.
         let status = &texts(&frame, Part::Status)[0];
-        let other = &texts(&frame, Part::Words(AgentKey::Other))[0];
-        let off = &texts(&frame, Part::Words(AgentKey::Off))[0];
-        assert!((status.1 - other.1).abs() < 0.01);
-        assert!(((other.2 - status.2) - (off.2 - other.2)).abs() < 0.01);
+        assert!((status.1 - key(&frame, AgentKey::Other).0.x).abs() < 0.5);
+        let status_middle = status.2 + NAME_HEIGHT / 2.0;
+        let other_middle = key(&frame, AgentKey::Other).0.y;
+        let off_middle = key(&frame, AgentKey::Off).0.y;
+        assert!(((other_middle - status_middle) - (off_middle - other_middle)).abs() < 0.5);
         // While looking, the same place says so.
         let frame = build_agent_pick(&input(&Listed::Looking, &colors, None), &measure);
         assert_eq!(texts(&frame, Part::Status)[0].0, LOOKING);
@@ -1213,7 +1231,8 @@ mod tests {
         let other = &texts(&frame, Part::Words(AgentKey::Other))[0];
         let typed = &texts(&frame, Part::Typed)[0];
         assert_eq!(typed.0, "my-agent --json");
-        assert!((typed.1 - other.1).abs() < 0.01, "under the words");
+        let other_left = key(&frame, AgentKey::Other).0.x;
+        assert!((typed.1 - other_left).abs() < 0.5, "under the button");
         assert!(typed.2 > other.2);
         assert!(frame.parts.contains(&Part::Caret));
         let sentence = &texts(&frame, Part::Sentence)[0];

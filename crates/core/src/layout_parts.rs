@@ -253,6 +253,11 @@ pub struct PartsSlab {
     /// (`layout_features`): it has no height and is not painted, and no
     /// place of the picture finds it.
     pub drawn: bool,
+    /// Whether its file's code sends requests or answers them: on the
+    /// exact picture and on strips, its ground's side; where the two
+    /// stand on one ground (the islands and the building of
+    /// `layout_islands` and `layout_building`), the side of its own part.
+    pub side: GroundSide,
     pub area: Box3,
 }
 
@@ -349,6 +354,9 @@ pub enum NoFitReason {
     /// It found requests, but no part of the project answers one that
     /// another part sends.
     NoLinkedRequest,
+    /// A command-line tool's picture (`layout_commands`): fewer than two
+    /// commands were found.
+    NoCommands,
 }
 
 /// The answer for a project that does not fit this picture.
@@ -813,6 +821,7 @@ fn place_ground(
                 blocks,
                 left_out_functions: draft.left_out.get(&slab.file).copied().unwrap_or(0),
                 drawn: true,
+                side,
                 area: Box3 {
                     x,
                     y: 0.0,

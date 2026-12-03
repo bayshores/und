@@ -580,6 +580,22 @@ pub struct AppSettings {
     /// cloned project cannot say the person agreed.
     #[serde(default)]
     pub explain_allowed: Vec<ExplainAllowed>,
+    /// The app's sounds: on unless the person turned them off. Apart
+    /// from "Less motion": that one changes nothing here.
+    #[serde(default = "sounds_on", deserialize_with = "lenient_sounds")]
+    pub sounds: bool,
+    /// How loud the sounds are.
+    #[serde(default, deserialize_with = "lenient_loudness")]
+    pub sound_loudness: crate::sound::Loudness,
+    /// Keys this version does not know, perhaps written by a newer und.
+    /// They are kept and written back on save, so nothing is lost.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+    /// Theme names this version does not know, as the file had them, with
+    /// the theme read in their place. Written back on save while that
+    /// theme is still the one chosen, so a newer und finds its theme.
+    #[serde(skip)]
+    pub unknown_themes: Vec<UnknownTheme>,
 }
 
 /// One yes: this agent (or this exact command) may explain the project in
@@ -667,6 +683,43 @@ pub fn chosen_agent(
     }
 }
 
+/// A theme name in the settings file that this version does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTheme {
+    /// `light_theme` or `dark_theme`.
+    pub key: &'static str,
+    /// The theme read in its place.
+    pub read_as: ThemeId,
+    /// The value as the file had it.
+    pub value: serde_json::Value,
+}
+
+fn sounds_on() -> bool {
+    true
+}
+
+/// Reads "sounds" without failing the whole file: anything but `false`
+/// (a hand-edited value, a word) leaves the sounds on.
+fn lenient_sounds<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value != serde_json::Value::Bool(false))
+}
+
+/// Reads "sound_loudness" without failing the whole file: a value this
+/// version does not know means quiet.
+fn lenient_loudness<'de, D>(
+    deserializer: D,
+) -> std::result::Result<crate::sound::Loudness, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Reads the imported themes of the settings file. A theme that an older
 /// version saved has no part colors yet; they are derived from its other colors.
 fn deserialize_imported_themes<'de, D>(
@@ -696,6 +749,10 @@ impl Default for AppSettings {
             spend: SpendRule::AskOncePerProject,
             last_agent: None,
             explain_allowed: Vec::new(),
+            sounds: true,
+            sound_loudness: crate::sound::Loudness::default(),
+            extra: serde_json::Map::new(),
+            unknown_themes: Vec::new(),
         }
     }
 }
@@ -738,9 +795,54 @@ impl AppSettings {
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        let settings = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON in {}", path.display()))?;
+        Self::from_json(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+    }
+
+    /// Reads settings. A theme name this version does not know reads as
+    /// the default theme and is kept for the save; the other settings
+    /// stay.
+    pub fn from_json(raw: &str) -> Result<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(raw)?;
+        let mut unknown_themes = Vec::new();
+        if let Some(fields) = value.as_object_mut() {
+            let defaults = Self::default();
+            for (key, read_as) in [
+                ("light_theme", defaults.light_theme),
+                ("dark_theme", defaults.dark_theme),
+            ] {
+                let Some(field) = fields.get_mut(key) else {
+                    continue;
+                };
+                if serde_json::from_value::<ThemeId>(field.clone()).is_err() {
+                    let value = std::mem::replace(field, serde_json::to_value(&read_as)?);
+                    unknown_themes.push(UnknownTheme {
+                        key,
+                        read_as,
+                        value,
+                    });
+                }
+            }
+        }
+        let mut settings: Self = serde_json::from_value(value)?;
+        settings.unknown_themes = unknown_themes;
         Ok(settings)
+    }
+
+    /// The settings as they are saved, unknown theme names put back.
+    pub fn to_json(&self) -> Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(fields) = value.as_object_mut() {
+            for unknown in &self.unknown_themes {
+                let now = match unknown.key {
+                    "light_theme" => &self.light_theme,
+                    _ => &self.dark_theme,
+                };
+                if *now == unknown.read_as {
+                    fields.insert(unknown.key.to_string(), unknown.value.clone());
+                }
+            }
+        }
+        Ok(serde_json::to_string_pretty(&value)?)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -755,7 +857,7 @@ impl AppSettings {
             fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let body = serde_json::to_string_pretty(self)?;
+        let body = self.to_json()?;
         fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
         Ok(())
     }
@@ -783,10 +885,19 @@ impl AppSettings {
     /// Selects a theme by ID, updating the preferred theme for its mode and
     /// switching the active mode immediately.
     pub fn select_theme(&mut self, id: ThemeId, mode: ThemeMode) {
-        match mode {
-            ThemeMode::Light => self.light_theme = id,
-            ThemeMode::Dark => self.dark_theme = id,
-        }
+        let key = match mode {
+            ThemeMode::Light => {
+                self.light_theme = id;
+                "light_theme"
+            }
+            ThemeMode::Dark => {
+                self.dark_theme = id;
+                "dark_theme"
+            }
+        };
+        // A theme picked here is saved, also when it is the one an
+        // unknown name was read as.
+        self.unknown_themes.retain(|unknown| unknown.key != key);
         self.mode_override = Some(mode);
     }
 
@@ -860,6 +971,14 @@ impl ThemeStore {
     pub fn set_less_motion(&mut self, on: bool) {
         self.settings.less_motion = on;
         crate::platform::set_less_motion(on);
+        let _ = self.settings.save();
+    }
+
+    /// Sounds on or off, and how loud. Off closes the sound device.
+    pub fn set_sounds(&mut self, on: bool, loudness: crate::sound::Loudness) {
+        self.settings.sounds = on;
+        self.settings.sound_loudness = loudness;
+        crate::sound::settings(on, loudness);
         let _ = self.settings.save();
     }
 
@@ -1038,6 +1157,107 @@ mod tests {
             run_id(chosen_agent(&settings, &[])).as_deref(),
             Some("/opt/mine -q")
         );
+    }
+
+    #[test]
+    fn sounds_are_on_and_quiet_unless_turned_off_and_less_motion_keeps_them() {
+        use crate::sound::Loudness;
+        let older: AppSettings = serde_json::from_str(
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir", "less_motion": true }"#,
+        )
+        .unwrap();
+        assert!(older.less_motion);
+        assert!(
+            older.sounds,
+            "a settings file from before sounds has them on"
+        );
+        assert_eq!(older.sound_loudness, Loudness::Quiet);
+
+        let off = AppSettings {
+            sounds: false,
+            sound_loudness: Loudness::Loud,
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains(r#""sound_loudness":"loud""#), "{saved}");
+        let read: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!((read.sounds, read.sound_loudness), (false, Loudness::Loud));
+    }
+
+    #[test]
+    fn a_hand_edited_sound_value_keeps_the_other_settings() {
+        use crate::sound::Loudness;
+        for (loudness, sounds) in [(r#""max""#, r#""yes""#), (r#""Loud""#, "1"), ("3", "null")] {
+            let raw = format!(
+                r#"{{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                     "mode_override": "dark", "less_motion": true,
+                     "sounds": {sounds}, "sound_loudness": {loudness} }}"#
+            );
+            let read: AppSettings = serde_json::from_str(&raw).expect(&raw);
+            assert!(read.less_motion, "{raw}");
+            assert_eq!(read.mode_override, Some(ThemeMode::Dark), "{raw}");
+            assert_eq!(read.sound_loudness, Loudness::Quiet, "{raw}");
+            assert!(read.sounds, "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_theme_reads_as_the_default_and_is_written_back() {
+        let raw = r#"{ "light_theme": "aurora_mist", "dark_theme": { "made_later": 2 },
+                       "mode_override": "dark", "less_motion": true, "sounds": false }"#;
+        let read = AppSettings::from_json(raw).unwrap();
+        assert_eq!(read.light_theme, ThemeId::CoastalLinen);
+        assert_eq!(read.dark_theme, ThemeId::StaticNoir);
+        assert_eq!(read.mode_override, Some(ThemeMode::Dark));
+        assert!(read.less_motion);
+        assert!(!read.sounds);
+        assert_eq!(read.resolve_theme(ThemeMode::Light).id, ThemeId::StaticNoir);
+
+        let saved: serde_json::Value = serde_json::from_str(&read.to_json().unwrap()).unwrap();
+        assert_eq!(saved["light_theme"], serde_json::json!("aurora_mist"));
+        assert_eq!(saved["dark_theme"], serde_json::json!({ "made_later": 2 }));
+        assert_eq!(saved["less_motion"], serde_json::json!(true));
+
+        // A theme the person picks here is saved in its place.
+        let mut picked = read;
+        picked.select_theme(ThemeId::AlpineMilk, ThemeMode::Light);
+        let saved: serde_json::Value = serde_json::from_str(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(saved["light_theme"], serde_json::json!("alpine_milk"));
+        assert_eq!(saved["dark_theme"], serde_json::json!({ "made_later": 2 }));
+        let again = AppSettings::from_json(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(again.light_theme, ThemeId::AlpineMilk);
+
+        // Picking the very theme the unknown name was read as saves it too.
+        picked.select_theme(ThemeId::StaticNoir, ThemeMode::Dark);
+        let saved: serde_json::Value = serde_json::from_str(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(saved["dark_theme"], serde_json::json!("static_noir"));
+        assert!(picked.unknown_themes.is_empty());
+    }
+
+    #[test]
+    fn a_key_this_version_does_not_know_survives_a_save() {
+        let dir =
+            std::env::temp_dir().join(format!("und-gpui-settings-extra-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                 "from_a_newer_und": { "kept": [1, 2] } }"#,
+        )
+        .unwrap();
+        let mut settings = AppSettings::load_from(&path).unwrap();
+        settings.less_motion = true;
+        settings.save_to(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            saved["from_a_newer_und"],
+            serde_json::json!({ "kept": [1, 2] })
+        );
+        assert_eq!(saved["less_motion"], serde_json::json!(true));
+        assert!(saved.get("extra").is_none(), "{saved}");
     }
 
     #[test]

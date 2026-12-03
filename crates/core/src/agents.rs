@@ -24,14 +24,17 @@
 //! - Text from the agent that reaches a message has its control signs
 //!   (terminal escape codes) taken out.
 //! - On timeout or stop, the agent and every program it started are
-//!   killed, not only the agent itself.
+//!   killed, not only the agent itself. When und itself ends first, the
+//!   system ends them as far as it can (see `guard` for what holds on each
+//!   system), and `stop_all` stops them on purpose.
 //! - What is written to disk. und writes the task to `task.txt` only for
 //!   an agent that reads it from a file (none of the known ones; "other
 //!   command" only when it names `{task_file}`), and the agent may write
 //!   its answer to `{answer_file}`. Both live in the task folder, which is
 //!   under und's own cache folder for this user (made readable by this
-//!   user only on Unix), and is removed after the run, or by a run more
-//!   than a day later when und was stopped first. The agent's output otherwise stays in
+//!   user only on Unix), and is removed after the run, by `stop_all`, or,
+//!   when und ended during a run, by the next und that makes a task folder
+//!   or looks for agents. The agent's output otherwise stays in
 //!   memory. Claude Code runs with `--no-session-persistence` and Codex
 //!   with `--ephemeral`, so they keep no session files with the task in
 //!   them.
@@ -41,7 +44,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -51,6 +54,10 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::store::Store;
+
+mod guard;
+
+pub use guard::stop_all;
 
 /// How to find the answer in what an agent prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,8 +348,8 @@ fn read_version(path: &Path) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     isolate(&mut command, &folder.path);
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut guard = guard::spawn(&mut command, &folder.path).ok()?;
+    let mut stdout = guard.child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -351,11 +358,11 @@ fn read_version(path: &Path) -> Option<String> {
     });
     let deadline = Instant::now().checked_add(VERSION_TIMEOUT)?;
     let status = loop {
-        match child.try_wait() {
+        match guard.child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                kill_tree(&mut child);
+                guard.kill();
                 return None;
             }
         }
@@ -659,8 +666,12 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     isolate(&mut command, &folder.path);
-    let mut child = command.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+    let mut guard = guard::spawn(&mut command, &folder.path).map_err(|e| {
+        if guard::stopped() {
+            RunError::Cancelled {
+                agent: agent.clone(),
+            }
+        } else if e.kind() == std::io::ErrorKind::NotFound {
             RunError::NotInstalled {
                 agent: agent.clone(),
             }
@@ -671,11 +682,13 @@ pub fn run(
             }
         }
     })?;
-    progress(RunEvent::Started { pid: child.id() });
+    progress(RunEvent::Started {
+        pid: guard.child.id(),
+    });
 
     // The task is written from its own thread: a program that does not
     // read its input must not block the run. Dropping the pipe closes it.
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = guard.child.stdin.take() {
         let bytes = task.as_bytes().to_vec();
         std::thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
@@ -685,7 +698,7 @@ pub fn run(
     let (sender, receiver) = mpsc::channel();
     let stdout = Arc::new(Mutex::new(Capture::default()));
     let stderr = Arc::new(Mutex::new(Capture::default()));
-    if let Some(pipe) = child.stdout.take() {
+    if let Some(pipe) = guard.child.stdout.take() {
         capture(
             pipe,
             stdout.clone(),
@@ -694,11 +707,11 @@ pub fn run(
             sender.clone(),
         );
     }
-    if let Some(pipe) = child.stderr.take() {
+    if let Some(pipe) = guard.child.stderr.take() {
         capture(pipe, stderr.clone(), STDERR_KEPT, false, sender);
     }
 
-    let outcome = supervise(&mut child, &receiver, limits.timeout, cancel, &mut progress);
+    let outcome = supervise(&mut guard, &receiver, limits.timeout, cancel, &mut progress);
     progress(RunEvent::Finished);
     let status = match outcome {
         Supervised::Exited(status) => status,
@@ -946,7 +959,9 @@ impl TaskFolder {
     fn new() -> std::io::Result<TaskFolder> {
         let root = task_root()?;
         remove_stale_task_folders(&root);
-        let path = root.join(format!("und-task-{}", unguessable()));
+        // The id of this process first, so a folder left by a und that
+        // is gone can be told apart from one in use.
+        let path = root.join(format!("und-task-{}-{}", std::process::id(), unguessable()));
         // `create` fails when the folder exists, so und never writes into
         // a folder someone else prepared.
         #[cfg(unix)]
@@ -966,6 +981,13 @@ impl TaskFolder {
 /// temporary folder, so no other user can place anything in a folder
 /// above it. On Unix it is made readable by this user only.
 fn task_root() -> std::io::Result<PathBuf> {
+    private_cache_folder("tasks")
+}
+
+/// `und/<name>` in this user's own cache folder (see `task_root`), made
+/// if it is not there; on Unix readable by this user only. The task
+/// folders and the project locks (`explain::RunLock`) live there.
+pub(crate) fn private_cache_folder(name: &str) -> std::io::Result<PathBuf> {
     let not_found = || std::io::Error::other("there is no cache folder for this user");
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -980,7 +1002,7 @@ fn task_root() -> std::io::Result<PathBuf> {
     }
     .filter(|dir| dir.is_absolute())
     .ok_or_else(not_found)?;
-    let root = base.join("und").join("tasks");
+    let root = base.join("und").join(name);
     std::fs::create_dir_all(&root)?;
     #[cfg(unix)]
     {
@@ -990,25 +1012,50 @@ fn task_root() -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
-/// How old a task folder must be before a later run removes it: one left
-/// behind when und itself was stopped during a run. Twice `MAX_TIMEOUT`,
-/// so the folder of a run that is still going is never taken.
+/// How old a task folder must be before a later run removes it even when
+/// its process may still run (its id was taken by another program, or
+/// the name has none). Twice `MAX_TIMEOUT`, so the folder of a run that is
+/// still going is never taken.
 const STALE_TASK_FOLDER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Removes task folders older than `STALE_TASK_FOLDER`.
+/// Removes the task folders left behind by a und that ended during a run
+/// (it was killed, or it crashed): those whose process is gone, and any
+/// older than a day. Runs each time a task folder is made, which is also
+/// when agents are looked for; the app can call it at start too. Never
+/// fails: a folder it cannot remove stays.
+pub fn remove_leftovers() {
+    if let Ok(root) = task_root() {
+        remove_stale_task_folders(&root);
+    }
+}
+
+/// Removes task folders whose process is gone or that are older than
+/// `STALE_TASK_FOLDER`.
 fn remove_stale_task_folders(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
+    let me = std::process::id();
     for entry in entries.flatten() {
-        let is_task = entry.file_name().to_string_lossy().starts_with("und-task-");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("und-task-") else {
+            continue;
+        };
+        // `und-task-<process id>-<32 hex digits>`; older names have no id.
+        let owner = rest
+            .split_once('-')
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid != me && !guard::alive(pid)) {
+            let _ = std::fs::remove_dir_all(entry.path());
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > STALE_TASK_FOLDER);
-        if is_task && old {
+        if old {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -1128,7 +1175,7 @@ enum Supervised {
 /// Waits for the program and its output, checking the clock and the stop
 /// flag every tick.
 fn supervise(
-    child: &mut Child,
+    guard: &mut guard::Guard,
     news: &mpsc::Receiver<PipeNews>,
     timeout: Duration,
     cancel: &AtomicBool,
@@ -1142,21 +1189,22 @@ fn supervise(
     let mut seconds_told = 0;
     let mut leftovers_killed = false;
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            stop(child, status.is_none());
+        // A stop of this run, or of everything und started.
+        if cancel.load(Ordering::Relaxed) || guard::stopped() {
+            stop(guard, status.is_none());
             return Supervised::Cancelled;
         }
         let now = Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
-            stop(child, status.is_none());
+            stop(guard, status.is_none());
             return Supervised::TimedOut;
         }
         if status.is_none() {
-            match child.try_wait() {
+            match guard.child.try_wait() {
                 Ok(Some(exit)) => status = Some((exit, now)),
                 Ok(None) => {}
                 Err(e) => {
-                    stop(child, true);
+                    stop(guard, true);
                     return Supervised::Lost(e);
                 }
             }
@@ -1166,12 +1214,12 @@ fn supervise(
                 return Supervised::Exited(exit);
             }
             // The program ended but something it started still holds its
-            // output open. On Unix those programs share its process group
-            // (which still exists while they live), so stop them. On
-            // Windows, stop waiting and keep what came so far.
+            // output open. Those programs share its process group (Unix)
+            // or its Job (Windows), so stop them. If the output still
+            // stays open, stop waiting and keep what came so far.
             if now - exited_at >= LEFTOVER_GRACE {
-                if cfg!(unix) && !leftovers_killed {
-                    kill_group(child.id());
+                if !leftovers_killed {
+                    guard.kill_leftovers();
                     leftovers_killed = true;
                 } else if now - exited_at >= LEFTOVER_GRACE * 2 {
                     return Supervised::Exited(exit);
@@ -1196,27 +1244,22 @@ fn supervise(
 }
 
 /// Kills the program and everything it started, then reaps it.
-fn stop(child: &mut Child, running: bool) {
+fn stop(guard: &mut guard::Guard, running: bool) {
     if running {
-        kill_tree(child);
+        guard.kill();
     } else {
-        kill_group(child.id());
+        guard.kill_leftovers();
+        let _ = guard.child.wait();
     }
-    let _ = child.wait();
 }
 
-/// Starts the program in `folder`, in a process group of its own (Unix),
-/// so the whole group can be killed at once, and without a console window
-/// (Windows). On Windows `NoDefaultCurrentDirectoryInExePath` stops
-/// `cmd.exe` (which runs npm's `.cmd` files) from looking for programs
-/// such as `node` in the working folder first.
+/// Starts the program in `folder`, without a console window (Windows).
+/// Its process group (Unix) and Job (Windows) come from `guard::spawn`.
+/// On Windows `NoDefaultCurrentDirectoryInExePath` stops `cmd.exe` (which
+/// runs npm's `.cmd` files) from looking for programs such as `node` in
+/// the working folder first.
 fn isolate(command: &mut Command, folder: &Path) {
     command.current_dir(folder);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1224,56 +1267,6 @@ fn isolate(command: &mut Command, folder: &Path) {
         command.creation_flags(CREATE_NO_WINDOW);
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
-}
-
-/// Kills a running program and every program it started.
-fn kill_tree(child: &mut Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // `taskkill /T` follows the parent links down from the program.
-        // Its full path, so a `taskkill` in the project cannot stand in.
-        let taskkill = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
-            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-        let started = Command::new(taskkill)
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        // A stuck `taskkill` must not hang a stop: it gets 5 seconds.
-        if let Ok(mut taskkill) = started {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while matches!(taskkill.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = taskkill.kill();
-            let _ = taskkill.wait();
-        }
-    }
-    kill_group(child.id());
-    let _ = child.kill();
-}
-
-/// Kills the process group the program leads (Unix). The group was made
-/// at start (`isolate`), so this reaches the programs it started
-/// too. Nothing on Windows, where `kill_tree` uses `taskkill`.
-fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = i32::try_from(pid) {
-            // SAFETY: `kill` only sends a signal; a negative id names the
-            // process group, which is the one und made for this program.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// The first line with text in it, without terminal escape codes or other
@@ -1750,11 +1743,36 @@ mod tests {
     }
 
     #[test]
+    fn a_task_folder_whose_process_is_gone_is_removed_at_once() {
+        let root = std::env::temp_dir().join(format!("und-gone-test-{}", unguessable()));
+        // A process that ran and ended: its id is free.
+        let mut ended = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit"]).spawn().unwrap()
+        } else {
+            Command::new("true").spawn().unwrap()
+        };
+        let gone = ended.id();
+        ended.wait().unwrap();
+        let hex = "0".repeat(32);
+        let left = root.join(format!("und-task-{gone}-{hex}"));
+        let mine = root.join(format!("und-task-{}-{hex}", std::process::id()));
+        for dir in [&left, &mine] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        remove_stale_task_folders(&root);
+        assert!(!left.exists());
+        assert!(mine.exists(), "a folder of a running und stays");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn task_folders_have_names_no_one_can_guess() {
         let a = TaskFolder::new().unwrap();
         let b = TaskFolder::new().unwrap();
         assert_ne!(a.path, b.path);
         let name = a.path.file_name().unwrap().to_str().unwrap();
-        assert_eq!(name.len(), "und-task-".len() + 32);
+        let prefix = format!("und-task-{}-", std::process::id());
+        assert!(name.starts_with(&prefix), "{name}");
+        assert_eq!(name.len(), prefix.len() + 32);
     }
 }

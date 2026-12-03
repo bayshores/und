@@ -27,8 +27,8 @@ use crate::theme::ThemeMode;
 use und_core::layout_stack::StackProjection;
 
 use crate::anim::motion::{ease_in_out_sine, span};
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_frame::{
     build_frame, mix, DrawOp, FrameInput, FrameView, Measure, PartsColors, PartsMode, PartsWords,
     Thing, FIRST_CAMERA,
