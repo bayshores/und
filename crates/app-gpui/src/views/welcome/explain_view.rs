@@ -115,6 +115,17 @@ impl ShellWindow {
         true
     }
 
+    /// The window closes: its agent stops, with everything it started,
+    /// and the run's task folder goes as the run ends. Dropping the run
+    /// sets its stop flag (`RunThread`), which `und_core::agents::run`
+    /// reads.
+    pub(super) fn stop_explain(&mut self) {
+        if let Some(run) = self.parts.explain.as_mut() {
+            run.stop();
+        }
+        self.parts.explain = None;
+    }
+
     /// A key of the run's row.
     pub(super) fn run_explain_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
         match key {
