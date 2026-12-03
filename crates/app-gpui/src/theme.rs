@@ -576,6 +576,22 @@ pub struct AppSettings {
     /// They are kept and written back on save, so nothing is lost.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// Theme names this version does not know, as the file had them, with
+    /// the theme read in their place. Written back on save while that
+    /// theme is still the one chosen, so a newer und finds its theme.
+    #[serde(skip)]
+    pub unknown_themes: Vec<UnknownTheme>,
+}
+
+/// A theme name in the settings file that this version does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTheme {
+    /// `light_theme` or `dark_theme`.
+    pub key: &'static str,
+    /// The theme read in its place.
+    pub read_as: ThemeId,
+    /// The value as the file had it.
+    pub value: serde_json::Value,
 }
 
 fn sounds_on() -> bool {
@@ -632,6 +648,7 @@ impl Default for AppSettings {
             sounds: true,
             sound_loudness: crate::sound::Loudness::default(),
             extra: serde_json::Map::new(),
+            unknown_themes: Vec::new(),
         }
     }
 }
@@ -651,9 +668,54 @@ impl AppSettings {
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        let settings = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON in {}", path.display()))?;
+        Self::from_json(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+    }
+
+    /// Reads settings. A theme name this version does not know reads as
+    /// the default theme and is kept for the save; the other settings
+    /// stay.
+    pub fn from_json(raw: &str) -> Result<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(raw)?;
+        let mut unknown_themes = Vec::new();
+        if let Some(fields) = value.as_object_mut() {
+            let defaults = Self::default();
+            for (key, read_as) in [
+                ("light_theme", defaults.light_theme),
+                ("dark_theme", defaults.dark_theme),
+            ] {
+                let Some(field) = fields.get_mut(key) else {
+                    continue;
+                };
+                if serde_json::from_value::<ThemeId>(field.clone()).is_err() {
+                    let value = std::mem::replace(field, serde_json::to_value(&read_as)?);
+                    unknown_themes.push(UnknownTheme {
+                        key,
+                        read_as,
+                        value,
+                    });
+                }
+            }
+        }
+        let mut settings: Self = serde_json::from_value(value)?;
+        settings.unknown_themes = unknown_themes;
         Ok(settings)
+    }
+
+    /// The settings as they are saved, unknown theme names put back.
+    pub fn to_json(&self) -> Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(fields) = value.as_object_mut() {
+            for unknown in &self.unknown_themes {
+                let now = match unknown.key {
+                    "light_theme" => &self.light_theme,
+                    _ => &self.dark_theme,
+                };
+                if *now == unknown.read_as {
+                    fields.insert(unknown.key.to_string(), unknown.value.clone());
+                }
+            }
+        }
+        Ok(serde_json::to_string_pretty(&value)?)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -668,7 +730,7 @@ impl AppSettings {
             fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let body = serde_json::to_string_pretty(self)?;
+        let body = self.to_json()?;
         fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
         Ok(())
     }
@@ -839,6 +901,33 @@ mod tests {
             assert_eq!(read.sound_loudness, Loudness::Quiet, "{raw}");
             assert!(read.sounds, "{raw}");
         }
+    }
+
+    #[test]
+    fn an_unknown_theme_reads_as_the_default_and_is_written_back() {
+        let raw = r#"{ "light_theme": "aurora_mist", "dark_theme": { "made_later": 2 },
+                       "mode_override": "dark", "less_motion": true, "sounds": false }"#;
+        let read = AppSettings::from_json(raw).unwrap();
+        assert_eq!(read.light_theme, ThemeId::CoastalLinen);
+        assert_eq!(read.dark_theme, ThemeId::StaticNoir);
+        assert_eq!(read.mode_override, Some(ThemeMode::Dark));
+        assert!(read.less_motion);
+        assert!(!read.sounds);
+        assert_eq!(read.resolve_theme(ThemeMode::Light).id, ThemeId::StaticNoir);
+
+        let saved: serde_json::Value = serde_json::from_str(&read.to_json().unwrap()).unwrap();
+        assert_eq!(saved["light_theme"], serde_json::json!("aurora_mist"));
+        assert_eq!(saved["dark_theme"], serde_json::json!({ "made_later": 2 }));
+        assert_eq!(saved["less_motion"], serde_json::json!(true));
+
+        // A theme the person picks here is saved in its place.
+        let mut picked = read;
+        picked.select_theme(ThemeId::AlpineMilk, ThemeMode::Light);
+        let saved: serde_json::Value = serde_json::from_str(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(saved["light_theme"], serde_json::json!("alpine_milk"));
+        assert_eq!(saved["dark_theme"], serde_json::json!({ "made_later": 2 }));
+        let again = AppSettings::from_json(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(again.light_theme, ThemeId::AlpineMilk);
     }
 
     #[test]
