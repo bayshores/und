@@ -1641,6 +1641,9 @@ mod frames {
         let (root, picture) = sample::explained("edit-hover-state", |_| {});
         let mut state = PartsState::new();
         state.open(&root, Some(picture));
+        // The clock stands still and moves only by hand: nothing here
+        // depends on how fast the machine is.
+        state.freeze_clock();
         assert!(state.show_by_feature());
         let picture = state.picture(&root).unwrap();
         let f = features(&picture);
@@ -1701,7 +1704,7 @@ mod frames {
                 .any(|hit| hit.target == Target::Key(ActionKey::Rename)),
             "the buttons are not there before they grew"
         );
-        std::thread::sleep(std::time::Duration::from_millis(320));
+        state.advance_clock(320.0);
         let frame = paint(&state, Some(middle(&name)));
         let rename = frame
             .hits
@@ -1726,11 +1729,11 @@ mod frames {
         // back into the drop, which then goes.
         let grace = state.mode_now();
         assert_eq!((grace.hover_feature, grace.hover_morph), (Some(g), None));
-        std::thread::sleep(std::time::Duration::from_millis(340));
+        state.advance_clock(340.0);
         let leaving = state.mode_now();
         assert_eq!(leaving.hover_feature, Some(g));
         assert!(leaving.hover_morph.is_some_and(|m| m <= 1.0));
-        std::thread::sleep(std::time::Duration::from_millis(320));
+        state.advance_clock(320.0);
         let gone = state.mode_now();
         assert_eq!((gone.hover_feature, gone.hover_morph), (None, None));
     }
@@ -1754,6 +1757,7 @@ mod frames {
                 let (root, picture) = sample::explained("edit-hover-path", |_| {});
                 let mut state = PartsState::new();
                 state.open(&root, Some(picture));
+                state.freeze_clock();
                 assert!(state.show_by_feature());
                 let picture = state.picture(&root).unwrap();
                 let f = features(&picture);
@@ -1805,7 +1809,7 @@ mod frames {
                     state.pointer_moved(to(from), false);
                     for _ in 0..12 {
                         paint(&state, Some(from));
-                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        state.advance_clock(30.0);
                     }
                     let frame = paint(&state, Some(from));
                     let aim = frame
@@ -1822,7 +1826,7 @@ mod frames {
                         );
                         state.pointer_moved(to(at), false);
                         let frame = paint(&state, Some(at));
-                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        state.advance_clock(30.0);
                         let both = [ActionKey::Rename, ActionKey::Hide]
                             .map(|key| frame.hits.iter().any(|hit| hit.target == Target::Key(key)));
                         assert_eq!(
