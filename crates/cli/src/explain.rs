@@ -61,7 +61,7 @@ pub fn run(options: Options) -> Result<()> {
     .db_path;
     let store = Store::open(&db_path)?;
     if !store.is_mine() {
-        return Err(und_core::trust::NotYours.into());
+        return Err(store.refusal());
     }
     if store.take_dropped_words()? {
         eprintln!("{}", und_core::trust::DROPPED_WORDS);
@@ -119,13 +119,13 @@ fn choose_agent(id: Option<&str>, command: Option<&str>) -> Result<Option<AgentC
         let words = match agents::split_command(line) {
             Ok(words) => words,
             Err(agents::SplitError::Empty) => {
-                bail!("--command is empty. Name the program und should run, with its full path")
+                bail!("--command is empty. Name the program und should run, with its full path.")
             }
             Err(error) => bail!("und could not read --command: {error}"),
         };
         if !agents::other_program_found(&words[0]) {
             bail!(
-                "und could not find the program {}. Give its full path, or a name that is on your PATH. A relative path is refused",
+                "und could not find the program {}. Give its full path, or a name that is on your PATH. A relative path is refused.",
                 words[0]
             );
         }
@@ -134,7 +134,7 @@ fn choose_agent(id: Option<&str>, command: Option<&str>) -> Result<Option<AgentC
     if let Some(id) = id {
         if agents::known(id).is_none() {
             bail!(
-                "und knows no agent called \"{id}\". It knows {}. Any other agent runs with --command",
+                "und does not know an agent called \"{id}\". It knows {}. To use any other agent, add --command.",
                 known_list()
             );
         }
@@ -144,7 +144,7 @@ fn choose_agent(id: Option<&str>, command: Option<&str>) -> Result<Option<AgentC
         Some(id) => {
             let Some(found) = found.into_iter().find(|f| f.agent.id == id) else {
                 let name = agents::known(id).map_or(id, |agent| agent.name);
-                bail!("{name} was not found on this computer");
+                bail!("{name} was not found on this computer. Install it, or run another agent with --command.");
             };
             Some(found)
         }
@@ -223,7 +223,7 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
             .with_context(|| format!("could not read {}", file.display()))?,
         None => {
             if std::io::stdin().is_terminal() {
-                bail!("nothing to read. Pipe the AI's answer in (`... | und explain --answer`) or name a file with --file");
+                bail!("there is no answer to read. Pipe the AI's answer in (`... | und explain --answer`) or name a file with --file.");
             }
             read_answer(std::io::stdin())?
         }
@@ -244,7 +244,7 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
         Err(error) => match error.downcast::<Refused>() {
             Ok(refused) => bail!(
                 "the answer was refused, and nothing was stored: {}",
-                shown(&refused.to_string())
+                shown(&refused.0)
             ),
             Err(error) => Err(error),
         },
@@ -296,7 +296,10 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "leaves_out": ESTIMATE_LEAVES_OUT,
             },
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!(
+            "{}",
+            crate::terminal::json_text(&serde_json::to_string_pretty(&value)?)
+        );
         return Ok(());
     }
     print_features(&features);
@@ -305,14 +308,14 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
     match agent {
         Some(agent) => println!("A run would use {}.", shown(&agent.name())),
         None => println!(
-            "No agent that und knows ({}) was found on this computer. Name another one with --command, or use the copy-and-paste way: `und explain --task`.",
+            "No agent that und knows ({}) was found on this computer. Name another one with --command, or copy and paste by hand: `und explain --task`.",
             KNOWN.iter().map(|agent| agent.name).collect::<Vec<_>>().join(", ")
         ),
     }
     print_estimate(&estimate, agent);
     println!("Nothing has been spent yet.");
     if agent.is_some() {
-        println!("\nNext: `und explain --run` asks once more, then runs it.");
+        println!("\nNext: run `und explain --run`. It shows the cost and asks before it spends anything.");
     }
     Ok(())
 }
@@ -450,17 +453,17 @@ fn run_job(
     }
 
     let cancel = stop_on_ctrl_c(&name);
-    println!("Running {name}. Ctrl-C stops it.");
+    println!("Running {name}. Ctrl+C stops it.");
     let job = Job::new(root, options.db.as_deref(), agent, estimate.total);
     let report = job
         .run(&cancel, |event| match event {
             JobEvent::FeaturesStored(keys) => {
-                println!("found {} features: {}", keys.len(), spoken_list(&keys));
+                println!("Found {} features: {}.", keys.len(), spoken_list(&keys));
             }
-            JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
-            JobEvent::WayStored(key) => println!("{}, done", spoken(&key)),
+            JobEvent::Reading(key) => println!("Reading the code of \"{}\".", spoken(&key)),
+            JobEvent::WayStored(key) => println!("Done: \"{}\".", spoken(&key)),
             JobEvent::WayFailed(key, reason) => {
-                println!("{}, failed: {}", spoken(&key), shown(&reason))
+                println!("Failed: \"{}\" ({})", spoken(&key), shown(&reason))
             }
             JobEvent::Gone(_)
             | JobEvent::Tokens { .. }
@@ -492,10 +495,10 @@ fn run_job(
         );
     }
     if report.files_changed {
-        bail!("the agent changed files, so und threw that answer away and stopped the run. The ways stored before that stay");
+        bail!("the agent changed files in your project, so und threw its answer away and stopped. What was stored before that stays.");
     }
     if report.stopped {
-        bail!("you stopped the run. What was stored before that stays");
+        bail!("you stopped the run. What was stored before that stays.");
     }
     Ok(())
 }
@@ -517,13 +520,13 @@ fn stop_on_ctrl_c(name: &str) -> Arc<AtomicBool> {
         eprintln!("\nStopping {stopping}. What und stored so far stays.");
     });
     if handler.is_err() {
-        eprintln!("und could not take over Ctrl-C, so Ctrl-C ends und at once and the agent may keep running.");
+        eprintln!("und could not set up its own Ctrl+C handling, so pressing Ctrl+C ends und at once and the agent may keep running.");
     }
     cancel
 }
 
 /// No agent: the error of `--run` and `--update`.
-const NO_AGENT: &str = "no agent that und knows was found on this computer. Name one with --command \"<program> <arguments>\", or use the copy-and-paste way: `und explain --task`";
+const NO_AGENT: &str = "no agent that und knows was found on this computer. Name one with --command \"<program> <arguments>\", or copy and paste by hand: `und explain --task`.";
 
 /// `und explain --update`: ask again only about the shown features whose
 /// files changed. Nothing is deleted and nothing is written here: a
@@ -597,14 +600,14 @@ fn update_job(
     }
 
     let cancel = stop_on_ctrl_c(&name);
-    println!("Running {name}. Ctrl-C stops it.");
+    println!("Running {name}. Ctrl+C stops it.");
     let job = Job::update(root, options.db.as_deref(), agent, keys, estimate.total);
     let report = job
         .run(&cancel, |event| match event {
-            JobEvent::Reading(key) => println!("{}, reading its code", spoken(&key)),
-            JobEvent::WayStored(key) => println!("{}, updated", spoken(&key)),
+            JobEvent::Reading(key) => println!("Reading the code of \"{}\".", spoken(&key)),
+            JobEvent::WayStored(key) => println!("Updated \"{}\".", spoken(&key)),
             JobEvent::WayFailed(key, reason) => {
-                println!("{}, failed: {}", spoken(&key), shown(&reason))
+                println!("Failed: \"{}\" ({})", spoken(&key), shown(&reason))
             }
             // Already said above, before the question.
             JobEvent::Gone(_)
@@ -631,10 +634,10 @@ fn update_job(
         }
     );
     if report.files_changed {
-        bail!("the agent changed files, so und threw that answer away and stopped the run. The updates stored before that stay");
+        bail!("the agent changed files in your project, so und threw its answer away and stopped. What was stored before that stays.");
     }
     if report.stopped {
-        bail!("you stopped the run. What was stored before that stays");
+        bail!("you stopped the run. What was stored before that stays.");
     }
     Ok(())
 }

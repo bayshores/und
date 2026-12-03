@@ -699,8 +699,12 @@ mod tests {
             follow: [None; 3],
             mode: PartsMode {
                 can_follow: true,
+                foreign: false,
+                fresh_asked: false,
+                from_folder: None,
                 selected: None,
                 following: following(moment),
+                walk_changed: None,
                 fit_width: None,
                 bare: false,
                 next_request: false,
@@ -708,10 +712,12 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                offer_back: false,
                 walk_view: None,
                 run: None,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 held_fit: None,
                 commands: None,
@@ -1260,6 +1266,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1278,6 +1285,7 @@ mod tests {
                 },
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,
@@ -1287,6 +1295,8 @@ mod tests {
                 hover_morph: None,
                 pointed_inert: false,
                 glass: Glass::default(),
+                offer_back: false,
+                fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1421,6 +1431,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1439,6 +1450,7 @@ mod tests {
                 },
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,
@@ -1448,6 +1460,8 @@ mod tests {
                 hover_morph: None,
                 pointed_inert: false,
                 glass: Glass::default(),
+                offer_back: false,
+                fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1672,6 +1686,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1680,6 +1695,7 @@ mod tests {
                 walk_view: None,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,
@@ -1689,6 +1705,8 @@ mod tests {
                 hover_morph: None,
                 pointed_inert: false,
                 glass: Glass::default(),
+                offer_back: false,
+                fresh_asked: false,
                 tray: (
                     began.filter(|_| following).map(|at| t - at),
                     left.map(|(way, stop, at)| (way, stop, t - at))

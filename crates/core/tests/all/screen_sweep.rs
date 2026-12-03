@@ -184,6 +184,8 @@ fn a_second_copy_that_still_holds_the_map_keeps_its_screenshots() {
     // A copy with its `.und` folder: the same map id, the same images.
     let second = work.work.join("second");
     copy_folder(&first, &second);
+    // Scanned there, the same code: the map is bound to the copy (#398).
+    scan_at(&second);
     assert_eq!(map_id(&second), id);
     assert_eq!(work.list(&second), 1);
 
@@ -249,6 +251,7 @@ fn a_map_seen_again_after_its_replacement_keeps_the_screenshots() {
     // A copy moved elsewhere and shown again clears the replacement.
     let moved = work.work.join("moved");
     copy_folder(&root, &moved);
+    scan_at(&moved);
     work.fresh(&root, start);
     assert_eq!(work.list(&moved), 1);
     assert_eq!(map_id(&moved), id);
@@ -410,6 +413,7 @@ fn while_another_und_holds_the_lock_nothing_is_noted_or_deleted() {
     let image = work.add(&first, [255, 0, 0, 255]);
     let second = work.work.join("second");
     copy_folder(&first, &second);
+    scan_at(&second);
     let start = now();
     work.fresh(&first, start);
     let later = start + WAIT_MS + DAY_MS;

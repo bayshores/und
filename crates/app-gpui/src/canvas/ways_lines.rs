@@ -26,7 +26,9 @@ use crate::anim::motion::line_draw;
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::{FeaturePicture, ModeNow, PartsPicture, WayAt};
 use crate::canvas::parts_follow::{StopOn, Way};
-use crate::canvas::parts_frame::{mix, DrawOp, FrameView, Measure, PartsColors, Thing};
+use crate::canvas::parts_frame::{
+    mix, op_bounds, DrawOp, Frame, FrameView, Measure, PartsColors, Target, Thing,
+};
 use crate::canvas::parts_looks::{is_building, is_window};
 
 /// One feature's way as a line.
@@ -818,7 +820,7 @@ fn enclosed(before: Option<&[Leg]>, legs: &[Leg]) -> f32 {
 }
 
 /// `true` when the screen segment `p`–`q` meets the box `w`.
-fn segment_meets(p: Pt, q: Pt, w: Bounds<f32>) -> bool {
+pub(crate) fn segment_meets(p: Pt, q: Pt, w: Bounds<f32>) -> bool {
     let (x0, y0) = (w.origin.x, w.origin.y);
     let (x1, y1) = (x0 + w.size.width, y0 + w.size.height);
     let (dx, dy) = (q.x - p.x, q.y - p.y);
@@ -1886,18 +1888,18 @@ fn end_of_ground(ops: &[DrawOp], g: usize) -> Option<usize> {
 /// `ways: lines`, and not while places are found.
 #[allow(clippy::too_many_arguments)]
 pub fn add_to_frame(
-    ops: &mut Vec<DrawOp>,
+    frame: &mut Frame,
     picture: &PartsPicture,
     mode: &ModeNow,
-    view: Option<&FrameView>,
     colors: &PartsColors,
     t: f32,
     reduce_motion: bool,
     measure: &dyn Measure,
 ) {
-    let Some(view) = view else {
+    let Some(view) = frame.view else {
         return;
     };
+    let view = &view;
     let Some(features) = picture
         .features
         .as_ref()
@@ -1920,7 +1922,151 @@ pub fn add_to_frame(
         });
     let mut input = lines_input(features, view, colors, t, reduce_motion, walked);
     input.selected = selected;
-    add_lines(ops, &input, measure);
+    add_lines(&mut frame.ops, &input, measure);
+    // While a name is typed it stays where the typing is.
+    if mode.edit.is_none() {
+        move_names_off_lines(frame, &features.scene, measure);
+    }
+}
+
+/// A feature's name on its ground's far end that a line runs across
+/// moves along that edge, the least way that clears every line and every
+/// other word, and its click box with it. A name no place clears stays.
+pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn Measure) {
+    let Some(view) = frame.view else {
+        return;
+    };
+    if is_building(scene) {
+        return;
+    }
+    let lines: Vec<Vec<Pt>> = frame
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Polygon {
+                points,
+                what: Thing::WayLine(_),
+                ..
+            } => Some(points.clone()),
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    let crosses_a_line = |b: Bounds<f32>| {
+        lines.iter().any(|points| {
+            let n = points.len();
+            (0..n).any(|i| segment_meets(points[i], points[(i + 1) % n], b))
+        })
+    };
+    let names: Vec<(usize, usize, Bounds<f32>)> = frame
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            DrawOp::Text {
+                what: Thing::FeatureName(g),
+                ..
+            } => Some((i, *g, op_bounds(op, measure)?)),
+            _ => None,
+        })
+        .collect();
+    for (i, g, area) in names {
+        if !crosses_a_line(area) {
+            continue;
+        }
+        // Every other word and tag, and every block.
+        let others: Vec<Bounds<f32>> = frame
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, op)| match op {
+                DrawOp::Text { .. }
+                | DrawOp::Rect {
+                    what: Thing::Tag(_),
+                    ..
+                } => op_bounds(op, measure),
+                DrawOp::Polygon {
+                    points,
+                    what: Thing::Block(_),
+                    ..
+                } => {
+                    let (x0, x1) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+                        (lo.min(p.x), hi.max(p.x))
+                    });
+                    let (y0, y1) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+                        (lo.min(p.y), hi.max(p.y))
+                    });
+                    Some(Bounds {
+                        origin: point(x0, y0),
+                        size: gpui::size(x1 - x0, y1 - y0),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        // Along the far edge, and from it toward the near end: on its
+        // ground, by the least way.
+        let a = scene.grounds[g].area;
+        let (y, z) = (a.y + a.height, a.z + a.depth);
+        let unit = |p: Pt, q: Pt| {
+            let length = (q.x - p.x).hypot(q.y - p.y);
+            (
+                length,
+                Pt::new(
+                    (q.x - p.x) / length.max(1e-3),
+                    (q.y - p.y) / length.max(1e-3),
+                ),
+            )
+        };
+        let corner = view.at(a.x, y, z);
+        let (edge, along) = unit(corner, view.at(a.x + a.width, y, z));
+        let (depth, inward) = unit(corner, view.at(a.x, y, a.z));
+        let pad = 4.0;
+        let free = |b: Bounds<f32>| {
+            let grown = Bounds {
+                origin: point(b.origin.x - pad, b.origin.y - pad),
+                size: gpui::size(b.size.width + 2.0 * pad, b.size.height + 2.0 * pad),
+            };
+            !crosses_a_line(grown)
+                && !others.iter().any(|o| {
+                    o.origin.x < b.origin.x + b.size.width
+                        && b.origin.x < o.origin.x + o.size.width
+                        && o.origin.y < b.origin.y + b.size.height
+                        && b.origin.y < o.origin.y + o.size.height
+                })
+        };
+        const STEP: f32 = 6.0;
+        let mut moves: Vec<Pt> = Vec::new();
+        for i in 0..=(edge / STEP) as usize {
+            for j in 0..=(depth / 2.0 / STEP) as usize {
+                let (s, d) = (i as f32 * STEP, j as f32 * STEP);
+                moves.push(Pt::new(
+                    along.x * s + inward.x * d,
+                    along.y * s + inward.y * d,
+                ));
+            }
+        }
+        moves.sort_by(|p, q| p.x.hypot(p.y).total_cmp(&q.x.hypot(q.y)));
+        let Some(by) = moves.into_iter().skip(1).find(|d| {
+            free(Bounds {
+                origin: point(area.origin.x + d.x, area.origin.y + d.y),
+                size: area.size,
+            })
+        }) else {
+            continue;
+        };
+        if let DrawOp::Text { at, .. } = &mut frame.ops[i] {
+            *at = point(at.x + by.x, at.y + by.y);
+        }
+        for hit in &mut frame.hits {
+            if hit.target == Target::Feature(g) {
+                hit.area.origin = point(hit.area.origin.x + by.x, hit.area.origin.y + by.y);
+            }
+        }
+    }
 }
 
 /// The input of `add_lines` for a picture by feature.

@@ -72,11 +72,11 @@ impl EditorPreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "any",
+            Self::Auto => "Any",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
             Self::VsCode => "VS Code",
-            Self::SystemDefault => "default app",
+            Self::SystemDefault => "Default app",
         }
     }
 }
@@ -587,6 +587,21 @@ pub struct AppSettings {
     /// How loud the sounds are.
     #[serde(default, deserialize_with = "lenient_loudness")]
     pub sound_loudness: crate::sound::Loudness,
+    /// und looks for a newer version by itself, once a day. On by default.
+    #[serde(default = "sounds_on", deserialize_with = "lenient_sounds")]
+    pub auto_check_updates: bool,
+    /// und installs a newer version by itself. Off by default: it asks.
+    #[serde(default, deserialize_with = "lenient")]
+    pub auto_install_updates: bool,
+    /// Pre-releases (like 0.3.0-rc.1) are offered too. Off by default.
+    #[serde(default, deserialize_with = "lenient")]
+    pub include_prereleases: bool,
+    /// The version the person said "Not now" to: it is not offered again.
+    #[serde(default, deserialize_with = "lenient")]
+    pub skipped_update: Option<String>,
+    /// When und last looked for a newer version, in seconds since 1970.
+    #[serde(default, deserialize_with = "lenient")]
+    pub last_update_check: Option<u64>,
     /// Keys this version does not know, perhaps written by a newer und.
     /// They are kept and written back on save, so nothing is lost.
     #[serde(flatten)]
@@ -655,6 +670,32 @@ pub enum SpendRule {
     AskOncePerProject,
     AskEveryTime,
     GoAhead,
+}
+
+/// The agent to name in a note the person copies for their agent: the one
+/// that explained this project (`explained`, stored with the run), else
+/// the one chosen in the settings, else none by name ("your agent").
+pub fn note_agent(explained: Option<&str>, settings: &AppSettings) -> String {
+    let known = |id: &str| {
+        agents::KNOWN
+            .iter()
+            .find(|known| known.id == id)
+            .map(|known| known.name.to_string())
+    };
+    let chosen = match &settings.agent {
+        AgentChoice::Off => None,
+        AgentChoice::Known(id) => known(id),
+        AgentChoice::Command(words) => {
+            (!words.is_empty()).then(|| agents::AgentCommand::Other(words.clone()).name())
+        }
+        AgentChoice::Auto => settings.last_agent.as_deref().and_then(known),
+    };
+    explained
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or(chosen.filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| "your agent".to_string())
 }
 
 /// The agent to run for these settings among the agents `found` on this
@@ -758,6 +799,11 @@ impl Default for AppSettings {
             explain_allowed: Vec::new(),
             sounds: true,
             sound_loudness: crate::sound::Loudness::default(),
+            auto_check_updates: true,
+            auto_install_updates: false,
+            include_prereleases: false,
+            skipped_update: None,
+            last_update_check: None,
             extra: serde_json::Map::new(),
             unknown_themes: Vec::new(),
         }
@@ -793,8 +839,8 @@ impl AppSettings {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        Self::from_json(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+            .with_context(|| format!("couldn't read {}", path.display()))?;
+        Self::from_json(&raw).with_context(|| format!("{} isn't valid JSON", path.display()))
     }
 
     /// Reads settings. A theme name this version does not know reads as
@@ -854,10 +900,10 @@ impl AppSettings {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("could not create {}", parent.display()))?;
+                .with_context(|| format!("couldn't create {}", parent.display()))?;
         }
         let body = self.to_json()?;
-        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
         Ok(())
     }
 
@@ -981,6 +1027,23 @@ impl ThemeStore {
         let _ = self.settings.save();
     }
 
+    /// Which of the update choices is on.
+    pub fn set_update_choice(&mut self, change: crate::updates::Choice) {
+        change.apply(&mut self.settings);
+        let _ = self.settings.save();
+    }
+
+    /// The person said "Not now" to this version, or und looked just now.
+    pub fn set_skipped_update(&mut self, version: Option<String>) {
+        self.settings.skipped_update = version;
+        let _ = self.settings.save();
+    }
+
+    pub fn set_last_update_check(&mut self, seconds: u64) {
+        self.settings.last_update_check = Some(seconds);
+        let _ = self.settings.save();
+    }
+
     pub fn set_editor(&mut self, editor: EditorPreference) {
         self.settings.editor = editor;
         let _ = self.settings.save();
@@ -1026,6 +1089,50 @@ impl ThemeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_names_the_agent_that_ran_then_the_chosen_one() {
+        let with = |agent: AgentChoice, last: Option<&str>| AppSettings {
+            agent,
+            last_agent: last.map(str::to_string),
+            ..AppSettings::default()
+        };
+        // The agent stored with the run wins, whatever is chosen now.
+        assert_eq!(
+            note_agent(
+                Some("Fake Agent"),
+                &with(AgentChoice::Known("claude".into()), None)
+            ),
+            "Fake Agent"
+        );
+        // No run yet: the chosen agent, by its name on screen.
+        assert_eq!(
+            note_agent(None, &with(AgentChoice::Known("codex".into()), None)),
+            "Codex"
+        );
+        assert_eq!(
+            note_agent(
+                None,
+                &with(
+                    AgentChoice::Command(vec!["/opt/bin/fake-agent".into(), "-p".into()]),
+                    None
+                )
+            ),
+            "fake-agent"
+        );
+        assert_eq!(
+            note_agent(None, &with(AgentChoice::Auto, Some("codex"))),
+            "Codex"
+        );
+        // Nothing to name: no agent named Claude Code by default.
+        for settings in [
+            with(AgentChoice::Auto, None),
+            with(AgentChoice::Off, None),
+            with(AgentChoice::Command(Vec::new()), None),
+        ] {
+            assert_eq!(note_agent(Some("  "), &settings), "your agent");
+        }
+    }
 
     #[test]
     fn old_settings_without_the_agent_load_with_the_defaults() {
@@ -1196,6 +1303,59 @@ mod tests {
         assert_eq!(read.spend, SpendRule::AskOncePerProject);
         assert_eq!(read.last_agent, None);
         assert!(read.explain_allowed.is_empty());
+    }
+
+    #[test]
+    fn the_update_settings_start_as_the_issue_says_and_come_from_older_files() {
+        let older = AppSettings::from_json(
+            r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir" }"#,
+        )
+        .unwrap();
+        assert!(older.auto_check_updates, "und checks once a day by default");
+        assert!(!older.auto_install_updates, "it asks first by default");
+        assert!(
+            !older.include_prereleases,
+            "pre-releases are skipped by default"
+        );
+        assert_eq!(older.skipped_update, None);
+        assert_eq!(older.last_update_check, None);
+    }
+
+    #[test]
+    fn the_update_settings_are_saved_and_read_back() {
+        let chosen = AppSettings {
+            auto_check_updates: false,
+            auto_install_updates: true,
+            include_prereleases: true,
+            skipped_update: Some("0.3.0".to_string()),
+            last_update_check: Some(1_800_000_000),
+            ..AppSettings::default()
+        };
+        let saved = serde_json::to_string(&chosen).unwrap();
+        let read: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read, chosen);
+    }
+
+    #[test]
+    fn a_hand_edited_update_value_keeps_the_other_settings_and_unknown_keys() {
+        let raw = r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                       "less_motion": true,
+                       "auto_check_updates": "sometimes", "auto_install_updates": 7,
+                       "include_prereleases": {"x": 1}, "skipped_update": 3,
+                       "last_update_check": "yesterday",
+                       "update_channel": "nightly" }"#;
+        let read = AppSettings::from_json(raw).unwrap();
+        assert!(read.less_motion);
+        assert!(
+            read.auto_check_updates,
+            "an unreadable value means the default"
+        );
+        assert!(!read.auto_install_updates);
+        assert!(!read.include_prereleases);
+        assert_eq!(read.skipped_update, None);
+        assert_eq!(read.last_update_check, None);
+        let saved = serde_json::to_string(&read).unwrap();
+        assert!(saved.contains(r#""update_channel":"nightly""#), "{saved}");
     }
 
     #[test]

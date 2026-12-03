@@ -228,7 +228,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     })
                     .active(|s| s.opacity(0.78))
                     .on_click(move |_: &ClickEvent, window, cx| callback(tab, window, cx))
-                    .child(tab.label());
+                    .child(tab.title());
                 if !selected {
                     btn = btn.hover(|s| {
                         s.bg(rgba(theme.control_hover_bg))
@@ -263,9 +263,9 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
     // Right-side Find pill trigger matching `wCzIU.png` and `EFPzU.png`.
     let find_btn = has_project.then(|| {
         let label = if props.compact_width {
-            "find"
+            "Find"
         } else {
-            "find a file"
+            "Find a file"
         };
         // The key that opens it, at the right end of the field.
         let key = (!props.compact_width).then(|| {
@@ -344,7 +344,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             })
             .active(|s| s.opacity(0.78))
             .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
-            .child("projects")
+            .child("Projects")
     });
 
     let mut themes_btn = div()
@@ -364,7 +364,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
         .active(|s| s.opacity(0.78))
         .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx))
-        .child("themes");
+        .child("Themes");
 
     if props.themes_open {
         themes_btn = themes_btn

@@ -34,7 +34,6 @@ use super::{
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::requests::requests_in_store;
 use crate::store::{RunOutcome, Store};
-use crate::trust::NotYours;
 use crate::view::GraphIndex;
 use crate::{scan, ScanOptions};
 
@@ -293,7 +292,7 @@ impl Job {
         // Nothing is written into a map someone else made, and no agent
         // is asked about it.
         if !store.is_mine() {
-            return end_before(NotYours.to_string(), &mut on_event);
+            return end_before(store.refusal().to_string(), &mut on_event);
         }
         // Answers about a map that is not the one the features were
         // written for would be about the wrong code: no run, no agent.

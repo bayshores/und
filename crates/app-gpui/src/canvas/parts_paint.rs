@@ -290,10 +290,9 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     let mut frame = build_frame(&input, &WindowMeasure { window });
                     // Each feature's way as a line, when the recipe asks.
                     crate::canvas::ways_lines::add_to_frame(
-                        &mut frame.ops,
+                        &mut frame,
                         &picture,
                         &mode,
-                        frame.view.as_ref(),
                         &colors,
                         t,
                         reduce_motion,
