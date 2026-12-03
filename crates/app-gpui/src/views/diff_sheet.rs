@@ -52,6 +52,8 @@ pub struct DiffSheetProps<'a> {
     pub impact: &'a Impact,
     pub selected: &'a ChangedFile,
     pub copied_notice: Option<&'a str>,
+    /// The agent the note is for, by name (`theme::note_agent`).
+    pub agent: &'a str,
     pub theme: &'a ThemeTokens,
 }
 
@@ -94,12 +96,13 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
             .collect();
         let body = if linked_callers.len() == 1 {
             format!(
-                "paste this note into Claude Code so it checks {} against your edit",
-                caller_names[0]
+                "paste this note into {} so it checks {} against your edit",
+                props.agent, caller_names[0]
             )
         } else {
             format!(
-                "paste this note into Claude Code so it checks {} and the other files that use this one",
+                "paste this note into {} so it checks {} and the other files that use this one",
+                props.agent,
                 caller_names.join(", ")
             )
         };
@@ -307,7 +310,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .child(
                             main_pill(
                                 "diff-copy-claude-note-btn",
-                                "copy a note for Claude Code",
+                                format!("copy a note for {}", props.agent),
                                 theme,
                             )
                             .on_click(
