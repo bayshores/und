@@ -72,6 +72,7 @@ impl ShellWindow {
             reduce_motion,
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
+            over_button: self.parts.over_button(),
             mode: self.parts.mode_now(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
@@ -124,16 +125,25 @@ impl ShellWindow {
         ))
     }
 
-    /// A release of the mouse button over the picture: a click on a block
-    /// opens its code as a click on the building does, a click on a
-    /// bridge or its tag follows its request, a click on a key presses it.
+    /// A release of the mouse button over the picture: a click does the
+    /// main thing of what it is on at once. On a block it opens its code
+    /// as a click on the building does, on a bridge or its tag it shows
+    /// what happens (follows its request), on a feature's name it shows
+    /// how it works, on a button it presses it.
     fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
         if self.parts.click_feature(target) {
-            sound::play(Moment::Select);
-            cx.notify();
+            // A click on a feature's name does the main thing at once:
+            // "how it works", as Enter would on the chosen name. A click
+            // on a block of it chooses the block, and its buttons show.
+            if matches!(target, Some(Target::Feature(_))) {
+                self.press_action(ActionKey::WalkThis, cx);
+            } else {
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             return;
         }
         match target {
@@ -590,11 +600,18 @@ impl ShellWindow {
         PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
-    /// A key of the action row goes down: its cap goes down at once, and
-    /// its action runs when the cap is down.
-    /// Its sound plays as the cap goes down, not when the action runs a
-    /// moment later.
+    /// A button is pressed, by its key or by a click: it goes down at once,
+    /// and its action runs when it is down. One code path for both, so a
+    /// click does what the key does. Its sound plays as the button goes
+    /// down, not when the action runs a moment later. An action that
+    /// cannot be done shakes its button and plays the "cannot" sound.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        if !self.parts.can_press(key) {
+            self.parts.button_cannot(key);
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
         let fresh = self.parts.key_down(key);
         // A step along the way runs at once, also while the key is held:
         // the step has motion of its own.

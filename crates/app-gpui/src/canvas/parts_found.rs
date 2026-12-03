@@ -379,7 +379,7 @@ mod tests {
                 .ops
                 .iter()
                 .filter_map(|op| match op {
-                    DrawOp::Key {
+                    DrawOp::Button {
                         what: Thing::Key(key),
                         ..
                     } => Some(*key),
