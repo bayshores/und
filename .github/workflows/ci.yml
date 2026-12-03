@@ -211,7 +211,7 @@ jobs:
           exe=$(cargo test -p und-app-gpui --no-run --message-format=json 2>/dev/null | python3 -c "import sys,json
           for l in sys.stdin:
               m=json.loads(l)
-              if m.get('reason')=='compiler-artifact' and m.get('executable') and m['target']['name']=='und_app_gpui': print(m['executable'])" | head -1)
+              if m.get('reason')=='compiler-artifact' and m.get('executable') and m['target']['name']=='und-gpui': print(m['executable'])" | head -1)
           echo "exe $exe"
           nproc
           for t in default 1; do
