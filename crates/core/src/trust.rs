@@ -55,6 +55,59 @@ impl std::fmt::Display for NotYours {
 
 impl std::error::Error for NotYours {}
 
+/// The error of a map und cannot write because the project folder, its
+/// `.und` folder or the map file is read-only. Nothing was written.
+#[derive(Debug)]
+pub struct ReadOnlyMap {
+    /// What is read-only, in words: "the .und folder /a/b/.und".
+    pub what: String,
+}
+
+impl ReadOnlyMap {
+    /// What is read-only on the way to the map at `db_path`.
+    pub fn at(db_path: &Path) -> ReadOnlyMap {
+        let dir = db_path.parent().unwrap_or(Path::new("."));
+        let what = if !dir.exists() {
+            let project = dir.parent().unwrap_or(Path::new("."));
+            format!("the project folder {}", project.display())
+        } else if std::fs::metadata(db_path).is_ok_and(|meta| meta.permissions().readonly()) {
+            format!("the map file {}", db_path.display())
+        } else {
+            format!("the .und folder {}", dir.display())
+        };
+        ReadOnlyMap { what }
+    }
+}
+
+impl std::fmt::Display for ReadOnlyMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is read-only, and und needs to write the project's map in its .und folder. on the command line, `--db <path>` keeps the map somewhere else, like `und scan --db ~/und-maps/project.db`",
+            self.what
+        )
+    }
+}
+
+impl std::error::Error for ReadOnlyMap {}
+
+/// True when `error` says a file or folder could not be written: the
+/// system refused it, or SQLite found the database or its folder
+/// read-only.
+pub fn is_read_only(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<ReadOnlyMap>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.code == rusqlite::ErrorCode::ReadOnly
+            )
+    })
+}
+
 /// The sentence und says when a project's map cannot be read as a map:
 /// a file that is not a database, or one that is cut short or damaged.
 pub const BROKEN_MAP: &str = "und's map of this project, in its .und folder, is broken, so und cannot read it. a copy that stopped halfway, a full disk or another program can do that. und can make a new map from the code, but the features, names and notes kept in the old one are lost";
