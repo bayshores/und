@@ -79,7 +79,11 @@ these issues, not only into a local file that nobody else can read.
   issue's step closes that step's sub-issue.
 - After the merge, remove the folder and its build folder:
   `git worktree remove <folder>`. GitHub deletes the merged branch on
-  its side. Nobody can force-push to `main` or delete it.
+  its side.
+- `main` takes changes only through a pull request whose check
+  "CI result" passed. Do not wait for CI yourself: once the pull request
+  may be merged, `gh pr merge --auto --merge` lets GitHub merge it when
+  the check passes.
 
 **Writing an issue**
 
@@ -131,7 +135,9 @@ check is a bug, and it is fixed like one.
    gh run view <run id> --json jobs -q '.jobs[] | "\(.name) \(.startedAt) \(.completedAt)"'
    ```
 4. Do not do the same work twice in one run, and do not run a job that
-   cannot fail. A change to text files only does not start CI.
+   cannot fail. A pull request with text files only runs two small jobs
+   and compiles nothing: "Find what changed" and "CI result", a few
+   seconds each.
 5. A newer push stops the older run of the same workflow (`concurrency`
    with `cancel-in-progress`). Keep that in every workflow.
 6. A check that needs more than its budget does not go into CI. It goes

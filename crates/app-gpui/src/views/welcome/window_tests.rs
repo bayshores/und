@@ -663,6 +663,53 @@ fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
 }
 
+/// Esc on the picture with nothing left to leave there does nothing: the
+/// building behind it keeps its selected file, and no sound says that
+/// something changed.
+#[gpui::test]
+fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContext) {
+    use crate::sound::Heard;
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("esc-building");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts()
+    });
+    // A file selected on the building, then back to the picture.
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = selected(&window, cx).expect("an arrow key selects a file");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the picture again", |window| {
+        window.shows_parts()
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    heard.take();
+
+    cx.simulate_keystrokes("escape");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [], "nothing to leave, nothing heard");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    assert_eq!(
+        selected(&window, cx).as_deref(),
+        Some(chosen.as_str()),
+        "the building keeps its selected file"
+    );
+}
+
 #[gpui::test]
 fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     let _config = TestConfigFolder::new();
@@ -1697,4 +1744,78 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     }
     assert_eq!(clicked, 12);
     drop(window);
+}
+
+/// While a block is carried, a click on "put it back" and on "put it
+/// here" does what `Esc` and `Enter` do.
+#[gpui::test]
+fn a_click_on_the_buttons_of_a_carried_block_puts_it_down(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake;
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("carry-clicks");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the picture by feature shows", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    let edit = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.edit.clone())
+    };
+    // The first block of the first feature, lifted and carried over the
+    // next feature.
+    cx.simulate_keystrokes("tab right space down");
+    step(cx);
+    let lifted = edit(&window, cx);
+    let (from, block) = (lifted.selected.clone().unwrap(), lifted.block.clone());
+    let over = lifted.carry.clone().expect("the block is carried");
+    assert_ne!(over, from, "the block hovers over the next feature");
+
+    // "put it back": the block stands where it stood, still selected.
+    let back = button_place(&window, cx, ActionKey::PutBack);
+    cx.simulate_click(back, Modifiers::none());
+    wait_for(&window, cx, "a click puts the block back", |window| {
+        !window.parts.edit.carrying()
+    });
+    let after = edit(&window, cx);
+    assert_eq!(after.selected.as_deref(), Some(from.as_str()));
+    assert_eq!(after.block, block);
+
+    // "put it here": the function moves to the feature it hovers over.
+    cx.simulate_keystrokes("space down");
+    step(cx);
+    assert_eq!(edit(&window, cx).carry.as_deref(), Some(over.as_str()));
+    let here = button_place(&window, cx, ActionKey::PutHere);
+    cx.simulate_click(here, Modifiers::none());
+    wait_for(&window, cx, "a click puts the block here", |window| {
+        !window.parts.edit.carrying()
+    });
+    let moved = edit(&window, cx);
+    assert_eq!(moved.selected.as_deref(), Some(over.as_str()));
+    let in_new_feature = window.read_with(cx, |window, _| {
+        let features = window.parts.features().unwrap();
+        let shown = crate::canvas::parts_edit::shown(&features.scene, &features.said);
+        let block = block.clone().unwrap();
+        shown
+            .iter()
+            .find(|feature| feature.key == over)
+            .is_some_and(|feature| feature.blocks.contains(&block))
+    });
+    assert!(in_new_feature, "the function stands in the new feature");
+    let _ = std::fs::remove_dir_all(&folder);
 }

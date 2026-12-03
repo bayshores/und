@@ -1570,6 +1570,15 @@ impl ShellWindow {
         if self.parts_escape(cx) {
             return;
         }
+        // The picture had nothing left to leave. The building waits
+        // behind it: its selection and folders are not the picture's.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() {
+            return;
+        }
         let Some(proj) = self.project.as_mut() else {
             return;
         };
