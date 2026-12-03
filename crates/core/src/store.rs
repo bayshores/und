@@ -135,6 +135,10 @@ pub struct Store {
     home_from: Option<String>,
     /// The key the map is judged with, to bind it to a new home.
     key: PersonKey,
+    /// The person's own map sealed before maps had a home, in a project
+    /// folder: the next scan binds it here only when it is this project's
+    /// code (`settle_home`).
+    unbound: bool,
     /// The file cache (`files`) was written by a scan of this person: in
     /// their own map always, in a map someone else made once their scan
     /// replaced the cache and sealed it (`files_seal`). Only then is it
@@ -335,6 +339,7 @@ impl Store {
             mine: false,
             home_from: None,
             key: key.clone(),
+            unbound: false,
             files_mine: false,
             files_seal: None,
             screens_label: true,
@@ -402,9 +407,11 @@ impl Store {
         match (self.meta("map_id")?, self.meta("map_seal")?) {
             (Some(id), Some(seal)) if is_map_id(&id) => {
                 let Some(text) = self.meta("map_home")? else {
-                    // Sealed before maps had a home: bound to this folder
-                    // at the end of the next scan (`settle_home`).
-                    return Ok(key.seal(&id) == seal);
+                    // Sealed before maps had a home: the next scan binds it
+                    // here when it is this project's code (`settle_home`).
+                    let mine = key.seal(&id) == seal;
+                    self.unbound = mine && root_of(&self.path).is_some();
+                    return Ok(mine);
                 };
                 if key.seal_home(&id, &text) != seal {
                     return Ok(false);
@@ -415,13 +422,8 @@ impl Store {
                 if home.path == path_text(&root) {
                     return Ok(true);
                 }
-                // The folder moved, or the map was copied: git can say
-                // at once that it is the same project.
-                let here = Home::of(&root);
-                if home.same_in_git(&here) == Some(true) {
-                    self.bind(key, &id, &here)?;
-                    return Ok(true);
-                }
+                // The folder moved, or the map was copied: the next scan
+                // tells (`settle_home`); until then nothing of it shows.
                 self.home_from = Some(home.path);
                 Ok(false)
             }
@@ -496,7 +498,7 @@ impl Store {
     /// folder.
     pub(crate) fn home_places(&self) -> Result<BTreeSet<String>> {
         let mut places = BTreeSet::new();
-        if self.home_from.is_none() {
+        if self.home_from.is_none() && !self.unbound {
             return Ok(places);
         }
         let mut statement = self.conn.prepare("SELECT body FROM features")?;
@@ -537,6 +539,34 @@ impl Store {
         let home = self
             .meta("map_home")?
             .and_then(|text| Home::from_text(&text));
+        let found_here = |store: &Store| -> Result<bool> {
+            let mut in_map = store.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+            let mut found = 0;
+            for place in before {
+                if in_map.exists(params![place])? {
+                    found += 1;
+                }
+            }
+            Ok(found * 2 >= before.len())
+        };
+        if self.mine && self.unbound {
+            // Sealed before maps had a home: bound here only when it is
+            // this project's code. Else it was made for another project,
+            // which nothing names.
+            self.unbound = false;
+            if found_here(self)? {
+                return self.bind(&self.key, &id, &Home::of(root));
+            }
+            let unknown = Home {
+                path: String::new(),
+                git_root: None,
+                git_sub: None,
+            };
+            self.bind(&self.key, &id, &unknown)?;
+            self.mine = false;
+            self.home_from = Some(String::new());
+            return Ok(());
+        }
         if self.mine {
             if home.is_some_and(|home| home.path == path_text(root)) {
                 return Ok(());
@@ -546,19 +576,13 @@ impl Store {
         let (Some(home), Some(_)) = (home, &self.home_from) else {
             return Ok(());
         };
+        // Once per scan: git first, then the code.
         let here = Home::of(root);
-        if home.same_in_git(&here) == Some(false) {
-            return Ok(());
-        }
-        let mut in_map = self.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
-        let mut found = 0;
-        for place in before {
-            if in_map.exists(params![place])? {
-                found += 1;
-            }
-        }
-        drop(in_map);
-        if found * 2 >= before.len() {
+        let same = match home.same_in_git(&here) {
+            Some(same) => same,
+            None => found_here(self)?,
+        };
+        if same {
             self.bind(&self.key, &id, &here)?;
             self.mine = true;
             self.home_from = None;
@@ -746,7 +770,7 @@ impl Store {
         let replace = (!self.files_mine).then(|| self.files_seal.clone());
         // What was written about a file that is gone goes too, but only in
         // the person's own map: in another one, nothing is deleted.
-        let prune = self.mine;
+        let prune = self.mine && !self.unbound;
         let saved = if self.wal {
             let mut no_wait = NoDiskWait::start(&mut self.conn)?;
             let saved = Self::write_scan(no_wait.conn(), changed, removed, graph, &replace, prune);
@@ -2161,6 +2185,7 @@ mod tests {
             mine: true,
             home_from: None,
             key: PersonKey::random(),
+            unbound: false,
             files_mine: true,
             files_seal: None,
             screens_label: true,

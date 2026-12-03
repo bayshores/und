@@ -41,8 +41,26 @@ pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the
 /// The sentence und says about the person's own map that was made for
 /// the project in `folder`, another folder than this one: a `.und` folder
 /// copied from one project into another (`Store::made_for_folder`).
+/// `folder` is empty when it is not known (a map sealed before maps had
+/// a home). Control characters in it are written out, so a folder name
+/// cannot steer the terminal.
 pub fn from_elsewhere(folder: &str) -> String {
-    format!("this map was made for the project in {folder}, so und shows none of its features, screenshots, trail or pins here")
+    let made_for = if folder.is_empty() {
+        "another project".to_string()
+    } else {
+        let shown: String = folder
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_default().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        format!("the project in {shown}")
+    };
+    format!("this map was made for {made_for}, so und shows none of its features, screenshots, trail or pins here")
 }
 
 /// The error of a write into the person's own map that was made for
@@ -440,6 +458,14 @@ mod tests {
         if std::env::var_os(SETTINGS_VARIABLE).is_none() {
             assert_eq!(key_for_store().unwrap(), key_for_store().unwrap());
         }
+    }
+
+    #[test]
+    fn the_old_folder_cannot_steer_the_terminal() {
+        let said = from_elsewhere("/work/\u{1b}[31mred");
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert!(said.contains("/work/\\u{1b}[31mred"), "{said}");
+        assert!(from_elsewhere("").starts_with("this map was made for another project,"));
     }
 
     #[test]

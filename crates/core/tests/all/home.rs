@@ -225,7 +225,7 @@ fn two_repositories_from_one_template_are_two_projects() {
 }
 
 #[test]
-fn a_fork_keeps_the_map_at_once() {
+fn a_fork_keeps_the_map_after_a_scan() {
     let work = Work::new("fork");
     let (a, b) = (work.at("a"), work.at("b"));
     copy_folder(&fixture("webapp"), &a);
@@ -239,7 +239,11 @@ fn a_fork_keeps_the_map_at_once() {
     assert!(clone.status.success());
     explain(&a);
     copy_map(&a, &b);
-    // The same first commit and place: the same project, before a scan.
+    // Opening runs no git: until a scan, nothing of it shows.
+    assert!(!store(&b).is_mine());
+    // The same first commit and place: the same project, whatever the code.
+    fs::remove_dir_all(b.join("backend")).unwrap();
+    scan_at(&b);
     let store = store(&b);
     assert!(store.is_mine());
     assert_eq!(store.made_for_folder(), None);
@@ -325,4 +329,73 @@ fn a_project_moved_and_rewritten_asks_and_deletes_nothing() {
     assert_eq!(aside, 1);
     scan_at(&moved);
     assert!(store(&moved).is_mine());
+}
+
+/// A map sealed before maps had a home: made here with its file kept
+/// outside a project folder (`--db`), which is never bound.
+fn legacy_map(work: &Work) -> PathBuf {
+    let a = work.at("a");
+    copy_folder(&fixture("webapp"), &a);
+    let db = work.at("legacy.db");
+    scan(&ScanOptions {
+        root: a.clone(),
+        db_path: Some(db.clone()),
+        force: false,
+    })
+    .unwrap();
+    let mut store = Store::open(&db).unwrap();
+    assert!(store.is_mine());
+    apply_features(&mut store, &answer(), "Claude Code").unwrap();
+    db
+}
+
+fn put_map(db: &Path, root: &Path) {
+    fs::create_dir_all(root.join(".und")).unwrap();
+    fs::copy(db, Store::default_path(root)).unwrap();
+}
+
+#[test]
+fn an_older_map_copied_into_another_project_is_not_bound_there() {
+    let work = Work::new("legacy-other");
+    let db = legacy_map(&work);
+    let b = work.at("b");
+    copy_folder(&fixture("typescript"), &b);
+    put_map(&db, &b);
+    let before = words(&b);
+    scan_at(&b);
+    let map = store(&b);
+    assert!(
+        !map.is_mine(),
+        "not bound to the first folder that scans it"
+    );
+    assert_eq!(map.made_for_folder(), Some(""));
+    assert!(map.features().unwrap().is_empty());
+    assert!(map
+        .refusal()
+        .to_string()
+        .starts_with("this map was made for another project,"));
+    drop(map);
+    assert_eq!(words(&b), before, "nothing was deleted");
+    // It stays so on the next scan.
+    scan_at(&b);
+    assert!(!store(&b).is_mine());
+}
+
+#[test]
+fn an_older_map_of_this_project_is_bound_by_its_scan() {
+    let work = Work::new("legacy-same");
+    let db = legacy_map(&work);
+    let a = work.at("a");
+    put_map(&db, &a);
+    scan_at(&a);
+    let store = store(&a);
+    assert!(store.is_mine());
+    assert_eq!(store.features().unwrap().len(), 3);
+    drop(store);
+    // Bound now: a copy into another folder shows nothing there.
+    let b = work.at("b");
+    copy_folder(&fixture("typescript"), &b);
+    copy_map(&a, &b);
+    scan_at(&b);
+    shows_nothing_and_keeps_all(&b, &a);
 }
