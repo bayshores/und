@@ -1,11 +1,11 @@
-summary: It holds code in , code in internal/ and code in store/.
+summary: It holds top-level code, code in internal/ and code in store/.
 
 {
   "source": "generated",
   "steps": [
     {
       "title": "What this project is",
-      "text": "A tiny Go project. The tests scan it and check how much of it gets linked. It holds code in , code in internal/ and code in store/.",
+      "text": "A tiny Go project. The tests scan it and check how much of it gets linked. It holds top-level code, code in internal/ and code in store/.",
       "node": null,
       "view": "root",
       "page": "about"
@@ -31,7 +31,7 @@ summary: It holds code in , code in internal/ and code in store/.
       "view": "layer:test"
     }
   ],
-  "explain": "A tiny Go project. It holds code in , code in internal/ and code in store/. The top-level code starts in main.go. 1 test file checks it."
+  "explain": "A tiny Go project. It holds top-level code, code in internal/ and code in store/. The top-level code starts in main.go. 1 test file checks it."
 }
 
 [

@@ -36,7 +36,7 @@ pub const DEFAULT_PORT: u16 = 4310;
 pub fn export_html(bundle_json: &str, title: &str) -> Result<String> {
     let asset = |name: &str| -> Result<String> {
         let file = Assets::get(name)
-            .ok_or_else(|| anyhow!("the web UI is missing from this build ({name})"))?;
+            .ok_or_else(|| anyhow!("the web page for `und serve` is missing from this build ({name}). Download und again."))?;
         Ok(String::from_utf8_lossy(&file.data).into_owned())
     };
     let mut page = asset("index.html")?;
@@ -134,7 +134,9 @@ impl Server {
         // network cannot reach the server.
         let listen = |port: u16| tiny_http::Server::http(("127.0.0.1", port));
         let http = match options.port {
-            Some(port) => listen(port).map_err(|e| anyhow!("could not use port {port}: {e}"))?,
+            Some(port) => listen(port).map_err(|e| {
+                anyhow!("could not use port {port}: {e}. Pick another port with --port.")
+            })?,
             None => listen(DEFAULT_PORT)
                 .or_else(|_| listen(0))
                 .map_err(|e| anyhow!("could not open a local port: {e}"))?,

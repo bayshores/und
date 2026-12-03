@@ -143,14 +143,14 @@ pub fn render_catch_up_sheet(
         Page::Stop(number, stop) => {
             let last = number + 1 == run.tour.stops.len();
             let next_label = match (last, run.tour.questions.is_empty()) {
-                (false, _) => "next",
-                (true, false) => "on to the questions",
-                (true, true) => "done",
+                (false, _) => "Next",
+                (true, false) => "On to the questions",
+                (true, true) => "Done",
             };
             let back = if number == 0 {
-                idle_pill("catch-up-back-btn", "back", theme)
+                idle_pill("catch-up-back-btn", "Back", theme)
             } else {
-                quiet_pill("catch-up-back-btn", "back", theme)
+                quiet_pill("catch-up-back-btn", "Back", theme)
                     .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
             };
             let body = div()
@@ -179,7 +179,7 @@ pub fn render_catch_up_sheet(
                 actions_row()
                     .child(next(next_label))
                     .child(back)
-                    .child(leave("leave", false)),
+                    .child(leave("Leave", false)),
             )
         }
         Page::Question(number) => {
@@ -240,14 +240,14 @@ pub fn render_catch_up_sheet(
                 .into_any_element();
             let footer = if answered {
                 let last = number + 1 == run.tour.questions.len();
-                actions_row().child(next(if last { "done" } else { "next question" }))
+                actions_row().child(next(if last { "Done" } else { "Next question" }))
             } else {
                 actions_row()
                     .child(
-                        quiet_pill("catch-up-skip-btn", "skip", theme)
+                        quiet_pill("catch-up-skip-btn", "Skip", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
                     )
-                    .child(leave("leave", false))
+                    .child(leave("Leave", false))
             };
             (body, footer)
         }

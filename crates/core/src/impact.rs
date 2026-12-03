@@ -206,6 +206,14 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     )
     .is_err()
     {
+        // A shallow clone holds only its latest commits.
+        if git(root, &["rev-parse", "--is-shallow-repository"])
+            .is_ok_and(|said| said.trim() == "true")
+        {
+            bail!(
+                "{NO_COMMIT_CALLED} `{since}`. This copy of the project holds only its latest commits (a shallow clone). Run `git fetch --unshallow` to get the older ones"
+            );
+        }
         bail!("{NO_COMMIT_CALLED} `{since}`. {COMMIT_EXAMPLES}");
     }
 
