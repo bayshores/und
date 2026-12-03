@@ -79,8 +79,9 @@ enum Command {
         /// for finding gaps in the map.
         #[arg(long)]
         unlinked: bool,
-        /// Delete the map that someone else made for this project, and make
-        /// your own. Use it when und says someone else made the map.
+        /// Move the map that someone else made for this project aside (to
+        /// `.und/graph.db.from-someone-<time>`), and make your own. Use it
+        /// when und says someone else made the map.
         #[arg(long)]
         fresh: bool,
     },

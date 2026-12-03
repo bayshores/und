@@ -1866,6 +1866,131 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// Seals the project's map with another key, as if someone else had made
+/// it (#401).
+fn make_foreign(project: &SampleProject) {
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    store.set_meta("map_seal", "00").unwrap();
+}
+
+/// How many maps were moved aside in the project's `.und` folder.
+fn set_aside(project: &SampleProject) -> usize {
+    std::fs::read_dir(project.root.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with("graph.db.from-someone-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count()
+}
+
+fn map_is_mine(project: &SampleProject) -> bool {
+    und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+        .unwrap()
+        .is_mine()
+}
+
+/// A project whose map someone else made (#401): the exact picture shows
+/// as for any project, one sentence says why the other person's words are
+/// left out, and its button and F start fresh with a map of one's own,
+/// each only after a yes, moving the old map aside.
+#[gpui::test]
+fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("someone-elses-map");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    make_foreign(&project);
+    assert!(!map_is_mine(&project));
+
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    let foreign = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let root = window.project.as_ref().unwrap().root.clone();
+            window
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign)
+        })
+    };
+    assert!(foreign(&window, cx), "the picture knows whose map it is");
+
+    // A click on "Start fresh" only asks; the yes moves the map aside.
+    let button = button_place(&window, cx, ActionKey::StartFresh);
+    cx.simulate_click(button, Modifiers::none());
+    let yes = button_place(&window, cx, ActionKey::SureFresh);
+    assert!(!map_is_mine(&project), "one click changes nothing");
+    assert_eq!(set_aside(&project), 0);
+    cx.simulate_click(yes, Modifiers::none());
+    wait_for(&window, cx, "the map is one's own", |_| {
+        map_is_mine(&project)
+    });
+    assert_eq!(set_aside(&project), 1, "the old map is kept aside");
+    wait_for(&window, cx, "the picture is read again", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
+    assert!(shows_parts(&window, cx));
+    step(cx);
+    let has_button =
+        |window: &ShellWindow| {
+            window.parts.memo.borrow().hits.iter().any(|hit| {
+                hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::StartFresh)
+            })
+        };
+    wait_for(&window, cx, "the button is gone", |window| {
+        !has_button(window)
+    });
+
+    // Someone else's again; this time F starts fresh.
+    make_foreign(&project);
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows again", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    assert!(foreign(&window, cx));
+    cx.simulate_keystrokes("f");
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(!map_is_mine(&project), "one F changes nothing");
+    // Esc keeps the map; then F asks again and a second F is the yes.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.parts.fresh_asked));
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F asks", |window| window.parts.fresh_asked);
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F starts fresh", |_| map_is_mine(&project));
+    assert_eq!(set_aside(&project), 2);
+    wait_for(&window, cx, "the picture is read again after F", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
+}
+
 /// A project whose `.und` folder is read-only says so in one sentence,
 /// with no SQLite words. Unix only: there a folder can be made read-only
 /// for its owner.

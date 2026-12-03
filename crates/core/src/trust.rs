@@ -33,7 +33,10 @@ pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the
 /// The refusal of a change to a map someone else made, and what to do.
 pub const NOT_YOURS: &str =
     "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own";
-/// The command that deletes such a map and makes the person's own.
+/// The sentence the app says over the picture of a map someone else made.
+pub const FOREIGN_MAP: &str =
+    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
+/// The command that moves such a map aside and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
 /// The file name of the key inside the settings folder.
@@ -332,6 +335,15 @@ impl PersonKey {
     /// The seal of a database id under this key.
     pub(crate) fn seal(&self, id: &str) -> String {
         blake3::keyed_hash(&self.0, format!("und map {id}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// The seal of the file cache of the database with `id`, written by
+    /// a scan of this person into a map someone else made: the cached
+    /// facts are then this person's own, though the map is not.
+    pub(crate) fn seal_files(&self, id: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und files {id}").as_bytes())
             .to_hex()
             .to_string()
     }

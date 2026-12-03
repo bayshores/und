@@ -21,6 +21,15 @@ impl ShellWindow {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return false;
         };
+        // No agent writes into a map someone else made: the picture offers
+        // to start fresh instead.
+        if self
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| picture.foreign)
+        {
+            return false;
+        }
         let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
         let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
         let (agent, at_once) = match start {

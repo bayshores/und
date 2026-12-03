@@ -56,6 +56,9 @@ pub struct PartsPicture {
     /// A command-line tool's picture: every page of its commands. The
     /// scene, words and ways above are those of the page shown.
     pub commands: Option<CommandsPicture>,
+    /// Someone else made the project's map (`Store::is_mine` is false):
+    /// the picture says so and offers to start fresh.
+    pub foreign: bool,
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -220,6 +223,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: None,
+            foreign: false,
         })
     }
 
@@ -240,6 +244,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: Some(commands),
+            foreign: false,
         })
     }
 
@@ -256,6 +261,7 @@ impl PartsPicture {
             requests: self.requests.clone(),
             features: self.features.clone(),
             commands: Some(commands),
+            foreign: self.foreign,
         })
     }
 
@@ -296,6 +302,7 @@ impl PartsPicture {
             picture.features =
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
         }
+        picture.foreign = !store.is_mine();
         Some(picture)
     }
 
@@ -321,6 +328,7 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
+            foreign: false,
         })
     }
 
@@ -421,6 +429,8 @@ pub struct ModeNow {
     pub block_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize, f32, bool)>,
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
+    /// "Start fresh" was pressed once: the row asks "Yes, start fresh".
+    pub fresh_asked: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -516,6 +526,8 @@ impl ModeNow {
         };
         PartsMode {
             can_follow: picture.first_way().is_some(),
+            foreign: picture.foreign,
+            fresh_asked: self.fresh_asked,
             selected: self.selected,
             following,
             walk_changed: self.walk_changed.filter(|_| following.is_some()),
@@ -1003,6 +1015,9 @@ pub struct PartsState {
     /// each feature it can hover over, by feature key (the one it came
     /// from with the picture before it was lifted).
     carry_pictures: Vec<(String, Rc<PartsPicture>)>,
+    /// "Start fresh" was pressed once on a map someone else made: the row
+    /// asks for a yes before the map is moved aside.
+    pub fresh_asked: bool,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -1062,6 +1077,7 @@ impl PartsState {
             lifted: None,
             landed: None,
             carry_pictures: Vec::new(),
+            fresh_asked: false,
         }
     }
 
@@ -1103,6 +1119,7 @@ impl PartsState {
         self.lifted = None;
         self.landed = None;
         self.carry_pictures.clear();
+        self.fresh_asked = false;
         self.memo.borrow_mut().reset();
     }
 
@@ -1184,6 +1201,7 @@ impl PartsState {
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
         self.by_feature = self.by_feature.filter(|_| explained);
+        self.fresh_asked = false;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
         // another block may stand there now.
@@ -2275,6 +2293,7 @@ impl PartsState {
             hover_feature,
             hover_morph,
             glass,
+            fresh_asked: self.fresh_asked,
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
