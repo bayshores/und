@@ -2794,3 +2794,58 @@ fn a_command_with_an_apostrophe_is_kept_as_it_was(cx: &mut TestAppContext) {
     assert_eq!(agent_settings(cx).0, AgentChoice::Command(words));
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// While the settings panel or the agent screen is open, letters do not
+/// go into a typed line hidden behind it: way 3's line and the agent
+/// screen's "other command" line keep what they had.
+#[gpui::test]
+fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keys-over-settings");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let themes_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.themes_open)
+    };
+
+    // Way 3's line.
+    cx.simulate_keystrokes("3 m a");
+    let typed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.ways_in.as_ref().map(|ways| ways.typed.clone())
+        })
+    };
+    assert_eq!(typed(&window, cx).as_deref(), Some("ma"));
+    window.update(cx, |window, cx| window.toggle_themes(cx));
+    step(cx);
+    assert!(themes_open(&window, cx));
+    cx.simulate_keystrokes("k e");
+    assert_eq!(typed(&window, cx).as_deref(), Some("ma"), "way 3's line");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes the panel", |window| {
+        !window.themes_open
+    });
+    assert!(asks(&window, cx), "Esc closed only the panel");
+    cx.simulate_keystrokes("k e");
+    assert_eq!(typed(&window, cx).as_deref(), Some("make"));
+
+    // The agent screen covers way 3's line: its keys are its own, and
+    // the line behind it keeps what it had.
+    cx.update(|_, cx| cx.set_global(agent_view::FoundAgents(Some(Vec::new()))));
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ChooseAgent), cx));
+    step(cx);
+    cx.simulate_keystrokes("o");
+    let line = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            Some(window.agent_screen.as_ref()?.line.as_ref()?.text.clone())
+        })
+    };
+    assert_eq!(line(&window, cx).as_deref(), Some(""), "O opens the line");
+    assert_eq!(typed(&window, cx).as_deref(), Some("make"), "behind it");
+
+    // The settings panel over the agent screen's line.
+    window.update(cx, |window, cx| window.toggle_themes(cx));
+    step(cx);
+    cx.simulate_keystrokes("a b c enter");
+    assert_eq!(line(&window, cx).as_deref(), Some(""), "the agent's line");
+}

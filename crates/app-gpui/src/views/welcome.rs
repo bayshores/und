@@ -1600,10 +1600,20 @@ impl ShellWindow {
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
-        if self.agent_typing(event, cx) || self.ways_in_typing(event, cx) {
+        // The settings panel covers what is behind it: no key goes there,
+        // not even into a typed line. Esc closes the panel (`CloseOverlay`).
+        if self.themes_open {
             return;
         }
-        if self.parts_typing(event, cx) {
+        if self.agent_typing(event, cx) {
+            return;
+        }
+        // The agent screen covers the window too: way 3's line and a
+        // feature's typed name behind it get no key; the screen's own
+        // keys do (`press_key`).
+        if self.agent_screen.is_none()
+            && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
+        {
             return;
         }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
