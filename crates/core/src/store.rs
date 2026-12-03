@@ -40,7 +40,20 @@ pub const ASIDE: &str = "from-someone";
 /// so on after it when that is taken. A link is moved itself, never what
 /// it points at. Returns the new path of the map, `None` when there was no
 /// map.
+///
+/// All three move, or none: the map file first (on Windows another open
+/// connection keeps it from moving, and then nothing has moved), and when
+/// a later one cannot move, the ones moved already go back. A map split
+/// from its `-wal` would lose its latest commits.
 fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
+    move_aside_with(db_path, &|from, to| std::fs::rename(from, to))
+}
+
+/// `move_aside`, with the rename given, so a test can make one fail.
+fn move_aside_with(
+    db_path: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
     let with = |path: &Path, suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -63,21 +76,25 @@ fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
         n += 1;
         aside = with(&base, &format!("-{n}"));
     }
-    // The `-wal` and `-shm` files first: a map moved without its `-wal`
-    // would lose what is only in it.
-    for suffix in ["-wal", "-shm", ""] {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
         let from = with(db_path, suffix);
         if !there(&from) {
             continue;
         }
         let to = with(&aside, suffix);
-        std::fs::rename(&from, &to).map_err(|error| {
-            anyhow!(
-                "und could not move {} to {}: {error}",
+        if let Err(error) = rename(&from, &to) {
+            // Back where they were, the last one first.
+            for (back_from, back_to) in moved.iter().rev() {
+                let _ = rename(back_to, back_from);
+            }
+            bail!(
+                "und could not move {} to {}, so it left the map as it was: {error}",
                 from.display(),
                 to.display()
-            )
-        })?;
+            );
+        }
+        moved.push((from, to));
     }
     Ok(Some(aside))
 }
@@ -2002,6 +2019,64 @@ mod tests {
         assert_eq!(rows[0].function, "src/a.ts#f");
         drop(store);
         let _ = std::fs::remove_file(&db);
+    }
+
+    /// A rename that fails part way moves nothing: the map, its `-wal`
+    /// and its `-shm` stay together where they were (#465).
+    #[test]
+    fn a_map_is_moved_aside_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("und-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("graph.db");
+        for (suffix, text) in [("", "map"), ("-wal", "wal"), ("-shm", "shm")] {
+            std::fs::write(dir.join(format!("graph.db{suffix}")), text).unwrap();
+        }
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        // The `-shm` cannot move: the two before it come back.
+        let fail_shm = |from: &Path, to: &Path| {
+            if from.to_string_lossy().ends_with("-shm") {
+                Err(std::io::Error::other("held open"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert!(move_aside_with(&db, &fail_shm).is_err());
+        assert_eq!(names(), ["graph.db", "graph.db-shm", "graph.db-wal"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("graph.db-wal")).unwrap(),
+            "wal"
+        );
+        // The map itself cannot move (Windows, while it is open): nothing moved.
+        let fail_map = |from: &Path, to: &Path| {
+            if from == db.as_path() {
+                Err(std::io::Error::other("held open"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert!(move_aside_with(&db, &fail_map).is_err());
+        assert_eq!(names(), ["graph.db", "graph.db-shm", "graph.db-wal"]);
+        // When all can move, all three move together.
+        let aside = move_aside(&db).unwrap().unwrap();
+        let name = aside.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            names(),
+            [name.clone(), format!("{name}-shm"), format!("{name}-wal")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}-wal", aside.display())).unwrap(),
+            "wal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
