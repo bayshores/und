@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS_DOWN};
-use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
+use crate::canvas::parts_edit::{Answer, EditChange, EditKey, FeatureEdit};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{render_parts_canvas, PartsActions, PartsCanvasProps};
@@ -42,7 +42,7 @@ impl ShellWindow {
             // its blocks land, and "ready" with the last one.
             let (scene, _) = self.parts.mode_now().scene(&picture);
             let blocks = crate::canvas::parts_frame::rising_count(scene);
-            sound::picture_builds(Instant::now(), blocks, reduce_motion);
+            sound::picture_builds(Instant::now(), blocks, reduce_motion); // real clock: the sound player plays in real time
         }
         // Ask for the next frame only while something moves; the idle
         // motion stops while the window is not the active one.
@@ -515,27 +515,43 @@ impl ShellWindow {
                     }
                 }
             }
+            EditChange::KeepLast => {
+                self.parts.key_down(ActionKey::Hide);
+                sound::play(Moment::Error);
+            }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
-                sound::play(Moment::Press);
+                let name = self.parts.shown_name(&key).unwrap_or_else(|| key.clone());
                 if rm {
-                    if self
-                        .write_feature(|store| store.hide_feature(&key, true))
-                        .is_ok()
-                    {
-                        self.show_features_again(false);
+                    match self.write_feature(|store| store.hide_feature(&key, true)) {
+                        Ok(()) => {
+                            sound::play(Moment::Press);
+                            self.parts.hid = Some((key, name));
+                            self.show_features_again(false);
+                        }
+                        Err(sentence) => {
+                            sound::play(Moment::Error);
+                            self.parts.hide_refused(&key, &sentence);
+                        }
                     }
                 } else {
                     // It sinks first; once it is down the others close up.
+                    sound::play(Moment::Press);
                     self.parts.begin_hiding(&key);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HIDE_LEN).await;
                         let _ = this.update(cx, |view, cx| {
-                            if view
-                                .write_feature(|store| store.hide_feature(&key, true))
-                                .is_ok()
-                            {
-                                view.show_features_again(true);
+                            match view.write_feature(|store| store.hide_feature(&key, true)) {
+                                Ok(()) => {
+                                    view.parts.hid = Some((key, name));
+                                    view.show_features_again(true);
+                                }
+                                // The store said no: it rises back, and
+                                // says why.
+                                Err(sentence) => {
+                                    sound::play(Moment::Error);
+                                    view.parts.hide_refused(&key, &sentence);
+                                }
                             }
                             cx.notify();
                         });
@@ -566,7 +582,7 @@ impl ShellWindow {
                     Err(sentence) => {
                         sound::play(Moment::Error);
                         self.parts.put_back(!rm);
-                        self.parts.edit.refuse(&sentence);
+                        self.parts.move_refused(&function, &sentence);
                     }
                 }
             }
@@ -626,6 +642,29 @@ impl ShellWindow {
         let store = und_core::store::Store::open(&und_core::store::Store::default_path(&proj.root))
             .map_err(|error| error.to_string())?;
         write(&store).map_err(|error| error.to_string())
+    }
+
+    /// `U` or its button, right after a feature was hidden: the feature
+    /// shows again, selected.
+    fn show_hidden_again(&mut self, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.parts.hid.clone() else {
+            return;
+        };
+        match self.write_feature(|store| store.hide_feature(&key, false)) {
+            Ok(()) => {
+                self.parts.hid = None;
+                self.parts.edit = FeatureEdit {
+                    selected: Some(key),
+                    ..FeatureEdit::default()
+                };
+                self.show_features_again(false);
+            }
+            Err(sentence) => {
+                sound::play(Moment::Error);
+                self.parts.edit.refuse(&sentence);
+            }
+        }
+        cx.notify();
     }
 
     /// The picture by feature as the map now says, at once.
@@ -716,6 +755,7 @@ impl ShellWindow {
                     }
                 }
             }
+            ActionKey::ShowAgain => self.show_hidden_again(cx),
             ActionKey::OtherCommands => {
                 if self.parts.next_commands(&root) {
                     cx.notify();

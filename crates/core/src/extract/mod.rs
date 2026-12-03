@@ -230,9 +230,9 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
 
     let mut parser = Parser::new();
     parser.set_language(&spec.language)?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| anyhow!("tree-sitter could not parse the file"))?;
+    let tree = parser.parse(source, None).ok_or_else(|| {
+        anyhow!("und could not read the structure of this file (the parser tree-sitter gave up)")
+    })?;
 
     let mut facts = FileFacts {
         doc: file_doc(tree.root_node(), bytes, spec.hooks),
