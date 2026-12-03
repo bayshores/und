@@ -109,7 +109,7 @@ const LINES_START: f32 = 1.4;
 const LINE_STEP: f32 = 0.14;
 const LINE_LEN: f32 = 0.3;
 /// How much of its tint the button of the chosen look shows.
-const CHOSEN_TINT: f32 = 0.5;
+use crate::canvas::draw::button::CHOSEN_TINT;
 /// The time a picture takes to light when its look is chosen.
 const CHOOSE_LEN: f32 = 0.25;
 
