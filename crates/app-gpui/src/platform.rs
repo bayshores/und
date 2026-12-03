@@ -282,6 +282,20 @@ thread_local! {
     static LESS_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// No longer needed: the switch is one per test thread now. Kept, doing
+/// nothing, only so that branches written before this change still build;
+/// remove it once none of them calls it (issue #356).
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn motion_switch_lock() -> NoLock {
+    NoLock
+}
+
+/// What `motion_switch_lock` gives: nothing to hold.
+#[cfg(test)]
+#[allow(dead_code)]
+pub struct NoLock;
+
 /// Sets the app's own "Less motion" switch. It is kept in the settings
 /// file (`AppSettings::less_motion`); this is the copy every screen reads.
 pub fn set_less_motion(on: bool) {

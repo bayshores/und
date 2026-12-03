@@ -1640,7 +1640,6 @@ mod frames {
         use crate::canvas::parts_frame::Target;
         // The "Less motion" switch is one for the whole program, and the
         // test of the corridor sets it: this one needs it off.
-        let _switch = crate::platform::motion_switch_lock();
         crate::platform::set_less_motion(false);
         let (root, picture) = sample::explained("edit-hover-state", |_| {});
         let mut state = PartsState::new();
