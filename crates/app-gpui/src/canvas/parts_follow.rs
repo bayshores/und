@@ -480,6 +480,8 @@ pub enum Look {
     Later,
     /// The bridge of the request.
     Lit,
+    /// Waiting for the agent: quieter than its own look, still readable.
+    Quiet,
 }
 
 /// The look of stop number `stop` when the reader is at `at`.
@@ -613,6 +615,12 @@ pub fn faces_for(look: Look, base: Faces, colors: &PartsColors) -> Faces {
         Look::Now => brighten(base, 0.78),
         Look::Later => base,
         Look::Lit => brighten(base, 0.5),
+        Look::Quiet => Faces {
+            top: mix(colors.canvas, base.top, 0.5),
+            left: mix(colors.canvas, base.left, 0.45),
+            right: mix(colors.canvas, base.right, 0.4),
+            edge: colors.white.opacity(0.14),
+        },
     }
 }
 
@@ -631,6 +639,7 @@ pub fn name_color(look: Look, colors: &PartsColors) -> Hsla {
         Look::Dim => colors.text_quiet.opacity(0.4),
         Look::Done | Look::Now | Look::Lit => colors.canvas,
         Look::Later => colors.text,
+        Look::Quiet => colors.text_quiet.opacity(0.8),
     }
 }
 
