@@ -1216,6 +1216,9 @@ pub struct PartsMode<'a> {
     pub selected: Option<Target>,
     /// The request being followed.
     pub following: Option<Following<'a>>,
+    /// The followed request changed with a saved file: the sentence that
+    /// says so, over the step's notes.
+    pub walk_changed: Option<&'a str>,
     /// While the picture glides to a new width (the reading panel came or
     /// went), the width it is fitted to.
     pub fit_width: Option<f32>,
@@ -3713,22 +3716,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // Under an agent's sentence for a step: its notes.
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
-        let pieces: Vec<Piece> = stop
-            .notes
-            .iter()
-            .enumerate()
-            .map(|(n, note)| {
+        let changed = mode
+            .walk_changed
+            .map(|said| Piece::plain(said, colors.text_quiet, NOTE_SIZE));
+        let pieces: Vec<Piece> = changed
+            .into_iter()
+            .chain(stop.notes.iter().map(|note| {
                 let color = match note.kind {
                     und_core::explain::NoteKind::Warning => colors.claim,
                     und_core::explain::NoteKind::Fact => colors.text_quiet,
                 };
-                let piece = Piece::plain(&note.text, color, NOTE_SIZE);
-                if n > 0 {
-                    piece.on_new_row()
-                } else {
-                    piece
-                }
-            })
+                Piece::plain(&note.text, color, NOTE_SIZE)
+            }))
+            .enumerate()
+            .map(|(n, piece)| if n > 0 { piece.on_new_row() } else { piece })
             .collect();
         (!pieces.is_empty()).then_some(pieces)
     });
@@ -8433,6 +8434,7 @@ mod tests {
                     since: 5.0,
                     came_from: stop.checked_sub(1),
                 }),
+                walk_changed: None,
                 fit_width: None,
                 bare: false,
                 next_request: false,
