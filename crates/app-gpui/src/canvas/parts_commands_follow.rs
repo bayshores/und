@@ -273,9 +273,11 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
         keys(&frame_now(&state, &root, 30.0, true, &measure)),
         [ActionKey::Back, ActionKey::Done]
     );
-    // Esc leaves: the picture of the commands again.
+    // Esc leaves: the picture of the commands again, its buttons once the
+    // tray has flowed back.
     assert!(state.leave(false));
     assert!(state.follow.is_none());
+    std::thread::sleep(std::time::Duration::from_millis(450));
     let frame = frame_now(&state, &root, 30.0, true, &measure);
     assert_eq!(keys(&frame)[0], ActionKey::FollowCommand);
 }
@@ -770,4 +772,41 @@ fn the_line_under_the_headline_comes_after_it() {
         }
         t += 0.05;
     }
+}
+
+/// A command-line tool none of whose commands can be followed offers no
+/// "See what happens": the button would do nothing.
+#[test]
+fn with_no_command_to_follow_there_is_no_button_to_follow_one() {
+    use crate::canvas::parts_frame::PartsMode;
+    let measure = FontMeasure::new(&fonts_folder());
+    let colors = colors();
+    let root = folder("cli-rust");
+    let picture = picture_of(&root, "cli-rust");
+    let commands = picture.commands.as_ref().unwrap();
+    let keys_with = |can_follow: bool| {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: WINDOW,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow,
+                    commands: Some(&commands.pages[commands.page].said),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        keys(&frame)
+    };
+    assert!(keys_with(true).contains(&ActionKey::FollowCommand));
+    assert!(!keys_with(false).contains(&ActionKey::FollowCommand));
 }
