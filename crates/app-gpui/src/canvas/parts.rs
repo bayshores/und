@@ -59,6 +59,9 @@ pub struct PartsPicture {
     /// Someone else made the project's map (`Store::is_mine` is false):
     /// the picture says so and offers to start fresh.
     pub foreign: bool,
+    /// The person's own map, made for the project in this other folder
+    /// (`Store::made_for_folder`); `foreign` is set too.
+    pub from_folder: Option<String>,
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -224,6 +227,7 @@ impl PartsPicture {
             features: None,
             commands: None,
             foreign: false,
+            from_folder: None,
         })
     }
 
@@ -245,6 +249,7 @@ impl PartsPicture {
             features: None,
             commands: Some(commands),
             foreign: false,
+            from_folder: None,
         })
     }
 
@@ -262,6 +267,7 @@ impl PartsPicture {
             features: self.features.clone(),
             commands: Some(commands),
             foreign: self.foreign,
+            from_folder: self.from_folder.clone(),
         })
     }
 
@@ -303,6 +309,7 @@ impl PartsPicture {
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
         }
         picture.foreign = !store.is_mine();
+        picture.from_folder = store.made_for_folder().map(str::to_string);
         Some(picture)
     }
 
@@ -329,6 +336,7 @@ impl PartsPicture {
             features: Some(features),
             commands: None,
             foreign: false,
+            from_folder: None,
         })
     }
 
@@ -527,6 +535,7 @@ impl ModeNow {
         PartsMode {
             can_follow: picture.first_way().is_some(),
             foreign: picture.foreign,
+            from_folder: picture.from_folder.as_deref(),
             fresh_asked: self.fresh_asked,
             selected: self.selected,
             following,

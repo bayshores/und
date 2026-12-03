@@ -61,7 +61,7 @@ pub fn run(options: Options) -> Result<()> {
     .db_path;
     let store = Store::open(&db_path)?;
     if !store.is_mine() {
-        return Err(und_core::trust::NotYours.into());
+        return Err(store.refusal());
     }
     if store.take_dropped_words()? {
         eprintln!("{}", und_core::trust::DROPPED_WORDS);
