@@ -1268,6 +1268,10 @@ pub struct PartsMode<'a> {
     /// The exact picture shows in place of the picture by feature: `E`
     /// goes back to it.
     pub exact_back: bool,
+    /// The exact picture of a project no agent explained yet, while the
+    /// person's agent can be offered: `E`, "What it does", brings the
+    /// offer back (`PartsState::offers_again`).
+    pub offer_back: bool,
     /// The walked feature's way, the stop the reader is (or was last) at,
     /// and how far the view has come to frame its stops (0 to 1, eased).
     pub walk_view: Option<(&'a Way, usize, f32)>,
@@ -3921,7 +3925,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if mode.can_follow => keys.push(ActionKey::Main),
         (None, _) => {}
     }
-    if mode.exact_back
+    if (mode.exact_back || mode.offer_back)
         && following.is_none()
         && found.is_none()
         && explained.is_none()
@@ -8618,6 +8622,7 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                offer_back: false,
                 walk_view: None,
                 run: None,
                 edit: None,
