@@ -85,11 +85,19 @@ impl CommandsPicture {
         let first = commands.commands.first()?;
         let part = &index.parts()[first.handler.part];
         let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
-        let program = part
-            .manifest
-            .as_deref()
-            .and_then(|manifest| program_name(root, manifest))
-            .or_else(|| folder.map(str::to_string))
+        let program = commands
+            .program
+            .clone()
+            .or_else(|| {
+                part.manifest
+                    .as_deref()
+                    .and_then(|manifest| program_name(root, manifest))
+            })
+            .or_else(|| {
+                folder
+                    .filter(|name| !matches!(*name, "pkg" | "src" | "cmd" | "internal" | "lib"))
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| project.to_string());
         let pages = (0..und_core::layout_commands::pages(&commands))
             .map(|page| {
