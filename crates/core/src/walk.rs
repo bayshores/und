@@ -40,6 +40,21 @@ pub struct FoundFile {
     /// Path relative to the project root, always with `/` separators.
     pub path: String,
     pub class: FileClass,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+}
+
+/// Converts a filesystem timestamp to nanoseconds since the Unix epoch.
+pub(crate) fn system_time_ns(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).ok(),
+        Err(err) => {
+            let d = err.duration();
+            i64::try_from(d.as_nanos())
+                .ok()
+                .and_then(|n| n.checked_neg())
+        }
+    }
 }
 
 /// What `walk_with_skipped` found in a project folder.
@@ -88,13 +103,23 @@ pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
         let Some(class) = classify(&path) else {
             continue;
         };
-        if let Ok(metadata) = entry.metadata() {
-            if metadata.len() > MAX_FILE_BYTES {
-                skipped_large.push(path);
-                continue;
+        let (size, mtime_ns) = match entry.metadata() {
+            Ok(metadata) => {
+                if metadata.len() > MAX_FILE_BYTES {
+                    skipped_large.push(path);
+                    continue;
+                }
+                let mtime_ns = metadata.modified().ok().and_then(system_time_ns);
+                (metadata.len(), mtime_ns)
             }
-        }
-        found.push(FoundFile { path, class });
+            Err(_) => (0, None),
+        };
+        found.push(FoundFile {
+            path,
+            class,
+            size,
+            mtime_ns,
+        });
     }
 
     found.sort_by(|a, b| a.path.cmp(&b.path));

@@ -157,10 +157,34 @@ pub struct Store {
     wal: bool,
 }
 
-/// A file's cached facts, still as JSON text.
+/// A file's cached facts, still as JSON text, with stat metadata and
+/// per-definition body hashes from the last scan that read it.
 pub struct CachedFile {
     pub hash: String,
     pub facts_json: String,
+    pub size: Option<u64>,
+    pub mtime_ns: Option<i64>,
+    pub body_hashes: Option<Vec<Option<String>>>,
+    pub symbols: Option<usize>,
+    pub imports: Option<usize>,
+}
+
+/// Lightweight per-file stat and summary counts used to check whether an
+/// unchanged rescan can skip loading `files.facts` altogether.
+pub struct CachedFileStat {
+    pub lang: String,
+    pub size: Option<u64>,
+    pub mtime_ns: Option<i64>,
+    pub has_body_hashes: bool,
+    pub symbols: Option<usize>,
+    pub imports: Option<usize>,
+}
+
+/// Cached line count and stat metadata for a non-code file.
+pub struct CachedOtherFile {
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    pub loc: Option<u32>,
 }
 
 /// A file whose facts were just extracted and must be saved.
@@ -169,6 +193,49 @@ pub struct FileToSave<'a> {
     pub hash: &'a str,
     pub lang: &'a str,
     pub facts_json: String,
+}
+
+/// A code file whose facts and stat cache entries must be inserted or replaced.
+pub struct CachedCodeToSave<'a> {
+    pub path: &'a str,
+    pub hash: &'a str,
+    pub lang: &'a str,
+    pub facts_json: &'a str,
+    pub size: Option<u64>,
+    pub mtime_ns: Option<i64>,
+    pub body_hashes_json: Option<&'a str>,
+    pub symbols: Option<usize>,
+    pub imports: Option<usize>,
+}
+
+/// Stat metadata, body hashes, and counts for a code file whose content hash
+/// did not change.
+pub struct CodeStatToSave<'a> {
+    pub path: &'a str,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    pub body_hashes_json: &'a str,
+    pub symbols: usize,
+    pub imports: usize,
+}
+
+/// Line count and stat metadata for a non-code file.
+pub struct OtherFileToSave<'a> {
+    pub path: &'a str,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    pub loc: Option<u32>,
+}
+
+/// All cache updates computed by a scan.
+pub struct ScanCacheSave<'a> {
+    pub changed: &'a [CachedCodeToSave<'a>],
+    pub stat_updates: &'a [CodeStatToSave<'a>],
+    pub removed: &'a [String],
+    pub other_changed: &'a [OtherFileToSave<'a>],
+    pub other_removed: &'a [String],
+    pub scan_started_ns: Option<i64>,
+    pub scan_summary_json: Option<&'a str>,
 }
 
 /// One row of a query answer: an edge with both of its ends.
@@ -225,6 +292,18 @@ impl Store {
         self.mine
     }
 
+    /// True when the file cache (`files`, `other_files`) was written by
+    /// this person's scan.
+    pub(crate) fn files_are_mine(&self) -> bool {
+        self.files_mine
+    }
+
+    /// True when this map can take the stat-only unchanged rescan path:
+    /// owned here, sealed file cache, and not an unbound pre-home map.
+    pub(crate) fn can_fast_rescan(&self) -> bool {
+        self.mine && self.files_mine && !self.unbound
+    }
+
     /// `Store::open` as the person with `key`.
     pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
         // A `.und` folder that came with a project could point und, through
@@ -248,7 +327,18 @@ impl Store {
                  path TEXT PRIMARY KEY,
                  hash TEXT NOT NULL,
                  lang TEXT NOT NULL,
-                 facts TEXT NOT NULL
+                 facts TEXT NOT NULL,
+                 size INTEGER,
+                 mtime_ns INTEGER,
+                 body_hashes TEXT,
+                 symbols INTEGER,
+                 imports INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS other_files (
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 mtime_ns INTEGER,
+                 loc INTEGER
              );
              CREATE TABLE IF NOT EXISTS nodes (
                  id TEXT PRIMARY KEY,
@@ -386,6 +476,27 @@ impl Store {
                 .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
             // The new column fills at the next scan, so it must write.
             store.forget_graph_hash()?;
+        }
+
+        // Upgrade older databases that predate `files` stat-cache columns.
+        {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(files)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (col, kind) in [
+                ("size", "INTEGER"),
+                ("mtime_ns", "INTEGER"),
+                ("body_hashes", "TEXT"),
+                ("symbols", "INTEGER"),
+                ("imports", "INTEGER"),
+            ] {
+                if !cols.iter().any(|existing| existing == col) {
+                    store
+                        .conn
+                        .execute(&format!("ALTER TABLE files ADD COLUMN {col} {kind}"), [])?;
+                }
+            }
         }
 
         // Upgrade a `screens` table from before `screens.label`.
@@ -642,8 +753,8 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM files; DELETE FROM summaries; DELETE FROM lessons;
-             DELETE FROM group_names; DELETE FROM meta WHERE key = 'tour';
+            "DELETE FROM files; DELETE FROM other_files; DELETE FROM summaries; DELETE FROM lessons;
+             DELETE FROM group_names; DELETE FROM meta WHERE key IN ('tour', 'scan_started_ns', 'scan_summary');
              DELETE FROM screens;",
         )?;
         if words > 0 || files_there {
@@ -704,6 +815,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_graph_hash(&self) -> Result<bool> {
+        Ok(self.meta(GRAPH_HASH)?.is_some())
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         if WORD_KEYS.contains(&key) {
             self.own()?;
@@ -744,20 +859,93 @@ impl Store {
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    /// Every cached file: path -> (hash, facts). Empty while the cache
-    /// is not this person's: a map someone else made, before this
-    /// person's first scan of it.
+    /// Every cached file: path -> hash, facts, stat metadata, and body
+    /// hashes. Empty while the cache is not this person's: a map someone
+    /// else made, before this person's first scan of it.
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
         if !self.files_mine {
             return Ok(HashMap::new());
         }
-        let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
+        let mut statement = self.conn.prepare(
+            "SELECT path, hash, facts, size, mtime_ns, body_hashes, symbols, imports FROM files",
+        )?;
         let rows = statement.query_map([], |row| {
+            let size: Option<i64> = row.get(3)?;
+            let body_json: Option<String> = row.get(5)?;
+            let symbols: Option<i64> = row.get(6)?;
+            let imports: Option<i64> = row.get(7)?;
             Ok((
                 row.get::<_, String>(0)?,
                 CachedFile {
                     hash: row.get(1)?,
                     facts_json: row.get(2)?,
+                    size: size.and_then(|s| u64::try_from(s).ok()),
+                    mtime_ns: row.get(4)?,
+                    body_hashes: body_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<Vec<Option<String>>>(json).ok()),
+                    symbols: symbols.and_then(|n| usize::try_from(n).ok()),
+                    imports: imports.and_then(|n| usize::try_from(n).ok()),
+                },
+            ))
+        })?;
+        let mut cached = HashMap::new();
+        for row in rows {
+            let (path, file) = row?;
+            cached.insert(path, file);
+        }
+        Ok(cached)
+    }
+
+    /// Lightweight per-file stat metadata without reading cached `facts` JSON.
+    pub fn cached_file_stats(&self) -> Result<HashMap<String, CachedFileStat>> {
+        if !self.files_mine {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT path, lang, size, mtime_ns, body_hashes IS NOT NULL, symbols, imports FROM files",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let size: Option<i64> = row.get(2)?;
+            let symbols: Option<i64> = row.get(5)?;
+            let imports: Option<i64> = row.get(6)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                CachedFileStat {
+                    lang: row.get(1)?,
+                    size: size.and_then(|s| u64::try_from(s).ok()),
+                    mtime_ns: row.get(3)?,
+                    has_body_hashes: row.get(4)?,
+                    symbols: symbols.and_then(|n| usize::try_from(n).ok()),
+                    imports: imports.and_then(|n| usize::try_from(n).ok()),
+                },
+            ))
+        })?;
+        let mut cached = HashMap::new();
+        for row in rows {
+            let (path, file) = row?;
+            cached.insert(path, file);
+        }
+        Ok(cached)
+    }
+
+    /// Cached line count and stat metadata for every non-code file.
+    pub fn cached_other_files(&self) -> Result<HashMap<String, CachedOtherFile>> {
+        if !self.files_mine {
+            return Ok(HashMap::new());
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, size, mtime_ns, loc FROM other_files")?;
+        let rows = statement.query_map([], |row| {
+            let size: i64 = row.get(1)?;
+            let loc: Option<i64> = row.get(3)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                CachedOtherFile {
+                    size: u64::try_from(size).unwrap_or(0),
+                    mtime_ns: row.get(2)?,
+                    loc: loc.and_then(|n| u32::try_from(n).ok()),
                 },
             ))
         })?;
@@ -787,19 +975,95 @@ impl Store {
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
+        let converted: Vec<CachedCodeToSave<'_>> = changed
+            .iter()
+            .map(|f| CachedCodeToSave {
+                path: f.path,
+                hash: f.hash,
+                lang: f.lang,
+                facts_json: f.facts_json.as_str(),
+                size: None,
+                mtime_ns: None,
+                body_hashes_json: None,
+                symbols: None,
+                imports: None,
+            })
+            .collect();
+        self.save_scan_cached(
+            &ScanCacheSave {
+                changed: &converted,
+                stat_updates: &[],
+                removed,
+                other_changed: &[],
+                other_removed: &[],
+                scan_started_ns: None,
+                scan_summary_json: None,
+            },
+            graph,
+        )
+    }
+
+    /// Record only that a scan checked every file and found nothing changed.
+    pub fn touch_scan_time(&mut self, scan_started_ns: Option<i64>) -> Result<()> {
+        let write = |conn: &mut Connection| -> Result<()> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params!["scanned_at", now_millis().to_string()],
+            )?;
+            if let Some(started_ns) = scan_started_ns {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params!["scan_started_ns", started_ns.to_string()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        };
+        if !self.wal {
+            return write(&mut self.conn);
+        }
+        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+        let saved = write(no_wait.conn());
+        let back = no_wait.end();
+        saved?;
+        back
+    }
+
+    /// Save a scan along with file stat-cache metadata so unchanged rescans
+    /// can skip reading files and avoid rewriting nodes and edges.
+    pub fn save_scan_cached(&mut self, cache: &ScanCacheSave<'_>, graph: &Graph) -> Result<()> {
         // A scan where nothing changed makes the same map again. Writing
         // it takes most of the scan's time on a big project, so only the
-        // time of the scan is written then. Only in the person's own map,
-        // with a file cache of their own: the hash in a map that came with a
-        // project proves nothing.
+        // time of the scan (and any lightweight stat-cache updates) is
+        // written then. Only in the person's own map, with a file cache
+        // of their own: the hash in a map that came with a project proves
+        // nothing.
         let hash = graph_hash(graph)?;
         if self.mine
             && self.files_mine
-            && changed.is_empty()
-            && removed.is_empty()
+            && cache.changed.is_empty()
+            && cache.removed.is_empty()
             && self.meta(GRAPH_HASH)?.as_deref() == Some(hash.as_str())
         {
-            return self.set_meta("scanned_at", &now_millis().to_string());
+            if cache.stat_updates.is_empty()
+                && cache.other_changed.is_empty()
+                && cache.other_removed.is_empty()
+                && cache.scan_started_ns.is_none()
+                && cache.scan_summary_json.is_none()
+            {
+                return self.set_meta("scanned_at", &now_millis().to_string());
+            }
+            if !self.wal {
+                return Self::write_stat_updates(&mut self.conn, cache);
+            }
+            let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+            let saved = Self::write_stat_updates(no_wait.conn(), cache);
+            let back = no_wait.end();
+            saved?;
+            return back;
         }
         let replace = (!self.files_mine).then(|| self.files_seal.clone());
         // What was written about a file that is gone goes too, but only in
@@ -807,27 +1071,11 @@ impl Store {
         let prune = self.mine && !self.unbound;
         let saved = if self.wal {
             let mut no_wait = NoDiskWait::start(&mut self.conn)?;
-            let saved = Self::write_scan(
-                no_wait.conn(),
-                changed,
-                removed,
-                graph,
-                &hash,
-                &replace,
-                prune,
-            );
+            let saved = Self::write_scan(no_wait.conn(), cache, graph, &hash, &replace, prune);
             let back = no_wait.end();
             saved.and(back)
         } else {
-            Self::write_scan(
-                &mut self.conn,
-                changed,
-                removed,
-                graph,
-                &hash,
-                &replace,
-                prune,
-            )
+            Self::write_scan(&mut self.conn, cache, graph, &hash, &replace, prune)
         };
         saved?;
         if let Some(seal) = replace {
@@ -836,12 +1084,93 @@ impl Store {
         Ok(())
     }
 
+    fn apply_cache_stat_updates(tx: &Connection, cache: &ScanCacheSave<'_>) -> Result<()> {
+        if !cache.stat_updates.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE files
+                 SET size = ?1, mtime_ns = ?2, body_hashes = ?3, symbols = ?4, imports = ?5
+                 WHERE path = ?6",
+            )?;
+            for item in cache.stat_updates {
+                let size = i64::try_from(item.size).ok();
+                let symbols = i64::try_from(item.symbols).ok();
+                let imports = i64::try_from(item.imports).ok();
+                update.execute(params![
+                    size,
+                    item.mtime_ns,
+                    item.body_hashes_json,
+                    symbols,
+                    imports,
+                    item.path
+                ])?;
+            }
+        }
+        if !cache.other_changed.is_empty() {
+            let mut upsert = tx.prepare(
+                "INSERT INTO other_files (path, size, mtime_ns, loc) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(path) DO UPDATE SET
+                     size = excluded.size, mtime_ns = excluded.mtime_ns, loc = excluded.loc",
+            )?;
+            for item in cache.other_changed {
+                let size = i64::try_from(item.size).unwrap_or(i64::MAX);
+                upsert.execute(params![
+                    item.path,
+                    size,
+                    item.mtime_ns,
+                    item.loc.map(i64::from)
+                ])?;
+            }
+        }
+        if !cache.other_removed.is_empty() {
+            let mut delete = tx.prepare("DELETE FROM other_files WHERE path = ?1")?;
+            for path in cache.other_removed {
+                delete.execute(params![path])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_scan_summary(tx: &Connection, summary_json: Option<&str>) -> Result<()> {
+        match summary_json {
+            Some(json) => {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params!["scan_summary", json],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM meta WHERE key = 'scan_summary'", [])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_stat_updates(conn: &mut Connection, cache: &ScanCacheSave<'_>) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::apply_cache_stat_updates(&tx, cache)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params!["scanned_at", now_millis().to_string()],
+        )?;
+        if let Some(started_ns) = cache.scan_started_ns {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params!["scan_started_ns", started_ns.to_string()],
+            )?;
+        }
+        Self::write_scan_summary(&tx, cache.scan_summary_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// `replace`: the old file cache is deleted first, and with a seal,
     /// the new one is sealed as this person's.
     fn write_scan(
         conn: &mut Connection,
-        changed: &[FileToSave],
-        removed: &[String],
+        cache: &ScanCacheSave<'_>,
         graph: &Graph,
         hash: &str,
         replace: &Option<Option<String>>,
@@ -853,6 +1182,11 @@ impl Store {
         {
             if let Some(seal) = replace {
                 tx.execute("DELETE FROM files", [])?;
+                tx.execute("DELETE FROM other_files", [])?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key IN ('scan_started_ns', 'scan_summary')",
+                    [],
+                )?;
                 if let Some(seal) = seal {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES ('files_seal', ?1)
@@ -862,17 +1196,42 @@ impl Store {
                 }
             }
             let mut upsert = tx.prepare(
-                "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO files
+                     (path, hash, lang, facts, size, mtime_ns, body_hashes, symbols, imports)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(path) DO UPDATE SET
-                     hash = excluded.hash, lang = excluded.lang, facts = excluded.facts",
+                     hash = excluded.hash,
+                     lang = excluded.lang,
+                     facts = excluded.facts,
+                     size = excluded.size,
+                     mtime_ns = excluded.mtime_ns,
+                     body_hashes = excluded.body_hashes,
+                     symbols = excluded.symbols,
+                     imports = excluded.imports",
             )?;
-            for file in changed {
-                upsert.execute(params![file.path, file.hash, file.lang, file.facts_json])?;
+            for file in cache.changed {
+                let size = file.size.and_then(|s| i64::try_from(s).ok());
+                let symbols = file.symbols.and_then(|n| i64::try_from(n).ok());
+                let imports = file.imports.and_then(|n| i64::try_from(n).ok());
+                upsert.execute(params![
+                    file.path,
+                    file.hash,
+                    file.lang,
+                    file.facts_json,
+                    size,
+                    file.mtime_ns,
+                    file.body_hashes_json,
+                    symbols,
+                    imports,
+                ])?;
             }
             let mut delete = tx.prepare("DELETE FROM files WHERE path = ?1")?;
-            for path in removed {
+            for path in cache.removed {
                 delete.execute(params![path])?;
             }
+            Self::apply_cache_stat_updates(&tx, cache)?;
+            // What was written about a file that is gone goes too, but only in
+            // the person's own map: in another one, nothing is deleted.
             if prune {
                 tx.execute(
                     "DELETE FROM summaries WHERE path NOT IN (SELECT path FROM files)",
@@ -937,6 +1296,14 @@ impl Store {
                     params![key, value],
                 )?;
             }
+            if let Some(started_ns) = cache.scan_started_ns {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params!["scan_started_ns", started_ns.to_string()],
+                )?;
+            }
+            Self::write_scan_summary(&tx, cache.scan_summary_json)?;
         }
         tx.commit()?;
         Ok(())
