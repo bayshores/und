@@ -14,8 +14,11 @@ use crate::lang::FileClass;
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
-use crate::store::{FileToSave, Store};
-use crate::walk::walk;
+use crate::store::{
+    CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, OtherFileToSave,
+    ScanCacheSave, Store,
+};
+use crate::walk::{system_time_ns, walk, FoundFile};
 
 pub struct ScanOptions {
     /// The project folder to scan.
@@ -83,6 +86,7 @@ enum FileOutcome {
     /// Non-extracted text file (HTML, CSS, Markdown, config) with its exact line count.
     Other {
         loc: Option<u32>,
+        read_from_disk: bool,
     },
 }
 
@@ -90,15 +94,43 @@ enum FileOutcome {
 struct Processed {
     hash: String,
     facts: FileFacts,
-    /// The hash of the own lines of each of `facts.defs` (`body_hash`),
-    /// made from the text read now, also when the facts come from the
-    /// cache.
+    /// The hash of the own lines of each of `facts.defs` (`body_hash`).
     body_hashes: Vec<Option<String>>,
     reparsed: bool,
+    read_from_disk: bool,
+}
+
+/// True when a file's modified timestamp is strictly earlier than the
+/// previous scan started (or at least one whole second earlier when the
+/// timestamp sits on an exact whole-second boundary, guarding coarse
+/// filesystems against racy same-second edits).
+fn stat_safe(mtime_ns: i64, prev_scan_started_ns: Option<i64>) -> bool {
+    let Some(prev) = prev_scan_started_ns else {
+        return false;
+    };
+    if mtime_ns % 1_000_000_000 == 0 {
+        mtime_ns.saturating_add(1_000_000_000) <= prev
+    } else {
+        mtime_ns < prev
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedScanSummary {
+    files_total: usize,
+    code_files: usize,
+    nodes: usize,
+    edges: usize,
+    stats: ResolveStats,
 }
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
-    scan_with_progress(options, &|_| {})
+    scan_inner(options, &|_| {}, false)
+}
+
+/// Like `scan`, but also computes `ScanReport::unlinked` when nothing changed.
+pub fn scan_with_unlinked(options: &ScanOptions) -> Result<ScanReport> {
+    scan_inner(options, &|_| {}, true)
 }
 
 /// `scan`, calling `progress` as it goes: about a hundred times while it
@@ -108,29 +140,204 @@ pub fn scan_with_progress(
     options: &ScanOptions,
     progress: &(dyn Fn(ScanProgress) + Sync),
 ) -> Result<ScanReport> {
+    scan_inner(options, progress, false)
+}
+
+fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
+    let has_go = found.iter().any(|f| f.path.ends_with(".go"));
+    if !has_go {
+        return false;
+    }
+    if found
+        .iter()
+        .any(|f| f.path == "go.mod" || f.path.ends_with("/go.mod"))
+    {
+        return false;
+    }
+    let mut dirs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for file in found {
+        if !file.path.ends_with(".go") {
+            continue;
+        }
+        let mut current = match file.path.rsplit_once('/') {
+            Some((dir, _)) => dir,
+            None => "",
+        };
+        loop {
+            dirs.insert(current);
+            if current.is_empty() {
+                break;
+            }
+            current = match current.rsplit_once('/') {
+                Some((parent, _)) => parent,
+                None => "",
+            };
+        }
+    }
+    dirs.into_iter()
+        .any(|dir| root.join(dir).join("go.mod").is_file())
+}
+
+fn try_fast_unchanged_scan(
+    root: &Path,
+    found: &[FoundFile],
+    store: &mut Store,
+    scan_started_ns: Option<i64>,
+    started: Instant,
+    db_path: &Path,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+) -> Result<Option<ScanReport>> {
+    if !store.has_graph_hash()? {
+        return Ok(None);
+    }
+    let Some(prev_scan_started_ns) = store
+        .meta("scan_started_ns")?
+        .and_then(|value| value.parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(summary_json) = store.meta("scan_summary")? else {
+        return Ok(None);
+    };
+    let Ok(summary) = serde_json::from_str::<CachedScanSummary>(&summary_json) else {
+        return Ok(None);
+    };
+    if summary.files_total != found.len() {
+        return Ok(None);
+    }
+
+    let code_stats: std::collections::HashMap<String, CachedFileStat> =
+        store.cached_file_stats()?;
+    let other_stats = store.cached_other_files()?;
+
+    let mut code_count = 0usize;
+    let mut other_count = 0usize;
+    let mut summaries = Vec::with_capacity(code_stats.len());
+    for file in found {
+        let Some(mtime_ns) = file.mtime_ns else {
+            return Ok(None);
+        };
+        if !stat_safe(mtime_ns, Some(prev_scan_started_ns)) {
+            return Ok(None);
+        }
+        match file.class {
+            FileClass::Code(lang_enum, _) => {
+                code_count += 1;
+                let Some(stat) = code_stats.get(&file.path) else {
+                    return Ok(None);
+                };
+                let language = lang_enum.as_str();
+                if stat.lang != language
+                    || stat.size != Some(file.size)
+                    || stat.mtime_ns != Some(mtime_ns)
+                    || !stat.has_body_hashes
+                {
+                    return Ok(None);
+                }
+                let (Some(symbols), Some(imports)) = (stat.symbols, stat.imports) else {
+                    return Ok(None);
+                };
+                summaries.push(FileSummary {
+                    path: file.path.clone(),
+                    language,
+                    symbols,
+                    imports,
+                    reparsed: false,
+                });
+            }
+            _ => {
+                other_count += 1;
+                let Some(stat) = other_stats.get(&file.path) else {
+                    return Ok(None);
+                };
+                if stat.size != file.size || stat.mtime_ns != Some(mtime_ns) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if code_count != code_stats.len() || other_count != other_stats.len() {
+        return Ok(None);
+    }
+    if has_untracked_go_mod(root, found) {
+        return Ok(None);
+    }
+
+    progress(ScanProgress::Reading {
+        done: code_count,
+        total: code_count,
+    });
+    progress(ScanProgress::Linking);
+    progress(ScanProgress::Saving);
+    store.touch_scan_time(scan_started_ns)?;
+
+    let unchanged = summaries.len();
+    Ok(Some(ScanReport {
+        files_total: summary.files_total,
+        code_files: summary.code_files,
+        reparsed: 0,
+        unchanged,
+        removed: 0,
+        nodes: summary.nodes,
+        edges: summary.edges,
+        stats: summary.stats,
+        unlinked: Vec::new(),
+        files: summaries,
+        problems: Vec::new(),
+        db_path: db_path.to_path_buf(),
+        elapsed: started.elapsed(),
+    }))
+}
+
+fn scan_inner(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+    need_unlinked: bool,
+) -> Result<ScanReport> {
     let started = Instant::now();
     let root = options
         .root
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", options.root.display()))?;
 
+    let scan_started_ns = system_time_ns(std::time::SystemTime::now());
     let found = walk(&root)?;
     let db_path = options
         .db_path
         .clone()
         .unwrap_or_else(|| Store::default_path(&root));
     let mut store = Store::open(&db_path)?;
+    if !options.force && !need_unlinked && store.is_mine() {
+        if let Some(report) = try_fast_unchanged_scan(
+            &root,
+            &found,
+            &mut store,
+            scan_started_ns,
+            started,
+            &db_path,
+            progress,
+        )? {
+            return Ok(report);
+        }
+    }
+
     let previously_cached = store.cached_files()?;
+    let previously_cached_other = store.cached_other_files()?;
     // With --force we pretend the cache is empty, so every file is read again.
     let empty = std::collections::HashMap::new();
-    let cached = if options.force {
-        &empty
+    let empty_other: std::collections::HashMap<String, CachedOtherFile> =
+        std::collections::HashMap::new();
+    let (cached, cached_other, prev_scan_started_ns) = if options.force || !store.is_mine() {
+        (&empty, &empty_other, None)
     } else {
-        &previously_cached
+        let prev = store
+            .meta("scan_started_ns")?
+            .and_then(|value| value.parse::<i64>().ok());
+        (&previously_cached, &previously_cached_other, prev)
     };
 
-    // Read and hash every source file in parallel. A file whose hash matches
-    // the cache is not parsed again.
+    // Check file size and mtime first; read and hash only files whose
+    // stat entry is missing, newer than the last scan start, or changed.
     let total = found
         .iter()
         .filter(|file| matches!(file.class, FileClass::Code(..)))
@@ -142,7 +349,13 @@ pub fn scan_with_progress(
         .par_iter()
         .map(|file| match file.class {
             FileClass::Code(_, grammar) => {
-                let outcome = process_file(&root, &file.path, grammar, cached.get(&file.path));
+                let outcome = process_code_file(
+                    &root,
+                    file,
+                    grammar,
+                    cached.get(&file.path),
+                    prev_scan_started_ns,
+                );
                 let now = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if now.is_multiple_of(every) || now == total {
                     progress(ScanProgress::Reading { done: now, total });
@@ -150,10 +363,25 @@ pub fn scan_with_progress(
                 FileOutcome::Code(outcome.map(Box::new))
             }
             _ => {
+                if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
+                {
+                    if prev.size == file.size
+                        && prev.mtime_ns == Some(mtime_ns)
+                        && stat_safe(mtime_ns, prev_scan_started_ns)
+                    {
+                        return FileOutcome::Other {
+                            loc: prev.loc,
+                            read_from_disk: false,
+                        };
+                    }
+                }
                 let loc = std::fs::read(root.join(&file.path))
                     .ok()
                     .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)));
-                FileOutcome::Other { loc }
+                FileOutcome::Other {
+                    loc,
+                    read_from_disk: true,
+                }
             }
         })
         .collect();
@@ -162,17 +390,36 @@ pub fn scan_with_progress(
     let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
     let mut summaries = Vec::new();
     let mut problems = Vec::new();
-    let mut hashes: Vec<Option<(String, bool)>> = Vec::with_capacity(found.len());
+    let mut hashes: Vec<Option<(String, bool, bool)>> = Vec::with_capacity(found.len());
     // The hash of the own lines of each definition, per file.
     let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
+    let mut other_changed: Vec<OtherFileToSave<'_>> = Vec::new();
     for (file, outcome) in found.iter().zip(processed) {
         let mut facts = None;
         let mut hash = None;
         let mut loc = None;
         let mut body = Vec::new();
         match outcome {
-            FileOutcome::Other { loc: other_loc } => {
+            FileOutcome::Other {
+                loc: other_loc,
+                read_from_disk,
+            } => {
                 loc = other_loc;
+                if read_from_disk {
+                    let same = previously_cached_other.get(&file.path).is_some_and(|prev| {
+                        prev.size == file.size
+                            && prev.mtime_ns == file.mtime_ns
+                            && prev.loc == other_loc
+                    });
+                    if !same {
+                        other_changed.push(OtherFileToSave {
+                            path: &file.path,
+                            size: file.size,
+                            mtime_ns: file.mtime_ns,
+                            loc: other_loc,
+                        });
+                    }
+                }
             }
             FileOutcome::Code(Err(reason)) => problems.push((file.path.clone(), reason)),
             FileOutcome::Code(Ok(done)) => {
@@ -186,7 +433,7 @@ pub fn scan_with_progress(
                     });
                 }
                 loc = done.facts.loc;
-                hash = Some((done.hash, done.reparsed));
+                hash = Some((done.hash, done.reparsed, done.read_from_disk));
                 body = done.body_hashes;
                 facts = Some(done.facts);
             }
@@ -242,21 +489,95 @@ pub fn scan_with_progress(
     graph.readmes = read_readmes(&root, &paths);
 
     // Work out what to write to the cache.
-    let mut to_save: Vec<FileToSave> = Vec::new();
-    for (file, hash) in project_files.iter().zip(&hashes) {
-        let (Some((hash, true)), Some(facts)) = (hash, &file.facts) else {
+    struct ChangedEntry<'a> {
+        path: &'a str,
+        hash: &'a str,
+        lang: &'static str,
+        facts_json: String,
+        size: u64,
+        mtime_ns: Option<i64>,
+        body_hashes_json: String,
+        symbols: usize,
+        imports: usize,
+    }
+    struct StatEntry<'a> {
+        path: &'a str,
+        size: u64,
+        mtime_ns: Option<i64>,
+        body_hashes_json: String,
+        symbols: usize,
+        imports: usize,
+    }
+    let mut changed_owned: Vec<ChangedEntry<'_>> = Vec::new();
+    let mut stat_owned: Vec<StatEntry<'_>> = Vec::new();
+    for ((walked, file), (hash, body)) in found
+        .iter()
+        .zip(&project_files)
+        .zip(hashes.iter().zip(&body_of))
+    {
+        let (Some((hash, reparsed, _read_from_disk)), Some(facts)) = (hash, &file.facts) else {
             continue;
         };
         let FileClass::Code(lang, _) = file.class else {
             continue;
         };
-        to_save.push(FileToSave {
-            path: &file.path,
-            hash,
-            lang: lang.as_str(),
-            facts_json: serde_json::to_string(facts)?,
-        });
+        if *reparsed {
+            changed_owned.push(ChangedEntry {
+                path: &file.path,
+                hash,
+                lang: lang.as_str(),
+                facts_json: serde_json::to_string(facts)?,
+                size: walked.size,
+                mtime_ns: walked.mtime_ns,
+                body_hashes_json: serde_json::to_string(body)?,
+                symbols: facts.defs.len(),
+                imports: facts.imports.len(),
+            });
+        } else {
+            let needs_stat = previously_cached.get(&file.path).is_some_and(|prev| {
+                prev.size != Some(walked.size)
+                    || prev.mtime_ns != walked.mtime_ns
+                    || prev.body_hashes.is_none()
+                    || prev.symbols.is_none()
+                    || prev.imports.is_none()
+            });
+            if needs_stat {
+                stat_owned.push(StatEntry {
+                    path: &file.path,
+                    size: walked.size,
+                    mtime_ns: walked.mtime_ns,
+                    body_hashes_json: serde_json::to_string(body)?,
+                    symbols: facts.defs.len(),
+                    imports: facts.imports.len(),
+                });
+            }
+        }
     }
+    let to_save: Vec<CachedCodeToSave<'_>> = changed_owned
+        .iter()
+        .map(|entry| CachedCodeToSave {
+            path: entry.path,
+            hash: entry.hash,
+            lang: entry.lang,
+            facts_json: &entry.facts_json,
+            size: Some(entry.size),
+            mtime_ns: entry.mtime_ns,
+            body_hashes_json: Some(&entry.body_hashes_json),
+            symbols: Some(entry.symbols),
+            imports: Some(entry.imports),
+        })
+        .collect();
+    let stat_updates: Vec<CodeStatToSave<'_>> = stat_owned
+        .iter()
+        .map(|entry| CodeStatToSave {
+            path: entry.path,
+            size: entry.size,
+            mtime_ns: entry.mtime_ns,
+            body_hashes_json: &entry.body_hashes_json,
+            symbols: entry.symbols,
+            imports: entry.imports,
+        })
+        .collect();
     let still_present: std::collections::HashSet<&str> = project_files
         .iter()
         .filter(|f| f.facts.is_some())
@@ -267,15 +588,48 @@ pub fn scan_with_progress(
         .filter(|path| !still_present.contains(path.as_str()))
         .cloned()
         .collect();
+    let other_present: std::collections::HashSet<&str> = found
+        .iter()
+        .filter(|f| !matches!(f.class, FileClass::Code(..)))
+        .map(|f| f.path.as_str())
+        .collect();
+    let other_removed: Vec<String> = previously_cached_other
+        .keys()
+        .filter(|path| !other_present.contains(path.as_str()))
+        .cloned()
+        .collect();
 
-    progress(ScanProgress::Saving);
-    store.save_scan(&to_save, &removed, &graph)?;
-
-    let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     let code_files = project_files
         .iter()
         .filter(|f| matches!(f.class, FileClass::Code(..) | FileClass::OtherCode(_)))
         .count();
+    let scan_summary_json = if problems.is_empty() {
+        Some(serde_json::to_string(&CachedScanSummary {
+            files_total: project_files.len(),
+            code_files,
+            nodes: graph.nodes.len(),
+            edges: graph.edges.len(),
+            stats: stats.clone(),
+        })?)
+    } else {
+        None
+    };
+
+    progress(ScanProgress::Saving);
+    store.save_scan_cached(
+        &ScanCacheSave {
+            changed: &to_save,
+            stat_updates: &stat_updates,
+            removed: &removed,
+            other_changed: &other_changed,
+            other_removed: &other_removed,
+            scan_started_ns,
+            scan_summary_json: scan_summary_json.as_deref(),
+        },
+        &graph,
+    )?;
+
+    let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     Ok(ScanReport {
         files_total: project_files.len(),
         code_files,
@@ -293,13 +647,33 @@ pub fn scan_with_progress(
     })
 }
 
-fn process_file(
+fn process_code_file(
     root: &Path,
-    path: &str,
+    file: &FoundFile,
     grammar: crate::lang::Grammar,
-    cached: Option<&crate::store::CachedFile>,
+    cached: Option<&CachedFile>,
+    prev_scan_started_ns: Option<i64>,
 ) -> Result<Processed, String> {
-    let bytes = std::fs::read(root.join(path)).map_err(|e| format!("could not read: {e}"))?;
+    if let (Some(cached), Some(mtime_ns)) = (cached, file.mtime_ns) {
+        if cached.size == Some(file.size)
+            && cached.mtime_ns == Some(mtime_ns)
+            && stat_safe(mtime_ns, prev_scan_started_ns)
+        {
+            if let Some(body_hashes) = &cached.body_hashes {
+                if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
+                    return Ok(Processed {
+                        hash: cached.hash.clone(),
+                        facts,
+                        body_hashes: body_hashes.clone(),
+                        reparsed: false,
+                        read_from_disk: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let bytes = std::fs::read(root.join(&file.path)).map_err(|e| format!("could not read: {e}"))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     // Source files are nearly always UTF-8. Bytes that are not get replaced
     // by a placeholder character instead of failing the whole file.
@@ -314,6 +688,7 @@ fn process_file(
                     facts,
                     body_hashes,
                     reparsed: false,
+                    read_from_disk: true,
                 });
             }
         }
@@ -326,5 +701,399 @@ fn process_file(
         facts,
         body_hashes,
         reparsed: true,
+        read_from_disk: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("und-scan-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_with_mtime(path: &Path, content: &str, mtime: SystemTime) {
+        std::fs::write(path, content).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    #[test]
+    fn unchanged_rescan_skips_reading_when_stat_matches() {
+        let root = temp_dir("stat-hit");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+        write_with_mtime(&root.join("notes.md"), "hello\nworld\n", old);
+
+        let first = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(first.reparsed, 1);
+
+        // Overwrite with same byte count and restore old mtime: a scan
+        // that uses the stat cache sees identical (size, mtime) and does
+        // not read or reparse the file.
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function omega() { return 2; }\n",
+            old,
+        );
+
+        let second = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(second.reparsed, 0);
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert!(!store.find_nodes("alpha").unwrap().is_empty());
+        assert!(store.find_nodes("omega").unwrap().is_empty());
+        drop(store);
+
+        // With --force the stat cache is ignored and the edit is seen.
+        let forced = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        assert_eq!(forced.reparsed, 1);
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert!(!store.find_nodes("omega").unwrap().is_empty());
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_length_edit_with_newer_mtime_or_same_second_is_caught() {
+        let root = temp_dir("stat-miss");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+
+        // Normal write updates mtime, catching same-length edit.
+        let newer = SystemTime::now() - Duration::from_secs(2);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function omega() { return 2; }\n",
+            newer,
+        );
+        let second = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(second.reparsed, 1);
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert!(!store.find_nodes("omega").unwrap().is_empty());
+        drop(store);
+
+        // Coarse whole-second mtime inside the same second as the scan start
+        // is treated as unsafe to trust without hashing.
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let whole_second = SystemTime::UNIX_EPOCH + Duration::from_secs(now_secs);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function gamma() { return 3; }\n",
+            whole_second,
+        );
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function delta() { return 4; }\n",
+            whole_second,
+        );
+        let third = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(third.reparsed, 1);
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert!(!store.find_nodes("delta").unwrap().is_empty());
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_db_without_stat_columns_upgrades_and_populates_cache() {
+        let root = temp_dir("stat-upgrade");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+        write_with_mtime(&root.join("notes.md"), "one\ntwo\n", old);
+
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+
+        // Simulate a database from before stat columns existed.
+        {
+            let conn = rusqlite::Connection::open(Store::default_path(&root)).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE files DROP COLUMN size;
+                 ALTER TABLE files DROP COLUMN mtime_ns;
+                 ALTER TABLE files DROP COLUMN body_hashes;
+                 ALTER TABLE files DROP COLUMN symbols;
+                 ALTER TABLE files DROP COLUMN imports;
+                 DROP TABLE other_files;
+                 DELETE FROM meta WHERE key IN ('scan_started_ns', 'scan_summary');",
+            )
+            .unwrap();
+        }
+
+        // First scan after upgrade hashes once (without reparsing) and fills the cache.
+        let upgraded = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(upgraded.reparsed, 0);
+
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        let cached = store.cached_files().unwrap();
+        let entry = cached.get("a.ts").unwrap();
+        assert!(entry.size.is_some());
+        assert!(entry.mtime_ns.is_some());
+        assert!(entry.body_hashes.is_some());
+        assert!(store.cached_other_files().unwrap().contains_key("notes.md"));
+        drop(store);
+
+        // Subsequent unchanged scan skips reading with stat cache populated.
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function omega() { return 2; }\n",
+            old,
+        );
+        let cached_hit = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(cached_hit.reparsed, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_code_other_files_stat_cache_and_force_refresh() {
+        let root = temp_dir("stat-other");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+        write_with_mtime(&root.join("notes.md"), "one\ntwo\n", old);
+
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+
+        // Same byte size and mtime on non-code file: stat cache keeps old loc (2).
+        write_with_mtime(&root.join("notes.md"), "123\n4\n56", old);
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert_eq!(
+            store
+                .cached_other_files()
+                .unwrap()
+                .get("notes.md")
+                .unwrap()
+                .loc,
+            Some(2)
+        );
+        drop(store);
+
+        // --force re-reads non-code file and updates its loc to 3.
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert_eq!(
+            store
+                .cached_other_files()
+                .unwrap()
+                .get("notes.md")
+                .unwrap()
+                .loc,
+            Some(3)
+        );
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_fast_path_matches_full_scan_and_invalidates_on_changes() {
+        let root = temp_dir("fast-path");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+        write_with_mtime(&root.join("notes.md"), "one\ntwo\n", old);
+
+        let full = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let fast = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+
+        assert_eq!(fast.files_total, full.files_total);
+        assert_eq!(fast.code_files, full.code_files);
+        assert_eq!(fast.nodes, full.nodes);
+        assert_eq!(fast.edges, full.edges);
+        assert_eq!(fast.reparsed, 0);
+        assert_eq!(fast.unchanged, full.files.len());
+        assert_eq!(fast.files.len(), full.files.len());
+        assert_eq!(fast.files[0].symbols, full.files[0].symbols);
+        assert_eq!(fast.files[0].imports, full.files[0].imports);
+        assert_eq!(
+            fast.stats.get("typescript").map(|s| s.symbols),
+            full.stats.get("typescript").map(|s| s.symbols)
+        );
+
+        // Adding a file invalidates the fast path.
+        write_with_mtime(
+            &root.join("b.ts"),
+            "export function beta() { return 2; }\n",
+            old,
+        );
+        let added = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(added.reparsed, 1);
+        assert_eq!(added.files_total, 3);
+
+        // Removing a file invalidates the fast path.
+        std::fs::remove_file(root.join("b.ts")).unwrap();
+        let removed = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(removed.removed, 1);
+        assert_eq!(removed.files_total, 2);
+
+        // Dropping `nodes.body_hash` triggers migration (forgets graph hash),
+        // bypassing the fast path until nodes are repopulated.
+        {
+            let conn = rusqlite::Connection::open(Store::default_path(&root)).unwrap();
+            conn.execute("ALTER TABLE nodes DROP COLUMN body_hash", [])
+                .unwrap();
+        }
+        let migrated = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(migrated.reparsed, 0);
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        assert!(store.has_graph_hash().unwrap());
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_with_unlinked_returns_unlinked_refs_on_unchanged_rescan() {
+        let root = temp_dir("fast-unlinked");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function helper() { return 1; }\n",
+            old,
+        );
+        write_with_mtime(
+            &root.join("b.ts"),
+            "export function caller() { return helper(); }\n",
+            old,
+        );
+
+        let first = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert!(!first.unlinked.is_empty());
+
+        let unchanged = scan_with_unlinked(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(unchanged.unlinked.len(), first.unlinked.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

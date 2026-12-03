@@ -876,6 +876,7 @@ mod tests {
                     "explain_recipe",
                     "explain_agent",
                     "scanned_at",
+                    "scan_started_ns",
                 ]
                 .iter()
                 .any(|key| line.starts_with(&format!("meta|Text(\"{key}\")")))

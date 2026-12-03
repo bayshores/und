@@ -579,11 +579,16 @@ fn run_scan(
     if fresh {
         Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
     }
-    let report = scan(&ScanOptions {
+    let options = ScanOptions {
         root: path,
         db_path: db,
         force,
-    })?;
+    };
+    let report = if list_unlinked {
+        und_core::scan_with_unlinked(&options)?
+    } else {
+        scan(&options)?
+    };
     if list_files {
         for file in &report.files {
             println!(
