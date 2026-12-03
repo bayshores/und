@@ -396,6 +396,9 @@ pub struct ModeNow {
     pub hover_feature: Option<usize>,
     /// How far its buttons have grown out of their drop (`None`: fully).
     pub hover_morph: Option<f32>,
+    /// Seconds since following began, and the way and stop that ended with
+    /// seconds since: how the code tray moves.
+    pub tray: (Option<f32>, Option<(WayAt, usize, f32)>),
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
 }
@@ -556,6 +559,13 @@ impl ModeNow {
             hover_feature: self.hover_feature,
             hover_morph: self.hover_morph,
             glass: self.glass,
+            tray: crate::canvas::parts_tray::TrayMode {
+                since_begin: self.tray.0,
+                leaving: self
+                    .tray
+                    .1
+                    .and_then(|(at, stop, since)| Some((picture.way(at)?, stop, since))),
+            },
         }
     }
 
@@ -580,7 +590,7 @@ pub struct FollowState {
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
     /// When following began.
-    began: Instant,
+    pub(crate) began: Instant,
 }
 
 /// A note's text following its dot.
@@ -770,6 +780,9 @@ pub struct PartsState {
     /// The feature walk that ended, and when its view began to glide
     /// back to the whole picture.
     walk_left: Option<(WayAt, usize, Instant)>,
+    /// The way and stop that ended, and when: its code tray flows back
+    /// (`parts_tray::drop_out`).
+    tray_left: Option<(WayAt, usize, Instant)>,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The requests are followed one after the other (way 1 of the first
@@ -844,6 +857,7 @@ impl PartsState {
             activation: None,
             follow: None,
             walk_left: None,
+            tray_left: None,
             selected: None,
             tour: false,
             found: None,
@@ -1275,6 +1289,7 @@ impl PartsState {
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
         let began = self.follow.map_or_else(Instant::now, |follow| follow.began);
         self.walk_left = None;
+        self.tray_left = None;
         if self.follow.is_none() {
             self.start_reframe();
         }
@@ -1505,6 +1520,16 @@ impl PartsState {
         }
     }
 
+    /// `true` while the tray of a way that ended flows back and the
+    /// picture glides back to its place.
+    #[cfg(test)]
+    pub fn tray_leaving(&self) -> bool {
+        self.follow.is_none()
+            && self
+                .tray_left
+                .is_some_and(|(_, _, when)| when.elapsed().as_secs_f32() < 0.5)
+    }
+
     /// Stops following: the picture is as it was before.
     pub fn leave(&mut self, glides: bool) -> bool {
         self.tour = false;
@@ -1514,6 +1539,7 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
+        self.tray_left = Some((follow.way, follow.stop, Instant::now()));
         if matches!(follow.way, WayAt::Feature(_)) {
             // How far the view had come, so that it glides back from there.
             let share = self.walk_share(follow.began);
@@ -1737,6 +1763,14 @@ impl PartsState {
             hover_feature,
             hover_morph,
             glass,
+            tray: (
+                self.follow
+                    .map(|follow| follow.began.elapsed().as_secs_f32()),
+                self.tray_left
+                    .filter(|_| self.follow.is_none())
+                    .map(|(at, stop, when)| (at, stop, when.elapsed().as_secs_f32()))
+                    .filter(|(_, _, since)| *since < 1.0),
+            ),
         }
     }
 
@@ -2772,10 +2806,10 @@ mod tests {
 #[cfg(test)]
 mod feature_screens {
     use super::*;
-    use crate::canvas::parts_follow::{build_panel, PanelInput, WaySource};
+    use crate::canvas::parts_follow::WaySource;
     use crate::canvas::parts_frame::Measure;
     use crate::canvas::parts_frame::{
-        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, BLOCK_NAME_SIZE, PICTURE_BOTTOM,
+        build_frame, DrawOp, Frame, FrameInput, PartsColors, Thing, PICTURE_BOTTOM,
     };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
     use crate::theme::ThemeTokens;
@@ -2797,11 +2831,7 @@ mod feature_screens {
         let colors = PartsColors::of(&ThemeTokens::static_noir());
         let mode = state.mode_now();
         let (scene, words) = mode.scene(picture);
-        let room = if state.follow.is_some() {
-            (1000.0, 838.0)
-        } else {
-            (1424.0, 838.0)
-        };
+        let room = (1424.0, 838.0);
         build_frame(
             &FrameInput {
                 scene,
@@ -2976,9 +3006,10 @@ mod feature_screens {
         );
         assert_eq!(way.stops.len(), 6);
         let frame = frame(&state, picture);
+        // The title is the agent's sentence for the first stop.
         assert_eq!(
             texts(&frame.ops, |what| what == Thing::TopLine),
-            "what happens when you upload a video"
+            "this is where the app starts. it asks for a new scan first"
         );
         // A numbered flag on each stop that stands on the picture.
         let flags: std::collections::BTreeSet<usize> = frame
@@ -3017,44 +3048,53 @@ mod feature_screens {
             [ActionKey::Back, ActionKey::Next, ActionKey::GotIt]
         );
 
-        // The panel at the server's stop: the agent's sentence, the mark,
-        // the file, the code with its line lit, and the warning.
+        // At the server's stop: the agent's sentence is the title, under it
+        // who wrote it and the warning; the tray shows the file and the
+        // code with its line lit.
         while state.follow.unwrap().stop < 3 {
             assert!(run(&mut state, "right"));
         }
         let colors = PartsColors::of(&ThemeTokens::static_noir());
-        let mode = state.mode_now();
-        let following = mode.with(picture, 1000.0, true).following.unwrap();
-        let (ops, out) = build_panel(
-            &PanelInput {
-                following,
-                colors: &colors,
-                size: (420.0, 838.0),
-                reduce_motion: true,
-            },
-            &FontMeasure::new(&fonts_folder()),
-        );
-        let sentence = texts(&ops, |what| what == Thing::PanelSentence);
+        if let Some(follow) = state.follow.as_mut() {
+            let long_ago = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(30))
+                .unwrap();
+            follow.step_at = long_ago;
+            follow.began = long_ago;
+        }
+        let server_stop = self::frame(&state, picture);
+        let ops = &server_stop.ops;
+        let title = texts(ops, |what| what == Thing::TopLine);
         assert!(
-            sentence.starts_with("this is where the server creates the scan"),
-            "{sentence}"
+            title.starts_with("this is where the server creates the scan"),
+            "{title}"
         );
-        assert_eq!(texts(&ops, |what| what == Thing::Mark), "");
-        assert_eq!(
-            texts(&ops, |what| what == Thing::PanelPlace),
-            "backend/app/api/scans.py"
+        // Who wrote the words shows on hover; under the title only the
+        // agent's notes.
+        let mark = texts(ops, |what| what == Thing::Mark);
+        assert!(!mark.contains("wrote this"), "{mark}");
+        let place = texts(ops, |what| what == Thing::PanelPlace);
+        assert!(place.starts_with("backend/app/api/scans.py:"), "{place}");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                DrawOp::Rect {
+                    what: Thing::PanelBand,
+                    ..
+                }
+            )),
+            "the stop's line is lit"
         );
-        assert!(out.band.is_some(), "the stop's line is lit");
         let warning = ops.iter().find_map(|op| match op {
             DrawOp::Text {
                 text,
                 color,
-                what: Thing::PanelNote,
+                what: Thing::Mark,
                 ..
-            } if text == "SCANS" => Some(*color),
+            } if text.contains("SCANS") => Some(color),
             _ => None,
         });
-        assert_eq!(warning, Some(colors.claim));
+        assert_eq!(warning, Some(&colors.claim));
     }
 
     #[test]
@@ -3319,25 +3359,17 @@ mod feature_screens {
                     .collect();
                 assert_eq!(calls_on(&frame), expected, "{name}, stop {stop}");
                 drawn_any |= !expected.is_empty();
-                // The reading panel speaks the stop's sentence.
-                let mode = state.mode_now();
-                let following = mode.with(picture, 1000.0, true).following.unwrap();
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (420.0, 838.0),
-                        reduce_motion: true,
-                    },
-                    &FontMeasure::new(&fonts_folder()),
-                );
+                // The title speaks the stop's sentence.
                 let said = way.stops[stop].said.clone().unwrap_or_default();
-                let sentence = texts(&panel, |what| what == Thing::PanelSentence);
+                let sentence = texts(&frame.ops, |what| what == Thing::TopLine);
                 assert!(!said.is_empty(), "{name}, stop {stop}");
                 // The words are laid out piece by piece: compare the letters.
                 let letters = |text: &str| text.split_whitespace().collect::<String>();
                 assert_eq!(letters(&sentence), letters(&said), "{name}, stop {stop}");
-                assert_eq!(texts(&panel, |what| what == Thing::Mark), "");
+                assert!(
+                    !texts(&frame.ops, |what| what == Thing::Mark).contains("wrote this"),
+                    "{name}, stop {stop}"
+                );
             }
             assert!(drawn_any, "{name}: some calls are drawn");
             // Esc: the picture by feature again, with no call lines.
@@ -3397,11 +3429,9 @@ mod feature_screens {
                         }
                         let mode = state.mode_now();
                         let (scene, words) = mode.scene(picture);
-                        let room = if walking {
-                            (window - crate::views::frame::PANEL_WIDTH - 6.0, 838.0)
-                        } else {
-                            (window, 838.0)
-                        };
+                        // The code is in the tray: the picture keeps the
+                        // window's width while walking too.
+                        let room = (window, 838.0);
                         let frame = build_frame(
                             &FrameInput {
                                 scene,
@@ -3451,18 +3481,19 @@ mod feature_screens {
                         if walking {
                             let (at, at_stop, _, _) = mode.follow.unwrap();
                             let way = picture.way(at).unwrap();
-                            let least = if window >= 1424.0 {
-                                BLOCK_NAME_SIZE
-                            } else {
-                                10.0
-                            };
+                            // The tray of the step's code takes the bottom of
+                            // the window: a name may be drawn smaller than
+                            // its normal size, never under 10 px.
+                            let least = 10.0;
                             for (stop_at, stop) in way.stops.iter().enumerate() {
                                 let StopOn::Block(block) = stop.on else {
                                     continue;
                                 };
                                 // In a narrow window the other stops may be out of
                                 // the frame, their names left out.
-                                if window < 1424.0 && stop_at != at_stop {
+                                // So too on a picture turned round, whose
+                                // stops need more height than the tray leaves.
+                                if (window < 1424.0 || turn != 0.0) && stop_at != at_stop {
                                     continue;
                                 }
                                 let (name, at, size) = frame

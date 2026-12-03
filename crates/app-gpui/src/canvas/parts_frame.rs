@@ -41,6 +41,7 @@ use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
 use crate::canvas::parts_found::FoundState;
 use crate::canvas::parts_looks as looks;
+use crate::canvas::parts_tray;
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
 
@@ -154,12 +155,13 @@ pub enum Thing {
     KeyTail(ActionKey),
     /// The numbered flag on stop number `n` of a followed request.
     Flag(usize),
-    /// The reading panel: its sentence, the file's place, the code and
-    /// the band behind the lit line.
-    PanelSentence,
+    /// The code tray of a followed way: the file's place, the code and
+    /// the bar behind the lit line.
     PanelPlace,
     PanelCode,
     PanelBand,
+    /// The glass tray of a walked step's code (`parts_tray`).
+    Tray,
     /// A feature's name lying on its strip, by ground.
     FeatureName(usize),
     /// The stub of the agent's warning number `n`.
@@ -169,8 +171,6 @@ pub enum Thing {
     Mark,
     /// "3 requests are not drawn", under the mark (`parts_looks`).
     LeftOut,
-    /// An agent's note under the code in the reading panel.
-    PanelNote,
     /// The check flag on a feature the agent is done with, by ground.
     Check(usize),
     /// While a feature is walked, the call that leads to its stop number
@@ -1009,6 +1009,8 @@ pub struct PartsColors {
     /// A stop already passed while following a request.
     pub success: Hsla,
     pub buttons: ButtonColors,
+    /// The colors of code in the tray of a walked step.
+    pub code: crate::canvas::parts_tray::CodeColors,
 }
 
 pub(crate) fn color(value: u32) -> Hsla {
@@ -1137,6 +1139,7 @@ impl PartsColors {
             white,
             success: color(theme.accent_success),
             buttons,
+            code: crate::canvas::parts_tray::CodeColors::of(theme),
         }
     }
 
@@ -1232,6 +1235,8 @@ pub struct PartsMode<'a> {
     pub hover_morph: Option<f32>,
     /// The light and the parallax of the glass.
     pub glass: Glass,
+    /// How the tray of a walked step moves (`parts_tray`).
+    pub tray: crate::canvas::parts_tray::TrayMode<'a>,
 }
 
 /// The selected feature as the frame draws it.
@@ -1301,6 +1306,18 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// Its words.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The same piece at another size.
+    pub(crate) fn sized(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+
     pub(crate) fn plain(text: &str, color: Hsla, size: f32) -> Self {
         Self {
             text: text.to_string(),
@@ -3144,6 +3161,170 @@ fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
     shares
 }
 
+/// The tray of a walked step's code as it is now (`parts_tray`).
+struct TrayNow<'a> {
+    way: &'a Way,
+    content: parts_tray::TrayContent,
+    /// The stop before's code while it crossfades into this one's.
+    before: Option<parts_tray::TrayContent>,
+    /// The tray's box at rest, and as drawn now (springing between steps).
+    target: Bounds<f32>,
+    drawn: Bounds<f32>,
+    /// How strong the glass is, and the code (new and old).
+    glass: f32,
+    code: f32,
+    old_code: f32,
+    /// The room the buttons take at the tray's left end.
+    buttons: f32,
+    /// Seconds since following began, or since "done" when leaving.
+    since: f32,
+    leaving: bool,
+    /// How much of its room under the picture the tray takes now, 0 to 1.
+    share: f32,
+    /// The room it takes under the picture at rest.
+    reserve: f32,
+}
+
+impl TrayNow<'_> {
+    /// The tray's shape now: its box, corner radius and glass, or `None`
+    /// when it is gone. `origin` is where the drop comes from and goes
+    /// back to.
+    fn shape(&self, origin: Pt, rm: bool) -> Option<(Bounds<f32>, f32, f32)> {
+        if rm {
+            return Some((self.drawn, parts_tray::RADIUS, self.glass));
+        }
+        if self.leaving {
+            return parts_tray::drop_out(self.target, origin, self.since)
+                .map(|(shape, radius)| (shape, radius, 1.0));
+        }
+        if self.since < parts_tray::MORPH_IN {
+            let (shape, radius) = parts_tray::drop_in(origin, self.target, self.since);
+            return Some((shape, radius, 1.0));
+        }
+        Some((self.drawn, parts_tray::RADIUS, 1.0))
+    }
+}
+
+/// Where the drop of a way's tray comes from: the middle of its bridge,
+/// or the first stop on the picture of a feature's way.
+fn tray_origin(way: &Way, scene: &PartsScene, view: &FrameView) -> Option<Pt> {
+    if let Some(bridge) = way.bridge().and_then(|b| scene.bridges.get(b)) {
+        let (x, y, z) = bridge_point(bridge.area, 0.5);
+        return Some(view.at(x, y, z));
+    }
+    way.stops.iter().find_map(|stop| match stop.on {
+        StopOn::Block(at) => Some(flag_foot(view, &scene.block(at).area)),
+        StopOn::Slab(at) => Some(flag_foot(view, &scene.slab(at).area)),
+        StopOn::Nowhere => None,
+    })
+}
+
+/// How long the picture takes to glide between the whole picture and the
+/// walk's, as the camera's glides.
+const TRAY_GLIDE: f32 = 0.45;
+
+fn tray_now<'a>(
+    following: Option<&Following<'a>>,
+    mode: parts_tray::TrayMode<'a>,
+    key_places: &[KeyPlace],
+    room: (f32, f32),
+    rm: bool,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> Option<TrayNow<'a>> {
+    let (way, stop, leaving, since) = match (following, mode.leaving) {
+        (Some(f), _) => (f.way, f.stop, false, mode.since_begin.unwrap_or(f32::MAX)),
+        (None, Some((way, stop, since))) => (way, stop, true, since),
+        (None, None) => return None,
+    };
+    if stop >= way.stops.len() {
+        return None;
+    }
+    let buttons = if leaving || key_places.is_empty() {
+        parts_tray::BUTTONS_WIDTH
+    } else {
+        key_places.iter().map(|place| place.plan.width).sum::<f32>()
+            + BUTTON_GAP * (key_places.len() - 1) as f32
+    };
+    let content = parts_tray::content(way, stop, buttons, colors, measure);
+    let target = parts_tray::tray_box(content.width, content.height, room);
+    let reserve = parts_tray::tallest(way, colors, measure) + parts_tray::INSET + 16.0;
+    let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
+    // Between steps: the box springs, the code crossfades.
+    let (since_step, came_from) = following.map_or((f32::MAX, None), |f| (f.since, f.came_from));
+    let before = came_from
+        .filter(|&prev| prev < way.stops.len() && prev != stop)
+        .filter(|_| {
+            since_step
+                < if rm {
+                    parts_tray::LESS_FADE
+                } else {
+                    parts_tray::CODE_FADE
+                }
+        })
+        .map(|prev| parts_tray::content(way, prev, buttons, colors, measure));
+    let drawn = match &before {
+        Some(prev) if !rm => parts_tray::resize(
+            parts_tray::tray_box(prev.width, prev.height, room),
+            target,
+            since_step,
+        ),
+        _ => target,
+    };
+    let (glass, base, share) = if leaving {
+        if rm {
+            let k = fade(since, parts_tray::LESS_FADE);
+            (1.0 - k, 1.0 - k, if k >= 1.0 { 0.0 } else { 1.0 })
+        } else {
+            (
+                1.0,
+                1.0 - fade(since, 0.12),
+                1.0 - crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+            )
+        }
+    } else if rm {
+        let k = fade(since, parts_tray::LESS_FADE);
+        (k, k, 1.0)
+    } else {
+        (
+            1.0,
+            fade(since - parts_tray::MORPH_IN, parts_tray::CODE_IN),
+            crate::anim::ease_out_cubic(fade(since, TRAY_GLIDE)),
+        )
+    };
+    let k = if before.is_some() {
+        fade(
+            since_step,
+            if rm {
+                parts_tray::LESS_FADE
+            } else {
+                parts_tray::CODE_FADE
+            },
+        )
+    } else {
+        1.0
+    };
+    Some(TrayNow {
+        way,
+        content,
+        target,
+        drawn,
+        glass,
+        code: base * k,
+        old_code: if before.is_some() {
+            base * (1.0 - k)
+        } else {
+            0.0
+        },
+        before,
+        buttons,
+        since,
+        leaving,
+        share,
+        reserve,
+    })
+}
+
 fn key_row(
     keys: &[ActionKey],
     room: (f32, f32),
@@ -3316,7 +3497,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None if found.is_some() => {
             crate::canvas::parts_found::top_line_pieces(found.unwrap(), colors, LINE_SIZE)
         }
-        Some(following) => crate::canvas::parts_follow::top_line_pieces(following, colors),
+        // While a way is followed, the step's sentence is the title; its
+        // code is in the tray at the bottom (`parts_tray`).
+        Some(following) => {
+            crate::canvas::parts_follow::sentence(following.way, following.stop, colors)
+                .into_iter()
+                .map(|piece| piece.sized(LINE_SIZE))
+                .collect()
+        }
         None => top_line_pieces(words, scene, colors),
     };
     let line = lay_out(
@@ -3333,7 +3521,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mark = explained
         .filter(|_| following.is_none())
         .and_then(|ex| features::gone_pieces(&ex, colors));
+    // Under an agent's sentence for a step: its notes.
+    let said_mark = following.as_ref().and_then(|following| {
+        let stop = following.way.stops.get(following.stop)?;
+        let pieces: Vec<Piece> = stop
+            .notes
+            .iter()
+            .enumerate()
+            .map(|(n, note)| {
+                let color = match note.kind {
+                    und_core::explain::NoteKind::Warning => colors.claim,
+                    und_core::explain::NoteKind::Fact => colors.text_quiet,
+                };
+                let piece = Piece::plain(&note.text, color, NOTE_SIZE);
+                if n > 0 {
+                    piece.on_new_row()
+                } else {
+                    piece
+                }
+            })
+            .collect();
+        (!pieces.is_empty()).then_some(pieces)
+    });
     let mark = mark
+        .or(said_mark)
         .or_else(|| commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE)))
         .map(|pieces| {
             let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
@@ -3471,6 +3682,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         aside = keys.iter().copied().filter(beside).collect();
         keys.retain(|key| !beside(key));
     }
+    // While a way is followed the buttons stand in the tray, back left of
+    // the rest.
+    if following.is_some() {
+        if let Some(at) = keys.iter().position(|&key| key == ActionKey::Back) {
+            let back = keys.remove(at);
+            keys.insert(0, back);
+        }
+    }
     // An action that cannot be done now keeps its button, dimmed.
     let cannot: Vec<ActionKey> = keys
         .iter()
@@ -3493,14 +3712,40 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    let (key_places, row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
+    let (mut key_places, mut row_y) = key_row(&keys, room, measure, &words_of, &tail_of);
+    // The tray of the step's code (`parts_tray`): while a way is followed,
+    // and on its way back after "done".
+    let tray = tray_now(
+        following.as_ref(),
+        mode.tray,
+        &key_places,
+        room,
+        rm,
+        colors,
+        measure,
+    );
+    if let Some(tray) = &tray {
+        if following.is_some() {
+            let places = parts_tray::places(tray.drawn, tray.buttons);
+            let mut x = places.buttons_left;
+            for place in &mut key_places {
+                place.left = x;
+                x += place.plan.width + BUTTON_GAP;
+            }
+            row_y = places.row;
+        }
+    }
     for place in &key_places {
         hits.push(place.plan.hit(place.left, row_y));
     }
-    // The buttons' own room, and above them the key a pointed one shows.
-    let row_bounds = Bounds {
-        origin: point(0.0, row_y - ROW_ABOVE),
-        size: size(room.0, room.1 - (row_y - ROW_ABOVE)),
+    // The buttons' own room, and above them the key a pointed one shows;
+    // while a way is followed, the tray.
+    let row_bounds = match &tray {
+        Some(tray) => tray.drawn,
+        None => Bounds {
+            origin: point(0.0, row_y - ROW_ABOVE),
+            size: size(room.0, room.1 - (row_y - ROW_ABOVE)),
+        },
     };
 
     // Board C2: the paragraph to say out loud, in a column at the right;
@@ -3516,8 +3761,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .or(said.as_ref().map(|(_, _, x)| x - SAID_GAP));
 
     // A headline of two lines and the mark push the picture down.
-    let picture_top = (explained.is_some() || commands.is_some())
+    let picture_top = (explained.is_some() || commands.is_some() || following.is_some())
         .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
+    // While a way is followed the picture stands above the tray: its room
+    // ends higher by as much as the tray needs more than the key row did,
+    // gliding there as following begins and back after "done".
+    let room = match &tray {
+        Some(tray) => (
+            room.0,
+            room.1 - (tray.reserve - PICTURE_BOTTOM).max(0.0) * tray.share,
+        ),
+        None => room,
+    };
     // The view fitted to a scene: the one that shows, or each one a
     // carried block can lead to.
     let fit_of = |scene: &PartsScene, words: &PartsWords| -> Option<FrameView> {
@@ -3658,7 +3913,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 };
                 // Each side of each box is `a + b * k`: the largest `k` up
                 // to 1 that keeps every side in.
-                let limits = [NAME_EDGE, NAME_EDGE, width - NAME_EDGE, room.1 - NAME_EDGE];
+                // Above the tray of a followed way, with a little room.
+                let bottom = if tray.is_some() {
+                    room.1 - PICTURE_BOTTOM + 8.0
+                } else {
+                    room.1 - NAME_EDGE
+                };
+                let limits = [NAME_EDGE, NAME_EDGE, width - NAME_EDGE, bottom];
                 let mut k = 1.0_f32;
                 for g in 0..scene.grounds.len() {
                     let (Some(one), Some(half)) = (name_box(g, 1.0), name_box(g, 0.5)) else {
@@ -5123,6 +5384,43 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             Thing::Said,
         );
     }
+    // The tray of the step's code: glass over the picture, then the code.
+    let tray_code = match &tray {
+        Some(tray) => {
+            let origin = tray_origin(tray.way, scene, &view).unwrap_or_else(|| {
+                point(
+                    tray.target.origin.x + tray.target.size.width / 2.0,
+                    tray.target.origin.y,
+                )
+            });
+            let shape = tray.shape(origin, rm);
+            if let Some((shape, radius, glass)) = shape {
+                parts_tray::glass_ops(&mut ops, shape, radius, glass, colors);
+                if let Some(before) = &tray.before {
+                    ops.extend(parts_tray::inside_ops(
+                        shape,
+                        tray.buttons,
+                        before,
+                        tray.old_code,
+                        colors,
+                        &colors.code,
+                        measure,
+                    ));
+                }
+                ops.extend(parts_tray::inside_ops(
+                    shape,
+                    tray.buttons,
+                    &tray.content,
+                    tray.code,
+                    colors,
+                    &colors.code,
+                    measure,
+                ));
+            }
+            tray.code.max(tray.old_code)
+        }
+        None => 1.0,
+    };
 
     // The key row.
     let buttons_now = ButtonsNow {
@@ -5136,7 +5434,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // A button that has not arrived yet is not there to click.
     let mut unseen: Vec<ActionKey> = Vec::new();
     for (number, place) in key_places.iter().enumerate() {
-        let drop = key_drop(t, number, rm);
+        let mut drop = key_drop(t, number, rm);
+        // In the tray, the buttons come with its code.
+        if following.is_some() {
+            drop.opacity *= tray_code;
+        }
         if drop.opacity <= 0.0 {
             unseen.push(place.plan.key);
             continue;
@@ -7521,6 +7823,7 @@ mod tests {
                 now_ms: 0,
                 hover_morph: None,
                 glass: Glass::default(),
+                tray: Default::default(),
             },
         };
         build_frame(&input, &CharMeasure)
@@ -8421,11 +8724,18 @@ mod tests {
         let picture = picture();
         let count = way_said(&picture).len();
         for at in 0..count {
-            let frame = following_frame(&picture, at, (1000.0, 838.0));
-            assert_eq!(
-                texts(&frame, |what| what == Thing::TopLine).join(" "),
-                "what happens when the web app sends POST /scans"
-            );
+            let frame = following_frame(&picture, at, (1424.0, 838.0));
+            // The title is the stop's sentence.
+            let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
+            let title: String = texts(&frame, |what| what == Thing::TopLine).concat();
+            let said: String = crate::canvas::parts_follow::sentence(way, at, &colors())
+                .iter()
+                .map(|piece| piece.text().to_string())
+                .collect::<Vec<_>>()
+                .concat()
+                .split_whitespace()
+                .collect();
+            assert_eq!(title.split_whitespace().collect::<String>(), said);
             // Next and back are marks; only "done" has words.
             let words = texts(&frame, |what| matches!(what, Thing::KeyWords(_)));
             let buttons: Vec<ActionKey> = frame
@@ -8453,45 +8763,30 @@ mod tests {
     }
 
     #[test]
-    fn the_reading_panel_shows_each_stop_s_file_and_lights_its_line() {
-        use crate::canvas::parts_follow::{build_panel, PanelInput};
+    fn the_tray_shows_each_stop_s_file_and_lights_its_line() {
         let picture = picture();
-        let colors = colors();
         let way = picture.ways[picture.first_way().unwrap()].as_ref().unwrap();
         let sentences: Vec<String> = (0..way.stops.len())
             .map(|at| {
-                let following = Following {
-                    way,
-                    stop: at,
-                    since: 5.0,
-                    came_from: None,
-                };
-                let (ops, out) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (440.0, 838.0),
-                        reduce_motion: true,
-                    },
-                    &CharMeasure,
-                );
-                let frame = Frame {
-                    ops,
-                    hits: Vec::new(),
-                    notes: Vec::new(),
-                    view: None,
-                    pointed: None,
-                    carry: None,
-                    cannot: Vec::new(),
-                    hover_hull: None,
-                };
+                let frame = following_frame(&picture, at, (1424.0, 838.0));
                 let stop = &way.stops[at];
                 assert_eq!(
                     texts(&frame, |what| what == Thing::PanelPlace),
-                    std::slice::from_ref(&stop.path)
+                    [format!("{}:{}", stop.path, stop.line)]
                 );
-                // The band covers the number of the stop's line.
-                let band = out.band.expect("a lit line");
+                // The bar covers the number of the stop's line.
+                let band = frame
+                    .ops
+                    .iter()
+                    .find_map(|op| match op {
+                        DrawOp::Rect {
+                            bounds,
+                            what: Thing::PanelBand,
+                            ..
+                        } => Some(*bounds),
+                        _ => None,
+                    })
+                    .expect("a lit line");
                 let number = frame
                     .ops
                     .iter()
@@ -8505,14 +8800,8 @@ mod tests {
                     })
                     .expect("the line's number is shown");
                 assert!(number.y >= band.origin.y && number.y < band.origin.y + band.size.height);
-                // Everything stays inside the panel.
-                for op in &frame.ops {
-                    if let DrawOp::Text { at, .. } = op {
-                        assert!(at.x >= 0.0 && at.x < 440.0, "{op:?}");
-                    }
-                }
                 // The comma is drawn on its own, right after its word.
-                texts(&frame, |what| what == Thing::PanelSentence)
+                texts(&frame, |what| what == Thing::TopLine)
                     .join(" ")
                     .replace(" ,", ",")
             })

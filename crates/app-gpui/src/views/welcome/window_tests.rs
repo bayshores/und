@@ -587,7 +587,6 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
 
     // Enter: follow the first request. The arrow key walks its stops, and
     // the reading panel shows each stop's file and line.
-    let theme = ThemeTokens::static_noir();
     let reading_is = |window: &Entity<ShellWindow>,
                       cx: &mut VisualTestContext,
                       what: &str,
@@ -595,10 +594,6 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
         let want = want.map(|(path, line)| (path.to_string(), line));
         wait_for(window, cx, what, |window| window.parts.reading() == want);
     };
-    let panel = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| window.parts_panel_element(&theme).is_some())
-    };
-    assert!(!panel(&window, cx), "no reading panel before following");
     let stops = [
         ("src/main.tsx", 4),
         ("src/api.ts", 4),
@@ -611,11 +606,6 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
             cx.simulate_keystrokes("right");
         }
         reading_is(&window, cx, &format!("stop {}", k + 1), Some((path, line)));
-        assert!(
-            panel(&window, cx),
-            "the reading panel shows at stop {}",
-            k + 1
-        );
     }
     // On the last stop the arrow key goes no further; the left one goes
     // back.
@@ -627,7 +617,6 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
     // Esc leaves, and the picture is as it was.
     cx.simulate_keystrokes("escape");
     reading_is(&window, cx, "Esc stops following", None);
-    assert!(!panel(&window, cx));
     assert!(shows_parts(&window, cx));
     assert_eq!(tab(&window, cx), ActiveTab::Map, "Esc only stops following");
     // Enter walks too, and on the last stop it is "done".
@@ -1210,6 +1199,10 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
             cx.simulate_keystrokes("escape");
             wait_for(&window, cx, "out of following", |window| {
                 window.parts.reading().is_none()
+            });
+            // The picture glides back as the tray flows to the bridge.
+            wait_for(&window, cx, "the picture back in its place", |window| {
+                !window.parts.tray_leaving()
             });
             for _ in 0..4 {
                 step(cx);
