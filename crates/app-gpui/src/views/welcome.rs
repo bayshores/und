@@ -3412,6 +3412,16 @@ impl ShellWindow {
             },
         );
 
+        // The agent a copied note is for: the one that explained this
+        // project, else the one chosen in the settings.
+        let explained_by = self.parts.picture(&proj.root).and_then(|picture| {
+            picture
+                .features
+                .as_ref()
+                .map(|features| features.said.explained.agent.clone())
+        });
+        let note_agent =
+            crate::theme::note_agent(explained_by.as_deref(), &cx.global::<ThemeStore>().settings);
         let diff_sheet_el = proj.changes.impact.as_ref().and_then(|impact| {
             let selected = proj
                 .changes
@@ -3420,6 +3430,7 @@ impl ShellWindow {
                 .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))?;
 
             let weak_copy = cx.weak_entity();
+            let copied_into = note_agent.clone();
             let weak_list = cx.weak_entity();
             let weak_map = cx.weak_entity();
             let weak_open = cx.weak_entity();
@@ -3431,15 +3442,17 @@ impl ShellWindow {
                     impact,
                     selected,
                     copied_notice: proj.changes.copied_notice.as_deref(),
+                    agent: &note_agent,
                     theme,
                 },
                 DiffSheetActions {
                     on_copy_claude_note: Rc::new(move |note, _window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(note.clone()));
+                        let pasted_into = copied_into.clone();
                         let _ = weak_copy.update(cx, |this, cx| {
                             if let Some(proj) = this.project.as_mut() {
                                 proj.changes.copied_notice =
-                                    Some("copied, paste it into Claude Code".to_string());
+                                    Some(format!("copied, paste it into {pasted_into}"));
                                 cx.notify();
                             }
                         });
