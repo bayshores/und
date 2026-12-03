@@ -3242,29 +3242,35 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if bare {
         keys.clear();
     }
-    // What acts on a chosen block stands beside that block, not in the
-    // row: its code, and while places are found, pinning it for an agent.
-    let aside_block: Option<BlockRef> = if following.is_some() || bare {
+    // What acts on a chosen block or bridge stands beside it, not in the
+    // row: a block's code, pinning it for an agent while places are
+    // found, and following a bridge's request (beside its label).
+    let aside_on: Option<Target> = if following.is_some() || bare {
         None
     } else if let Some(found) = found {
         found.chosen_place().and_then(|place| match place.on {
-            StopOn::Block(at) => Some(at),
+            StopOn::Block(at) => Some(Target::Block(at)),
             _ => None,
         })
     } else if explained.is_none() && commands.is_none() {
         match mode.selected {
-            Some(Target::Block(at)) => Some(at),
+            Some(target @ Target::Block(_)) => Some(target),
+            Some(target @ Target::Bridge(_)) if mode.can_follow => Some(target),
             _ => None,
         }
     } else {
         None
     };
     let mut aside: Vec<ActionKey> = Vec::new();
-    if aside_block.is_some() {
+    if aside_on.is_some() {
         let beside = |key: &ActionKey| {
             matches!(
                 key,
-                ActionKey::Open | ActionKey::OpenFound | ActionKey::Pin | ActionKey::Unpin
+                ActionKey::Open
+                    | ActionKey::OpenFound
+                    | ActionKey::Pin
+                    | ActionKey::Unpin
+                    | ActionKey::FollowThis
             )
         };
         aside = keys.iter().copied().filter(beside).collect();
@@ -4744,15 +4750,35 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     hits.retain(|hit| !matches!(hit.target, Target::Key(key) if unseen.contains(&key)));
 
-    // Beside the chosen block: where it covers no name and keeps its
-    // room, within reach of the block, else farther off.
-    if let (Some(at), false) = (aside_block, aside.is_empty()) {
-        let mine = |what: Thing| what == Thing::Block(at) || what == Thing::BlockName(at);
+    // Beside the chosen block or bridge's label: where it covers no name
+    // and keeps its room, within reach of it, else farther off.
+    if let (Some(on), false) = (aside_on, aside.is_empty()) {
+        let (own, at) = match on {
+            Target::Block(at) => (Thing::Block(at), Some(at)),
+            Target::Bridge(b) => (Thing::Tag(b), None),
+            _ => unreachable!("a block or a bridge"),
+        };
+        let mine = |what: Thing| what == own || at.is_some_and(|at| what == Thing::BlockName(at));
         let rect = ops
             .iter()
-            .filter(|op| op.what() == Thing::Block(at))
+            .filter(|op| op.what() == own)
             .filter_map(|op| op_bounds(op, measure))
             .reduce(|a, b| union(&a, &b));
+        if rect.is_none() {
+            // Nothing to stand beside: the buttons keep to the row.
+            for plan in aside.iter().map(|&key| ButtonPlan::plain(key, measure)) {
+                button_ops(
+                    &mut ops,
+                    &plan,
+                    LEFT,
+                    row_y,
+                    (1.0, 0.0),
+                    &buttons_now,
+                    measure,
+                );
+                hits.push(plan.hit(LEFT, row_y));
+            }
+        }
         if let Some(rect) = rect {
             let mut kinds: [Vec<Mark>; 3] = Default::default();
             for op in &ops {
@@ -4811,7 +4837,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             let mut stepped: Vec<Thing> = Vec::new();
             for op in &ops {
                 if let Thing::Block(other) = op.what() {
-                    if other != at
+                    if Some(other) != at
                         && op_bounds(op, measure)
                             .is_some_and(|b| under.iter().any(|c| overlaps(c, &b, 0.0)))
                         && !stepped.contains(&Thing::Block(other))
@@ -6851,7 +6877,7 @@ mod tests {
     /// What the buttons beside a chosen block must keep off: every name
     /// and tag, and every other block that is not stepped back. Returns
     /// what they cover.
-    fn covered_by_buttons(frame: &Frame, at: BlockRef, keys: &[ActionKey]) -> Vec<String> {
+    fn covered_by_buttons(frame: &Frame, own: Target, keys: &[ActionKey]) -> Vec<String> {
         let mut covered = Vec::new();
         for op in &frame.ops {
             let DrawOp::Button {
@@ -6867,7 +6893,8 @@ mod tests {
             let shape = drawing.ring.bounds;
             for other in &frame.ops {
                 let hit = match other.what() {
-                    Thing::BlockName(of) | Thing::Block(of) if of == at => false,
+                    Thing::BlockName(of) | Thing::Block(of) if own == Target::Block(of) => false,
+                    Thing::Tag(of) if own == Target::Bridge(of) => false,
                     // A block the buttons lie over steps back; it is not
                     // covered while it is drawn faint.
                     Thing::Block(_) => {
@@ -6975,7 +7002,7 @@ mod tests {
                     faults.push(format!("block {n} in {room:?}: one code button"));
                 }
                 faults.extend(
-                    covered_by_buttons(&frame, at, &[ActionKey::Open])
+                    covered_by_buttons(&frame, Target::Block(at), &[ActionKey::Open])
                         .into_iter()
                         .map(|line| format!("block {n} in {room:?}: {line}")),
                 );
@@ -7016,7 +7043,7 @@ mod tests {
                         }
                     }
                     faults.extend(
-                        covered_by_buttons(&frame, at, &[ActionKey::OpenFound, pin])
+                        covered_by_buttons(&frame, Target::Block(at), &[ActionKey::OpenFound, pin])
                             .into_iter()
                             .map(|line| format!("block {n} found in {room:?}: {line}")),
                     );
@@ -7063,6 +7090,68 @@ mod tests {
                     room,
                     colors().canvas,
                     &format!("block {n} chosen in {room:?}"),
+                ));
+            }
+        }
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    #[test]
+    fn the_follow_button_of_a_chosen_bridge_stands_beside_its_label() {
+        let picture = picture();
+        let bridges = picture.scene.bridges.len();
+        assert!(bridges >= 4, "{bridges} bridges");
+        let mut faults = Vec::new();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            for b in 0..bridges {
+                let frame = frame_selecting(&picture, Some(Target::Bridge(b)), None, room);
+                let what = format!("bridge {b} in {room:?}");
+                let follow = frame.ops.iter().find_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(ActionKey::FollowThis),
+                    } => Some(drawing.ring.bounds),
+                    _ => None,
+                });
+                let Some(follow) = follow else {
+                    faults.push(format!("{what}: no follow button"));
+                    continue;
+                };
+                // Its label is the bridge's tag; the button is within reach.
+                let tag = frame
+                    .ops
+                    .iter()
+                    .filter(|op| op.what() == Thing::Tag(b))
+                    .filter_map(|op| op_bounds(op, &CharMeasure))
+                    .reduce(|a, b| union(&a, &b))
+                    .expect("the bridge has its tag");
+                let dx = (tag.origin.x - (follow.origin.x + follow.size.width))
+                    .max(follow.origin.x - (tag.origin.x + tag.size.width))
+                    .max(0.0);
+                let dy = (tag.origin.y - (follow.origin.y + follow.size.height))
+                    .max(follow.origin.y - (tag.origin.y + tag.size.height))
+                    .max(0.0);
+                if dx.max(dy) > 4.0 * BLOCK_KEYS_REACH + BLOCK_KEYS_ROOM {
+                    faults.push(format!(
+                        "{what}: the button is {:.0} px from the label",
+                        dx.max(dy)
+                    ));
+                }
+                // Not in the row at the bottom left.
+                if follow.origin.y > room.1 - 70.0 {
+                    faults.push(format!("{what}: the button is in the bottom row"));
+                }
+                faults.extend(
+                    covered_by_buttons(&frame, Target::Bridge(b), &[ActionKey::FollowThis])
+                        .into_iter()
+                        .map(|line| format!("{what}: {line}")),
+                );
+                faults.extend(crate::canvas::parts_buttons::button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors().canvas,
+                    &what,
                 ));
             }
         }

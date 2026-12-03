@@ -1898,6 +1898,11 @@ mod tests {
                         state.start_following(bridge);
                     }
                 }
+                ActionKey::FollowThis => {
+                    if let Some(Target::Bridge(bridge)) = state.selected {
+                        state.start_following(bridge);
+                    }
+                }
                 ActionKey::Next => {
                     state.step(1);
                 }
@@ -1990,6 +1995,17 @@ mod tests {
                 reel.hold(&mut state, root, 1.0);
                 reel.click(&mut state, root, 0.25);
                 reel.hold(&mut state, root, 1.0);
+                // A chosen bridge: its follow button stands beside its
+                // label, and a click follows its request.
+                state.selected = Some(Target::Bridge(1));
+                reel.until(&mut state, root, ActionKey::FollowThis);
+                let at = reel
+                    .centre(&state, ActionKey::FollowThis)
+                    .expect("its follow button");
+                reel.glide(&mut state, root, at, 0.7);
+                reel.hold(&mut state, root, 1.0);
+                reel.click(&mut state, root, 0.25);
+                reel.hold(&mut state, root, 2.0);
             }
         };
 
