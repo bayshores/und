@@ -1265,11 +1265,84 @@ fn one_click_does_the_main_thing_of_a_bridge_and_of_a_block(cx: &mut TestAppCont
             for _ in 0..4 {
                 step(cx);
             }
-            assert!(
-                selected(&window, cx).is_some(),
-                "one click on block {block:?} ({file}) shows its code at {width}"
+            assert_eq!(
+                selected(&window, cx).as_deref(),
+                Some(file.as_str()),
+                "one click on block {block:?} shows its own file at {width}"
             );
         }
     }
+    drop(window);
+}
+
+/// Clicks on one block after another, as a person does, with nothing
+/// cleared between them: each click shows the file of the block that was
+/// clicked, however soon it follows the one before.
+#[gpui::test]
+fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("blocks-in-a-row");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    let scan = |window: &ShellWindow| {
+        let mut found: Vec<(und_core::layout_parts::BlockRef, gpui::Point<gpui::Pixels>)> =
+            Vec::new();
+        for y in (0..800).step_by(6) {
+            for x in (0..1280).step_by(6) {
+                let at = gpui::point(gpui::px(x as f32), gpui::px(y as f32));
+                if let Some(Target::Block(b)) = window.parts.target_at(at) {
+                    if !found.iter().any(|(seen, _)| *seen == b) {
+                        found.push((b, at));
+                    }
+                }
+            }
+        }
+        found
+    };
+    let mut clicked = 0;
+    for round in 0..12 {
+        // What is where now, as the last frame drew it.
+        let blocks = window.read_with(cx, |window, _| scan(window));
+        let (block, place) = blocks[round % blocks.len()];
+        let file = window.read_with(cx, |window, _| {
+            let root = window.project.as_ref().unwrap().root.clone();
+            let picture = window.parts.picture(&root).unwrap();
+            picture.words.file_ids[block.ground][block.slab].clone()
+        });
+        if round % 2 == 1 {
+            // Pressed, then the sheet that shows a file slides out and moves
+            // the picture, then let go: the click is on what was pressed.
+            cx.simulate_mouse_down(place, gpui::MouseButton::Left, Modifiers::none());
+            window.update(cx, |window, _| {
+                window.project.as_mut().unwrap().selected_file_id = None;
+            });
+            for _ in 0..8 {
+                step(cx);
+            }
+            cx.simulate_mouse_up(place, gpui::MouseButton::Left, Modifiers::none());
+        } else {
+            cx.simulate_click(place, Modifiers::none());
+        }
+        for _ in 0..2 {
+            step(cx);
+        }
+        let shown = selected(&window, cx);
+        assert_eq!(
+            shown.as_deref(),
+            Some(file.as_str()),
+            "click {round} on block {block:?} at {place:?}"
+        );
+        clicked += 1;
+    }
+    assert_eq!(clicked, 12);
     drop(window);
 }

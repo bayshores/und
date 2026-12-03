@@ -680,6 +680,10 @@ pub struct PartsState {
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
+    /// What the mouse button went down on. A click does what it was
+    /// pressed on, also when the picture moved before it was let go (a
+    /// panel sliding in or a glide).
+    pressed_on: Option<Target>,
     /// The pointer over the picture, in window coordinates.
     pub pointer: Option<Point<Pixels>>,
     /// What the pointer was on at the last move.
@@ -760,6 +764,7 @@ impl PartsState {
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
+            pressed_on: None,
             pointer: None,
             pointed: None,
             hover_feature: None,
@@ -1759,6 +1764,7 @@ impl PartsState {
 
     pub fn press_at(&mut self, position: Point<Pixels>) {
         self.drag = Some((position, position, false));
+        self.pressed_on = self.target_at(position);
         // A button goes down under the mouse button; one that cannot do
         // its action does not sink (a click on it shakes it).
         let (over, now) = (self.button_at(position), self.now_ms());
@@ -1832,8 +1838,11 @@ impl PartsState {
         let (over, now) = (self.button_at(position), self.now_ms());
         self.buttons.mouse_up(over, now);
         match self.drag.take() {
-            Some((_, _, false)) => PartsClick::Target(self.target_at(position)),
-            _ => PartsClick::Drag,
+            Some((_, _, false)) => PartsClick::Target(self.pressed_on.take()),
+            _ => {
+                self.pressed_on = None;
+                PartsClick::Drag
+            }
         }
     }
 
@@ -2345,6 +2354,41 @@ mod tests {
             Some(far),
             "pointing lights again"
         );
+    }
+
+    #[test]
+    fn a_click_does_what_it_was_pressed_on_also_when_the_picture_moved_before_it_was_let_go() {
+        use crate::canvas::parts_frame::Hit;
+        let hit = |target| Hit {
+            target,
+            area: gpui::Bounds {
+                origin: gpui::point(90.0, 90.0),
+                size: gpui::size(60.0, 40.0),
+            },
+            group: 0,
+        };
+        let (first, second) = (Target::Bridge(0), Target::Bridge(1));
+        let mut state = PartsState::new();
+        {
+            let mut memo = state.memo.borrow_mut();
+            memo.origin = Some(gpui::point(0.0, 0.0));
+            memo.hits = vec![hit(first)];
+        }
+        let at = gpui::point(gpui::px(110.0), gpui::px(105.0));
+        state.press_at(at);
+        // A panel slides in, and another thing is under the pointer now.
+        state.memo.borrow_mut().hits = vec![hit(second)];
+        assert_eq!(state.target_at(at), Some(second));
+        assert_eq!(
+            state.release(at),
+            PartsClick::Target(Some(first)),
+            "the click is on what the mouse button went down on"
+        );
+        // A press on nothing is a click on nothing.
+        state.memo.borrow_mut().hits.clear();
+        state.press_at(at);
+        state.memo.borrow_mut().hits = vec![hit(second)];
+        assert_eq!(state.release(at), PartsClick::Target(None));
     }
 
     #[test]
