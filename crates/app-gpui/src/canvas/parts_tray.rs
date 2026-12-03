@@ -26,18 +26,18 @@ pub const INSET: f32 = 16.0;
 pub const RADIUS: f32 = 12.0;
 /// Room inside the tray, between the well and the buttons, and inside the
 /// well.
-const PAD: f32 = 20.0;
+const PAD: f32 = 14.0;
 const COLUMN_GAP: f32 = 28.0;
-const WELL_PAD: f32 = 12.0;
-/// The room the back and next buttons take at the tray's left end: two
-/// 40 px circles and their gap.
+const WELL_PAD: f32 = 9.0;
+/// The room back and next take at the tray's left end when they are two
+/// 40 px circles and their gap; the frame passes the real width.
 pub const BUTTONS_WIDTH: f32 = 2.0 * 40.0 + 12.0;
 /// The code.
 pub const CODE_SIZE: f32 = 15.0;
-pub const CODE_ROW: f32 = 24.0;
+pub const CODE_ROW: f32 = 22.0;
 /// The file's place, on its own row at the well's top.
 const PLACE_SIZE: f32 = 14.0;
-const PLACE_ROW: f32 = 22.0;
+const PLACE_ROW: f32 = 20.0;
 /// The well's left edge in the step's side color.
 const EDGE_WIDTH: f32 = 3.0;
 /// Lines before and after the step's line.
@@ -105,7 +105,6 @@ impl CodeLine {
 #[derive(Clone, Debug)]
 pub struct TrayContent {
     pub lines: Vec<CodeLine>,
-    pub line: u32,
     pub place: String,
     pub side: Hsla,
     pub width: f32,
@@ -220,7 +219,13 @@ fn number_width(measure: &dyn Measure) -> f32 {
 }
 
 /// What the tray shows for stop `stop` of `way`, and its size.
-pub fn content(way: &Way, stop: usize, colors: &PartsColors, measure: &dyn Measure) -> TrayContent {
+pub fn content(
+    way: &Way,
+    stop: usize,
+    buttons: f32,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> TrayContent {
     let s = &way.stops[stop];
     let lines = code_lines(&s.path, &s.code, s.line);
     let place = format!("{}:{}", s.path, s.line);
@@ -233,9 +238,8 @@ pub fn content(way: &Way, stop: usize, colors: &PartsColors, measure: &dyn Measu
         .max(2.0 * WELL_PAD + place_w)
         + 8.0;
     TrayContent {
-        line: s.line,
         side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
-        width: 2.0 * PAD + BUTTONS_WIDTH + COLUMN_GAP + well_w,
+        width: 2.0 * PAD + buttons + COLUMN_GAP + well_w,
         height: 2.0 * PAD
             + 2.0 * WELL_PAD
             + PLACE_ROW
@@ -259,28 +263,28 @@ pub fn tray_box(width: f32, height: f32, room: (f32, f32)) -> Bounds<f32> {
 /// whole walk, so it does not move between steps.
 pub fn tallest(way: &Way, colors: &PartsColors, measure: &dyn Measure) -> f32 {
     (0..way.stops.len())
-        .map(|n| content(way, n, colors, measure).height)
+        .map(|n| content(way, n, BUTTONS_WIDTH, colors, measure).height)
         .fold(0.0, f32::max)
 }
 
-/// Where the parts of the tray go in `r`: the buttons' middles (back,
-/// then next), the well, and the middle line of the first code row that
-/// the buttons share.
+/// Where the parts of the tray go in `r` with `buttons` of room for the
+/// buttons: the buttons' left end and the middle line they share with the
+/// first code row, and the well.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrayPlaces {
-    pub back: Pt,
-    pub next: Pt,
+    pub buttons_left: f32,
+    pub row: f32,
     pub well: Bounds<f32>,
 }
 
-pub fn places(r: Bounds<f32>) -> TrayPlaces {
+pub fn places(r: Bounds<f32>, buttons: f32) -> TrayPlaces {
     let top = r.origin.y + PAD;
     let first_row = top + WELL_PAD + PLACE_ROW + CODE_ROW / 2.0;
     let left = r.origin.x + PAD;
-    let well_x = left + BUTTONS_WIDTH + COLUMN_GAP;
+    let well_x = left + buttons + COLUMN_GAP;
     TrayPlaces {
-        back: point(left + 20.0, first_row),
-        next: point(left + 40.0 + 12.0 + 20.0, first_row),
+        buttons_left: left,
+        row: first_row,
         well: Bounds {
             origin: point(well_x, top),
             size: size(
@@ -294,9 +298,10 @@ pub fn places(r: Bounds<f32>) -> TrayPlaces {
 /// The well and its contents in `r` at `alpha`: the dark well, the edge in
 /// the step's side color, the place, the active line's number, the bar
 /// behind it, and the code. The buttons are drawn by the caller at
-/// `places(r)`.
+/// `places(r, buttons)`.
 pub fn inside_ops(
     r: Bounds<f32>,
+    buttons: f32,
     content: &TrayContent,
     alpha: f32,
     colors: &PartsColors,
@@ -308,13 +313,13 @@ pub fn inside_ops(
         return ops;
     }
     let a = |c: Hsla| c.opacity(alpha);
-    let well = places(r).well;
+    let well = places(r, buttons).well;
     ops.push(DrawOp::Rect {
         bounds: well,
         radius: 8.0,
         fill: a(colors.canvas.opacity(0.55)),
         border: None,
-        what: Thing::PanelBand,
+        what: Thing::Tray,
     });
     ops.push(DrawOp::Rect {
         bounds: Bounds {
@@ -402,6 +407,102 @@ pub fn inside_ops(
         }
     }
     ops
+}
+
+/// A rounded rectangle as corners, clockwise on a screen.
+fn rounded(r: Bounds<f32>, radius: f32) -> Vec<Pt> {
+    let radius = radius
+        .min(r.size.width / 2.0)
+        .min(r.size.height / 2.0)
+        .max(0.0);
+    let (x0, y0) = (r.origin.x, r.origin.y);
+    let (x1, y1) = (x0 + r.size.width, y0 + r.size.height);
+    let corners = [
+        (point(x1 - radius, y0 + radius), -90.0_f32),
+        (point(x1 - radius, y1 - radius), 0.0),
+        (point(x0 + radius, y1 - radius), 90.0),
+        (point(x0 + radius, y0 + radius), 180.0),
+    ];
+    let mut out = Vec::new();
+    for (c, from) in corners {
+        for i in 0..=8 {
+            let a = (from + 90.0 * i as f32 / 8.0).to_radians();
+            out.push(point(c.x + radius * a.cos(), c.y + radius * a.sin()));
+        }
+    }
+    out
+}
+
+/// The tray's glass over what is drawn so far (`ops`), as the buttons'
+/// glass (#311): a soft shadow, the picture under it drawn again a little
+/// larger and brighter, a faint tint, and a hairline rim brighter toward
+/// the light (top left).
+pub fn glass_ops(
+    ops: &mut Vec<DrawOp>,
+    r: Bounds<f32>,
+    radius: f32,
+    opacity: f32,
+    colors: &PartsColors,
+) {
+    if opacity <= 0.0 || r.size.width < 1.0 || r.size.height < 1.0 {
+        return;
+    }
+    for i in 0..5 {
+        let grow = 2.0 * i as f32;
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(r.origin.x - grow, r.origin.y + 4.0 - grow),
+                size: size(r.size.width + 2.0 * grow, r.size.height + 2.0 * grow),
+            },
+            radius: radius + grow,
+            fill: Hsla {
+                a: 0.07 * (1.0 - i as f32 / 5.0) * opacity,
+                ..colors.buttons.shadow
+            },
+            border: None,
+            what: Thing::Tray,
+        });
+    }
+    let outline = rounded(r, radius);
+    let lens = crate::canvas::draw::lens::lens_ops(
+        ops,
+        &outline,
+        middle(r),
+        colors.canvas,
+        colors.white,
+        opacity,
+        Thing::Tray,
+    );
+    ops.extend(lens);
+    ops.push(DrawOp::Polygon {
+        points: outline.clone(),
+        fill: colors.white.opacity(0.035 * opacity),
+        edge: None,
+        what: Thing::Tray,
+    });
+    let n = outline.len();
+    for k in 0..n {
+        let (a, b) = (outline[k], outline[(k + 1) % n]);
+        let (nx, ny) = (b.y - a.y, -(b.x - a.x));
+        let len = nx.hypot(ny).max(0.001);
+        let toward = (nx / len) * -0.6 + (ny / len) * -0.8;
+        let light = 0.10 + 0.55 * toward.max(0.0).powf(1.6) + 0.18 * (-toward).max(0.0).powf(2.2);
+        ops.push(DrawOp::Line {
+            from: a,
+            to: b,
+            width: 1.0,
+            color: colors.white.opacity(light * opacity),
+            what: Thing::Tray,
+        });
+    }
+}
+
+/// What the frame needs to move the tray: how long ago following began,
+/// and after "done" the way and stop left and how long ago.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrayMode<'a> {
+    pub since_begin: Option<f32>,
+    pub leaving: Option<(&'a Way, usize, f32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -522,25 +623,6 @@ pub fn resize(from: Bounds<f32>, to: Bounds<f32>, t: f32) -> Bounds<f32> {
     }
 }
 
-/// The title to show during a "Motion: Less" crossfade: the old one until
-/// half way, then the new one; never both.
-pub fn less_title_is_new(t_since_change: f32) -> bool {
-    t_since_change >= LESS_FADE / 2.0
-}
-
-/// The opacity of the title shown during that crossfade: out to 0 at half
-/// way, then in.
-pub fn less_title_alpha(t_since_change: f32) -> f32 {
-    let half = LESS_FADE / 2.0;
-    if t_since_change >= LESS_FADE {
-        1.0
-    } else if t_since_change < half {
-        1.0 - t_since_change / half
-    } else {
-        (t_since_change - half) / half
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,7 +693,7 @@ mod tests {
         let measure = FontMeasure::new(&fonts_folder());
         for (name, way) in ways() {
             for stop in 0..way.stops.len() {
-                let c = content(&way, stop, &colors, &measure);
+                let c = content(&way, stop, BUTTONS_WIDTH, &colors, &measure);
                 let place = format!("{name} stop {stop}");
                 assert!(c.lines.iter().filter(|l| l.lit).count() == 1, "{place}");
                 assert!(c.lines.len() <= 2 * AROUND as usize + 1, "{place}");
@@ -631,8 +713,8 @@ mod tests {
                     let left = r.origin.x;
                     let right = room.0 - (r.origin.x + r.size.width);
                     assert!((left - right).abs() < 0.5, "{place}: centered");
-                    let ops = inside_ops(r, &c, 1.0, &colors, &code, &measure);
-                    let well = places(r).well;
+                    let ops = inside_ops(r, BUTTONS_WIDTH, &c, 1.0, &colors, &code, &measure);
+                    let well = places(r, BUTTONS_WIDTH).well;
                     let texts: Vec<(Thing, Bounds<f32>)> = ops
                         .iter()
                         .filter_map(|op| text_box(op, &measure).map(|b| (op.what(), b)))
@@ -658,9 +740,9 @@ mod tests {
                         }
                     }
                     // The buttons stand left of the well, inside the tray.
-                    let p = places(r);
-                    assert!(p.back.x < p.next.x && p.next.x + 20.0 < well.origin.x);
-                    assert!(p.back.x - 20.0 >= r.origin.x);
+                    let p = places(r, BUTTONS_WIDTH);
+                    assert!(p.buttons_left + BUTTONS_WIDTH < well.origin.x);
+                    assert!(p.buttons_left >= r.origin.x);
                 }
             }
         }
@@ -691,18 +773,267 @@ mod tests {
         assert_eq!(resize(tray, next, 0.0), tray);
     }
 
-    #[test]
-    fn with_motion_less_the_two_titles_never_show_together() {
-        let mut t = 0.0;
-        while t <= LESS_FADE + 0.02 {
-            let alpha = less_title_alpha(t);
-            assert!((0.0..=1.0).contains(&alpha));
-            if less_title_is_new(t) {
-                assert!(t >= LESS_FADE / 2.0);
-            }
-            t += 1.0 / 120.0;
+    /// The frame of `picture` while its way at `bridge` is followed at
+    /// `stop`, `begun` seconds after following began, or after "done"
+    /// when `leaving`.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_of(
+        picture: &crate::canvas::parts::PartsPicture,
+        bridge: usize,
+        stop: usize,
+        room: (f32, f32),
+        begun: f32,
+        leaving: bool,
+        reduce_motion: bool,
+        measure: &dyn Measure,
+    ) -> crate::canvas::parts_frame::Frame {
+        use crate::canvas::parts_follow::Following;
+        use crate::canvas::parts_frame::{build_frame, FrameInput, PartsMode, FIRST_CAMERA};
+        let colors = colors();
+        let way = picture.ways[bridge].as_ref().unwrap();
+        let commands = picture
+            .commands
+            .as_ref()
+            .map(|commands| &commands.pages[commands.page].said);
+        build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    following: (!leaving).then_some(Following {
+                        way,
+                        stop,
+                        since: 30.0,
+                        came_from: None,
+                    }),
+                    commands,
+                    tray: TrayMode {
+                        since_begin: (!leaving).then_some(begun),
+                        leaving: leaving.then_some((way, stop, begun)),
+                    },
+                    ..Default::default()
+                },
+            },
+            measure,
+        )
+    }
+
+    /// The box of what `what` draws.
+    fn drawn_box(
+        frame: &crate::canvas::parts_frame::Frame,
+        what: impl Fn(Thing) -> bool,
+        measure: &dyn Measure,
+    ) -> Option<Bounds<f32>> {
+        let mut out: Option<Bounds<f32>> = None;
+        for op in frame.ops.iter().filter(|op| what(op.what())) {
+            let b = match op {
+                DrawOp::Polygon { points, .. } => {
+                    let (mut lo, mut hi) = (points[0], points[0]);
+                    for p in points {
+                        lo = point(lo.x.min(p.x), lo.y.min(p.y));
+                        hi = point(hi.x.max(p.x), hi.y.max(p.y));
+                    }
+                    Bounds {
+                        origin: lo,
+                        size: size(hi.x - lo.x, hi.y - lo.y),
+                    }
+                }
+                _ => match text_box(op, measure) {
+                    Some(b) => b,
+                    None => continue,
+                },
+            };
+            out = Some(match out {
+                None => b,
+                Some(a) => {
+                    let lo = point(a.origin.x.min(b.origin.x), a.origin.y.min(b.origin.y));
+                    let hi = point(
+                        (a.origin.x + a.size.width).max(b.origin.x + b.size.width),
+                        (a.origin.y + a.size.height).max(b.origin.y + b.size.height),
+                    );
+                    Bounds {
+                        origin: lo,
+                        size: size(hi.x - lo.x, hi.y - lo.y),
+                    }
+                }
+            });
         }
-        assert_eq!(less_title_alpha(LESS_FADE / 2.0), 0.0);
-        assert_eq!(less_title_alpha(LESS_FADE), 1.0);
+        out
+    }
+
+    /// The pictures and ways of the whole-frame tests: the sample's first
+    /// request, and the first command of `fixtures/cli-rust` and of und.
+    fn followed() -> Vec<(String, crate::canvas::parts::PartsPicture, usize)> {
+        let (_, sample) = crate::canvas::parts::sample::picture("tray-frames");
+        let mut out = vec![(
+            "sample".to_string(),
+            sample.clone(),
+            sample.first_way().unwrap(),
+        )];
+        for name in ["cli-rust", "und"] {
+            let root = crate::canvas::parts_commands::tests::folder(name);
+            let picture = crate::canvas::parts_commands::tests::picture_of(&root, name);
+            let first = picture.first_way().unwrap();
+            out.push((name.to_string(), picture, first));
+        }
+        out
+    }
+
+    #[test]
+    fn the_tray_covers_no_block_name_or_flag_and_the_sentence_is_the_title() {
+        use crate::canvas::parts_frame::ActionKey;
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        for (name, picture, bridge) in followed() {
+            let way = picture.ways[bridge].as_ref().unwrap();
+            for room in [(1280.0_f32, 800.0_f32), (1424.0, 838.0)] {
+                for stop in 0..way.stops.len() {
+                    let frame =
+                        frame_of(&picture, bridge, stop, room, 30.0, false, false, &measure);
+                    let place = format!("{name} {room:?} stop {stop}");
+                    let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure)
+                        .unwrap_or_else(|| panic!("{place}: a tray"));
+                    // Centered, inside the window, the picture keeps its width.
+                    let right = room.0 - (tray.origin.x + tray.size.width);
+                    assert!((tray.origin.x - right).abs() < 1.0, "{place}: centered");
+                    assert!(tray.origin.y + tray.size.height <= room.1 - INSET + 1.0);
+                    // Nothing of the picture under it.
+                    for op in &frame.ops {
+                        let covered = matches!(
+                            op.what(),
+                            Thing::Block(_)
+                                | Thing::BlockName(_)
+                                | Thing::FileName(_)
+                                | Thing::GroundName(_)
+                                | Thing::Flag(_)
+                                | Thing::Sign(_)
+                        );
+                        if !covered {
+                            continue;
+                        }
+                        let b = match op {
+                            DrawOp::Polygon { points, .. } => {
+                                let ys = points.iter().map(|p| p.y);
+                                let xs = points.iter().map(|p| p.x);
+                                let (x0, x1) = (
+                                    xs.clone().fold(f32::MAX, f32::min),
+                                    xs.fold(f32::MIN, f32::max),
+                                );
+                                let (y0, y1) = (
+                                    ys.clone().fold(f32::MAX, f32::min),
+                                    ys.fold(f32::MIN, f32::max),
+                                );
+                                Bounds {
+                                    origin: point(x0, y0),
+                                    size: size(x1 - x0, y1 - y0),
+                                }
+                            }
+                            DrawOp::Ellipse { center, rx, ry, .. } => Bounds {
+                                origin: point(center.x - rx, center.y - ry),
+                                size: size(2.0 * rx, 2.0 * ry),
+                            },
+                            DrawOp::Rect { bounds, .. } => *bounds,
+                            _ => match text_box(op, &measure) {
+                                Some(b) => b,
+                                None => continue,
+                            },
+                        };
+                        assert!(!meet(&tray, &b), "{place}: the tray covers {:?}", op.what());
+                    }
+                    // The sentence is the title.
+                    let title: String = frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            DrawOp::Text {
+                                text,
+                                what: Thing::TopLine,
+                                ..
+                            } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect();
+                    let said: String = crate::canvas::parts_follow::sentence(way, stop, &colors)
+                        .iter()
+                        .map(|piece| piece.text().to_string())
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect();
+                    assert_eq!(title, said, "{place}");
+                    // Back and the next button stand in the tray, back first.
+                    let buttons: Vec<(ActionKey, Bounds<f32>)> = frame
+                        .ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            DrawOp::Button {
+                                drawing,
+                                what: Thing::Key(key),
+                            } => Some((*key, drawing.ring.bounds)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        buttons.first().map(|b| b.0),
+                        Some(ActionKey::Back),
+                        "{place}"
+                    );
+                    for (key, b) in &buttons {
+                        assert!(inside(b, &tray), "{place}: {key:?} out of the tray");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tray_flows_in_and_back_and_with_motion_less_only_fades() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let (_, picture) = crate::canvas::parts::sample::picture("tray-motion");
+        let bridge = picture.first_way().unwrap();
+        let room = (1424.0, 838.0);
+        let tray_of = |begun: f32, leaving: bool, rm: bool| {
+            let frame = frame_of(&picture, bridge, 0, room, begun, leaving, rm, &measure);
+            let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure);
+            let code = frame
+                .ops
+                .iter()
+                .any(|op| matches!(op, DrawOp::Text { what: Thing::PanelCode, color, .. } if color.a > 0.0));
+            (tray, code)
+        };
+        let (rest, code) = tray_of(30.0, false, false);
+        let rest = rest.unwrap();
+        assert!(code);
+        // At first a small drop, the code not yet in it.
+        let (drop, code) = tray_of(0.05, false, false);
+        let drop = drop.unwrap();
+        assert!(drop.size.width < rest.size.width / 2.0, "{drop:?}");
+        assert!(!code, "the code waits for the tray to land");
+        // Landed: the tray's own box.
+        let (landed, _) = tray_of(MORPH_IN + CODE_IN + 0.01, false, false);
+        let landed = landed.unwrap();
+        assert!((landed.size.width - rest.size.width).abs() < 1.0);
+        // After "done" it flows back and is gone.
+        let (going, _) = tray_of(0.2, true, false);
+        assert!(going.unwrap().size.width < rest.size.width);
+        assert!(tray_of(MORPH_OUT + 0.01, true, false).0.is_none());
+        // Motion: Less: the tray is where it rests from the first frame on,
+        // fading in; no drop.
+        let (faded, _) = tray_of(0.0, false, true);
+        if let Some(faded) = faded {
+            assert!((faded.size.width - rest.size.width).abs() < 1.0);
+        }
+        let (half, _) = tray_of(LESS_FADE / 2.0, false, true);
+        assert!((half.unwrap().size.width - rest.size.width).abs() < 1.0);
     }
 }

@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use gpui::{point, size, Bounds, FontWeight, Hsla};
+use gpui::{point, FontWeight, Hsla};
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene, SlabRef};
 use und_core::request_chain::Leads;
 use und_core::requests::{RequestStatus, Requests};
@@ -22,7 +22,7 @@ use crate::anim::{ease_out_cubic, lerp};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::draw::Faces;
 use crate::canvas::parts_frame::{
-    brighten, lay_out, mix, request_words, text_ops, DrawOp, Measure, PartsColors, Piece, Thing,
+    brighten, mix, request_words, DrawOp, Measure, PartsColors, Piece, Thing,
 };
 
 /// Where a stop stands on the picture.
@@ -455,54 +455,6 @@ pub fn walks_of(
         .collect()
 }
 
-/// "upload a video" from "uploading a video": the feature's name as what
-/// a person does. An -ing word after "and" or "or" turns too: "open and
-/// save a store". `None` when the name does not start with an -ing word.
-pub fn doing(name: &str) -> Option<String> {
-    let name = name.trim().to_lowercase();
-    let mut words = name.split(' ');
-    let mut said = vec![verb_of(words.next()?)?];
-    let mut joined = false;
-    for word in words {
-        said.push(match verb_of(word) {
-            Some(verb) if joined => verb,
-            _ => word.to_string(),
-        });
-        joined = word == "and" || word == "or";
-    }
-    Some(said.join(" "))
-}
-
-/// "save" from "saving", or `None` for a word that does not end in -ing.
-fn verb_of(word: &str) -> Option<String> {
-    let stem = word.strip_suffix("ing").filter(|stem| stem.len() >= 2)?;
-    let bytes = stem.as_bytes();
-    let n = bytes.len();
-    let vowel = |c: u8| b"aeiou".contains(&c);
-    let last = bytes[n - 1];
-    Some(
-        if n >= 3 && last == bytes[n - 2] && !b"lsz".contains(&last) {
-            // "running" -> "run", "stopping" -> "stop".
-            stem[..n - 1].to_string()
-        } else if b"vc".contains(&last) || stem.ends_with("us") {
-            // "saving" -> "save", "placing" -> "place", "using" -> "use".
-            format!("{stem}e")
-        } else if n >= 3
-            && !vowel(last)
-            && vowel(bytes[n - 2])
-            && !vowel(bytes[n - 3])
-            && !b"wxyrn".contains(&last)
-            && !stem.ends_with("it")
-        {
-            // "making" -> "make", "deleting" -> "delete"; "upload", "open",
-            // "edit" keep their ending.
-            format!("{stem}e")
-        } else {
-            stem.to_string()
-        },
-    )
-}
-
 /// The request being followed, at one moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Following<'a> {
@@ -682,45 +634,6 @@ pub fn name_color(look: Look, colors: &PartsColors) -> Hsla {
     }
 }
 
-const LINE_SIZE: f32 = 26.0;
-
-/// The top line while following: "what happens when the web app sends
-/// POST /scans"; on a command, "what happens when you run und scan".
-pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Vec<Piece> {
-    let way = following.way;
-    if let WaySource::Command(_) = way.source {
-        return vec![
-            Piece::plain("what happens when you run", colors.text, LINE_SIZE).bold(),
-            Piece::plain(&way.title, colors.bridge_word, LINE_SIZE)
-                .bold()
-                .mono()
-                .whole(),
-        ];
-    }
-    if let WaySource::Feature(_) = way.source {
-        // "what happens when you upload a video", or the feature's name.
-        return match doing(&way.title) {
-            Some(doing) => vec![Piece::plain(
-                &format!("what happens when you {doing}"),
-                colors.text,
-                LINE_SIZE,
-            )
-            .bold()],
-            None => vec![Piece::plain(&way.title, colors.text, LINE_SIZE).bold()],
-        };
-    }
-    // "what happens when the web app sends POST /scans", the names in
-    // their colors.
-    vec![
-        Piece::plain("what happens when the", colors.text, LINE_SIZE).bold(),
-        Piece::plain("web app", colors.part_color(GroundSide::Sends), LINE_SIZE).bold(),
-        Piece::plain("sends", colors.text, LINE_SIZE).bold(),
-        Piece::plain(&way.title, colors.bridge_word, LINE_SIZE)
-            .bold()
-            .whole(),
-    ]
-}
-
 /// How far a flag's disc stands above its roof, and its size.
 const FLAG_POLE: f32 = 20.0;
 const FLAG_RADIUS: f32 = 10.0;
@@ -833,31 +746,11 @@ pub fn check_flag_ops(ops: &mut Vec<DrawOp>, roof: Pt, ground: usize, colors: &P
 const KEY_DROP_FROM: f32 = 4.1;
 
 // ---------------------------------------------------------------------------
-// The reading panel
+// The step's sentence (the screen's title while a way is followed)
 // ---------------------------------------------------------------------------
 
-/// The numbers of the panel, from board A2: its inner width is that of
-/// the app's panels (`views::frame::PANEL_WIDTH`).
-const PANEL_PAD: f32 = 29.0;
-const PANEL_TOP: f32 = 34.0;
+/// The size the sentence's pieces are made at; the frame sets the title's.
 const SENTENCE_SIZE: f32 = 24.0;
-const SENTENCE_HEIGHT: f32 = 32.0;
-const PLACE_SIZE: f32 = 14.0;
-const PLACE_GAP: f32 = 46.0;
-const CODE_GAP: f32 = 33.0;
-const CODE_SIZE: f32 = 13.5;
-const CODE_ROW: f32 = 22.0;
-const CODE_ITEM_GAP: f32 = 6.0;
-/// The mark line under the agent's sentence, and the notes under the code.
-const MARK_GAP: f32 = 8.0;
-const MARK_SIZE: f32 = 16.0;
-const MARK_ROW: f32 = 22.0;
-const NOTES_GAP: f32 = 16.0;
-const NOTE_SIZE: f32 = 15.0;
-const NOTE_ROW: f32 = 22.0;
-/// The right edge of the line numbers, and the left edge of the code.
-const NUMBER_RIGHT: f32 = 48.0;
-const CODE_LEFT: f32 = 65.0;
 
 /// The color of a name on `side`; the text color off any ground.
 fn side_color(side: Option<GroundSide>, colors: &PartsColors) -> Hsla {
@@ -1053,236 +946,6 @@ fn said_pieces(said: &str, way: &Way, colors: &PartsColors) -> Vec<Piece> {
     pieces
 }
 
-/// What the panel shows at one moment.
-pub struct PanelInput<'a> {
-    pub following: Following<'a>,
-    pub colors: &'a PartsColors,
-    /// The panel's inner width and height.
-    pub size: (f32, f32),
-    pub reduce_motion: bool,
-}
-
-/// Where a stop's code puts its lit line, for the tests.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PanelOut {
-    /// The band behind the stop's line, in the panel.
-    pub band: Option<Bounds<f32>>,
-}
-
-/// Breaks a line of code into rows that fit `width`: at a space when one
-/// is near the end, else anywhere.
-fn code_rows(text: &str, width: f32, char_width: f32) -> Vec<String> {
-    let most = ((width / char_width.max(1.0)).floor() as usize).max(8);
-    let chars: Vec<char> = text.chars().collect();
-    let mut rows = Vec::new();
-    let mut start = 0;
-    while chars.len() - start > most {
-        let window = &chars[start..start + most];
-        let cut = window
-            .iter()
-            .rposition(|&ch| ch == ' ')
-            .filter(|&at| at > most / 2)
-            .map_or(most, |at| at + 1);
-        rows.push(chars[start..start + cut].iter().collect());
-        start += cut;
-    }
-    rows.push(chars[start..].iter().collect());
-    rows
-}
-
-/// The panel's content for one stop, with its own alpha.
-fn stop_panel_ops(
-    ops: &mut Vec<DrawOp>,
-    way: &Way,
-    number: usize,
-    alpha: f32,
-    colors: &PartsColors,
-    room: (f32, f32),
-    measure: &dyn Measure,
-) -> Option<Bounds<f32>> {
-    if alpha <= 0.0 {
-        return None;
-    }
-    let stop = way.stops.get(number)?;
-    let pieces = sentence(way, number, colors);
-    let laid = lay_out(&pieces, room.0 - 2.0 * PANEL_PAD, SENTENCE_HEIGHT, measure);
-    text_ops(
-        ops,
-        &laid,
-        &pieces,
-        point(PANEL_PAD, PANEL_TOP),
-        |_| (alpha, 0.0),
-        Thing::PanelSentence,
-    );
-    let mut sentence_bottom = PANEL_TOP + laid.size().1;
-    // The agent's words carry the mark that says who wrote them.
-    if let (Some(agent), Some(_)) = (&way.agent, &stop.said) {
-        ops.push(DrawOp::Text {
-            text: format!("{agent} wrote this"),
-            at: point(PANEL_PAD, sentence_bottom + MARK_GAP),
-            size: MARK_SIZE,
-            line_height: MARK_ROW,
-            color: colors.accent.opacity(alpha),
-            weight: FontWeight::NORMAL,
-            mono: false,
-            halo: None,
-            what: Thing::Mark,
-        });
-        sentence_bottom += MARK_GAP + MARK_ROW;
-    }
-    let place_top = sentence_bottom + PLACE_GAP - SENTENCE_HEIGHT / 2.0;
-    ops.push(DrawOp::Text {
-        text: stop.path.clone(),
-        at: point(PANEL_PAD, place_top),
-        size: PLACE_SIZE,
-        line_height: 20.0,
-        color: colors.accent.opacity(alpha),
-        weight: FontWeight::NORMAL,
-        mono: true,
-        halo: None,
-        what: Thing::PanelPlace,
-    });
-    let char_width = measure.width("M", CODE_SIZE, FontWeight::NORMAL, true);
-    let code_width = room.0 - CODE_LEFT - PANEL_PAD * 0.7;
-    let mut y = place_top + CODE_GAP;
-    let mut band = None;
-    for (line, text) in &stop.code {
-        let rows = code_rows(text, code_width, char_width);
-        let height = rows.len() as f32 * CODE_ROW;
-        if y + height > room.1 - 12.0 {
-            break;
-        }
-        let lit = *line == stop.line;
-        if lit {
-            let bounds = Bounds {
-                origin: point(0.0, y - CODE_ITEM_GAP / 2.0 - 2.0),
-                size: size(room.0, height + CODE_ITEM_GAP + 4.0),
-            };
-            ops.push(DrawOp::Rect {
-                bounds,
-                radius: 0.0,
-                fill: colors.accent.opacity(0.13 * alpha),
-                border: None,
-                what: Thing::PanelBand,
-            });
-            band = Some(bounds);
-        }
-        let number = line.to_string();
-        let width = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
-        ops.push(DrawOp::Text {
-            text: number,
-            at: point(NUMBER_RIGHT - width, y),
-            size: CODE_SIZE,
-            line_height: CODE_ROW,
-            color: if lit {
-                colors.text
-            } else {
-                colors.text_quiet.opacity(0.6)
-            }
-            .opacity(alpha),
-            weight: FontWeight::NORMAL,
-            mono: true,
-            halo: None,
-            what: Thing::PanelCode,
-        });
-        for (k, row) in rows.iter().enumerate() {
-            if row.trim().is_empty() {
-                continue;
-            }
-            ops.push(DrawOp::Text {
-                text: row.clone(),
-                at: point(CODE_LEFT, y + k as f32 * CODE_ROW),
-                size: CODE_SIZE,
-                line_height: CODE_ROW,
-                color: if lit { colors.text } else { colors.text_quiet }.opacity(alpha),
-                weight: FontWeight::NORMAL,
-                mono: true,
-                halo: None,
-                what: Thing::PanelCode,
-            });
-        }
-        y += height + CODE_ITEM_GAP;
-    }
-    // Under the code, the agent's notes on this stop: a warning in the red
-    // of an agent's claim (gold is for what und read from the code), a fact
-    // in the quiet color, names of code in the code font.
-    y += NOTES_GAP;
-    for note in &stop.notes {
-        let color = match note.kind {
-            und_core::explain::NoteKind::Warning => colors.claim,
-            und_core::explain::NoteKind::Fact => colors.text_quiet,
-        };
-        let pieces = note_pieces(&note.text, way, color);
-        let laid = lay_out(&pieces, room.0 - 2.0 * PANEL_PAD, NOTE_ROW, measure);
-        if y + laid.size().1 > room.1 - 8.0 {
-            break;
-        }
-        text_ops(
-            ops,
-            &laid,
-            &pieces,
-            point(PANEL_PAD, y),
-            |_| (alpha, 0.0),
-            Thing::PanelNote,
-        );
-        y += laid.size().1 + CODE_ITEM_GAP * 2.0;
-    }
-    band
-}
-
-/// A note's words: the names of the way's functions, and words written
-/// in capitals like `SCANS`, in the code font.
-fn note_pieces(text: &str, way: &Way, color: Hsla) -> Vec<Piece> {
-    text.split_whitespace()
-        .map(|word| {
-            let bare = word.trim_end_matches([',', '.', ';', ':', '!', '?']);
-            let code = way.stops.iter().any(|stop| stop.name == bare)
-                || (bare.len() > 1 && bare.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
-            let piece = Piece::plain(word, color, NOTE_SIZE);
-            if code {
-                piece.mono()
-            } else {
-                piece
-            }
-        })
-        .collect()
-}
-
-/// The reading panel: one sentence, the file's place, and the real code
-/// with the stop's line lit. On a step the old stop's content fades out
-/// as the new one fades in.
-pub fn build_panel(input: &PanelInput, measure: &dyn Measure) -> (Vec<DrawOp>, PanelOut) {
-    let PanelInput {
-        following,
-        colors,
-        size: room,
-        reduce_motion,
-    } = *input;
-    let mut ops = Vec::new();
-    let k = following.step_done(reduce_motion);
-    if let Some(before) = following.came_from.filter(|_| k < 1.0) {
-        stop_panel_ops(
-            &mut ops,
-            following.way,
-            before,
-            1.0 - k,
-            colors,
-            room,
-            measure,
-        );
-    }
-    let band = stop_panel_ops(
-        &mut ops,
-        following.way,
-        following.stop,
-        k,
-        colors,
-        room,
-        measure,
-    );
-    (ops, PanelOut { band })
-}
-
 /// The picture's width while it glides between the room it had and the
 /// room it has: `from` toward `to`, `k` of the way.
 pub fn glide_width(from: f32, to: f32, k: f32) -> f32 {
@@ -1303,45 +966,5 @@ mod tests {
         assert_eq!(late.last().map(|l| l.0), Some(30));
         assert_eq!(late.len(), 12);
         assert!(code_around("one\ntwo\n", 1).len() == 2);
-    }
-
-    #[test]
-    fn long_code_lines_break_at_a_space_near_the_end() {
-        let rows = code_rows(
-            "const answer = await fetch(path, { method: 'POST' });",
-            200.0,
-            8.0,
-        );
-        assert!(rows.len() > 1);
-        assert!(rows.iter().all(|row| row.chars().count() <= 25));
-        assert_eq!(
-            rows.concat(),
-            "const answer = await fetch(path, { method: 'POST' });"
-        );
-    }
-
-    #[test]
-    fn a_feature_name_becomes_what_a_person_does() {
-        for (name, said) in [
-            ("uploading a video", Some("upload a video")),
-            ("Looking at past scans", Some("look at past scans")),
-            (
-                "keeping scans on the server",
-                Some("keep scans on the server"),
-            ),
-            ("deleting a scan", Some("delete a scan")),
-            ("making a note", Some("make a note")),
-            ("saving notes", Some("save notes")),
-            ("running tests", Some("run tests")),
-            ("editing a tag", Some("edit a tag")),
-            ("opening a file", Some("open a file")),
-            ("listing users", Some("list users")),
-            ("opening and saving a store", Some("open and save a store")),
-            ("printing a circle", Some("print a circle")),
-            ("sorting and listing things", Some("sort and list things")),
-            ("past scans", None),
-        ] {
-            assert_eq!(doing(name).as_deref(), said, "{name}");
-        }
     }
 }
