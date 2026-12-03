@@ -1692,3 +1692,71 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// The notice of a newer version and the "updates" rows of the Themes
+/// panel draw in every state without trouble, and "Not now" takes the
+/// notice away.
+#[gpui::test]
+fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
+    use crate::updates::center::{Phase, UpdateCenter};
+    use crate::updates::fetch::fake::Fake;
+    use crate::updates::install::Platform;
+    use crate::updates::release::{Asset, Release};
+    use crate::updates::verify::fake::FakeMac;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let project = SampleProject::web_app_and_server("update-notice");
+    let (window, cx) = open_window(&project, true, cx);
+    let release = Release {
+        version: semver::Version::new(9, 9, 9),
+        tag: "v9.9.9".to_string(),
+        prerelease: false,
+        notes: "## What is new\n- Updates from settings".to_string(),
+        assets: Vec::<Asset>::new(),
+        page: String::new(),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(UpdateCenter::with(
+            Platform::Windows,
+            Fake::with(&[]),
+            std::sync::Arc::new(FakeMac::good("T")),
+            std::sync::Arc::new(|_| Ok(())),
+        ));
+    });
+    window.update_in(cx, |window, _, cx| window.toggle_themes(cx));
+    for phase in [
+        Phase::Idle,
+        Phase::Checking,
+        Phase::UpToDate,
+        Phase::Available(release.clone()),
+        Phase::Installing("9.9.9".to_string()),
+        Phase::Command(
+            "9.9.9".to_string(),
+            "sudo apt install ./und-gpui_9.9.9_amd64.deb".to_string(),
+        ),
+        Phase::Failed(
+            "und could not reach GitHub, so check your internet and try again.".to_string(),
+        ),
+        Phase::InstallFailed(
+            "the file did not match its checksum, so it was deleted and never opened.".to_string(),
+        ),
+    ] {
+        cx.update(|_, cx| {
+            cx.global_mut::<UpdateCenter>().phase = phase;
+        });
+        step(cx);
+    }
+    // "Not now" keeps the version out of the notice and remembers it.
+    cx.update(|_, cx| {
+        cx.global_mut::<UpdateCenter>().phase = Phase::Available(release);
+        crate::updates::center::not_now(cx);
+    });
+    step(cx);
+    cx.update(|_, cx| {
+        assert!(cx.global::<UpdateCenter>().dismissed);
+        assert_eq!(
+            cx.global::<ThemeStore>().settings.skipped_update.as_deref(),
+            Some("9.9.9")
+        );
+    });
+}

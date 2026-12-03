@@ -13,6 +13,8 @@ use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::sound::{self, Loudness, Moment};
 use crate::theme::{EditorPreference, ThemeId, ThemeMode, ThemeStore, ThemeTokens};
 use crate::theme_import;
+use crate::updates::center::{self, Phase, UpdateCenter};
+use crate::updates::Choice;
 
 /// Floating popover allowing live built-in theme switching, theme file import,
 /// and external editor preference selection.
@@ -378,6 +380,221 @@ impl ThemesPopover {
             .into_any_element()
     }
 
+    /// One pill of a switch, in the look of the switches above.
+    fn pill(
+        id: &str,
+        label: &str,
+        selected: bool,
+        theme: &ThemeTokens,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(SharedString::from(id.to_string()))
+            .h(px(26.0))
+            .px(px(12.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(if selected {
+                rgb(theme.text_primary)
+            } else {
+                rgb(theme.text_muted)
+            })
+            .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
+            .when(!selected, |el| {
+                el.hover(|s| s.text_color(rgb(theme.text_secondary)))
+            })
+            .child(label.to_string())
+    }
+
+    /// A row of the panel: a label outside, and the pills inside a group.
+    fn switch_row(
+        label: String,
+        pills: Vec<gpui::Stateful<gpui::Div>>,
+        theme: &ThemeTokens,
+    ) -> gpui::Div {
+        div()
+            .px(px(18.0))
+            .h(px(48.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(pills),
+            )
+    }
+
+    /// "updates": the version that runs, and a button that looks for a
+    /// newer one now. When something went wrong, or the install is a
+    /// command, one sentence says so under the row.
+    fn render_updates(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(center) = cx.try_global::<UpdateCenter>() else {
+            return div().into_any_element();
+        };
+        let have = center.current.to_string();
+        let label = match &center.phase {
+            Phase::Checking => "updates, looking now".to_string(),
+            Phase::UpToDate => "updates, you have the newest one".to_string(),
+            Phase::Available(release) => format!("updates, {} is ready", release.version),
+            Phase::Installing(version) => format!("updates, installing {version}"),
+            Phase::Command(version, _) => format!("updates, {version} is ready"),
+            Phase::Idle | Phase::Failed(_) | Phase::InstallFailed(_) => {
+                format!("updates, you have {have}")
+            }
+        };
+        let working = center.working();
+        let sentence: Option<(bool, String)> = match &center.phase {
+            Phase::Failed(said) | Phase::InstallFailed(said) => Some((true, said.clone())),
+            _ => None,
+        };
+        let command = match &center.phase {
+            Phase::Command(_, command) => Some(command.clone()),
+            _ => None,
+        };
+        let settings = &cx.global::<ThemeStore>().settings;
+        let mode = if !settings.auto_check_updates {
+            0
+        } else if settings.auto_install_updates {
+            2
+        } else {
+            1
+        };
+        let prereleases = settings.include_prereleases;
+
+        let check = Self::pill("updates-check-now", "Check now", false, theme)
+            .when(working, |el| el.opacity(0.5).cursor_default())
+            .when(!working, |el| {
+                el.text_color(rgb(theme.text_primary))
+                    .bg(rgba(theme.control_active_bg))
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        sound::play(Moment::Select);
+                        center::check(cx, true);
+                        cx.notify();
+                    }))
+            });
+        let choose = |id: &str,
+                      label: &str,
+                      selected: bool,
+                      choices: [Choice; 2],
+                      cx: &mut Context<Self>| {
+            Self::pill(id, label, selected, theme).on_click(cx.listener(
+                move |_, _: &ClickEvent, _, cx| {
+                    sound::play(Moment::Select);
+                    for choice in choices {
+                        center::choose(cx, choice);
+                    }
+                    cx.notify();
+                },
+            ))
+        };
+        let automatic = vec![
+            choose(
+                "updates-auto-off",
+                "Off",
+                mode == 0,
+                [Choice::AutoCheck(false), Choice::AutoInstall(false)],
+                cx,
+            ),
+            choose(
+                "updates-auto-ask",
+                "Ask first",
+                mode == 1,
+                [Choice::AutoCheck(true), Choice::AutoInstall(false)],
+                cx,
+            ),
+            choose(
+                "updates-auto-install",
+                "Install by itself",
+                mode == 2,
+                [Choice::AutoCheck(true), Choice::AutoInstall(true)],
+                cx,
+            ),
+        ];
+        let pre = |id: &str, label: &str, selected: bool, on: bool, cx: &mut Context<Self>| {
+            Self::pill(id, label, selected, theme).on_click(cx.listener(
+                move |_, _: &ClickEvent, _, cx| {
+                    sound::play(Moment::Select);
+                    center::choose(cx, Choice::Prereleases(on));
+                    cx.notify();
+                },
+            ))
+        };
+        let pre_pills = vec![
+            pre("updates-pre-skip", "Skip", !prereleases, false, cx),
+            pre("updates-pre-include", "Include", prereleases, true, cx),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .child(Self::switch_row(label, vec![check], theme))
+            .when_some(sentence, |el, (bad, said)| {
+                el.child(
+                    div()
+                        .px(px(18.0))
+                        .pb(px(12.0))
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(if bad {
+                            rgb(theme.accent_danger)
+                        } else {
+                            rgb(theme.text_secondary)
+                        })
+                        .child(said),
+                )
+            })
+            .when_some(command, |el, command| {
+                el.child(
+                    div()
+                        .px(px(18.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .text_color(rgb(theme.text_secondary))
+                                .child("this copy of und was installed with apt, so run this in a terminal to update"),
+                        )
+                        .child(
+                            div()
+                                .id("updates-command")
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(12.5))
+                                .text_color(rgb(theme.text_primary))
+                                .child(command),
+                        ),
+                )
+            })
+            .child(Self::switch_row("automatic updates".to_string(), automatic, theme))
+            .child(Self::switch_row("pre-releases".to_string(), pre_pills, theme))
+            .into_any_element()
+    }
+
     /// "agent" and the current choice. A click opens the screen that
     /// chooses it (`ChooseAgent`, handled by the window).
     fn render_agent_row(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
@@ -556,7 +773,9 @@ impl Default for ThemesPopover {
 const SWATCHES_PER_ROW: usize = 3;
 
 impl Render for ThemesPopover {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panel never grows taller than the window: it scrolls instead.
+        let tallest = window.viewport_size().height - px(68.0);
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
         let follows_system = store.settings.mode_override.is_none();
@@ -635,6 +854,8 @@ impl Render for ThemesPopover {
         div()
             .id("themes-popover-card")
             .w(px(436.0))
+            .max_h(tallest)
+            .overflow_y_scroll()
             .rounded(px(16.0))
             .bg(rgb(theme.popover_bg))
             .border_1()
@@ -718,6 +939,7 @@ impl Render for ThemesPopover {
                             .children(editor_buttons),
                     ),
             )
+            .child(self.render_updates(&theme, cx))
             .child(self.render_agent_row(&theme, cx))
     }
 }

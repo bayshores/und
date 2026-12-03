@@ -18,6 +18,7 @@ mod state;
 mod syntax;
 mod theme;
 mod theme_import;
+mod updates;
 mod views;
 mod watch;
 
@@ -186,6 +187,7 @@ fn main() {
 
             register_menus(cx);
             quit::stop_agents_on_quit(cx);
+            updates::center::start(cx);
             // `UND_NO_ACTIVATE=1`: open without taking the keyboard from the
             // app in front. For window captures made by a script.
             if std::env::var_os("UND_NO_ACTIVATE").is_none() {

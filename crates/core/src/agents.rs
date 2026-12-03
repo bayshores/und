@@ -57,7 +57,7 @@ use crate::store::Store;
 
 mod guard;
 
-pub use guard::stop_all;
+pub use guard::{running_count, stop_all};
 
 /// How to find the answer in what an agent prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
