@@ -192,7 +192,7 @@ pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
             .unwrap_or_default();
         say!(entry, "\n{}. {}{lines}", number + 1, shown_name(&file.path));
         if let Some(text) = &file.description {
-            say!(entry, "   what it is: {text}");
+            say!(entry, "   what it is: {}", one_line(text));
         }
         say!(entry, "   why: {}", file.reasons.join("; "));
         for symbol in &file.symbols {
@@ -248,7 +248,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
             say!(out, "  part: {layer}");
         }
         if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
-            say!(out, "  description: {text}");
+            say!(out, "  description: {}", one_line(text));
         }
         // A function or class: say what its file is for, too.
         if let Some(file) = detail
@@ -261,7 +261,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
                 .node_detail(file)
                 .and_then(|d| d.node.doc.or(d.node.summary));
             if let Some(text) = about_file {
-                say!(out, "  its file: {text}");
+                say!(out, "  its file: {}", one_line(&text));
             }
         }
         for (title, links) in [("uses", &detail.uses), ("used by", &detail.used_by)] {
@@ -390,6 +390,12 @@ pub fn impact_text(impact: &Impact) -> String {
         }
     }
     out
+}
+
+/// Text from the project's own doc comments, on one line: its line
+/// breaks become spaces, and other hidden signs are shown.
+fn one_line(text: &str) -> String {
+    shown_name(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
 }
 
 /// `function  src/math.ts:1-3  src/math.ts#add  function add(a, b)`
