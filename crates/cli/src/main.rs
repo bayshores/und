@@ -561,6 +561,10 @@ fn command() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if und_core::trust::is_broken_map(&error) => {
+            eprintln!("error: {}", und_core::trust::BrokenMap);
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
