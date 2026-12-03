@@ -14,8 +14,10 @@ use crate::canvas::parts_found::places_of;
 use crate::canvas::parts_frame::PartsColors;
 use crate::canvas::parts_paint::{paint_ops, WindowMeasure};
 use crate::canvas::ways_in::{
-    build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WaysInput,
+    build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WayTwo,
+    WaysInput,
 };
+use crate::views::changes::{classify_changes_state, ChangesViewKind};
 use und_core::find_words::{find, words_to_match, Found};
 
 /// What the last painted screen left for the mouse and the next render.
@@ -138,18 +140,33 @@ impl ShellWindow {
         }
     }
 
-    /// The files that changed since the person last looked, as the
-    /// catch-up knows them, and how many there are. `None` while that is
-    /// not read yet.
-    fn ways_changed(&self) -> Option<(usize, Vec<String>)> {
-        match &self.catch_up_offer {
-            Some(offer) => Some((
-                offer.changed_files,
-                offer.stops.iter().map(|stop| stop.file.clone()).collect(),
-            )),
-            None if self.catch_up_read => Some((0, Vec::new())),
-            None => None,
-        }
+    /// What way 2 opens, the Changes tab, will show, and the files it
+    /// lists, from the very reading that tab shows (issue #405). `None`
+    /// while that is not read yet.
+    pub(in crate::views) fn ways_changed(&self) -> Option<(WayTwo, Vec<String>)> {
+        let changes = &self.project.as_ref()?.changes;
+        let way = match classify_changes_state(changes) {
+            ChangesViewKind::Loading => return None,
+            ChangesViewKind::NotGitRepo => WayTwo::NoGit,
+            ChangesViewKind::NoCommitsYet => WayTwo::NoCommits,
+            ChangesViewKind::Error => WayTwo::Unreadable,
+            ChangesViewKind::EmptyCleanTree | ChangesViewKind::HasChanges => {
+                let impact = changes.impact.as_ref()?;
+                let files = impact
+                    .changed
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect();
+                return Some((
+                    WayTwo::Changed {
+                        files: impact.changed.len(),
+                        since_last_commit: changes.since == "HEAD",
+                    },
+                    files,
+                ));
+            }
+        };
+        Some((way, Vec::new()))
     }
 
     /// The screen, while it shows on the Map tab.
@@ -159,6 +176,16 @@ impl ShellWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // The line under way 2 says what the Changes tab will show, so
+        // that tab's reading starts with this screen.
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|proj| !proj.changes.loaded && !proj.changes.loading)
+            && self.ways_in.is_some()
+        {
+            self.refresh_changes(None, cx);
+        }
         let ways = self.ways_in.as_ref()?;
         let proj = self.project.as_ref()?;
         let root = proj.root.clone();
