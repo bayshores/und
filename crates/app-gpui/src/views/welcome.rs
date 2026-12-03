@@ -63,12 +63,12 @@ use crate::views::outline_sheet::{
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::StorySheet;
-use crate::views::themes_popover::ThemesPopover;
+use crate::views::themes_popover::{PanelKey, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
 use crate::{
-    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory,
-    ZoomFit, ZoomIn, ZoomOut,
+    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, OpenSettings, TabChanges, TabMap, TabQuiz,
+    TabStory, ZoomFit, ZoomIn, ZoomOut,
 };
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
@@ -366,6 +366,8 @@ impl ShellWindow {
             return;
         }
         sound::play(Moment::Press);
+        self.themes_popover
+            .update(cx, |panel, _| panel.forget_cursor());
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -1667,6 +1669,13 @@ impl ShellWindow {
     /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
     fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.themes_open {
+            // The keys move among the choices of the panel and pick one.
+            if !self.themes_closing {
+                if let Some(panel_key) = PanelKey::from_key(key, back) {
+                    self.themes_popover
+                        .update(cx, |panel, cx| panel.key(panel_key, window, cx));
+                }
+            }
             return;
         }
         if self.agent_key(key, cx) {
@@ -3634,6 +3643,9 @@ impl Render for ShellWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                 this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.toggle_themes(cx);
             }))
             .on_action(cx.listener(|this, _: &ChooseAgent, _, cx| {
                 this.open_agent_screen(cx);
