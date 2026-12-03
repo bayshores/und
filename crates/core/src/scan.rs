@@ -341,6 +341,9 @@ fn scan_inner(
             options.root.display()
         );
     }
+    // Tell the desktop app's updater that a scan is working until this
+    // function returns, on every way out.
+    let _working = crate::work_lock::WorkingLock::take().ok();
 
     let scan_started_ns = system_time_ns(std::time::SystemTime::now());
     let WalkResult {
