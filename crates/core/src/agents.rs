@@ -522,32 +522,32 @@ impl fmt::Display for RunError {
                 write!(f, "{agent} is not installed on this computer")
             }
             RunError::CouldNotStart { agent, reason } => {
-                write!(f, "und could not start {agent}, the system said {reason}")
+                write!(f, "und could not start {agent} because the system said: {reason}")
             }
             RunError::TimedOut { agent, after } => write!(
                 f,
-                "{agent} took longer than {}, und stopped it",
+                "{agent} took longer than {}, so und stopped it",
                 plain_duration(*after)
             ),
             RunError::Cancelled { agent } => write!(f, "you stopped {agent}"),
             RunError::Failed {
                 agent,
                 said: Some(said),
-            } => write!(f, "{agent} stopped with an error, it said {said}"),
+            } => write!(f, "{agent} stopped with an error and said: {said}"),
             RunError::Failed { agent, said: None } => {
                 write!(f, "{agent} stopped with an error and did not say why")
             }
             RunError::Unreadable { agent } => {
-                write!(f, "{agent} answered with nothing und could read")
+                write!(f, "{agent} answered with an empty or unreadable reply")
             }
             RunError::TooLong { agent, limit } => write!(
                 f,
-                "{agent} answered with more than {} MB, und did not read it",
+                "{agent} answered with more than {} MB, so und did not read it",
                 limit.div_ceil(1024 * 1024)
             ),
             RunError::TaskFolder { reason } => write!(
                 f,
-                "und could not write the task to a temporary folder, the system said {reason}"
+                "und could not write the task to a temporary folder because the system said: {reason}"
             ),
         }
     }
@@ -1608,7 +1608,7 @@ mod tests {
                 after: Duration::from_secs(300)
             }
             .to_string(),
-            "Claude Code took longer than 5 minutes, und stopped it"
+            "Claude Code took longer than 5 minutes, so und stopped it"
         );
         assert_eq!(
             RunError::Cancelled {
@@ -1623,11 +1623,11 @@ mod tests {
                 said: Some("not signed in".into())
             }
             .to_string(),
-            "Claude Code stopped with an error, it said not signed in"
+            "Claude Code stopped with an error and said: not signed in"
         );
         assert_eq!(
             RunError::Unreadable { agent }.to_string(),
-            "Claude Code answered with nothing und could read"
+            "Claude Code answered with an empty or unreadable reply"
         );
         assert_eq!(plain_duration(Duration::from_secs(1)), "1 second");
         assert_eq!(plain_duration(Duration::from_secs(90)), "90 seconds");

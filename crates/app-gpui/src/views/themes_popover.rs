@@ -497,9 +497,9 @@ impl ThemesPopover {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let choices: [(&'static str, Option<ThemeMode>); 3] = [
-            ("light", Some(ThemeMode::Light)),
-            ("dark", Some(ThemeMode::Dark)),
-            ("system", None),
+            ("Light", Some(ThemeMode::Light)),
+            ("Dark", Some(ThemeMode::Dark)),
+            ("System", None),
         ];
         let buttons = choices.into_iter().map(|(label, mode)| {
             let selected = match mode {
@@ -550,7 +550,7 @@ impl ThemesPopover {
     fn render_motion_switch(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let by_system = crate::platform::system_reduce_motion();
         let less = by_system || cx.global::<ThemeStore>().settings.less_motion;
-        let buttons = [("full", false), ("less", true)]
+        let buttons = [("Full", false), ("Less", true)]
             .into_iter()
             .map(|(label, wants_less)| {
                 let selected = less == wants_less;
@@ -595,7 +595,7 @@ impl ThemesPopover {
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .child(if by_system {
-                        "motion, your computer asks for less"
+                        "less motion, because your computer is set to reduce motion"
                     } else {
                         "motion"
                     }),
@@ -974,7 +974,7 @@ impl ThemesPopover {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
                     .group_hover("import-tile", |s| s.text_color(rgb(theme.text_primary)))
-                    .child("import a theme"),
+                    .child("Import a theme"),
             )
             .into_any_element()
     }

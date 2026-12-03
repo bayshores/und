@@ -218,7 +218,7 @@ pub(crate) fn note_retired(shelf: &Shelf, map: &str, db_path: &Path, now: i64) {
     let _ = save(shelf, &list);
 }
 
-/// `Store::start_fresh` calls this before it deletes the map at
+/// `Store::start_fresh` calls this before it moves aside the map at
 /// `db_path`: the old map is noted as retired in the person's settings
 /// folder. Nothing happens for a program that named no settings folder.
 pub(crate) fn note_fresh(db_path: &Path) {

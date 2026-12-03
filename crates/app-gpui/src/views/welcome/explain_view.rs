@@ -21,6 +21,15 @@ impl ShellWindow {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return false;
         };
+        // No agent writes into a map someone else made: the picture offers
+        // to start fresh instead.
+        if self
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| picture.foreign)
+        {
+            return false;
+        }
         let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
         let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
         let (agent, at_once) = match start {
@@ -37,21 +46,22 @@ impl ShellWindow {
         true
     }
 
-    /// While the offer shows, the agent chosen on the agent screen: the
-    /// offer names the new one when the person comes back.
+    /// While the offer or a failed run shows, the agent chosen on the
+    /// agent screen: the offer names the new one when the person comes
+    /// back, and "try again" does not run the agent that failed.
     pub(super) fn refresh_offer(&mut self, cx: &mut Context<Self>) {
         let Some(run) = self
             .parts
             .explain
             .as_mut()
-            .filter(|run| run.step == Step::Offer)
+            .filter(|run| run.step != Step::Running)
         else {
             return;
         };
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
         match crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found) {
             Some(agent) => run.change_agent(agent),
-            // "no agent" now: no offer, nothing spent.
+            // "no agent" now: no offer, no failed run, nothing spent.
             None => {
                 self.parts.end_explain();
             }

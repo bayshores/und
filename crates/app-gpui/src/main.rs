@@ -10,6 +10,7 @@ mod anim;
 mod assets;
 mod canvas;
 mod catchup;
+mod clock;
 mod config;
 mod platform;
 mod quit;

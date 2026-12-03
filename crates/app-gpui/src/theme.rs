@@ -72,11 +72,11 @@ impl EditorPreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "any",
+            Self::Auto => "Any",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
             Self::VsCode => "VS Code",
-            Self::SystemDefault => "default app",
+            Self::SystemDefault => "Default app",
         }
     }
 }
@@ -672,6 +672,32 @@ pub enum SpendRule {
     GoAhead,
 }
 
+/// The agent to name in a note the person copies for their agent: the one
+/// that explained this project (`explained`, stored with the run), else
+/// the one chosen in the settings, else none by name ("your agent").
+pub fn note_agent(explained: Option<&str>, settings: &AppSettings) -> String {
+    let known = |id: &str| {
+        agents::KNOWN
+            .iter()
+            .find(|known| known.id == id)
+            .map(|known| known.name.to_string())
+    };
+    let chosen = match &settings.agent {
+        AgentChoice::Off => None,
+        AgentChoice::Known(id) => known(id),
+        AgentChoice::Command(words) => {
+            (!words.is_empty()).then(|| agents::AgentCommand::Other(words.clone()).name())
+        }
+        AgentChoice::Auto => settings.last_agent.as_deref().and_then(known),
+    };
+    explained
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or(chosen.filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| "your agent".to_string())
+}
+
 /// The agent to run for these settings among the agents `found` on this
 /// computer, or `None` when there is none to run.
 pub fn chosen_agent(
@@ -813,8 +839,8 @@ impl AppSettings {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        Self::from_json(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+            .with_context(|| format!("couldn't read {}", path.display()))?;
+        Self::from_json(&raw).with_context(|| format!("{} isn't valid JSON", path.display()))
     }
 
     /// Reads settings. A theme name this version does not know reads as
@@ -874,10 +900,10 @@ impl AppSettings {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("could not create {}", parent.display()))?;
+                .with_context(|| format!("couldn't create {}", parent.display()))?;
         }
         let body = self.to_json()?;
-        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
         Ok(())
     }
 
@@ -1063,6 +1089,50 @@ impl ThemeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_names_the_agent_that_ran_then_the_chosen_one() {
+        let with = |agent: AgentChoice, last: Option<&str>| AppSettings {
+            agent,
+            last_agent: last.map(str::to_string),
+            ..AppSettings::default()
+        };
+        // The agent stored with the run wins, whatever is chosen now.
+        assert_eq!(
+            note_agent(
+                Some("Fake Agent"),
+                &with(AgentChoice::Known("claude".into()), None)
+            ),
+            "Fake Agent"
+        );
+        // No run yet: the chosen agent, by its name on screen.
+        assert_eq!(
+            note_agent(None, &with(AgentChoice::Known("codex".into()), None)),
+            "Codex"
+        );
+        assert_eq!(
+            note_agent(
+                None,
+                &with(
+                    AgentChoice::Command(vec!["/opt/bin/fake-agent".into(), "-p".into()]),
+                    None
+                )
+            ),
+            "fake-agent"
+        );
+        assert_eq!(
+            note_agent(None, &with(AgentChoice::Auto, Some("codex"))),
+            "Codex"
+        );
+        // Nothing to name: no agent named Claude Code by default.
+        for settings in [
+            with(AgentChoice::Auto, None),
+            with(AgentChoice::Off, None),
+            with(AgentChoice::Command(Vec::new()), None),
+        ] {
+            assert_eq!(note_agent(Some("  "), &settings), "your agent");
+        }
+    }
 
     #[test]
     fn old_settings_without_the_agent_load_with_the_defaults() {

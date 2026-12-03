@@ -50,6 +50,19 @@ pub fn agent_id(agent: &AgentCommand) -> String {
     }
 }
 
+/// `true` when `a` and `b` start the same program with the same words.
+/// Two other commands can share a program's name and still differ.
+fn same_command(a: &AgentCommand, b: &AgentCommand) -> bool {
+    match (a, b) {
+        (
+            AgentCommand::Known { agent: a, path: at },
+            AgentCommand::Known { agent: b, path: bt },
+        ) => a.id == b.id && at == bt,
+        (AgentCommand::Other(a), AgentCommand::Other(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// und's estimate of the tokens `agent` spends on the project, the
 /// agent's own instructions included. 0 when the map cannot be read.
 pub fn estimate_for(root: &Path, db: Option<&Path>, agent: &AgentCommand) -> usize {
@@ -112,6 +125,16 @@ impl Drop for RunThread {
     }
 }
 
+/// The agent's name as the picture says it: a known agent's own name,
+/// and "your command" for another command, whose program (often `sh` or
+/// `python`) would say nothing to the person.
+fn shown_name(agent: &AgentCommand) -> String {
+    match agent {
+        AgentCommand::Other(_) => "your command".to_string(),
+        AgentCommand::Known { .. } => strip_controls(&agent.name()),
+    }
+}
+
 /// An agent's run over one project, from the offer to its end.
 pub struct ExplainRun {
     pub root: PathBuf,
@@ -141,7 +164,7 @@ impl ExplainRun {
         Self {
             root: root.to_path_buf(),
             db: db.map(Path::to_path_buf),
-            agent_name: strip_controls(&agent.name()),
+            agent_name: shown_name(&agent),
             agent,
             estimate,
             step: Step::Offer,
@@ -153,10 +176,12 @@ impl ExplainRun {
         }
     }
 
-    /// Another agent was chosen while the offer shows: the offer names it.
+    /// Another agent was chosen while the offer or a failed run shows: the
+    /// offer names it, so "try again" never runs the agent that failed
+    /// when the person chose another one since. A run that works keeps
+    /// its agent.
     pub fn change_agent(&mut self, agent: AgentCommand) {
-        let other = agent_id(&agent) != agent_id(&self.agent) || agent.name() != self.agent.name();
-        if self.step == Step::Offer && other {
+        if self.step != Step::Running && !same_command(&agent, &self.agent) {
             *self = Self::offer(&self.root, self.db.as_deref(), agent);
         }
     }
@@ -196,7 +221,7 @@ impl ExplainRun {
             })
             .ok();
         if thread.is_none() {
-            self.step = Step::Failed("und could not start the agent".to_string());
+            self.step = Step::Failed("und couldn't start the agent".to_string());
             return false;
         }
         self.thread = Some(RunThread {
@@ -269,7 +294,8 @@ impl ExplainRun {
             } else if self.features.is_some() {
                 Ended::Features
             } else {
-                self.step = Step::Failed("und stopped the run, something went wrong".to_string());
+                self.step =
+                    Step::Failed("something went wrong, so und stopped the agent".to_string());
                 Ended::Failed
             });
         }
@@ -657,11 +683,13 @@ mod tests {
             "Explain it Not now Other agent"
         );
         let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Explain));
+        // Another command is named as the person's command, not by its
+        // program (here `sh`).
+        assert_eq!(run.agent_name, "your command");
         assert_eq!(
             tail,
             format!(
-                "{} reads it, about {} tokens",
-                run.agent_name,
+                "your command reads it, about {} tokens",
                 with_commas(run.estimate)
             )
         );
@@ -863,13 +891,14 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "Try again Exact picture"
+            "Try again Not now"
         );
         assert_eq!(
             state.explain_key("enter"),
             Some(FeatureKey::Press(ActionKey::TryAgain))
         );
-        // Try again runs it again; Esc shows the exact picture.
+        // The second button says what it does: the exact picture is
+        // already on screen. Try again runs it again; Esc closes it.
         assert!(state.explain.as_mut().unwrap().start());
         poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
         assert!(state.end_explain());
