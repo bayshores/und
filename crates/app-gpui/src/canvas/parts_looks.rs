@@ -1752,7 +1752,7 @@ mod tests {
         let looks = ["strips", "islands", "building"];
         const FPS: f32 = 30.0;
         // Each look shows this long; a change takes `CHANGE` of it.
-        const HOLD: f32 = 5.0;
+        const HOLD: f32 = 8.0;
         const CHANGE: f32 = LOOK_CHANGE;
         // The camera comes round in this long.
         const SWING_TIME: f32 = 1.2;
