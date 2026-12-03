@@ -220,6 +220,103 @@ pub fn build_sounds(blocks: usize) -> Vec<(Duration, Moment, f32)> {
     out
 }
 
+/// When the lights of a picture come on (`canvas::lights`): the first
+/// one starts `start` seconds after the picture shows, each next one
+/// `step` later, each taking `len`.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the lights picture (#319) plays them")
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct LightTimes {
+    pub start: f32,
+    pub step: f32,
+    pub len: f32,
+}
+
+/// The fastest the lights' sounds come.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the lights picture (#319) plays them")
+)]
+const LIGHTS_PER_SECOND: f32 = 8.0;
+/// With less motion every light is on at once: "go dim" follows "light
+/// up" this much later, so the two are heard apart.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the lights picture (#319) plays them")
+)]
+const DIM_AFTER: f32 = 0.15;
+
+/// The sounds of `lit` lights coming on one after the other and of `dim`
+/// functions that went dark: "light up" as each light is half on, no
+/// faster than `LIGHTS_PER_SECOND`, and one "go dim" once the last light
+/// is on. When each plays after the picture shows, which, and how many
+/// cents up. With less motion, one of each at once.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the lights picture (#319) plays them")
+)]
+pub fn lights_sounds(
+    lit: usize,
+    dim: usize,
+    times: LightTimes,
+    reduce_motion: bool,
+) -> Vec<(Duration, Moment, f32)> {
+    let mut out = Vec::new();
+    let secs = Duration::from_secs_f32;
+    if reduce_motion {
+        if lit > 0 {
+            out.push((Duration::ZERO, Moment::LightUp, 0.0));
+        }
+        if dim > 0 {
+            let after = if lit > 0 { DIM_AFTER } else { 0.0 };
+            out.push((secs(after), Moment::GoDim, 0.0));
+        }
+        return out;
+    }
+    let gap = 1.0 / LIGHTS_PER_SECOND - 1e-4;
+    let mut last = f32::NEG_INFINITY;
+    for k in 0..lit {
+        let at = times.start + times.step * k as f32 + times.len / 2.0;
+        if at - last < gap {
+            continue;
+        }
+        last = at;
+        out.push((secs(at), Moment::LightUp, 0.0));
+    }
+    if dim > 0 {
+        let all_on = times.start + times.step * lit.saturating_sub(1) as f32 + times.len;
+        let at = if lit > 0 { all_on } else { times.start };
+        out.push((secs(at), Moment::GoDim, 0.0));
+    }
+    out
+}
+
+/// The picture with its lights shows from `begins`: [`lights_sounds`] at
+/// their times. In place of sounds still waiting from before.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the lights picture (#319) plays them")
+)]
+pub fn lights_come_on(
+    begins: Instant,
+    lit: usize,
+    dim: usize,
+    times: LightTimes,
+    reduce_motion: bool,
+) {
+    let due = lights_sounds(lit, dim, times, reduce_motion)
+        .into_iter()
+        .map(|(after, moment, cents)| Due {
+            at: begins + after,
+            moment,
+            cents,
+        })
+        .collect();
+    send(Request::Later(due));
+}
+
 /// Sounds on or off, and how loud.
 pub fn settings(on: bool, loudness: Loudness) {
     send(Request::Settings {
@@ -489,6 +586,71 @@ mod heard {
 mod tests {
     use super::synth::{longest, make, peak_db, RATE};
     use super::*;
+
+    const TIMES: LightTimes = LightTimes {
+        start: 1.6,
+        step: 0.09,
+        len: 0.35,
+    };
+
+    #[test]
+    fn the_lights_tick_as_they_come_on_and_go_dim_sounds_once_after() {
+        let sounds = lights_sounds(12, 2, TIMES, false);
+        let lights: Vec<f32> = sounds
+            .iter()
+            .filter(|s| s.1 == Moment::LightUp)
+            .map(|s| s.0.as_secs_f32())
+            .collect();
+        assert!((lights[0] - (1.6 + 0.175)).abs() < 1e-4, "{lights:?}");
+        assert!(
+            lights.windows(2).all(|w| w[1] - w[0] >= 1.0 / 8.0 - 1e-3),
+            "no faster than eight a second: {lights:?}"
+        );
+        assert!(lights.len() < 12 && lights.len() >= 5, "{lights:?}");
+        let dims: Vec<f32> = sounds
+            .iter()
+            .filter(|s| s.1 == Moment::GoDim)
+            .map(|s| s.0.as_secs_f32())
+            .collect();
+        assert_eq!(dims.len(), 1, "one for all the dim functions");
+        let last_on = 1.6 + 0.09 * 11.0 + 0.35;
+        assert!((dims[0] - last_on).abs() < 1e-4);
+        assert!(dims[0] > *lights.last().unwrap());
+        // Nothing lit and nothing dim: no sound.
+        assert!(lights_sounds(0, 0, TIMES, false).is_empty());
+        assert!(lights_sounds(0, 0, TIMES, true).is_empty());
+        // Only dim: "go dim" when the lights would start.
+        assert_eq!(
+            lights_sounds(0, 1, TIMES, false),
+            [(Duration::from_secs_f32(1.6), Moment::GoDim, 0.0)]
+        );
+    }
+
+    #[test]
+    fn with_less_motion_one_light_up_and_one_go_dim_play_at_once() {
+        let sounds = lights_sounds(12, 2, TIMES, true);
+        assert_eq!(
+            sounds,
+            [
+                (Duration::ZERO, Moment::LightUp, 0.0),
+                (Duration::from_secs_f32(DIM_AFTER), Moment::GoDim, 0.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_lights_ask_the_sound_thread_for_their_sounds_at_their_times() {
+        let heard = Heard::new();
+        let begins = Instant::now();
+        lights_come_on(begins, 3, 1, TIMES, false);
+        let asked = heard.take_requests();
+        let [Request::Later(due)] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(due.first().map(|d| d.moment), Some(Moment::LightUp));
+        assert_eq!(due.last().map(|d| d.moment), Some(Moment::GoDim));
+        assert!(due.iter().all(|d| d.at > begins));
+    }
 
     fn rms_levels(sound: &[f32], ms: f32) -> Vec<f32> {
         let frame = (ms / 1000.0 * RATE as f32) as usize;

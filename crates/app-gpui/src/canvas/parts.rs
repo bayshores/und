@@ -23,6 +23,7 @@ use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
+use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
     command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way,
@@ -121,6 +122,9 @@ pub struct FeaturePicture {
     /// The look it is drawn in: the recipe's, or strips when that look
     /// does not fit the project (`parts_looks::feature_scene`).
     pub look: und_core::explain::Arrangement,
+    /// Each feature's way as a line, for a recipe with `ways: lines`
+    /// (`ways_lines`).
+    pub lines: Vec<crate::canvas::ways_lines::WayLine>,
 }
 
 impl FeaturePicture {
@@ -145,10 +149,12 @@ impl FeaturePicture {
         if scene.grounds.is_empty() {
             return None;
         }
+        let walks = walks_of(index, &scene, explained, root);
         Some(Self {
             words: PartsWords::of(index, &scene, project),
             said: FeatureWords::of(index, &scene, explained),
-            walks: walks_of(index, &scene, explained, root),
+            lines: crate::canvas::ways_lines::lines_of(index, &scene, explained, &walks),
+            walks,
             scene,
             look,
         })
@@ -370,6 +376,8 @@ pub struct ModeNow {
     /// stops: 0 is the whole picture, 1 the stops. It glides in when the
     /// walk begins and back out when it ends.
     pub walk_view: Option<(WayAt, usize, f32)>,
+    /// The person's agent is offered, at work or failed.
+    pub run: Option<RunNow>,
     /// The feature selected on the picture by feature, with its typed
     /// name.
     pub edit: Option<crate::canvas::parts_edit::FeatureEdit>,
@@ -466,6 +474,29 @@ impl ModeNow {
             .features
             .as_ref()
             .filter(|_| self.by_feature == Some(true));
+        // While the agent works: the exact picture, dim, until its
+        // features are stored, then the picture by feature filling in.
+        let working = self
+            .run
+            .as_ref()
+            .and_then(|run| Some((run, run.progress()?)));
+        let explained = match (working, features) {
+            (Some((run, progress)), Some(features)) if run.features_known => Some(ExplainedMode {
+                agent: &run.agent_name,
+                words: Some(&features.said),
+                progress,
+            }),
+            (Some((run, _)), _) => Some(ExplainedMode {
+                agent: &run.agent_name,
+                words: None,
+                progress: Progress::Waiting,
+            }),
+            (None, features) => features.map(|features| ExplainedMode {
+                agent: &features.said.explained.agent,
+                words: Some(&features.said),
+                progress: Progress::Shown,
+            }),
+        };
         PartsMode {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
@@ -480,18 +511,17 @@ impl ModeNow {
             now_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as i64),
-            explained: features.map(|features| ExplainedMode {
-                agent: &features.said.explained.agent,
-                words: Some(&features.said),
-                progress: Progress::Shown,
-            }),
-            walk: features.and_then(|features| {
-                Some(
-                    features.said.explained.features[features.lead()?]
-                        .name
-                        .as_str(),
-                )
-            }),
+            explained,
+            run: self.run.as_ref().map(RunNow::row),
+            walk: features
+                .filter(|_| self.run.is_none())
+                .and_then(|features| {
+                    Some(
+                        features.said.explained.features[features.lead()?]
+                            .name
+                            .as_str(),
+                    )
+                }),
             exact_back: self.by_feature == Some(false),
             walk_view: self
                 .walk_view
@@ -792,6 +822,10 @@ pub struct PartsState {
     /// first screen, for a project an agent explained), `Some(false)`
     /// while `E` shows the exact picture in its place.
     pub by_feature: Option<bool>,
+    /// The person's agent explaining the project: offered, at work or
+    /// failed. Dropping it stops the run, so opening another project
+    /// stops it.
+    pub explain: Option<ExplainRun>,
     /// The feature selected on the picture by feature, and its typed name.
     pub edit: crate::canvas::parts_edit::FeatureEdit,
     /// A feature being hidden: its ground, and when it began to sink.
@@ -858,6 +892,7 @@ impl PartsState {
             found: None,
             reframe: None,
             by_feature: None,
+            explain: None,
             edit: Default::default(),
             hiding: None,
             closing: None,
@@ -893,6 +928,7 @@ impl PartsState {
         self.selected = None;
         self.reframe = None;
         self.by_feature = None;
+        self.explain = None;
         self.edit = Default::default();
         self.hiding = None;
         self.closing = None;
@@ -1122,6 +1158,12 @@ impl PartsState {
             let share = began.elapsed().as_secs_f32() / CLOSE_LEN.as_secs_f32();
             (share < 1.0).then(|| (old.clone(), share))
         })
+    }
+
+    /// The folder of the picture's project. For the tests.
+    #[cfg(test)]
+    pub fn root(&self) -> Option<&Path> {
+        self.picture.as_ref().map(|(root, _)| root.as_path())
     }
 
     /// The picture of `root`, when it has one.
@@ -1705,6 +1747,89 @@ impl PartsState {
         true
     }
 
+    /// Way 1 offers the agent, or starts it (`run.step`), on the exact
+    /// picture.
+    pub fn begin_explain(&mut self, run: ExplainRun) {
+        self.follow = None;
+        self.tour = false;
+        self.found = None;
+        self.selected = None;
+        self.pointed = None;
+        self.by_feature = None;
+        self.explain = Some(run);
+    }
+
+    /// The offer or the failed run goes away: the exact picture with its
+    /// usual keys. A run that works is stopped first (`stop_explain`).
+    pub fn end_explain(&mut self) -> bool {
+        if self
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Running)
+        {
+            return false;
+        }
+        self.explain.take().is_some()
+    }
+
+    /// Reads the run's news. When features or a way were stored, the
+    /// picture is read again from the map of `index`'s project; when the
+    /// run ended with features, board B3 shows with the lead feature.
+    pub fn poll_explain(&mut self, index: &GraphIndex, project: &str) -> Polled {
+        let Some(run) = self.explain.as_mut() else {
+            return Polled::default();
+        };
+        let polled = run.poll();
+        let root = run.root.clone();
+        let db = run.db.clone();
+        if polled.stored || polled.ended == Some(Ended::Features) {
+            let db = db.unwrap_or_else(|| Store::default_path(&root));
+            if let Ok(store) = Store::open(&db) {
+                if let Some(picture) = PartsPicture::from_store(index, &store, project, &root) {
+                    let has = picture.features.is_some();
+                    self.picture = Some((root.clone(), Rc::new(picture)));
+                    // A walk keeps going; its way is read again.
+                    if self.follow.is_none() && has {
+                        self.by_feature = Some(true);
+                    }
+                }
+            }
+        }
+        match polled.ended {
+            Some(Ended::Features) => {
+                self.explain = None;
+                if self.follow.is_none() {
+                    self.show_by_feature();
+                }
+            }
+            Some(Ended::Stopped) => {
+                self.explain = None;
+                self.by_feature = None;
+            }
+            Some(Ended::Failed) | None => {}
+        }
+        polled
+    }
+
+    /// What a key does while the agent is offered, at work or failed.
+    /// `None` when there is no run, or the key is for the picture (`R`
+    /// turns it, and a walk of a done feature keeps its keys).
+    pub fn explain_key(&self, key: &str) -> Option<FeatureKey> {
+        let run = self.explain.as_ref()?;
+        if self.follow.is_some() || key == "r" {
+            return None;
+        }
+        Some(match (&run.step, key) {
+            (Step::Offer, "enter") => FeatureKey::Press(ActionKey::Explain),
+            (Step::Offer, "escape") => FeatureKey::Press(ActionKey::NotNow),
+            (Step::Offer, "a") => FeatureKey::Press(ActionKey::OtherAgent),
+            (Step::Running, "escape") => FeatureKey::Press(ActionKey::Stop),
+            (Step::Failed(_), "enter") => FeatureKey::Press(ActionKey::TryAgain),
+            (Step::Failed(_), "escape") => FeatureKey::Press(ActionKey::ShowExact),
+            _ => FeatureKey::Nothing,
+        })
+    }
+
     /// What is chosen now, for the painter: it holds no borrow, so it can
     /// go into the paint step.
     pub fn mode_now(&self) -> ModeNow {
@@ -1714,6 +1839,7 @@ impl PartsState {
         let on = self.hover_active();
         let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
+            run: self.explain.as_ref().map(ExplainRun::now),
             selected: self.selected,
             by_feature: self.by_feature,
             follow: self.follow.map(|follow| {
@@ -2346,7 +2472,31 @@ pub(crate) mod sample {
         ]
     }"#;
 
-    fn copy_folder(from: &Path, to: &Path) {
+    /// `fixtures/webapp` scanned in a folder of its own that stays, with
+    /// nothing explained: its folder, its map and its picture.
+    pub fn webapp_copy(name: &str) -> (PathBuf, std::sync::Arc<GraphIndex>, PartsPicture) {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root =
+            std::env::temp_dir().join(format!("und-webapp-{name}-{}-{number}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        copy_folder(&repository.join("fixtures/webapp"), &root);
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the fixture scans");
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
+            .expect("the fixture fits");
+        assert!(picture.features.is_none());
+        (root, std::sync::Arc::new(index), picture)
+    }
+
+    pub(crate) fn copy_folder(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();

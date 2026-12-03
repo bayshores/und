@@ -233,6 +233,9 @@ pub enum Progress<'a> {
     Done(&'a [String]),
     /// The features are shown, and the code changed since (board B6).
     OutOfDate(&'a OutOfDate),
+    /// The features are shown with what the person explained lit (board
+    /// C2, `canvas::lights`).
+    Lights(&'a crate::canvas::lights::LightsView),
 }
 
 /// The picture by feature, for the frame (`PartsMode::explained`).
@@ -258,6 +261,8 @@ impl<'a> ExplainedMode<'a> {
     fn feature_look(&self, key: Option<&str>) -> Option<Look> {
         match self.progress {
             Progress::Shown | Progress::OutOfDate(_) => None,
+            // Each box looks as lit as its own function (`look`).
+            Progress::Lights(_) => Some(Look::Dim),
             Progress::Waiting => Some(Look::Dim),
             Progress::Reading { key: reading, done } => Some(match key {
                 Some(key) if key == reading => Look::Now,
@@ -274,6 +279,13 @@ impl<'a> ExplainedMode<'a> {
     /// The look of a bridge: that of the feature that sends it.
     pub fn bridge_look(&self, scene: &PartsScene, b: usize) -> Option<Look> {
         let bridge = scene.bridges.get(b)?;
+        if let Some(lights) = self.lights() {
+            return Some(if lights.bridge_lit(bridge) {
+                Look::Done
+            } else {
+                Look::Dim
+            });
+        }
         if let Some(key) = self.key_of(scene, bridge.from_slab.ground) {
             return self.feature_look(Some(key));
         }
@@ -331,6 +343,12 @@ impl<'a> ExplainedMode<'a> {
             StopOn::Slab(at) => at.ground,
             StopOn::Nowhere => return None,
         };
+        if let Some(lights) = self.lights() {
+            return Some(match on {
+                StopOn::Block(at) => lights.look(scene.block(at).node),
+                _ => Look::Dim,
+            });
+        }
         if let Some(key) = self.key_of(scene, ground) {
             return self.feature_look(Some(key));
         }
@@ -354,7 +372,9 @@ impl<'a> ExplainedMode<'a> {
     pub fn checked(&self, scene: &PartsScene) -> Vec<BlockRef> {
         let done = match self.progress {
             Progress::Reading { done, .. } | Progress::Done(done) => done,
-            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) => return Vec::new(),
+            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
+                return Vec::new()
+            }
         };
         done.iter()
             .filter_map(|key| self.feature_blocks(scene, key).first().copied())
@@ -374,7 +394,9 @@ impl<'a> ExplainedMode<'a> {
     pub fn last_done(&self, scene: &PartsScene) -> Option<(String, BlockRef)> {
         let done = match self.progress {
             Progress::Reading { done, .. } | Progress::Done(done) => done,
-            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) => return None,
+            Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
+                return None
+            }
         };
         let key = done.last()?;
         let words = self.words?;
@@ -395,6 +417,14 @@ impl<'a> ExplainedMode<'a> {
                 !out.changed(key)
                     .is_some_and(|paths| paths.contains(&warning.path))
             }),
+            _ => None,
+        }
+    }
+
+    /// What is lit, on board C2.
+    pub fn lights(&self) -> Option<&'a crate::canvas::lights::LightsView> {
+        match self.progress {
+            Progress::Lights(lights) => Some(lights),
             _ => None,
         }
     }
@@ -539,6 +569,12 @@ pub fn top_line_pieces(
 ) -> Vec<Piece> {
     let agent = mode.agent;
     match (mode.progress, mode.words) {
+        (Progress::Lights(_), _) => vec![Piece::plain(
+            "lit means you explained it in your own words",
+            colors.text,
+            size,
+        )
+        .bold()],
         (Progress::OutOfDate(_), _) => vec![
             Piece::plain("your code changed since", colors.text, size).bold(),
             Piece::plain(agent, colors.accent, size).bold(),

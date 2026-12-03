@@ -94,6 +94,17 @@ impl SampleProject {
         project
     }
 
+    /// A copy of `fixtures/webapp`, the project of the canned answers of
+    /// `crates/core/tests/explain/`.
+    fn fixture_webapp(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+        Self { root }
+    }
+
     /// A web app with its own server, as on board A1
     /// (`canvas::parts::sample`).
     fn web_app_and_server(name: &str) -> Self {
@@ -887,6 +898,270 @@ fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
     use_the_three_ways_in(true, cx);
+}
+
+/// Opens the window with no project, with these agents "found", and
+/// opens the screen that chooses the agent as the themes panel does.
+fn open_agent_screen(
+    found: Vec<und_core::agents::Found>,
+    less_motion: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<ShellWindow>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        let settings = AppSettings {
+            less_motion,
+            ..AppSettings::default()
+        };
+        cx.set_global(ThemeStore::new(settings, ThemeMode::Dark, false));
+        crate::register_menus(cx);
+        cx.set_global(agent_view::FoundAgents(Some(found)));
+    });
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    step(cx);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ChooseAgent), cx));
+    step(cx);
+    (window, cx)
+}
+
+fn two_agents() -> Vec<und_core::agents::Found> {
+    und_core::agents::KNOWN
+        .iter()
+        .take(2)
+        .map(|agent| und_core::agents::Found {
+            agent,
+            path: PathBuf::from(format!("/opt/{}", agent.id)),
+            version: Some("1.2.3".into()),
+        })
+        .collect()
+}
+
+fn agent_settings(
+    cx: &mut VisualTestContext,
+) -> (crate::theme::AgentChoice, crate::theme::SpendRule) {
+    cx.update(|_, cx| {
+        let settings = &cx.global::<ThemeStore>().settings;
+        (settings.agent.clone(), settings.spend)
+    })
+}
+
+fn agent_screen_shows(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
+    window.read_with(cx, |window, _| window.agent_screen.is_some())
+}
+
+fn choose_the_agent_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
+    use crate::theme::{AgentChoice, SpendRule};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_agent_screen(two_agents(), less_motion, cx);
+    assert!(agent_screen_shows(&window, cx));
+    let second = und_core::agents::KNOWN[1].id.to_string();
+    // Number keys choose an agent of the list; a number past it does
+    // nothing.
+    cx.simulate_keystrokes("2");
+    step(cx);
+    assert_eq!(agent_settings(cx).0, AgentChoice::Known(second.clone()));
+    cx.simulate_keystrokes("7");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Known(second));
+    // N: no agent.
+    cx.simulate_keystrokes("n");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
+    // Q, W and G change when und may spend tokens.
+    cx.simulate_keystrokes("w");
+    assert_eq!(agent_settings(cx).1, SpendRule::AskEveryTime);
+    cx.simulate_keystrokes("g");
+    assert_eq!(agent_settings(cx).1, SpendRule::GoAhead);
+    cx.simulate_keystrokes("q");
+    assert_eq!(agent_settings(cx).1, SpendRule::AskOncePerProject);
+    // O opens the typed line: keys are letters now, not choices.
+    cx.simulate_keystrokes("o");
+    step(cx);
+    cx.simulate_keystrokes("t o o l s / a g e n t space n");
+    let typed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let line = window.agent_screen.as_ref()?.line.as_ref()?;
+            Some((line.text.clone(), line.refused.clone()))
+        })
+    };
+    assert_eq!(typed(&window, cx), Some(("tools/agent n".into(), None)));
+    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
+    // A program that is not a full path and not found is not kept.
+    cx.simulate_keystrokes("enter");
+    let (_, refused) = typed(&window, cx).unwrap();
+    assert_eq!(
+        refused.as_deref(),
+        Some(crate::canvas::agent_pick::REFUSED_RELATIVE)
+    );
+    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
+    // Backspace takes letters away; a full path is kept as words.
+    for _ in 0.."tools/agent n".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("/ b i n / s h space - - j s o n");
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(typed(&window, cx), None, "the line closes once kept");
+    assert_eq!(
+        agent_settings(cx).0,
+        AgentChoice::Command(vec!["/bin/sh".into(), "--json".into()])
+    );
+    // Esc closes the line first, then the screen.
+    cx.simulate_keystrokes("o");
+    assert!(typed(&window, cx).is_some());
+    cx.simulate_keystrokes("escape");
+    assert_eq!(typed(&window, cx), None);
+    assert!(agent_screen_shows(&window, cx));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(!agent_screen_shows(&window, cx));
+    // The choices were saved.
+    let saved =
+        AppSettings::load_from(&crate::config::folder().unwrap().join("settings.json")).unwrap();
+    assert_eq!(saved.spend, SpendRule::AskOncePerProject);
+    assert_eq!(
+        saved.agent,
+        AgentChoice::Command(vec!["/bin/sh".into(), "--json".into()])
+    );
+}
+
+#[gpui::test]
+fn the_agent_is_chosen_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    choose_the_agent_with_the_keyboard(false, cx);
+}
+
+#[gpui::test]
+fn the_agent_is_chosen_with_less_motion(cx: &mut TestAppContext) {
+    choose_the_agent_with_the_keyboard(true, cx);
+}
+
+#[gpui::test]
+fn with_no_agent_found_the_number_keys_do_nothing(cx: &mut TestAppContext) {
+    use crate::theme::AgentChoice;
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_agent_screen(Vec::new(), false, cx);
+    cx.simulate_keystrokes("1");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Auto);
+    assert_eq!(
+        cx.update(|_, cx| agent_view::agent_said(cx)),
+        "no agent found"
+    );
+    cx.simulate_keystrokes("n");
+    assert_eq!(cx.update(|_, cx| agent_view::agent_said(cx)), "no agent");
+    cx.simulate_keystrokes("escape");
+    assert!(!agent_screen_shows(&window, cx));
+}
+
+/// Runs the window until `done` holds, for as long as a real run of the
+/// fake agent may take.
+fn wait_long(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: impl Fn(&ShellWindow) -> bool,
+) {
+    for _ in 0..3000 {
+        if window.read_with(cx, |window, _| done(window)) {
+            return;
+        }
+        step(cx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("never happened: {what}");
+}
+
+/// Way 1 on a project no agent explained: the offer, Enter runs the fake
+/// agent (an "other command"), the picture by feature at the end; the
+/// yes is kept for this project and agent only, so the next visit runs at
+/// once and another agent asks again.
+#[gpui::test]
+fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("explain");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    let step_of = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        })
+    };
+    // Way 1: the offer on the exact picture.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    assert!(!window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    // Enter: the agent runs; at the end, board B3.
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "the run ends", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    let root = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().root.clone()
+    });
+    let (allowed, last) = cx.update(|_, cx| {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let agent = und_core::agents::AgentCommand::Other(words.clone());
+        (
+            settings.explain_allowed(&root, &agent),
+            settings.last_agent.clone(),
+        )
+    });
+    assert!(allowed, "the yes is kept in the settings");
+    assert_eq!(last.as_deref(), Some("command"));
+
+    // A second visit with nothing stored: the run starts at once.
+    let db = und_core::store::Store::default_path(&project.root);
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the run starts at once", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Running));
+    wait_long(&window, cx, "the second run ends", |window| {
+        window.parts.explain.is_none()
+    });
+
+    // Another agent asks again.
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    let mut other = words.clone();
+    other.push("--again".into());
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(other));
+    });
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows again", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    // Esc: the exact picture with its usual keys, nothing spent.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.explain.is_none()));
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Runs the window a little, so that a key's delayed action is done,

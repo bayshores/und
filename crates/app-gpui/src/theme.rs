@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use gpui::{rgb, rgba, Global, Rgba, WindowAppearance};
 use serde::{Deserialize, Serialize};
+use und_core::agents;
 
 /// Light or Dark polarity of a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -565,6 +566,20 @@ pub struct AppSettings {
     /// by itself, also when the computer's own setting is off.
     #[serde(default)]
     pub less_motion: bool,
+    /// Which coding agent explains the projects, or none.
+    #[serde(default, deserialize_with = "lenient")]
+    pub agent: AgentChoice,
+    /// When und may spend that agent's tokens.
+    #[serde(default, deserialize_with = "lenient")]
+    pub spend: SpendRule,
+    /// The id of the agent used last (`"command"` for another command).
+    #[serde(default, deserialize_with = "lenient")]
+    pub last_agent: Option<String>,
+    /// The yeses to "explain this project with this agent?", kept here
+    /// and never in the project, so a `.und` folder that came with a
+    /// cloned project cannot say the person agreed.
+    #[serde(default, deserialize_with = "lenient")]
+    pub explain_allowed: Vec<ExplainAllowed>,
     /// The app's sounds: on unless the person turned them off. Apart
     /// from "Less motion": that one changes nothing here.
     #[serde(default = "sounds_on", deserialize_with = "lenient_sounds")]
@@ -583,6 +598,87 @@ pub struct AppSettings {
     pub unknown_themes: Vec<UnknownTheme>,
 }
 
+/// One yes: this agent (or this exact command) may explain the project in
+/// this folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainAllowed {
+    /// The project folder, canonical (symlinks resolved).
+    pub root: PathBuf,
+    /// The known agent's id, or `"command"` for another command.
+    pub agent: String,
+    /// The exact words of another command; empty for a known agent.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl ExplainAllowed {
+    /// The entry for `agent` in the folder `root`.
+    pub fn of(root: &Path, agent: &agents::AgentCommand) -> Self {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        match agent {
+            agents::AgentCommand::Known { agent, .. } => Self {
+                root,
+                agent: agent.id.to_string(),
+                command: Vec::new(),
+            },
+            agents::AgentCommand::Other(words) => Self {
+                root,
+                agent: "command".to_string(),
+                command: words.clone(),
+            },
+        }
+    }
+}
+
+/// Which coding agent explains the projects.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentChoice {
+    /// The agent used last when it is still found, else the first found
+    /// in the order of `agents::KNOWN`.
+    #[default]
+    Auto,
+    /// A known agent, by its id (`agents::KnownAgent::id`).
+    Known(String),
+    /// "other command": the program and its arguments, one word each.
+    Command(Vec<String>),
+    /// No agent: und never spends tokens and shows the exact picture.
+    Off,
+}
+
+/// When und may spend the agent's tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendRule {
+    /// Ask once for each project, and again for a different agent.
+    #[default]
+    AskOncePerProject,
+    AskEveryTime,
+    GoAhead,
+}
+
+/// The agent to run for these settings among the agents `found` on this
+/// computer, or `None` when there is none to run.
+pub fn chosen_agent(
+    settings: &AppSettings,
+    found: &[agents::Found],
+) -> Option<agents::AgentCommand> {
+    let found_id = |id: &str| found.iter().find(|agent| agent.agent.id == id);
+    match &settings.agent {
+        AgentChoice::Off => None,
+        AgentChoice::Command(words) if words.is_empty() => None,
+        AgentChoice::Command(words) => Some(agents::AgentCommand::Other(words.clone())),
+        AgentChoice::Known(id) => found_id(id).cloned().map(Into::into),
+        AgentChoice::Auto => settings
+            .last_agent
+            .as_deref()
+            .and_then(found_id)
+            .or_else(|| agents::KNOWN.iter().find_map(|known| found_id(known.id)))
+            .cloned()
+            .map(Into::into),
+    }
+}
+
 /// A theme name in the settings file that this version does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownTheme {
@@ -592,6 +688,17 @@ pub struct UnknownTheme {
     pub read_as: ThemeId,
     /// The value as the file had it.
     pub value: serde_json::Value,
+}
+
+/// Reads a field without failing the whole file: a value this version
+/// cannot read (from a newer und, or edited by hand) means the default.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn sounds_on() -> bool {
@@ -645,6 +752,10 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             imported_themes: Vec::new(),
             less_motion: false,
+            agent: AgentChoice::Auto,
+            spend: SpendRule::AskOncePerProject,
+            last_agent: None,
+            explain_allowed: Vec::new(),
             sounds: true,
             sound_loudness: crate::sound::Loudness::default(),
             extra: serde_json::Map::new(),
@@ -654,6 +765,21 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// `true` when the person said yes to `agent` explaining the project in
+    /// `root`. Another agent, another command or another folder asks again.
+    pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
+        self.explain_allowed
+            .contains(&ExplainAllowed::of(root, agent))
+    }
+
+    /// Keeps the yes to `agent` explaining the project in `root`.
+    pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
+        let entry = ExplainAllowed::of(root, agent);
+        if !self.explain_allowed.contains(&entry) {
+            self.explain_allowed.push(entry);
+        }
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         crate::config::folder().map(|dir| dir.join("settings.json"))
     }
@@ -864,11 +990,175 @@ impl ThemeStore {
         self.settings.record_recent_project(entry);
         let _ = self.settings.save();
     }
+
+    pub fn set_agent(&mut self, agent: AgentChoice) {
+        self.settings.agent = agent;
+        let _ = self.settings.save();
+    }
+
+    pub fn set_spend(&mut self, spend: SpendRule) {
+        self.settings.spend = spend;
+        let _ = self.settings.save();
+    }
+
+    /// Keeps `id` as the agent used last, after a run.
+    pub fn set_last_agent(&mut self, id: &str) {
+        self.settings.last_agent = Some(id.to_string());
+        let _ = self.settings.save();
+    }
+
+    /// See [`AppSettings::explain_allowed`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the offer reads the settings it is given")
+    )]
+    pub fn explain_allowed(&self, root: &Path, agent: &agents::AgentCommand) -> bool {
+        self.settings.explain_allowed(root, agent)
+    }
+
+    /// Keeps the yes in the person's settings file, never in the project.
+    pub fn allow_explain(&mut self, root: &Path, agent: &agents::AgentCommand) {
+        self.settings.allow_explain(root, agent);
+        let _ = self.settings.save();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_without_the_agent_load_with_the_defaults() {
+        let folder = std::env::temp_dir().join(format!("und-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"light_theme":"coastal_linen","dark_theme":"static_noir","editor":"zed"}"#,
+        )
+        .unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.editor, EditorPreference::Zed);
+        assert_eq!(loaded.agent, AgentChoice::Auto);
+        assert_eq!(loaded.spend, SpendRule::AskOncePerProject);
+        assert_eq!(loaded.last_agent, None);
+        assert!(loaded.explain_allowed.is_empty());
+        // And the new fields come back as saved.
+        let mut saved = loaded;
+        saved.agent = AgentChoice::Command(vec!["/opt/agent".into(), "--json".into()]);
+        saved.spend = SpendRule::GoAhead;
+        saved.last_agent = Some("codex".into());
+        saved.save_to(&path).unwrap();
+        let again = AppSettings::load_from(&path).unwrap();
+        assert_eq!(again.agent, saved.agent);
+        assert_eq!(again.spend, SpendRule::GoAhead);
+        assert_eq!(again.last_agent.as_deref(), Some("codex"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_yes_to_explain_holds_for_one_folder_and_one_agent() {
+        let base = std::env::temp_dir().join(format!("und-allow-{}", std::process::id()));
+        let project = base.join("project");
+        let other = base.join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let claude = agents::AgentCommand::Known {
+            agent: agents::known("claude").unwrap(),
+            path: PathBuf::from("/opt/claude"),
+        };
+        let codex = agents::AgentCommand::Known {
+            agent: agents::known("codex").unwrap(),
+            path: PathBuf::from("/opt/codex"),
+        };
+        let command = agents::AgentCommand::Other(vec!["/opt/agent".into(), "--json".into()]);
+        let mut settings = AppSettings::default();
+        assert!(!settings.explain_allowed(&project, &claude));
+        settings.allow_explain(&project, &claude);
+        settings.allow_explain(&project, &claude);
+        assert_eq!(settings.explain_allowed.len(), 1);
+        assert!(settings.explain_allowed(&project, &claude));
+        // Another agent, another folder: ask again.
+        assert!(!settings.explain_allowed(&project, &codex));
+        assert!(!settings.explain_allowed(&other, &claude));
+        // The same folder through a symlink is the same project.
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&project, &link).unwrap();
+            assert!(settings.explain_allowed(&link, &claude));
+        }
+        // Another command, even by one word, asks again.
+        settings.allow_explain(&project, &command);
+        assert!(settings.explain_allowed(&project, &command));
+        let changed = agents::AgentCommand::Other(vec!["/opt/agent".into()]);
+        assert!(!settings.explain_allowed(&project, &changed));
+        // The yeses are saved with the settings.
+        let path = base.join("settings.json");
+        settings.save_to(&path).unwrap();
+        let again = AppSettings::load_from(&path).unwrap();
+        assert!(again.explain_allowed(&project, &claude));
+        assert!(again.explain_allowed(&project, &command));
+        // The store keeps the yes in the settings.
+        let mut store = ThemeStore::new(AppSettings::default(), ThemeMode::Dark, false);
+        store.allow_explain(&project, &codex);
+        assert!(store.explain_allowed(&project, &codex));
+        assert!(!store.explain_allowed(&project, &claude));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn found(id: &str) -> agents::Found {
+        agents::Found {
+            agent: agents::known(id).unwrap(),
+            path: PathBuf::from(format!("/opt/{id}")),
+            version: None,
+        }
+    }
+
+    fn run_id(command: Option<agents::AgentCommand>) -> Option<String> {
+        command.map(|command| match command {
+            agents::AgentCommand::Known { agent, .. } => agent.id.to_string(),
+            agents::AgentCommand::Other(words) => words.join(" "),
+        })
+    }
+
+    #[test]
+    fn the_chosen_agent_follows_the_settings() {
+        let mut settings = AppSettings::default();
+        let both = [found("codex"), found("claude")];
+        // Auto: the first found in the order of KNOWN.
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("claude")
+        );
+        // Auto: the one used last, while it is found.
+        settings.last_agent = Some("codex".into());
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            run_id(chosen_agent(&settings, &[found("claude")])).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(chosen_agent(&settings, &[]).map(|_| ()), None);
+        // A known agent only when it is found.
+        settings.agent = AgentChoice::Known("codex".into());
+        assert_eq!(
+            run_id(chosen_agent(&settings, &both)).as_deref(),
+            Some("codex")
+        );
+        assert!(chosen_agent(&settings, &[found("claude")]).is_none());
+        // Off: none.
+        settings.agent = AgentChoice::Off;
+        assert!(chosen_agent(&settings, &both).is_none());
+        // Another command: the command, found or not.
+        settings.agent = AgentChoice::Command(vec!["/opt/mine".into(), "-q".into()]);
+        assert_eq!(
+            run_id(chosen_agent(&settings, &[])).as_deref(),
+            Some("/opt/mine -q")
+        );
+    }
 
     #[test]
     fn sounds_are_on_and_quiet_unless_turned_off_and_less_motion_keeps_them() {
@@ -893,6 +1183,19 @@ mod tests {
         assert!(saved.contains(r#""sound_loudness":"loud""#), "{saved}");
         let read: AppSettings = serde_json::from_str(&saved).unwrap();
         assert_eq!((read.sounds, read.sound_loudness), (false, Loudness::Loud));
+    }
+
+    #[test]
+    fn a_hand_edited_agent_value_keeps_the_other_settings() {
+        let raw = r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                       "less_motion": true, "agent": { "robot": 3 }, "spend": "sometimes",
+                       "last_agent": 7, "explain_allowed": "all" }"#;
+        let read = AppSettings::from_json(raw).unwrap();
+        assert!(read.less_motion);
+        assert_eq!(read.agent, AgentChoice::Auto);
+        assert_eq!(read.spend, SpendRule::AskOncePerProject);
+        assert_eq!(read.last_agent, None);
+        assert!(read.explain_allowed.is_empty());
     }
 
     #[test]
