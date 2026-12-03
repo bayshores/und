@@ -155,13 +155,22 @@ jobs:
           restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
+          # A CI runner never reads man pages: no index rebuilt after the
+          # install (it took 3 to 6 s).
+          echo "man-db man-db/auto-update boolean false" | sudo debconf-set-selections
+          sudo rm -f /var/lib/man-db/auto-update
           installed=no
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
             # The kept packages can include newer versions of packages the
             # image already has (apt upgraded them for a library). apt, not
             # dpkg, installs them in the order their dependencies need.
             # (Not --no-download: apt counts copying a local file as one.)
-            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
+            # The kept files are also apt's archive folder: for a package
+            # it would rather take from the mirror, it finds the file it
+            # saved there and downloads nothing.
+            mkdir -p ~/gpui-debs/partial
+            if sudo apt-get install -y --no-install-recommends \
+              -o Dir::Cache::archives="$HOME/gpui-debs" ~/gpui-debs/*.deb; then
               installed=yes
             else
               echo "::warning::The kept packages did not install; downloading them instead."
