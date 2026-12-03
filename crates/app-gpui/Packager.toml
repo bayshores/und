@@ -5,7 +5,7 @@
 name = "und-app-gpui"
 product-name = "und"
 identifier = "dev.und.app"
-version = "0.1.0"
+version = "0.2.0"
 description = "A map of your code that you can explain."
 long-description = "und reads a project on your computer and draws an exact map of its files and functions and how they connect, read from the code itself."
 category = "DeveloperTool"

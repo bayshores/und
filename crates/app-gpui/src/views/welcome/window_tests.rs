@@ -1155,6 +1155,64 @@ fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A window that closes stops its own agent (`ShellWindow::stop_explain`,
+/// called by the window's close hook in `open_shell_window`): the
+/// agent's process ends.
+#[cfg(unix)]
+#[gpui::test]
+fn closing_the_window_stops_its_agent(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{self, Step, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("close-stops");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let pids = folder.join("pids");
+    let hang = vec![Step::RecordPid(pids.clone()), Step::Hang];
+    let ways: Vec<(&str, Vec<Step>)> = KEYS.iter().map(|key| (*key, hang.clone())).collect();
+    let und_core::agents::AgentCommand::Other(words) = fake::agent(&folder, &[Step::Answer], &ways)
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the agent reads a feature", |_| {
+        std::fs::read_to_string(&pids).is_ok_and(|text| !text.trim().is_empty())
+    });
+    let started: Vec<u32> = std::fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    assert!(!started.is_empty());
+
+    window.update(cx, |window, _| window.stop_explain());
+    assert!(window.read_with(cx, |window, _| window.parts.explain.is_none()));
+    let alive = |pid: &u32| {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let began = std::time::Instant::now();
+    while started.iter().any(alive) {
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the agent outlived its window"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// Runs the window a little, so that a key's delayed action is done,
 /// and gives the sounds asked for since the last look.
 fn heard_after(

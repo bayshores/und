@@ -4499,7 +4499,7 @@ pub fn open_shell_window(
         cx.update_global::<ThemeStore, _>(|store, _| {
             store.sync_system_appearance(window.appearance());
         });
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             ShellWindow::new(
                 initial_path,
                 open_themes_on_start,
@@ -4507,7 +4507,15 @@ pub fn open_shell_window(
                 window,
                 cx,
             )
-        })
+        });
+        // A window that closes stops its own agent; the app may go on
+        // with other windows (`crate::quit`).
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak.update(cx, |this, _| this.stop_explain());
+            true
+        });
+        view
     })?;
     Ok(())
 }

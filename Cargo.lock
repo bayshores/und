@@ -6558,7 +6558,7 @@ dependencies = [
 
 [[package]]
 name = "und-app-gpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -6581,7 +6581,7 @@ dependencies = [
 
 [[package]]
 name = "und-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6596,7 +6596,7 @@ dependencies = [
 
 [[package]]
 name = "und-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6620,7 +6620,7 @@ dependencies = [
 
 [[package]]
 name = "und-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rust-embed",

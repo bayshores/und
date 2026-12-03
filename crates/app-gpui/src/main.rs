@@ -13,6 +13,7 @@ mod catchup;
 mod clock;
 mod config;
 mod platform;
+mod quit;
 mod sound;
 mod state;
 mod syntax;
@@ -185,6 +186,7 @@ fn main() {
             cx.set_global(store);
 
             register_menus(cx);
+            quit::stop_agents_on_quit(cx);
             // `UND_NO_ACTIVATE=1`: open without taking the keyboard from the
             // app in front. For window captures made by a script.
             if std::env::var_os("UND_NO_ACTIVATE").is_none() {
