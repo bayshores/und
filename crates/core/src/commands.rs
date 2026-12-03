@@ -17,9 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::Result;
 
-use crate::model::{
-    CliCommand, CobraFacts, CommandHandler, Confidence, EdgeKind, FileFacts, NodeKind,
-};
+use crate::model::{CliCommand, CommandHandler, Confidence, EdgeKind, FileFacts, NodeKind};
 use crate::requests::CodePlace;
 use crate::resolve::def_ids;
 use crate::store::Store;
@@ -62,6 +60,8 @@ pub struct SharedUse {
 /// The commands of a project and the two facts about them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Commands {
+    /// What a person types to run the tool (`gh`), when the code states it.
+    pub program: Option<String>,
     /// Sorted by name, then by file and line.
     pub commands: Vec<Command>,
     /// The library function the most commands reach, when at least
@@ -85,13 +85,18 @@ pub struct FileCommands {
 
 /// The commands each file defines, by path, for the files (path, facts)
 /// of a project. Most come straight from the facts of their file. Those
-/// of a Go tool made with cobra are put together for each package (the
-/// files of one folder with the same `package` line) first, because a
-/// command of one file is often added to a command of another.
+/// of a Go tool made with cobra are put together across its packages
+/// first, because a command of one file or package is often added to a
+/// command of another.
 pub fn by_file(facts: &[(String, FileFacts)]) -> BTreeMap<String, FileCommands> {
+    by_file_with_program(facts).0
+}
+
+fn by_file_with_program(
+    facts: &[(String, FileFacts)],
+) -> (BTreeMap<String, FileCommands>, Option<String>) {
     let mut found: BTreeMap<String, FileCommands> = BTreeMap::new();
-    // (folder, package line) -> its files, as (path, cobra facts).
-    let mut packages: BTreeMap<_, Vec<(&str, &CobraFacts)>> = BTreeMap::new();
+    let mut cobra_files: Vec<cobra::CobraFile<'_>> = Vec::new();
     for (path, file_facts) in facts {
         if !file_facts.commands.is_empty() || file_facts.commands_left_out > 0 {
             let entry = found.entry(path.clone()).or_default();
@@ -105,24 +110,25 @@ pub fn by_file(facts: &[(String, FileFacts)]) -> BTreeMap<String, FileCommands> 
             .as_ref()
             .filter(|_| !path.ends_with("_test.go"))
         {
-            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-            let package: (&str, Option<&str>) = (folder, file_facts.package.as_deref());
-            packages.entry(package).or_default().push((path, cobra));
+            cobra_files.push(cobra::CobraFile {
+                path: path.as_str(),
+                package: file_facts.package.as_deref(),
+                imports: &file_facts.imports,
+                cobra,
+            });
         }
     }
-    for files in packages.values_mut() {
-        files.sort_by(|a, b| a.0.cmp(b.0));
-        let joined = cobra::join(&files.iter().map(|(_, cobra)| *cobra).collect::<Vec<_>>());
-        for ((path, _), (commands, left_out)) in files.iter().zip(joined) {
-            if commands.is_empty() && left_out == 0 {
-                continue;
-            }
-            let entry = found.entry(path.to_string()).or_default();
-            entry.commands.extend(commands);
-            entry.left_out += left_out;
+    cobra_files.sort_by(|a, b| a.path.cmp(b.path));
+    let (joined, program) = cobra::join(&cobra_files);
+    for (file, (commands, left_out)) in cobra_files.iter().zip(joined) {
+        if commands.is_empty() && left_out == 0 {
+            continue;
         }
+        let entry = found.entry(file.path.to_string()).or_default();
+        entry.commands.extend(commands);
+        entry.left_out += left_out;
     }
-    found
+    (found, program)
 }
 
 /// The commands of the project in `index`, as the scan kept them in
@@ -142,7 +148,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
     let calls = exact_calls(index);
     let mut commands = Vec::new();
     let mut reached: Vec<BTreeMap<usize, usize>> = Vec::new();
-    let defined = by_file(facts);
+    let (defined, program) = by_file_with_program(facts);
     let mut files: Vec<&(String, FileFacts)> = facts.iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, file_facts) in files {
@@ -200,6 +206,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
     let shared = shared_use(index, &reached);
     let odd_one = odd_one(index, &commands);
     Commands {
+        program,
         commands,
         shared,
         odd_one,
@@ -818,5 +825,85 @@ pub(crate) mod tests {
         assert!(named_like("src/enrich_plan/mod.rs", "enrich-plan"));
         assert!(!named_like("src/impact.rs", "diff"));
         assert!(!named_like("src/store.rs", "pin add"));
+    }
+
+    #[test]
+    fn multi_package_cobra_joins_full_command_paths_and_program_name() {
+        let root_go = r#"
+package root
+
+import (
+	"github.com/spf13/cobra"
+	codespaceCmd "example.com/gh/pkg/cmd/codespace"
+	repoCmd "example.com/gh/pkg/cmd/repo"
+)
+
+func NewCmdRoot() *cobra.Command {
+	cmd := &cobra.Command{Use: "gh <command>"}
+	cmd.AddCommand(codespaceCmd.NewCmdCodespace())
+	cmd.AddCommand(repoCmd.NewCmdRepo())
+	return cmd
+}
+"#;
+        let repo_go = r#"
+package repo
+
+import (
+	"github.com/spf13/cobra"
+	"example.com/gh/pkg/cmdutil"
+	repoListCmd "example.com/gh/pkg/cmd/repo/list"
+)
+
+func NewCmdRepo() *cobra.Command {
+	cmd := &cobra.Command{Use: "repo <command>"}
+	cmdutil.AddGroup(cmd, "General commands", repoListCmd.NewCmdList())
+	return cmd
+}
+"#;
+        let repo_list_go = r#"
+package list
+
+import "github.com/spf13/cobra"
+
+func NewCmdList() *cobra.Command {
+	return &cobra.Command{
+		Use: "list",
+		RunE: func(cmd *cobra.Command, args []string) error { return nil },
+	}
+}
+"#;
+        let codespace_root_go = r#"
+package codespace
+
+import "github.com/spf13/cobra"
+
+func NewCmdCodespace() *cobra.Command {
+	root := &cobra.Command{Use: "codespace"}
+	root.AddCommand(newListCmd())
+	return root
+}
+"#;
+        let codespace_list_go = r#"
+package codespace
+
+import "github.com/spf13/cobra"
+
+func newListCmd() *cobra.Command {
+	return &cobra.Command{
+		Use: "list",
+		RunE: func(cmd *cobra.Command, args []string) error { return nil },
+	}
+}
+"#;
+        let (_, found) = commands_of(&[
+            ("pkg/cmd/root/root.go", root_go.to_string()),
+            ("pkg/cmd/repo/repo.go", repo_go.to_string()),
+            ("pkg/cmd/repo/list/list.go", repo_list_go.to_string()),
+            ("pkg/cmd/codespace/root.go", codespace_root_go.to_string()),
+            ("pkg/cmd/codespace/list.go", codespace_list_go.to_string()),
+        ]);
+        assert_eq!(found.program.as_deref(), Some("gh"));
+        let names: Vec<&str> = found.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["codespace list", "repo list"]);
     }
 }

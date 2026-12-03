@@ -416,6 +416,24 @@ pub fn program_name(root: &Path, manifest: &str) -> Option<String> {
                 }),
             }
         }
+        "go.mod" => text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or("").trim())
+            .find_map(|line| line.strip_prefix("module "))
+            .and_then(|module| {
+                let mut parts = module.trim().rsplit('/');
+                let last = parts.next()?;
+                let is_major = last
+                    .strip_prefix('v')
+                    .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v >= 2));
+                if is_major {
+                    parts.next()
+                } else {
+                    Some(last)
+                }
+            })
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
         _ => None,
     }
 }
@@ -1097,5 +1115,90 @@ pub(crate) mod tests {
                 .page,
             0
         );
+    }
+
+    #[test]
+    fn go_mod_program_name_and_cobra_signs_use_full_command_path() {
+        let root = unique("gh-cobra");
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("go.mod", "module github.com/cli/cli/v2\n\ngo 1.24\n"),
+            (
+                "pkg/cmd/root/root.go",
+                r#"package root
+import (
+	"github.com/spf13/cobra"
+	codespaceCmd "github.com/cli/cli/v2/pkg/cmd/codespace"
+	repoCmd "github.com/cli/cli/v2/pkg/cmd/repo"
+)
+func NewCmdRoot() *cobra.Command {
+	cmd := &cobra.Command{Use: "gh <command>"}
+	cmd.AddCommand(codespaceCmd.NewCmdCodespace())
+	cmd.AddCommand(repoCmd.NewCmdRepo())
+	return cmd
+}
+"#,
+            ),
+            (
+                "pkg/cmd/repo/repo.go",
+                r#"package repo
+import (
+	"github.com/spf13/cobra"
+	"github.com/cli/cli/v2/pkg/cmdutil"
+	repoListCmd "github.com/cli/cli/v2/pkg/cmd/repo/list"
+)
+func NewCmdRepo() *cobra.Command {
+	cmd := &cobra.Command{Use: "repo <command>"}
+	cmdutil.AddGroup(cmd, "General", repoListCmd.NewCmdList())
+	return cmd
+}
+"#,
+            ),
+            (
+                "pkg/cmd/repo/list/list.go",
+                r#"package list
+import "github.com/spf13/cobra"
+func NewCmdList() *cobra.Command {
+	return &cobra.Command{Use: "list", RunE: func(cmd *cobra.Command, args []string) error { return nil }}
+}
+"#,
+            ),
+            (
+                "pkg/cmd/codespace/root.go",
+                r#"package codespace
+import "github.com/spf13/cobra"
+func NewCmdCodespace() *cobra.Command {
+	root := &cobra.Command{Use: "codespace"}
+	root.AddCommand(newListCmd())
+	return root
+}
+"#,
+            ),
+            (
+                "pkg/cmd/codespace/list.go",
+                r#"package codespace
+import "github.com/spf13/cobra"
+func newListCmd() *cobra.Command {
+	return &cobra.Command{Use: "list", RunE: func(cmd *cobra.Command, args []string) error { return nil }}
+}
+"#,
+            ),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        assert_eq!(program_name(&root, "go.mod").as_deref(), Some("cli"));
+        let picture = picture_of(&root, "cli");
+        let _ = std::fs::remove_dir_all(&root);
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let frame = frame_of(&picture, (1280.0, 800.0), 12.0, true, &colors, &measure);
+        let signs: Vec<String> = texts(&frame, |thing| matches!(thing, Thing::Sign(_)))
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert_eq!(signs, ["gh codespace list", "gh repo list"]);
     }
 }
