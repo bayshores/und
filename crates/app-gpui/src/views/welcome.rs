@@ -23,7 +23,7 @@ use und_core::overview::Overview;
 use und_core::pins::{in_pinned_folder, Pins};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
-use und_core::{scan, scan_with_progress, ScanOptions, ScanProgress};
+use und_core::{scan, scan_until_stopped, ScanOptions, ScanProgress, ScanStopped};
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
@@ -77,9 +77,13 @@ use und_core::layout_stack::{build_stack, stress_scene, StackScene, StackStep};
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
 struct ScanState {
+    /// Tells this reading from one started after it was stopped.
+    id: u64,
     folder_name: String,
     stage_label: String,
     fraction: f32,
+    /// Set by "Stop": the reading ends early and saves nothing.
+    stop: Arc<AtomicBool>,
 }
 
 /// Output produced by the background scan task before initializing `ProjectState`.
@@ -127,6 +131,12 @@ pub struct ShellWindow {
     search_close_gen: u64,
     hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
+    /// How many readings were started, to tell them apart.
+    scan_count: u64,
+    /// While set, a reading waits before it starts (for window tests that
+    /// click during a reading).
+    #[cfg(test)]
+    hold_scans: Arc<AtomicBool>,
     error_message: Option<String>,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
@@ -272,6 +282,9 @@ impl ShellWindow {
             search_close_gen: 0,
             hovered_card_id: None,
             scanning: None,
+            scan_count: 0,
+            #[cfg(test)]
+            hold_scans: Arc::new(AtomicBool::new(false)),
             error_message: None,
             project: None,
             story_state: None,
@@ -333,6 +346,19 @@ impl ShellWindow {
             this.start_scan(path, cx);
         }
         this
+    }
+
+    /// "Stop" while a project is read: the reading ends, and the welcome
+    /// screen is as it was before. Returns `true` when a reading was
+    /// stopped.
+    pub fn stop_scan(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(scan) = self.scanning.take() else {
+            return false;
+        };
+        scan.stop.store(true, Ordering::Relaxed);
+        sound::play(Moment::Press);
+        cx.notify();
+        true
     }
 
     pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
@@ -571,10 +597,16 @@ impl ShellWindow {
 
         let folder_name = folder_display_name(&folder);
         self.error_message = None;
+        self.scan_count += 1;
+        let id = self.scan_count;
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
         self.scanning = Some(ScanState {
+            id,
             folder_name: folder_name.clone(),
             stage_label: "looking for files".to_string(),
             fraction: 0.05,
+            stop,
         });
         cx.notify();
 
@@ -582,17 +614,30 @@ impl ShellWindow {
         let progress_writer = Arc::clone(&shared_progress);
         let bg_folder = folder.clone();
 
+        #[cfg(test)]
+        let (hold, executor) = (
+            Arc::clone(&self.hold_scans),
+            cx.background_executor().clone(),
+        );
         let scan_task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            while hold.load(Ordering::Relaxed) {
+                executor.timer(Duration::from_millis(10)).await;
+            }
             let options = ScanOptions {
                 root: bg_folder.clone(),
                 db_path: None,
                 force: false,
             };
-            let report = scan_with_progress(&options, &move |update| {
-                if let Ok(mut guard) = progress_writer.lock() {
-                    *guard = Some(update);
-                }
-            })?;
+            let report = scan_until_stopped(
+                &options,
+                &move |update| {
+                    if let Ok(mut guard) = progress_writer.lock() {
+                        *guard = Some(update);
+                    }
+                },
+                &bg_stop,
+            )?;
             let store = Store::open(&report.db_path)?;
             let graph = store.load_graph()?;
             let files_print = store.files_print()?;
@@ -622,7 +667,7 @@ impl ShellWindow {
             let latest = progress_reader.lock().ok().and_then(|guard| *guard);
             let keep_going = this
                 .update(cx, |view, cx| {
-                    let Some(scan) = view.scanning.as_mut() else {
+                    let Some(scan) = view.scanning.as_mut().filter(|scan| scan.id == id) else {
                         return false;
                     };
                     if let Some(update) = latest {
@@ -643,6 +688,11 @@ impl ShellWindow {
             let result = scan_task.await;
             drop(poller);
             let _ = this.update(cx, |view, cx| {
+                // A reading that was stopped, maybe followed by another
+                // one, has no say any more.
+                if view.scanning.as_ref().map(|scan| scan.id) != Some(id) {
+                    return;
+                }
                 view.scanning = None;
                 match result {
                     Ok(bundle) => {
@@ -719,6 +769,7 @@ impl ShellWindow {
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
                     }
+                    Err(err) if err.downcast_ref::<ScanStopped>().is_some() => {}
                     Err(err) => {
                         sound::play(Moment::Error);
                         view.error_message = Some(format!("couldn't read this project. {err}"));
@@ -1564,6 +1615,9 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        if self.stop_scan(cx) {
+            return;
+        }
         if self.agent_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
@@ -2049,14 +2103,8 @@ impl ShellWindow {
         } else {
             "Ctrl O"
         };
-        let open_label: SharedString = match &self.scanning {
-            Some(scan) => format!("opening {}", scan.folder_name).into(),
-            None => "open a folder".into(),
-        };
-        let hint: SharedString = match &self.scanning {
-            Some(scan) => scan.stage_label.clone().into(),
-            None => "or drop one here".into(),
-        };
+        let open_label: SharedString = "open a folder".into();
+        let hint: SharedString = "or drop one here".into();
         let open_button = div()
             .id("open-project-folder-btn")
             .h(px(38.0))
@@ -2086,34 +2134,95 @@ impl ShellWindow {
                     .text_color(rgb(theme.primary_cta_text))
                     .child(open_label),
             )
-            .when(self.scanning.is_none(), |el| {
-                el.child(
+            .child(
+                div()
+                    .font_family(FONT_MONO_FAMILY)
+                    .text_size(px(11.5))
+                    .text_color(rgba((theme.primary_cta_text << 8) | 0x80))
+                    .child(shortcut),
+            );
+
+        // While a project is read: what is read, how far it is, and the
+        // one thing that can be done, "Stop". Nothing else looks
+        // pressable.
+        let top_line = match &self.scanning {
+            Some(scan) => {
+                let stop_button = div()
+                    .id("stop-reading-btn")
+                    .debug_selector(|| "stop-reading-btn".to_string())
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px(px(18.0))
+                    .rounded_full()
+                    .bg(rgba(theme.control_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                    .active(|s| s.bg(rgba(theme.control_active_bg)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.stop_scan(cx);
+                    }))
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme.text_primary))
+                            .child("Stop"),
+                    );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(format!("opening {}", scan.folder_name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(scan.stage_label.clone()),
+                            ),
+                    )
+                    .child(stop_button)
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .child(open_button)
+                .child(
                     div()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.5))
-                        .text_color(rgba((theme.primary_cta_text << 8) | 0x80))
-                        .child(shortcut),
-                )
-            });
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(hint),
+                ),
+        };
 
         let open_row = div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(open_button)
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(hint),
-                    ),
-            )
+            .child(top_line)
             .children(self.scanning.as_ref().map(|scan| {
                 div()
                     .w_full()
@@ -2139,6 +2248,9 @@ impl ShellWindow {
 
         let now = unix_now();
         let selected = self.welcome_selected;
+        // While a project is read the other projects wait: their rows
+        // step back and cannot be pressed.
+        let reading = self.scanning.is_some();
         // In a very low window five rows of two lines would not fit under
         // the button, so there the rows keep one line.
         let room_for_summaries =
@@ -2157,6 +2269,7 @@ impl ShellWindow {
                 let extra_height = if summary.is_some() { 20.0 } else { 0.0 };
                 div()
                     .id(SharedString::from(format!("recent-project-{idx}")))
+                    .debug_selector(move || format!("recent-project-{idx}"))
                     .group(group.clone())
                     .w_full()
                     .h(px(40.0 + extra_height))
@@ -2164,10 +2277,14 @@ impl ShellWindow {
                     .border_color(rgba(theme.border_subtle))
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.start_scan(path.clone(), cx);
-                    }))
+                    .when(reading, |el| el.opacity(0.4))
+                    .when(!reading, |el| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.start_scan(path.clone(), cx);
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2181,8 +2298,14 @@ impl ShellWindow {
                             .flex_col()
                             .justify_center()
                             .gap(px(3.0))
-                            .when(is_selected, |el| el.bg(rgba(theme.control_hover_bg)))
-                            .group_hover(group.clone(), |s| s.bg(rgba(theme.control_hover_bg)))
+                            .when(is_selected && !reading, |el| {
+                                el.bg(rgba(theme.control_hover_bg))
+                            })
+                            .when(!reading, |el| {
+                                el.group_hover(group.clone(), |s| {
+                                    s.bg(rgba(theme.control_hover_bg))
+                                })
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -2206,8 +2329,10 @@ impl ShellWindow {
                                             .font_family(FONT_MONO_FAMILY)
                                             .text_size(px(11.5))
                                             .text_color(rgb(theme.text_muted))
-                                            .group_hover(group.clone(), |s| {
-                                                s.text_color(rgb(theme.text_secondary))
+                                            .when(!reading, |el| {
+                                                el.group_hover(group.clone(), |s| {
+                                                    s.text_color(rgb(theme.text_secondary))
+                                                })
                                             })
                                             .child(abbreviate_path(&proj.path)),
                                     )
