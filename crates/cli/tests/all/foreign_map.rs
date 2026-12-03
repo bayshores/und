@@ -196,7 +196,7 @@ fn a_map_copied_from_another_project_of_the_person_shows_nothing() {
     assert!(said.contains(&sentence), "{said}");
     assert!(said.contains("und scan --fresh"), "{said}");
     assert!(!said.contains("uploading a video"), "{said}");
-    assert!(!said.contains(FOREIGN_MAP), "{said}");
+    assert!(!said.contains(NOT_YOURS), "{said}");
     let scanned = und(&me, &["scan", there]);
     assert!(scanned.status.success());
     assert!(text(&scanned).contains(&sentence), "{}", text(&scanned));

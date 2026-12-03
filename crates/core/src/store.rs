@@ -807,11 +807,27 @@ impl Store {
         let prune = self.mine && !self.unbound;
         let saved = if self.wal {
             let mut no_wait = NoDiskWait::start(&mut self.conn)?;
-            let saved = Self::write_scan(no_wait.conn(), changed, removed, graph, &hash, &replace, prune);
+            let saved = Self::write_scan(
+                no_wait.conn(),
+                changed,
+                removed,
+                graph,
+                &hash,
+                &replace,
+                prune,
+            );
             let back = no_wait.end();
             saved.and(back)
         } else {
-            Self::write_scan(&mut self.conn, changed, removed, graph, &hash, &replace, prune)
+            Self::write_scan(
+                &mut self.conn,
+                changed,
+                removed,
+                graph,
+                &hash,
+                &replace,
+                prune,
+            )
         };
         saved?;
         if let Some(seal) = replace {
