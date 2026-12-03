@@ -1122,7 +1122,7 @@ pub(crate) fn check_name(name: &str) -> Result<(), String> {
     }
     if name.chars().count() > NAME_LIMIT || name.split(' ').count() > NAME_WORDS {
         return Err(format!(
-            "its name is too long: at most {NAME_WORDS} words and {NAME_LIMIT} characters"
+            "its name is too long. a name has at most {NAME_WORDS} words and {NAME_LIMIT} characters"
         ));
     }
     if name.contains(['.', '/', '#']) {

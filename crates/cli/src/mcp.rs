@@ -1101,7 +1101,7 @@ mod tests {
         ] {
             let (text, error) = call(&server, tool, arguments);
             assert!(error, "{tool}: {text}");
-            assert!(text.contains(und_core::trust::FOREIGN_MAP), "{text}");
+            assert!(text.contains("someone else made this map"), "{text}");
             assert!(text.contains("und scan --fresh"), "{text}");
         }
         let store = Store::open(&root.join(".und/graph.db")).unwrap();

@@ -8,8 +8,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use und_core::trust::FOREIGN_MAP;
-
 fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -88,7 +86,11 @@ fn pins_and_a_trail_from_someone_else_are_not_shown() {
     assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "[]");
     let add = und(&me, &["pin", "add", "src/client.ts", "--path", path], "");
     assert!(!add.status.success());
-    assert!(text(&add).contains(FOREIGN_MAP), "{}", text(&add));
+    assert!(
+        text(&add).contains(und_core::trust::NOT_YOURS),
+        "{}",
+        text(&add)
+    );
     // A hook of this person's agent writes nothing into their trail.
     let mine = hook.replace("their-session", "my-session");
     und(&me, &["trail", "record", "--path", path], &mine);

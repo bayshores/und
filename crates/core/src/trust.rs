@@ -26,13 +26,13 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
-/// The sentence und says about a database that someone else made.
-pub const FOREIGN_MAP: &str =
-    "someone else made the map in this project, so und shows it without their descriptions, pins or agent trail";
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
 pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+/// The refusal of a change to a map someone else made, and what to do.
+pub const NOT_YOURS: &str =
+    "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
@@ -43,16 +43,13 @@ const KEY_FILE: &str = "person-key";
 const SETTINGS_VARIABLE: &str = "UND_SETTINGS_DIR";
 
 /// The error of a write that would put words into a database that someone
-/// else made. Its text is `FOREIGN_MAP` and the command that starts fresh.
+/// else made. Its text is `NOT_YOURS`, with the command that starts fresh.
 #[derive(Debug)]
 pub struct NotYours;
 
 impl std::fmt::Display for NotYours {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{FOREIGN_MAP}. run `{FRESH_COMMAND}` to replace it with a map of your own"
-        )
+        f.write_str(NOT_YOURS)
     }
 }
 
