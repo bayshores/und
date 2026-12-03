@@ -936,6 +936,7 @@ impl PartsState {
     /// building. The picture builds again the next time it shows.
     pub fn open(&mut self, root: &Path, picture: Option<PartsPicture>) {
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
         self.camera = FIRST_CAMERA;
@@ -1229,6 +1230,8 @@ impl PartsState {
         if self.picture(root).is_none() {
             return false;
         }
+        // Another picture: the tray of a walk that ended is gone at once.
+        self.tray_left = None;
         if !self.building.remove(root) {
             self.building.insert(root.to_path_buf());
         }
@@ -1386,6 +1389,7 @@ impl PartsState {
     /// Shows the picture by feature. `false` when no agent explained the
     /// project.
     pub fn show_by_feature(&mut self) -> bool {
+        self.tray_left = None;
         let explained = self
             .picture
             .as_ref()
@@ -1413,6 +1417,7 @@ impl PartsState {
         let Some(by_feature) = self.by_feature else {
             return false;
         };
+        self.tray_left = None;
         if !self
             .picture
             .as_ref()
@@ -1518,8 +1523,10 @@ impl PartsState {
         if !self.shows_by_feature() || self.follow.is_some() {
             return false;
         }
+        // While a block is carried, a click selects nothing; its buttons
+        // ("put it here", "put it back") still answer as their keys.
         if self.edit.carrying() {
-            return true;
+            return !matches!(target, Some(Target::Key(_)));
         }
         let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
             return false;
