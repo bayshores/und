@@ -199,10 +199,19 @@ impl FeatureEdit {
     /// Selects block `at` with its feature (a click on the block). Only
     /// the feature when the block is no function that can move.
     pub fn select_block(&mut self, scene: &PartsScene, said: &FeatureWords, at: BlockRef) -> bool {
+        // A block of another scene is not one of this picture.
+        let Some(node) = scene
+            .grounds
+            .get(at.ground)
+            .and_then(|ground| ground.slabs.get(at.slab))
+            .and_then(|slab| slab.blocks.get(at.block))
+            .map(|block| block.node)
+        else {
+            return false;
+        };
         if !self.select_ground(scene, &said.explained, at.ground) {
             return false;
         }
-        let node = scene.grounds[at.ground].slabs[at.slab].blocks[at.block].node;
         self.block = said.functions.get(&node).cloned();
         true
     }
