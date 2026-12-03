@@ -117,7 +117,9 @@ pub fn signer_from(output: &str) -> Option<Signer> {
 /// The requirement a new app must meet: signed by Apple's chain for
 /// Developer ID (the certificate Apple gives a developer to share an app
 /// outside the Mac App Store), by the team that signed the running app,
-/// with the running app's identifier. Both come from the running app:
+/// with the running app's identifier, and notarized by Apple (a download
+/// from GitHub carries no quarantine mark, so Gatekeeper never looks at
+/// it: this is the only check). Both come from the running app:
 /// nothing is written down in und. A Team ID has ten capital letters or
 /// digits and an identifier only letters, digits, dots and dashes, so no
 /// sign of the requirement's own language can be put into it.
@@ -137,7 +139,7 @@ pub fn requirement(signer: &Signer) -> Result<String, UpdateError> {
         return Err(UpdateError::UnsignedHere);
     }
     Ok(format!(
-        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{}\" and identifier \"{}\"",
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{}\" and identifier \"{}\" and notarized",
         signer.team, signer.identifier
     ))
 }
@@ -398,7 +400,7 @@ mod tests {
         let text = requirement(&signer("ABCDE12345", "dev.und.app")).unwrap();
         assert_eq!(
             text,
-            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"dev.und.app\""
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"dev.und.app\" and notarized"
         );
         // Nothing of the requirement's own language gets in through a name.
         for (team, id) in [

@@ -121,38 +121,50 @@ pub fn start(cx: &mut App) {
         })
         .detach();
     }
-    after_an_update(cx);
-}
-
-/// The app that runs after an update tells the app that started it, two
-/// seconds after it started and was well (`install::announce_start`), and
-/// removes what the update left beside it a while later.
-fn after_an_update(cx: &mut App) {
-    let target = match Platform::detect() {
-        Platform::Mac { bundle } => Some(bundle),
-        Platform::AppImage { path } => Some(path),
-        _ => None,
-    };
-    if let Some(target) = target {
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(2))
-                .await;
-            let announced = target.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    install::announce_start(&announced);
-                })
-                .await;
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(13))
-                .await;
-            cx.background_executor()
-                .spawn(async move { install::clean_up_after(&target) })
-                .await;
+    // The folders a Windows update was installed from, left in the
+    // temporary folder by an earlier run, go now.
+    cx.background_executor()
+        .spawn(async {
+            install::sweep_old_staging(
+                &std::env::temp_dir(),
+                std::time::Duration::from_secs(10 * 60),
+            )
         })
         .detach();
+}
+
+/// The app at this place (a Mac's `und.app`, a Linux AppImage), if this
+/// install can be replaced.
+fn own_target(cx: &App) -> Option<std::path::PathBuf> {
+    match &cx.global::<UpdateCenter>().platform {
+        Platform::Mac { bundle } => Some(bundle.clone()),
+        Platform::AppImage { path } => Some(path.clone()),
+        _ => None,
     }
+}
+
+/// The first window was drawn: this app runs well. If an update waits to
+/// hear it (`install::announce_start`), it tells the old app, which was
+/// started it. Otherwise it is an ordinary start, and what an earlier update
+/// left beside the app (the old app kept aside) goes now: the update
+/// before this one has had a whole run to show it works.
+pub fn window_drawn(cx: &mut App) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) || !cx.has_global::<UpdateCenter>() {
+        return;
+    }
+    let Some(target) = own_target(cx) else {
+        return;
+    };
+    cx.background_executor()
+        .spawn(async move {
+            if install::update_waits(&target) {
+                install::announce_start(&target);
+            } else {
+                install::clean_up_after(&target);
+            }
+        })
+        .detach();
 }
 
 fn set_phase(cx: &mut App, phase: Phase) {
@@ -243,8 +255,8 @@ pub fn install_now(cx: &mut App) {
             .background_executor()
             .spawn(async move {
                 let staging = |target: Option<&std::path::Path>| install::make_staging(target);
-                let wait = |mark: &std::path::Path| {
-                    install::wait_for_mark(mark, std::time::Duration::from_secs(20))
+                let wait = |target: &std::path::Path, secret: &str| {
+                    install::wait_for_start(target, secret, std::time::Duration::from_secs(30))
                 };
                 let launch_it = |launch_this: &Launch| launch(launch_this);
                 super::install(

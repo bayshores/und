@@ -176,25 +176,13 @@ fn has_appimage_magic(path: &Path) -> bool {
 pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
-    /// On Windows: the second argument goes to the program as it is
-    /// written (for `cmd.exe /c`, which has its own way of reading quotes).
-    pub raw: bool,
 }
 
 impl Launch {
     /// Starts it, and does not wait for it.
     pub fn spawn(&self) -> std::io::Result<()> {
-        let mut command = std::process::Command::new(&self.program);
-        #[cfg(windows)]
-        if self.raw && self.args.len() == 2 {
-            use std::os::windows::process::CommandExt;
-            command.arg(&self.args[0]).raw_arg(&self.args[1]);
-        } else {
-            command.args(&self.args);
-        }
-        #[cfg(not(windows))]
-        command.args(&self.args);
-        command
+        std::process::Command::new(&self.program)
+            .args(&self.args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -208,85 +196,151 @@ pub fn open_mac(bundle: &Path) -> Launch {
     Launch {
         program: "/usr/bin/open".to_string(),
         args: vec!["-n".to_string(), bundle.display().to_string()],
-        raw: false,
     }
 }
 
 /// How to run the downloaded installer on Windows: the system's own
-/// `msiexec` (by its full path, never one found on the path), with the
-/// file, a progress window and no restart of the computer. The same
-/// command line then removes the folder the installer came in, once
-/// `msiexec` is done with it (`cmd.exe` runs both).
-pub fn run_msi(system_root: &Path, msi: &Path, staging: &Path) -> Result<Launch, UpdateError> {
-    let plain = |path: &Path| {
-        !path
-            .to_string_lossy()
-            .chars()
-            .any(|c| c.is_control() || "\"%^&!<>|".contains(c))
-    };
-    if !plain(system_root) || !plain(msi) || !plain(staging) {
-        return Err(UpdateError::Unavailable(
-            "the update's place has signs in its name that the installer cannot take".to_string(),
-        ));
+/// `msiexec` by its full path, started by itself (no `cmd.exe` between,
+/// which would not wait for it), with the file, a progress window and no
+/// restart of the computer. The folder the file came in is removed by the
+/// next start of the app (`sweep_old_staging`), when the installer is long
+/// done with it.
+pub fn run_msi(system_root: &Path, msi: &Path) -> Launch {
+    Launch {
+        program: system_root
+            .join("System32")
+            .join("msiexec.exe")
+            .display()
+            .to_string(),
+        args: vec![
+            "/i".to_string(),
+            msi.display().to_string(),
+            "/passive".to_string(),
+            "/norestart".to_string(),
+        ],
     }
-    let system32 = system_root.join("System32");
-    let line = format!(
-        "\"\"{}\" /i \"{}\" /passive /norestart & rmdir /s /q \"{}\"\"",
-        system32.join("msiexec.exe").display(),
-        msi.display(),
-        staging.display()
-    );
-    Ok(Launch {
-        program: system32.join("cmd.exe").display().to_string(),
-        args: vec!["/c".to_string(), line],
-        raw: true,
-    })
 }
 
-/// The mark a new app leaves, next to where it is, when it has started
-/// and runs well: the app that started it waits for it, and puts the old
-/// app back when it does not come.
-pub fn started_mark(target: &Path) -> PathBuf {
+/// Removes the folders of earlier updates in `temp` (`.und-update-...`)
+/// that were last changed more than `age` ago. The Windows installer
+/// runs from one and cannot remove it itself.
+pub fn sweep_old_staging(temp: &Path, age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".und-update-") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|changed| changed.elapsed().ok())
+            .is_some_and(|since| since >= age);
+        if old {
+            let path = entry.path();
+            let _ = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+                _ => std::fs::remove_file(&path),
+            };
+        }
+    }
+}
+
+/// What a mark is called: after the app it is for, so two apps do not
+/// answer each other.
+fn mark_of(kind: &str, target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     target
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(".und-update-started")
+        .join(format!(".und-update-{kind}-{name}"))
 }
 
-/// The mark the old app leaves before it starts the new one: "an update is
-/// waiting to hear that you started".
+/// The mark the old app leaves before it starts the new one: "an update
+/// waits to hear that you started". It holds a secret (the nonce) and the
+/// path of the app it waits for.
 pub fn waiting_mark(target: &Path) -> PathBuf {
-    target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".und-update-waiting")
+    mark_of("waiting", target)
 }
 
-/// Takes both marks away (an update that was put back).
-pub fn forget_marks(target: &Path) {
-    let _ = std::fs::remove_file(waiting_mark(target));
+/// The mark a new app leaves when it runs well. It holds the secret of the
+/// waiting mark, which only an app that read it can write.
+pub fn started_mark(target: &Path) -> PathBuf {
+    mark_of("started", target)
+}
+
+/// A secret that nothing else makes the same: random numbers of the
+/// system, the time and the process.
+fn nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// The old app starts waiting for the new one at `target`: it leaves the
+/// waiting mark. Returns the secret the new app must bring back.
+pub fn begin_update(target: &Path) -> std::io::Result<String> {
+    let secret = nonce();
     let _ = std::fs::remove_file(started_mark(target));
+    std::fs::write(
+        waiting_mark(target),
+        format!("{secret}\n{}", target.display()),
+    )?;
+    Ok(secret)
 }
 
-/// Called by the app when it has started and runs well. When an update
-/// waits to hear (`waiting_mark`), it leaves the mark (`started_mark`) and
-/// takes the waiting one away. Without an update waiting it does nothing,
-/// so an ordinary start writes nothing next to the app.
+/// Called by the app when its first window is drawn: it runs well. When an
+/// update waits for the app at `target` (`waiting_mark`), it leaves the
+/// started mark with the secret in it and takes the waiting one away. The
+/// waiting mark must name this very app, by its path. Without an update
+/// waiting it does nothing, so an ordinary start writes nothing next to the
+/// app. `false` when nothing was waiting.
 pub fn announce_start(target: &Path) -> bool {
     let waiting = waiting_mark(target);
-    if !waiting.exists() {
+    let Ok(text) = std::fs::read_to_string(&waiting) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let (secret, path) = (
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+    );
+    if secret.is_empty() || Path::new(path) != target {
         return false;
     }
-    let written = std::fs::write(started_mark(target), "").is_ok();
+    let written = std::fs::write(started_mark(target), secret).is_ok();
     let _ = std::fs::remove_file(waiting);
     written
 }
 
-/// Waits up to `patience` for `mark` to be there. `true` when it is.
-pub fn wait_for_mark(mark: &Path, patience: std::time::Duration) -> bool {
+/// Whether an update waits to hear from the app at `target`.
+pub fn update_waits(target: &Path) -> bool {
+    waiting_mark(target).exists()
+}
+
+/// Waits up to `patience` for the started mark of `target` to hold
+/// `secret`. `true` when it does.
+pub fn wait_for_start(target: &Path, secret: &str, patience: std::time::Duration) -> bool {
+    let mark = started_mark(target);
     let deadline = std::time::Instant::now() + patience;
     loop {
-        if mark.exists() {
+        if std::fs::read_to_string(&mark).is_ok_and(|text| text == secret) {
+            let _ = std::fs::remove_file(&mark);
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -294,6 +348,12 @@ pub fn wait_for_mark(mark: &Path, patience: std::time::Duration) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// Takes both marks away (an update that was put back).
+pub fn forget_marks(target: &Path) {
+    let _ = std::fs::remove_file(waiting_mark(target));
+    let _ = std::fs::remove_file(started_mark(target));
 }
 
 /// A name that no other run of the app picks.
@@ -657,69 +717,89 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_installer_is_the_systems_own_and_its_folder_goes_afterwards() {
+    fn the_windows_installer_is_the_systems_own_and_started_by_itself() {
         let launch = run_msi(
             Path::new("C:/Windows"),
             Path::new("C:/Temp/.und-update-1/und.msi"),
-            Path::new("C:/Temp/.und-update-1"),
-        )
-        .unwrap();
-        assert_eq!(launch.program, "C:/Windows/System32/cmd.exe");
-        assert!(launch.raw);
-        assert_eq!(launch.args[0], "/c");
-        assert_eq!(
-            launch.args[1],
-            "\"\"C:/Windows/System32/msiexec.exe\" /i \"C:/Temp/.und-update-1/und.msi\" /passive /norestart & rmdir /s /q \"C:/Temp/.und-update-1\"\""
         );
-        // A name with signs that cmd would read as commands is refused.
-        for bad in [
-            "C:/Temp/a&b",
-            "C:/Temp/%PATH%",
-            "C:/Temp/a\"b",
-            "C:/Temp/a^b",
-        ] {
-            assert!(
-                run_msi(
-                    Path::new("C:/Windows"),
-                    Path::new(bad),
-                    Path::new("C:/Temp")
-                )
-                .is_err(),
-                "{bad}"
-            );
-        }
+        assert_eq!(launch.program, "C:/Windows/System32/msiexec.exe");
+        assert_eq!(
+            launch.args,
+            [
+                "/i",
+                "C:/Temp/.und-update-1/und.msi",
+                "/passive",
+                "/norestart"
+            ]
+        );
         let open = open_mac(Path::new("/Applications/und.app"));
         assert_eq!(open.program, "/usr/bin/open");
         assert_eq!(open.args, ["-n", "/Applications/und.app"]);
     }
 
     #[test]
-    fn the_new_app_has_a_mark_to_leave_and_the_old_one_waits_for_it() {
+    fn the_folders_of_old_updates_in_the_temporary_folder_are_swept_on_a_later_start() {
+        let temp = temp("sweep");
+        let old = temp.join(".und-update-1-2");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("und.msi"), "msi").unwrap();
+        let other = temp.join("keep-me");
+        std::fs::create_dir_all(&other).unwrap();
+        let file = temp.join(".und-update-lone");
+        std::fs::write(&file, "x").unwrap();
+        // A folder changed a moment ago may still be read by an installer.
+        sweep_old_staging(&temp, std::time::Duration::from_secs(600));
+        assert!(old.exists() && file.exists());
+        // One that is old enough goes, and only ours.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        sweep_old_staging(&temp, std::time::Duration::from_millis(10));
+        assert!(!old.exists() && !file.exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn the_new_app_answers_with_the_secret_and_only_for_the_app_it_is() {
         let dir = temp("mark");
         let app = dir.join("und.app");
-        let mark = started_mark(&app);
-        assert_eq!(mark, dir.join(".und-update-started"));
-        assert!(!wait_for_mark(&mark, std::time::Duration::from_millis(120)));
+        let other = dir.join("other.app");
+        let patience = std::time::Duration::from_millis(100);
+        // Marks are named after the app they are for.
+        assert_ne!(started_mark(&app), started_mark(&other));
+        assert!(started_mark(&app).to_string_lossy().ends_with("und.app"));
+        assert!(!wait_for_start(&app, "x", patience));
         // An ordinary start, with no update waiting, writes nothing.
+        assert!(!update_waits(&app));
         assert!(!announce_start(&app));
-        assert!(!mark.exists());
-        std::fs::write(waiting_mark(&app), "").unwrap();
+        assert!(!started_mark(&app).exists());
+        // An update waits: the new app answers with the secret.
+        let secret = begin_update(&app).unwrap();
+        assert_eq!(secret.len(), 32);
+        assert_ne!(
+            secret,
+            begin_update(&app).unwrap(),
+            "a new secret each time"
+        );
+        let secret = begin_update(&app).unwrap();
+        assert!(update_waits(&app));
+        // Another app does not answer for it.
+        assert!(!announce_start(&other));
+        assert!(!started_mark(&other).exists());
         assert!(announce_start(&app));
-        assert!(mark.exists() && !waiting_mark(&app).exists());
-        std::fs::remove_file(&mark).unwrap();
-        let writer = {
-            let mark = mark.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                std::fs::write(mark, "").unwrap();
-            })
-        };
-        assert!(wait_for_mark(&mark, std::time::Duration::from_secs(5)));
-        writer.join().unwrap();
-        // What the update left, the mark with it, goes with the clean-up.
+        assert!(!update_waits(&app));
+        // Only the right secret counts, and it is taken away once read.
+        assert!(!wait_for_start(&app, "a guess", patience));
+        assert!(wait_for_start(&app, &secret, patience));
+        assert!(!started_mark(&app).exists());
+        // A waiting mark that names another place is not answered.
+        std::fs::write(waiting_mark(&app), format!("{secret}\n/elsewhere/und.app")).unwrap();
+        assert!(!announce_start(&app));
+        forget_marks(&app);
+        assert!(!update_waits(&app));
+        // What the update left, marks included, goes with the clean-up.
         std::fs::create_dir_all(&app).unwrap();
+        begin_update(&app).unwrap();
         clean_up_after(&app);
-        assert!(!mark.exists());
+        assert!(!update_waits(&app));
     }
 
     #[test]

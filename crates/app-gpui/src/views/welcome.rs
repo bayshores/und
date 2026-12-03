@@ -3433,6 +3433,8 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The first window drawn: an update that waits hears that this app runs.
+        crate::updates::center::window_drawn(cx);
         // The picture that gets painted below says again where it is. A
         // screen without one leaves this empty, and a pinch does nothing.
         self.stack.painted_at.set(None);

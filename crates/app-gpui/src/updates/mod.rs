@@ -208,9 +208,10 @@ pub struct World<'a> {
     pub busy: &'a dyn Fn() -> bool,
     /// Starts a program (`Launch::spawn`).
     pub launch: &'a dyn Fn(&Launch) -> std::io::Result<()>,
-    /// Waits for the mark of a new app that started (`install::started_mark`):
-    /// `true` when it came, `false` when the patience ran out.
-    pub wait_for_start: &'a dyn Fn(&Path) -> bool,
+    /// Waits for the new app at a place to say it started, with the secret
+    /// it was given (`install::wait_for_start`): `true` when it did,
+    /// `false` when the patience ran out.
+    pub wait_for_start: &'a dyn Fn(&Path, &str) -> bool,
     /// The folder of Windows itself (`%SystemRoot%`).
     pub system_root: &'a Path,
     /// Where the update is downloaded and checked: beside the app, or
@@ -319,13 +320,11 @@ fn install_in(world: &World, release: &Release, staging: &Path) -> Result<Done, 
                 return Err(UpdateError::Unpack("und.app is not a folder".to_string()));
             }
             verify::check_app(world.mac, &app, bundle)?;
-            let mark = install::started_mark(bundle);
-            let _ = std::fs::remove_file(&mark);
-            std::fs::write(install::waiting_mark(bundle), "")
+            let secret = install::begin_update(bundle)
                 .map_err(|error| UpdateError::Io(error.to_string()))?;
             let replaced = install::replace_bundle(bundle, &app)?;
-            let started =
-                spawn(&install::open_mac(bundle)).is_ok() && (world.wait_for_start)(&mark);
+            let started = spawn(&install::open_mac(bundle)).is_ok()
+                && (world.wait_for_start)(bundle, &secret);
             if !started {
                 // The new app did not come up: the old one is put back.
                 let _ = replaced.roll_back();
@@ -335,17 +334,14 @@ fn install_in(world: &World, release: &Release, staging: &Path) -> Result<Done, 
             Ok(Done::Restart)
         }
         Platform::AppImage { path } => {
-            let mark = install::started_mark(path);
-            let _ = std::fs::remove_file(&mark);
-            std::fs::write(install::waiting_mark(path), "")
-                .map_err(|error| UpdateError::Io(error.to_string()))?;
+            let secret =
+                install::begin_update(path).map_err(|error| UpdateError::Io(error.to_string()))?;
             let replaced = install::replace_appimage(&file, path)?;
             let launch = Launch {
                 program: path.display().to_string(),
                 args: Vec::new(),
-                raw: false,
             };
-            if !(spawn(&launch).is_ok() && (world.wait_for_start)(&mark)) {
+            if !(spawn(&launch).is_ok() && (world.wait_for_start)(path, &secret)) {
                 let _ = replaced.roll_back();
                 install::forget_marks(path);
                 return Err(UpdateError::NotStarted);
@@ -353,8 +349,10 @@ fn install_in(world: &World, release: &Release, staging: &Path) -> Result<Done, 
             Ok(Done::Restart)
         }
         Platform::Windows => {
-            // The installer removes its own folder when it is done.
-            let launch = install::run_msi(world.system_root, &file, staging)?;
+            // `msiexec` is started by itself. The folder it reads the file
+            // from is removed by a later start of the app, not by this one,
+            // which quits at once (`install::sweep_old_staging`).
+            let launch = install::run_msi(world.system_root, &file);
             spawn(&launch).map_err(|error| UpdateError::Io(error.to_string()))?;
             Ok(Done::Restart)
         }

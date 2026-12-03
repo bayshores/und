@@ -278,7 +278,9 @@ fn run(
         }
         Ok(())
     };
-    let wait = |mark: &Path| install::wait_for_mark(mark, std::time::Duration::from_millis(300));
+    let wait = |target: &Path, secret: &str| {
+        install::wait_for_start(target, secret, std::time::Duration::from_millis(300))
+    };
     let staging = |target: Option<&Path>| install::make_staging(target);
     install(
         &World {
@@ -458,14 +460,16 @@ fn the_old_app_waits_for_the_new_one_to_say_it_runs() {
     let lab = lab("mac-waits");
     let shop = shop(&[(DMG, b"disk image")]);
     let mac = FakeMac::good("TEAM123456");
-    // A mark left by an earlier start does not count.
-    std::fs::write(install::started_mark(&lab.bundle), "").unwrap();
+    // A mark left by an earlier start, or one that does not hold this
+    // update's secret, does not count.
+    std::fs::write(install::started_mark(&lab.bundle), "an old secret").unwrap();
     lab.crashes.set(true);
     assert_eq!(
         run(&shop, &mac_platform(&lab), &mac, &lab, true),
         Err(UpdateError::NotStarted)
     );
     assert!(!install::started_mark(&lab.bundle).exists());
+    assert!(!install::waiting_mark(&lab.bundle).exists());
 }
 
 #[test]
@@ -652,25 +656,16 @@ fn windows_runs_the_checked_installer() {
         Ok(Done::Restart)
     );
     let launched = lab.launched.borrow();
-    assert_eq!(launched[0].program, "C:/Windows/System32/cmd.exe");
-    assert!(launched[0].raw);
-    let line = &launched[0].args[1];
-    assert!(
-        line.contains("C:/Windows/System32/msiexec.exe\" /i \""),
-        "{line}"
-    );
-    assert!(
-        line.contains(name) && line.contains("/passive /norestart & rmdir /s /q"),
-        "{line}"
-    );
-    // The checked installer is where the line says, until it has run.
-    let msi = line
-        .split("/i \"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
+    // The system's own msiexec, started by itself: nothing in between that
+    // would not wait for it.
+    assert_eq!(launched[0].program, "C:/Windows/System32/msiexec.exe");
+    assert!(!launched[0].program.contains("cmd"));
+    assert_eq!(launched[0].args[0], "/i");
+    assert_eq!(launched[0].args[2..], ["/passive", "/norestart"]);
+    let msi = &launched[0].args[1];
+    assert!(msi.ends_with(name), "{msi}");
+    // The checked installer is still where the line says: this app does not
+    // remove it, since it quits at once and the installer is not done.
     assert_eq!(std::fs::read(msi).unwrap(), b"msi");
     // A tampered installer is never run.
     let lab = self::lab("windows-bad");
