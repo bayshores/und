@@ -24,12 +24,81 @@ use crate::explain::{
     RecipeEdits, ShownBy, Ways, Words,
 };
 use crate::extract::EXTRACTOR_VERSION;
+use crate::home::{path_text, root_of, Home};
 use crate::model::{Confidence, Edge, EdgeKind, Graph, GroupName, Node, NodeKind};
-use crate::trust::{is_map_id, key_for_store, new_map_id, NotYours, PersonKey};
+use crate::trust::{is_map_id, key_for_store, new_map_id, FromElsewhere, NotYours, PersonKey};
 use crate::und_folder::{
     make_folder, open_database, refuse_links, remove, set_disk_wait, switch_to_wal, DiskWait,
     NoDiskWait,
 };
+
+/// The name a map that `Store::start_fresh` replaced keeps, after the
+/// name of the map file and a dot.
+pub const ASIDE: &str = "from-someone";
+
+/// Moves the map at `db_path` and its `-wal` and `-shm` files to a name
+/// no file has yet: `<name>.from-someone-<seconds>`, with `-2`, `-3` and
+/// so on after it when that is taken. A link is moved itself, never what
+/// it points at. Returns the new path of the map, `None` when there was no
+/// map.
+///
+/// All three move, or none: the map file first (on Windows another open
+/// connection keeps it from moving, and then nothing has moved), and when
+/// a later one cannot move, the ones moved already go back. A map split
+/// from its `-wal` would lose its latest commits.
+fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
+    move_aside_with(db_path, &|from, to| std::fs::rename(from, to))
+}
+
+/// `move_aside`, with the rename given, so a test can make one fail.
+fn move_aside_with(
+    db_path: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    let with = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if !["", "-wal", "-shm"]
+        .iter()
+        .any(|s| there(&with(db_path, s)))
+    {
+        return Ok(None);
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let base = with(db_path, &format!(".{ASIDE}-{seconds}"));
+    let mut aside = base.clone();
+    let mut n = 1;
+    while ["", "-wal", "-shm"].iter().any(|s| there(&with(&aside, s))) {
+        n += 1;
+        aside = with(&base, &format!("-{n}"));
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let from = with(db_path, suffix);
+        if !there(&from) {
+            continue;
+        }
+        let to = with(&aside, suffix);
+        if let Err(error) = rename(&from, &to) {
+            // Back where they were, the last one first.
+            for (back_from, back_to) in moved.iter().rev() {
+                let _ = rename(back_to, back_from);
+            }
+            bail!(
+                "und could not move {} to {}, so it left the map as it was: {error}",
+                from.display(),
+                to.display()
+            );
+        }
+        moved.push((from, to));
+    }
+    Ok(Some(aside))
+}
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
@@ -60,6 +129,24 @@ pub struct Store {
     /// When not, what an agent or a person wrote in it reads as nothing,
     /// and nothing of the kind is written to it.
     mine: bool,
+    /// The person's own map, made for the project in this folder, not
+    /// here (`home.rs`): its old folder. Then `mine` is false until a
+    /// scan finds that it is the same project.
+    home_from: Option<String>,
+    /// The key the map is judged with, to bind it to a new home.
+    key: PersonKey,
+    /// The person's own map sealed before maps had a home, in a project
+    /// folder: the next scan binds it here only when it is this project's
+    /// code (`settle_home`).
+    unbound: bool,
+    /// The file cache (`files`) was written by a scan of this person: in
+    /// their own map always, in a map someone else made once their scan
+    /// replaced the cache and sealed it (`files_seal`). Only then is it
+    /// read (`cached_files`).
+    files_mine: bool,
+    /// The seal this person gives the file cache of this map, `None` for a
+    /// map without an id.
+    files_seal: Option<String>,
     /// The `screens` table has the `label` column. When a map from before
     /// it cannot be given the column (another program kept it busy for
     /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
@@ -102,25 +189,32 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        Store::open_as(db_path, &key_for_store()?)
+        Store::open_as(db_path, &key_for_store()?).map_err(|error| {
+            if crate::trust::is_read_only(&error) {
+                crate::trust::ReadOnlyMap::at(db_path).into()
+            } else if crate::trust::is_broken_map(&error) {
+                crate::trust::BrokenMap.into()
+            } else {
+                error
+            }
+        })
     }
 
-    /// Delete the database at `db_path`, someone else's map, and make a
-    /// new, empty one of the person's own. A scan fills it.
+    /// Move the database at `db_path`, someone else's map, aside and make
+    /// a new, empty one of the person's own. A scan fills it. Nothing is
+    /// deleted: the old map and its `-wal` and `-shm` files keep their
+    /// contents under `graph.db.from-someone-<seconds since 1970>` in the
+    /// same folder (`ASIDE`), where SQLite can still open them together.
     pub fn start_fresh(db_path: &Path) -> Result<Store> {
-        // Without the person's key, the new map would be no one's: delete
+        // Without the person's key, the new map would be no one's: move
         // nothing.
         let key = key_for_store()?;
-        // Through a linked `.und`, the files deleted would be elsewhere.
+        // Through a linked `.und`, the files moved would be elsewhere.
         refuse_links(db_path)?;
         // The old map's screenshots may go later, once und can prove the
         // map is gone everywhere (`screen_sweep`).
         crate::screen_sweep::note_fresh(db_path);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut path = db_path.as_os_str().to_owned();
-            path.push(suffix);
-            remove(Path::new(&path))?;
-        }
+        move_aside(db_path)?;
         Store::open_as(db_path, &key)
     }
 
@@ -251,6 +345,11 @@ impl Store {
             conn,
             path: db_path.to_path_buf(),
             mine: false,
+            home_from: None,
+            key: key.clone(),
+            unbound: false,
+            files_mine: false,
+            files_seal: None,
             screens_label: true,
             wal,
         };
@@ -267,6 +366,8 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
+            // The new column fills at the next scan, so it must write.
+            store.forget_graph_hash()?;
         }
 
         // Upgrade older databases that predate `nodes.body_hash`. The
@@ -283,6 +384,8 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
+            // The new column fills at the next scan, so it must write.
+            store.forget_graph_hash()?;
         }
 
         // Upgrade a `screens` table from before `screens.label`.
@@ -299,6 +402,12 @@ impl Store {
         // choices in this file cannot be made again by a scan.
         set_disk_wait(&store.conn, DiskWait::Full)?;
         store.mine = store.whose(key, made_now)?;
+        store.files_seal = store
+            .meta("map_id")?
+            .filter(|id| is_map_id(id))
+            .map(|id| key.seal_files(&id));
+        store.files_mine = store.mine
+            || (store.files_seal.is_some() && store.meta("files_seal")? == store.files_seal);
         Ok(store)
     }
 
@@ -308,7 +417,28 @@ impl Store {
     /// database of und 0.1.0; one that holds such words is not.
     fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
         match (self.meta("map_id")?, self.meta("map_seal")?) {
-            (Some(id), Some(seal)) => Ok(is_map_id(&id) && key.seal(&id) == seal),
+            (Some(id), Some(seal)) if is_map_id(&id) => {
+                let Some(text) = self.meta("map_home")? else {
+                    // Sealed before maps had a home: the next scan binds it
+                    // here when it is this project's code (`settle_home`).
+                    let mine = key.seal(&id) == seal;
+                    self.unbound = mine && root_of(&self.path).is_some();
+                    return Ok(mine);
+                };
+                if key.seal_home(&id, &text) != seal {
+                    return Ok(false);
+                }
+                let (Some(home), Some(root)) = (Home::from_text(&text), root_of(&self.path)) else {
+                    return Ok(true);
+                };
+                if home.path == path_text(&root) {
+                    return Ok(true);
+                }
+                // The folder moved, or the map was copied: the next scan
+                // tells (`settle_home`); until then nothing of it shows.
+                self.home_from = Some(home.path);
+                Ok(false)
+            }
             (None, None) => {
                 let words: i64 = self.conn.query_row(
                     "SELECT (SELECT COUNT(*) FROM features) + (SELECT COUNT(*) FROM feature_edits)
@@ -333,6 +463,143 @@ impl Store {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Binds the map with `id` to `home`: its home and seal are written.
+    fn bind(&self, key: &PersonKey, id: &str, home: &Home) -> Result<()> {
+        let text = home.text();
+        let tx = self.conn.unchecked_transaction()?;
+        for (k, value) in [
+            ("map_home", text.clone()),
+            ("map_seal", key.seal_home(id, &text)),
+        ] {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The old folder of the person's own map that was made for another
+    /// project folder than this one (`home.rs`); `None` otherwise. Its
+    /// features, words, screenshots, trail and pins are then not shown,
+    /// and nothing is written to it, until a scan finds that it is the
+    /// same project or the person starts fresh.
+    pub fn made_for_folder(&self) -> Option<&str> {
+        self.home_from.as_deref()
+    }
+
+    /// The error of a write into a map that is not the person's own here:
+    /// `FromElsewhere` for their map of another folder, else `NotYours`.
+    pub fn refusal(&self) -> anyhow::Error {
+        match &self.home_from {
+            Some(folder) => FromElsewhere {
+                folder: folder.clone(),
+            }
+            .into(),
+            None => NotYours.into(),
+        }
+    }
+
+    /// What the map named before a scan, to tell after it whether the
+    /// project is the same one (`settle_home`): the places its features
+    /// name, else its files. Empty unless the map was made for another
+    /// folder.
+    pub(crate) fn home_places(&self) -> Result<BTreeSet<String>> {
+        let mut places = BTreeSet::new();
+        if self.home_from.is_none() && !self.unbound {
+            return Ok(places);
+        }
+        let mut statement = self.conn.prepare("SELECT body FROM features")?;
+        let bodies = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for body in bodies {
+            let body: FeatureBody = serde_json::from_str(&body).unwrap_or_default();
+            places.extend(body.functions);
+            places.extend(body.way.into_iter().map(|stop| stop.at));
+            places.extend(body.notes.into_iter().map(|note| note.at));
+        }
+        if places.is_empty() {
+            let mut statement = self
+                .conn
+                .prepare("SELECT id FROM nodes WHERE kind = 'file'")?;
+            let files = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            places.extend(files);
+        }
+        Ok(places)
+    }
+
+    /// At the end of a scan of the project in `root`: the person's own map
+    /// is bound to this folder (once, or when it moved). Their map of
+    /// another folder becomes this folder's when it is the same project:
+    /// git does not say otherwise, and at least half of `before` (what it
+    /// named before the scan, `home_places`) is in the map now. Nothing is
+    /// deleted either way.
+    pub(crate) fn settle_home(&mut self, root: &Path, before: &BTreeSet<String>) -> Result<()> {
+        if root_of(&self.path).map(|r| path_text(&r)) != Some(path_text(root)) {
+            return Ok(());
+        }
+        let Some(id) = self.meta("map_id")?.filter(|id| is_map_id(id)) else {
+            return Ok(());
+        };
+        let home = self
+            .meta("map_home")?
+            .and_then(|text| Home::from_text(&text));
+        let found_here = |store: &Store| -> Result<bool> {
+            let mut in_map = store.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+            let mut found = 0;
+            for place in before {
+                if in_map.exists(params![place])? {
+                    found += 1;
+                }
+            }
+            Ok(found * 2 >= before.len())
+        };
+        if self.mine && self.unbound {
+            // Sealed before maps had a home: bound here only when it is
+            // this project's code. Else it was made for another project,
+            // which nothing names.
+            self.unbound = false;
+            if found_here(self)? {
+                return self.bind(&self.key, &id, &Home::of(root));
+            }
+            let unknown = Home {
+                path: String::new(),
+                git_root: None,
+                git_sub: None,
+            };
+            self.bind(&self.key, &id, &unknown)?;
+            self.mine = false;
+            self.home_from = Some(String::new());
+            return Ok(());
+        }
+        if self.mine {
+            if home.is_some_and(|home| home.path == path_text(root)) {
+                return Ok(());
+            }
+            return self.bind(&self.key, &id, &Home::of(root));
+        }
+        let (Some(home), Some(_)) = (home, &self.home_from) else {
+            return Ok(());
+        };
+        // Once per scan: git first, then the code.
+        let here = Home::of(root);
+        let same = match home.same_in_git(&here) {
+            Some(same) => same,
+            None => found_here(self)?,
+        };
+        if same {
+            self.bind(&self.key, &id, &here)?;
+            self.mine = true;
+            self.home_from = None;
+        }
+        Ok(())
     }
 
     /// Before a database of unknown origin is sealed: keep the exact map,
@@ -409,7 +676,7 @@ impl Store {
         if self.mine {
             Ok(())
         } else {
-            Err(NotYours.into())
+            Err(self.refusal())
         }
     }
 
@@ -427,6 +694,14 @@ impl Store {
             Some(row) => Some(row.get(0)?),
             None => None,
         })
+    }
+
+    /// The next `save_scan` writes the map in full, also when it is the
+    /// same map: after a change to how the nodes are kept.
+    fn forget_graph_hash(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![GRAPH_HASH])?;
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -469,9 +744,11 @@ impl Store {
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    /// Every cached file: path -> (hash, facts).
+    /// Every cached file: path -> (hash, facts). Empty while the cache
+    /// is not this person's: a map someone else made, before this
+    /// person's first scan of it.
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
-        if !self.mine {
+        if !self.files_mine {
             return Ok(HashMap::new());
         }
         let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
@@ -499,32 +776,91 @@ impl Store {
     ///
     /// The next scan makes all of it again, so in WAL mode this commit
     /// does not wait for the disk (`DiskWait::Normal`).
+    ///
+    /// While the file cache is not this person's (`files_mine`), the scan
+    /// read every file again (`cached_files` was empty), so `changed`
+    /// holds every file: the old cache is replaced as a whole and sealed
+    /// as this person's.
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        if !self.wal {
-            return Self::write_scan(&mut self.conn, changed, removed, graph);
+        // A scan where nothing changed makes the same map again. Writing
+        // it takes most of the scan's time on a big project, so only the
+        // time of the scan is written then. Only in the person's own map,
+        // with a file cache of their own: the hash in a map that came with a
+        // project proves nothing.
+        let hash = graph_hash(graph)?;
+        if self.mine
+            && self.files_mine
+            && changed.is_empty()
+            && removed.is_empty()
+            && self.meta(GRAPH_HASH)?.as_deref() == Some(hash.as_str())
+        {
+            return self.set_meta("scanned_at", &now_millis().to_string());
         }
-        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
-        let saved = Self::write_scan(no_wait.conn(), changed, removed, graph);
-        let back = no_wait.end();
+        let replace = (!self.files_mine).then(|| self.files_seal.clone());
+        // What was written about a file that is gone goes too, but only in
+        // the person's own map: in another one, nothing is deleted.
+        let prune = self.mine && !self.unbound;
+        let saved = if self.wal {
+            let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+            let saved = Self::write_scan(
+                no_wait.conn(),
+                changed,
+                removed,
+                graph,
+                &hash,
+                &replace,
+                prune,
+            );
+            let back = no_wait.end();
+            saved.and(back)
+        } else {
+            Self::write_scan(
+                &mut self.conn,
+                changed,
+                removed,
+                graph,
+                &hash,
+                &replace,
+                prune,
+            )
+        };
         saved?;
-        back
+        if let Some(seal) = replace {
+            self.files_mine = seal.is_some();
+        }
+        Ok(())
     }
 
+    /// `replace`: the old file cache is deleted first, and with a seal,
+    /// the new one is sealed as this person's.
     fn write_scan(
         conn: &mut Connection,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
+        hash: &str,
+        replace: &Option<Option<String>>,
+        prune: bool,
     ) -> Result<()> {
         #[cfg(test)]
         tests::in_write_scan(conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
+            if let Some(seal) = replace {
+                tx.execute("DELETE FROM files", [])?;
+                if let Some(seal) = seal {
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES ('files_seal', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![seal],
+                    )?;
+                }
+            }
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(path) DO UPDATE SET
@@ -537,15 +873,16 @@ impl Store {
             for path in removed {
                 delete.execute(params![path])?;
             }
-            // What was written about a file that is gone goes too.
-            tx.execute(
-                "DELETE FROM summaries WHERE path NOT IN (SELECT path FROM files)",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM lessons WHERE path NOT IN (SELECT path FROM files)",
-                [],
-            )?;
+            if prune {
+                tx.execute(
+                    "DELETE FROM summaries WHERE path NOT IN (SELECT path FROM files)",
+                    [],
+                )?;
+                tx.execute(
+                    "DELETE FROM lessons WHERE path NOT IN (SELECT path FROM files)",
+                    [],
+                )?;
+            }
 
             // The graph is rebuilt from scratch on every scan.
             tx.execute("DELETE FROM nodes", [])?;
@@ -585,13 +922,11 @@ impl Store {
                 ])?;
             }
             // The server compares this value to know when to reload.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
+            let now = now_millis();
             // What the manifests and READMEs say. See `manifest.rs`.
             let facts = [
                 ("scanned_at", now.to_string()),
+                (GRAPH_HASH, hash.to_string()),
                 ("manifests", serde_json::to_string(&graph.manifests)?),
                 ("readmes", serde_json::to_string(&graph.readmes)?),
             ];
@@ -631,6 +966,27 @@ impl Store {
             "WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 50",
             &pattern,
         )
+    }
+
+    /// The ids of up to `limit` functions, classes and files whose name
+    /// holds `text`, any case, shortest name first: the names a person who
+    /// typed `text` may have meant.
+    pub fn names_holding(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        let text = text.trim();
+        // A name this short or this long would not narrow anything down.
+        if text.chars().count() < 3 || text.len() > 200 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(text));
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM nodes WHERE name LIKE ?1 ESCAPE '\\'
+               AND kind IN ('function', 'class', 'file')
+             ORDER BY length(name), id LIMIT ?2",
+        )?;
+        let ids = statement
+            .query_map(params![pattern, limit as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
     }
 
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
@@ -1259,7 +1615,7 @@ impl Store {
             .transpose()?
             .flatten();
         let Some(path) = path else {
-            bail!("there is no function {function} in the map");
+            bail!("there is no function {function} on the map");
         };
         self.stored_feature(to_key)?;
         // The features the agent put the function in.
@@ -1698,7 +2054,7 @@ impl Store {
             params![key, body, about, run, now_ms()],
         )?;
         if changed == 0 {
-            anyhow::bail!("no feature has the key {key}");
+            anyhow::bail!("there is no feature with the key {key}");
         }
         tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         {
@@ -1851,6 +2207,26 @@ fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// The key in `meta` of the hash of the map that was written last.
+const GRAPH_HASH: &str = "graph_hash";
+
+/// A hash of everything `write_scan` writes of `graph`, made without a
+/// copy of the map in memory.
+fn graph_hash(graph: &Graph) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    // A new und may write the same map in another way: it writes once.
+    hasher.update(concat!("und ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+    serde_json::to_writer(&mut hasher, graph)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,6 +2273,11 @@ mod tests {
             conn: reader,
             path: db.clone(),
             mine: true,
+            home_from: None,
+            key: PersonKey::random(),
+            unbound: false,
+            files_mine: true,
+            files_seal: None,
             screens_label: true,
             wal: false,
         };
@@ -1908,6 +2289,64 @@ mod tests {
         assert_eq!(rows[0].function, "src/a.ts#f");
         drop(store);
         let _ = std::fs::remove_file(&db);
+    }
+
+    /// A rename that fails part way moves nothing: the map, its `-wal`
+    /// and its `-shm` stay together where they were (#465).
+    #[test]
+    fn a_map_is_moved_aside_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("und-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("graph.db");
+        for (suffix, text) in [("", "map"), ("-wal", "wal"), ("-shm", "shm")] {
+            std::fs::write(dir.join(format!("graph.db{suffix}")), text).unwrap();
+        }
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        // The `-shm` cannot move: the two before it come back.
+        let fail_shm = |from: &Path, to: &Path| {
+            if from.to_string_lossy().ends_with("-shm") {
+                Err(std::io::Error::other("held open"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert!(move_aside_with(&db, &fail_shm).is_err());
+        assert_eq!(names(), ["graph.db", "graph.db-shm", "graph.db-wal"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("graph.db-wal")).unwrap(),
+            "wal"
+        );
+        // The map itself cannot move (Windows, while it is open): nothing moved.
+        let fail_map = |from: &Path, to: &Path| {
+            if from == db.as_path() {
+                Err(std::io::Error::other("held open"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert!(move_aside_with(&db, &fail_map).is_err());
+        assert_eq!(names(), ["graph.db", "graph.db-shm", "graph.db-wal"]);
+        // When all can move, all three move together.
+        let aside = move_aside(&db).unwrap().unwrap();
+        let name = aside.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            names(),
+            [name.clone(), format!("{name}-shm"), format!("{name}-wal")]
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}-wal", aside.display())).unwrap(),
+            "wal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1966,15 +2405,48 @@ mod tests {
     #[test]
     fn only_the_scan_does_not_wait_for_the_disk() {
         let db = fresh_db("wait");
-        for _ in 0..2 {
+        for number in 0..2 {
             let mut store = Store::open(&db).unwrap();
             assert!(store.wal);
             assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
             SEEN.set(None);
-            store.save_scan(&[], &[], &Graph::default()).unwrap();
+            // Another map each time: the same map is not written again.
+            store.save_scan(&[], &[], &map_number(number)).unwrap();
             assert_eq!(SEEN.get(), Some(DiskWait::Normal));
             assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
         }
+        remove_db(&db);
+    }
+
+    /// A map that differs from any other by its number.
+    fn map_number(number: usize) -> Graph {
+        let mut graph = Graph::default();
+        graph.readmes.insert(String::new(), format!("map {number}"));
+        graph
+    }
+
+    /// A scan that makes the same map again writes only its time; a
+    /// changed map, or a changed file, is written in full.
+    #[test]
+    fn the_same_map_is_not_written_again() {
+        let db = fresh_db("same-map");
+        let mut store = Store::open(&db).unwrap();
+        let scanned = |store: &Store| store.meta("scanned_at").unwrap().unwrap();
+        SEEN.set(None);
+        store.save_scan(&[], &[], &map_number(1)).unwrap();
+        assert!(SEEN.take().is_some(), "the first map is written");
+        let first = scanned(&store);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.save_scan(&[], &[], &map_number(1)).unwrap();
+        assert!(SEEN.take().is_none(), "the same map is written again");
+        assert_ne!(scanned(&store), first, "the time of the scan is kept");
+        store.save_scan(&[], &[], &map_number(2)).unwrap();
+        assert!(SEEN.take().is_some(), "a changed map is not written");
+        store
+            .save_scan(&[], &["src/gone.ts".to_string()], &map_number(2))
+            .unwrap();
+        assert!(SEEN.take().is_some(), "a removed file is not written");
+        drop(store);
         remove_db(&db);
     }
 
@@ -1984,12 +2456,12 @@ mod tests {
         let db = fresh_db("wait-fail");
         let mut store = Store::open(&db).unwrap();
         SCAN_ENDS.set(1);
-        assert!(store.save_scan(&[], &[], &Graph::default()).is_err());
+        assert!(store.save_scan(&[], &[], &map_number(1)).is_err());
         assert_eq!(SEEN.get(), Some(DiskWait::Normal));
         assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
         SCAN_ENDS.set(2);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.save_scan(&[], &[], &Graph::default())
+            store.save_scan(&[], &[], &map_number(2))
         }));
         assert!(panicked.is_err());
         assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);

@@ -71,11 +71,13 @@ pub fn pages(commands: &Commands) -> usize {
 /// commands `page * MAX_COMMANDS` and on, by name, at most `MAX_COMMANDS`.
 /// The same input gives the same scene every time.
 ///
-/// The tool's ground comes first, then the library's. Slab `k` of the
-/// tool's ground is command `drawn_commands(commands, page)[k]`. A command whose
-/// code leads to no library file has a block and no bridge. A library
-/// function that many commands reach (`Commands::shared`) has the block
-/// of its file in the picture even when no command leads there first.
+/// The tool's ground comes first, then the library's when any command
+/// leads to a library file or `Commands::shared` names one. Slab `k` of
+/// the tool's ground is command `drawn_commands(commands, page)[k]`. A
+/// command whose code leads to no library file has a block and no bridge.
+/// A library function that many commands reach (`Commands::shared`) has
+/// the block of its file in the picture even when no command leads there
+/// first.
 pub fn build_commands_page(
     index: &GraphIndex,
     commands: &Commands,
@@ -191,9 +193,16 @@ pub fn build_commands_page(
         right = x + BLOCK_WIDTH;
     }
 
-    // The tool's ground, across the gap: one block per command, by turns
-    // in the front row and the back row.
-    let near = library_depth + COMMAND_BRIDGE_GAP;
+    let has_library = !library_slabs.is_empty();
+
+    // The tool's ground, across the gap (or at z = 0 when there is no
+    // library ground): one block per command, by turns in the front row
+    // and the back row.
+    let near = if has_library {
+        library_depth + COMMAND_BRIDGE_GAP
+    } else {
+        0.0
+    };
     let row_z = |k: usize| near + GROUND_MARGIN + (slots[k] % 2) as f32 * (BLOCK_DEPTH + ROW_GAP);
     let mut tool_slabs = Vec::with_capacity(drawn.len());
     for (k, &number) in drawn.iter().enumerate() {
@@ -252,24 +261,24 @@ pub fn build_commands_page(
             depth,
         },
     };
-    let grounds = vec![
-        ground(
-            tool_part,
-            GroundSide::Sends,
-            tool_slabs,
-            near,
-            tool_depth,
-            left_out,
-        ),
-        ground(
+    let mut grounds = vec![ground(
+        tool_part,
+        GroundSide::Sends,
+        tool_slabs,
+        near,
+        tool_depth,
+        left_out,
+    )];
+    if has_library {
+        grounds.push(ground(
             library_part,
             GroundSide::Answers,
             library_slabs,
             0.0,
             library_depth,
             0,
-        ),
-    ];
+        ));
+    }
 
     // One bridge per command that leads to a library file, from the file's
     // block to the command's block, in the command's own lane.
@@ -431,10 +440,21 @@ mod tests {
     /// Everything the picture promises.
     fn assert_tidy(index: &GraphIndex, commands: &Commands, scene: &PartsScene, label: &str) {
         assert_no_box_overlaps(scene);
-        assert_eq!(scene.grounds.len(), 2, "{label}");
-        let (tool, library) = (&scene.grounds[0], &scene.grounds[1]);
+        let drawn_indices = drawn_commands(commands, 0);
+        let has_library = drawn_indices
+            .iter()
+            .any(|&n| commands.commands[n].first_library_file.is_some())
+            || commands.shared.is_some();
+        assert_eq!(
+            scene.grounds.len(),
+            if has_library { 2 } else { 1 },
+            "{label}"
+        );
+        let tool = &scene.grounds[0];
         assert_eq!(tool.side, GroundSide::Sends);
-        assert_eq!(library.side, GroundSide::Answers);
+        if let Some(library) = scene.grounds.get(1) {
+            assert_eq!(library.side, GroundSide::Answers);
+        }
         let drawn = commands.commands.len().min(MAX_COMMANDS);
         assert_eq!(tool.slabs.len(), drawn, "{label}: one block per command");
         assert_eq!(
@@ -533,7 +553,7 @@ mod tests {
         if let Some(shared) = &commands.shared {
             let file = index.file_of(shared.function).unwrap();
             assert!(
-                library.slabs.iter().any(|slab| slab.file == file),
+                scene.grounds[1].slabs.iter().any(|slab| slab.file == file),
                 "{label}"
             );
         }
@@ -615,5 +635,19 @@ mod tests {
         commands.commands.truncate(1);
         let no = build_commands_scene(&index, &commands).unwrap_err();
         assert_eq!(no.reason, NoFitReason::NoCommands);
+    }
+
+    #[test]
+    fn a_tool_with_no_library_draws_no_empty_library_ground() {
+        let main = "import click\n\n@click.group()\ndef cli():\n    pass\n\n\
+                    @cli.command(\"alpha\")\ndef alpha():\n    return 1\n\n\
+                    @cli.command(\"beta\")\ndef beta():\n    return 2\n"
+            .to_string();
+        let (index, commands) = commands_of(&[("tool/main.py", main)]);
+        let scene = build_commands_scene(&index, &commands).unwrap();
+        assert_eq!(scene.grounds.len(), 1);
+        assert_eq!(scene.grounds[0].side, GroundSide::Sends);
+        assert!(scene.bridges.is_empty());
+        assert_tidy(&index, &commands, &scene, "no-library");
     }
 }

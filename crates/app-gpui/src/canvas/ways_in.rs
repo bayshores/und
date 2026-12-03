@@ -199,9 +199,9 @@ pub struct WaysInput<'a> {
     pub small: Option<Small<'a>>,
     /// About how long way 1 takes. `None` leaves its line out.
     pub minutes: Option<u32>,
-    /// How many files changed since the person last looked. `None`
-    /// while that is not read yet.
-    pub changed: Option<usize>,
+    /// What way 2 opens, the Changes tab, will show. `None` while that is
+    /// not read yet.
+    pub changed: Option<WayTwo>,
     pub colors: &'a PartsColors,
     pub mode: ThemeMode,
     /// Width and height of the screen, in pixels.
@@ -295,21 +295,53 @@ fn minutes_pieces(minutes: u32, colors: &PartsColors) -> Vec<Piece> {
     ]
 }
 
-/// "**2** files changed since you last looked" in the warning color, or
-/// "nothing changed since you last looked" in the normal one.
-fn changed_pieces(files: usize, colors: &PartsColors) -> Vec<Piece> {
+/// "**2** files changed since your last commit" in the warning color, or
+/// "nothing changed since your last commit" in the normal one; without Git
+/// or a commit, one plain sentence that says so.
+/// What the Changes tab will show, read the same way the tab reads it,
+/// so that the line under way 2 and the tab it opens never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WayTwo {
+    /// Files that differ from the compared commit: the last commit
+    /// (`HEAD`), or one the person picked on the Changes tab.
+    Changed {
+        files: usize,
+        since_last_commit: bool,
+    },
+    /// The folder is not a git project: there is nothing to compare with.
+    NoGit,
+    /// A git project without a commit yet.
+    NoCommits,
+    /// Git answered with another error.
+    Unreadable,
+}
+
+fn changed_pieces(way: &WayTwo, colors: &PartsColors) -> Vec<Piece> {
+    let plain = |text: &str| vec![Piece::plain(text, colors.text, LINE_SIZE)];
+    let (files, since_last_commit) = match *way {
+        WayTwo::NoGit => {
+            return plain("this folder doesn't use Git, so there are no changes to show")
+        }
+        WayTwo::NoCommits => return plain("no commits yet, so there's nothing to compare with"),
+        WayTwo::Unreadable => return plain("couldn't read the changes"),
+        WayTwo::Changed {
+            files,
+            since_last_commit,
+        } => (files, since_last_commit),
+    };
+    let since = if since_last_commit {
+        "since your last commit"
+    } else {
+        "since the commit you picked"
+    };
     if files == 0 {
-        return vec![Piece::plain(
-            "nothing changed since you last looked",
-            colors.text,
-            LINE_SIZE,
-        )];
+        return plain(&format!("nothing changed {since}"));
     }
     let unit = if files == 1 { "file" } else { "files" };
     vec![
         Piece::plain(&files.to_string(), colors.warning, LINE_SIZE).bold(),
         Piece::plain(
-            &format!("{unit} changed since you last looked"),
+            &format!("{unit} changed {since}"),
             colors.warning,
             LINE_SIZE,
         ),
@@ -894,7 +926,10 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         let alpha = words_in(column);
         let line = match column {
             0 => input.minutes.map(|minutes| minutes_pieces(minutes, colors)),
-            1 => input.changed.map(|files| changed_pieces(files, colors)),
+            1 => input
+                .changed
+                .as_ref()
+                .map(|way| changed_pieces(way, colors)),
             _ => None,
         };
         if column == 2 {
@@ -1029,7 +1064,10 @@ mod tests {
                 lit: &setup.lit,
             }),
             minutes: Some(5),
-            changed: Some(1),
+            changed: Some(WayTwo::Changed {
+                files: 1,
+                since_last_commit: true,
+            }),
             colors: &setup.colors,
             mode: ThemeMode::Dark,
             size: ROOM,
@@ -1160,7 +1198,7 @@ mod tests {
         assert_eq!(minutes[0].3, FontWeight::NORMAL);
         assert_eq!(
             said(&frame, Part::Line(1)),
-            "1 file changed since you last looked"
+            "1 file changed since your last commit"
         );
         let changed = texts(&frame, Part::Line(1));
         assert_eq!(changed[0].3, FontWeight::BOLD);
@@ -1179,23 +1217,53 @@ mod tests {
 
         // Nothing changed: the normal color. More than one: "files".
         let mut quiet = input(&setup, 6.0);
-        quiet.changed = Some(0);
+        quiet.changed = Some(WayTwo::Changed {
+            files: 0,
+            since_last_commit: true,
+        });
         quiet.minutes = None;
         let frame = build_ways_in(&quiet, &measure());
         assert_eq!(
             said(&frame, Part::Line(1)),
-            "nothing changed since you last looked"
+            "nothing changed since your last commit"
         );
         assert!(texts(&frame, Part::Line(1))
             .iter()
             .all(|(.., color)| *color == setup.colors.text));
         assert!(texts(&frame, Part::Line(0)).is_empty(), "no honest number");
-        quiet.changed = Some(3);
+        quiet.changed = Some(WayTwo::Changed {
+            files: 3,
+            since_last_commit: true,
+        });
         let frame = build_ways_in(&quiet, &measure());
         assert_eq!(
             said(&frame, Part::Line(1)),
-            "3 files changed since you last looked"
+            "3 files changed since your last commit"
         );
+        quiet.changed = Some(WayTwo::Changed {
+            files: 1,
+            since_last_commit: false,
+        });
+        let frame = build_ways_in(&quiet, &measure());
+        assert_eq!(
+            said(&frame, Part::Line(1)),
+            "1 file changed since the commit you picked"
+        );
+        // Without git, or without a commit: one plain sentence, no path.
+        for (way, words) in [
+            (
+                WayTwo::NoGit,
+                "this folder doesn't use Git, so there are no changes to show",
+            ),
+            (
+                WayTwo::NoCommits,
+                "no commits yet, so there's nothing to compare with",
+            ),
+        ] {
+            quiet.changed = Some(way);
+            let frame = build_ways_in(&quiet, &measure());
+            assert_eq!(said(&frame, Part::Line(1)), words);
+        }
     }
 
     #[test]
@@ -1708,7 +1776,10 @@ mod tests {
                         lit: &lit,
                     }),
                     minutes: Some(minutes_for(stops)),
-                    changed: Some(changed.len()),
+                    changed: Some(WayTwo::Changed {
+                        files: changed.len(),
+                        since_last_commit: true,
+                    }),
                     colors: &colors,
                     mode: ThemeMode::Dark,
                     size: ROOM,

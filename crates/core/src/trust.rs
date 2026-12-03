@@ -12,9 +12,14 @@
 //! person's key. A database is this person's when its seal fits their key.
 //! A copied database carries its id and seal, but not the key.
 //!
-//! A known limit: the seal binds the id only, so a database the person
-//! made and then published (with its seal) reads as theirs again when it
-//! comes back, also after someone else changed it. This is rare: und
+//! After the person's first scan, the seal binds the project folder too
+//! (`home.rs`), so the person's own map copied into another of their
+//! projects is not shown there as that project's.
+//!
+//! A known limit: the seal binds the id and the folder only, so a
+//! database the person made and then published (with its seal) reads as
+//! theirs again when it comes back to the same folder, also after someone
+//! else changed it. This is rare: und
 //! writes `.und/.gitignore` holding `*`, so a `.und` folder is not
 //! committed unless someone forces it.
 
@@ -26,14 +31,61 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
-/// The sentence und says about a database that someone else made.
-pub const FOREIGN_MAP: &str =
-    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
 pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
-/// The command that deletes such a map and makes the person's own.
+/// The sentence und says about the person's own map that was made for
+/// the project in `folder`, another folder than this one: a `.und` folder
+/// copied from one project into another (`Store::made_for_folder`).
+/// `folder` is empty when it is not known (a map sealed before maps had
+/// a home). Control characters in it are written out, so a folder name
+/// cannot steer the terminal.
+pub fn from_elsewhere(folder: &str) -> String {
+    let made_for = if folder.is_empty() {
+        "another project".to_string()
+    } else {
+        let shown: String = folder
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_default().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+        format!("the project in {shown}")
+    };
+    format!("this map was made for {made_for}, so und shows none of its features, screenshots, trail or pins here")
+}
+
+/// The error of a write into the person's own map that was made for
+/// another folder (`from_elsewhere`). Nothing was written or deleted.
+#[derive(Debug)]
+pub struct FromElsewhere {
+    pub folder: String,
+}
+
+impl std::fmt::Display for FromElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. run `{FRESH_COMMAND}` to start a map of this folder's own; the old map is kept aside",
+            from_elsewhere(&self.folder)
+        )
+    }
+}
+
+impl std::error::Error for FromElsewhere {}
+
+/// The refusal of a change to a map someone else made, and what to do.
+pub const NOT_YOURS: &str =
+    "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own";
+/// The sentence the app says over the picture of a map someone else made.
+pub const FOREIGN_MAP: &str =
+    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
+/// The command that moves such a map aside and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
 /// The file name of the key inside the settings folder.
@@ -43,24 +95,106 @@ const KEY_FILE: &str = "person-key";
 const SETTINGS_VARIABLE: &str = "UND_SETTINGS_DIR";
 
 /// The error of a write that would put words into a database that someone
-/// else made. Its text is `FOREIGN_MAP` and the command that starts fresh.
+/// else made. Its text is `NOT_YOURS`, with the command that starts fresh.
 #[derive(Debug)]
 pub struct NotYours;
 
 impl std::fmt::Display for NotYours {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{FOREIGN_MAP}. run `{FRESH_COMMAND}` to replace it with a map of your own"
-        )
+        f.write_str(NOT_YOURS)
     }
 }
 
 impl std::error::Error for NotYours {}
 
+/// The error of a map und cannot write because the project folder, its
+/// `.und` folder or the map file is read-only. Nothing was written.
+#[derive(Debug)]
+pub struct ReadOnlyMap {
+    /// What is read-only, in words: "the .und folder /a/b/.und".
+    pub what: String,
+}
+
+impl ReadOnlyMap {
+    /// What is read-only on the way to the map at `db_path`.
+    pub fn at(db_path: &Path) -> ReadOnlyMap {
+        let dir = db_path.parent().unwrap_or(Path::new("."));
+        let what = if !dir.exists() {
+            let project = dir.parent().unwrap_or(Path::new("."));
+            format!("the project folder {}", project.display())
+        } else if std::fs::metadata(db_path).is_ok_and(|meta| meta.permissions().readonly()) {
+            format!("the map file {}", db_path.display())
+        } else {
+            format!("the .und folder {}", dir.display())
+        };
+        ReadOnlyMap { what }
+    }
+}
+
+impl std::fmt::Display for ReadOnlyMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is read-only, and und needs to write the project's map in its .und folder. on the command line, `--db <path>` keeps the map somewhere else, like `und scan --db ~/und-maps/project.db`",
+            self.what
+        )
+    }
+}
+
+impl std::error::Error for ReadOnlyMap {}
+
+/// True when `error` says a file or folder could not be written: the
+/// system refused it, or SQLite found the database or its folder
+/// read-only.
+pub fn is_read_only(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<ReadOnlyMap>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.code == rusqlite::ErrorCode::ReadOnly
+            )
+    })
+}
+
+/// The sentence und says when a project's map cannot be read as a map:
+/// a file that is not a database, or one that is cut short or damaged.
+pub const BROKEN_MAP: &str = "und's map of this project, in its .und folder, is broken, so und cannot read it. a copy that stopped halfway, a full disk or another program can do that. und can make a new map from the code, but the features, names and notes kept in the old one are lost";
+
+/// The error of a map that cannot be read as a map (`BROKEN_MAP`).
+#[derive(Debug)]
+pub struct BrokenMap;
+
+impl std::fmt::Display for BrokenMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{BROKEN_MAP}. run `{FRESH_COMMAND}` to make a new one")
+    }
+}
+
+impl std::error::Error for BrokenMap {}
+
+/// True when `error` comes from a map file that is not a database, or
+/// one that is damaged, also when SQLite only finds out after opening.
+pub fn is_broken_map(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<BrokenMap>()
+            || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if matches!(
+                        failure.code,
+                        rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+                    )
+            )
+    })
+}
+
 /// The sentence und says when a project's `.und` folder, or a file in it,
 /// is a link to another place.
-pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. delete the .und folder, then run `und scan`";
+pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link (a shortcut) to another place, so und did not open the map. delete the .und folder, then run `und scan`";
 
 /// The error of opening a map through a link (`LINKED_MAP`). Nothing was
 /// written.
@@ -100,7 +234,7 @@ impl std::fmt::Display for NoKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "und keeps a key in {} to tell your maps from other people's. it could not use that key because {}. und opens no map until that is fixed",
+            "und keeps a key in {} to tell your maps from other people's maps. it could not use that key because {}. und opens no map until that is fixed",
             self.folder.display(),
             self.reason
         )
@@ -253,6 +387,23 @@ impl PersonKey {
             .to_hex()
             .to_string()
     }
+
+    /// The seal of a database id bound to the project folder `home`
+    /// (`home::Home::text`): a copy in another folder does not fit it.
+    pub(crate) fn seal_home(&self, id: &str, home: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und map {id}\n{home}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// The seal of the file cache of the database with `id`, written by
+    /// a scan of this person into a map someone else made: the cached
+    /// facts are then this person's own, though the map is not.
+    pub(crate) fn seal_files(&self, id: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und files {id}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
 }
 
 /// The key in `path`: `None` when there is no file, an error when the file
@@ -392,6 +543,14 @@ mod tests {
         if std::env::var_os(SETTINGS_VARIABLE).is_none() {
             assert_eq!(key_for_store().unwrap(), key_for_store().unwrap());
         }
+    }
+
+    #[test]
+    fn the_old_folder_cannot_steer_the_terminal() {
+        let said = from_elsewhere("/work/\u{1b}[31mred");
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert!(said.contains("/work/\\u{1b}[31mred"), "{said}");
+        assert!(from_elsewhere("").starts_with("this map was made for another project,"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use und_core::overview::Overview;
 use und_core::pins::{in_pinned_folder, Pins};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
-use und_core::{scan, scan_with_progress, ScanOptions, ScanProgress};
+use und_core::{scan, scan_until_stopped, ScanOptions, ScanProgress, ScanStopped};
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
@@ -57,18 +57,19 @@ use crate::views::code_sheet::{
 };
 use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
 use crate::views::frame::workspace;
+use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
     outline_child_index, render_outline_sheet, OutlineOffer, OutlineSheetProps,
 };
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::StorySheet;
-use crate::views::themes_popover::ThemesPopover;
+use crate::views::themes_popover::{PanelKey, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
 use crate::{
-    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, TabChanges, TabMap, TabQuiz, TabStory,
-    ZoomFit, ZoomIn, ZoomOut,
+    ChooseAgent, CloseOverlay, OpenFolder, OpenSearch, OpenSettings, TabChanges, TabMap, TabQuiz,
+    TabStory, ZoomFit, ZoomIn, ZoomOut,
 };
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
@@ -77,9 +78,13 @@ use und_core::layout_stack::{build_stack, stress_scene, StackScene, StackStep};
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
 struct ScanState {
+    /// Tells this reading from one started after it was stopped.
+    id: u64,
     folder_name: String,
     stage_label: String,
     fraction: f32,
+    /// Set by "Stop": the reading ends early and saves nothing.
+    stop: Arc<AtomicBool>,
 }
 
 /// Output produced by the background scan task before initializing `ProjectState`.
@@ -127,7 +132,20 @@ pub struct ShellWindow {
     search_close_gen: u64,
     hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
+    /// How many readings were started, to tell them apart.
+    scan_count: u64,
+    /// While set, a reading waits before it starts (for window tests that
+    /// click during a reading).
+    #[cfg(test)]
+    hold_scans: Arc<AtomicBool>,
     error_message: Option<String>,
+    /// The folder whose map could not be read as a map: the welcome
+    /// screen offers to make a new one (`make_new_map`).
+    pub(crate) broken_map: Option<PathBuf>,
+    /// The folder of the open project was moved or deleted while it was
+    /// open (`watch_agent` looks). The window says so and offers the way
+    /// back to the projects.
+    folder_gone: bool,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
     story_sheet: Option<Entity<StorySheet>>,
@@ -272,7 +290,12 @@ impl ShellWindow {
             search_close_gen: 0,
             hovered_card_id: None,
             scanning: None,
+            scan_count: 0,
+            #[cfg(test)]
+            hold_scans: Arc::new(AtomicBool::new(false)),
             error_message: None,
+            broken_map: None,
+            folder_gone: false,
             project: None,
             story_state: None,
             story_sheet: None,
@@ -335,6 +358,35 @@ impl ShellWindow {
         this
     }
 
+    /// "Stop" while a project is read: the reading ends, and the welcome
+    /// screen is as it was before. Returns `true` when a reading was
+    /// stopped.
+    pub fn stop_scan(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(scan) = self.scanning.take() else {
+            return false;
+        };
+        scan.stop.store(true, Ordering::Relaxed);
+        sound::play(Moment::Press);
+        cx.notify();
+        true
+    }
+
+    /// The person agreed to replace a broken map: und deletes it, makes
+    /// a new one and opens the project.
+    pub(crate) fn make_new_map(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.broken_map.take() else {
+            return;
+        };
+        match Store::start_fresh(&Store::default_path(&root)) {
+            Ok(_) => self.start_scan(root, cx),
+            Err(err) => {
+                sound::play(Moment::Error);
+                self.error_message = Some(format!("couldn't make a new map. {err}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
         if self.scanning.is_some() {
             return;
@@ -366,6 +418,8 @@ impl ShellWindow {
             return;
         }
         sound::play(Moment::Press);
+        self.themes_popover
+            .update(cx, |panel, _| panel.forget_cursor());
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -559,6 +613,153 @@ impl ShellWindow {
         }
     }
 
+    /// The notice of a newer version: one sentence, what is new, and two
+    /// buttons. It stays out of the way (bottom right), and "Not now" ends it
+    /// for that version.
+    fn render_update_notice(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::updates::center::{Phase, UpdateCenter};
+        let shadow_color = match theme.mode {
+            ThemeMode::Light => hsla(0.6, 0.12, 0.08, 0.12),
+            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.45),
+        };
+        let center = cx.try_global::<UpdateCenter>()?;
+        if center.dismissed {
+            return None;
+        }
+        let (sentence, news, buttons) = match &center.phase {
+            Phase::Available(release) => {
+                let mut news = crate::updates::release::whats_new(&release.notes, 4);
+                if !center.installs_by_itself() {
+                    news.push(
+                        "und checks the file against the release's list of checksums before it installs it."
+                            .to_string(),
+                    );
+                }
+                (
+                    format!("und {} is ready to install.", release.version),
+                    news,
+                    true,
+                )
+            }
+            Phase::Installing(version) => (
+                format!("und is downloading and checking {version}."),
+                Vec::new(),
+                false,
+            ),
+            Phase::InstallFailed(said) => (said.clone(), Vec::new(), false),
+            _ => return None,
+        };
+        let failed = matches!(center.phase, Phase::InstallFailed(_));
+        let pill = |id: &'static str, label: &'static str, main: bool| {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(13.0))
+                .font_weight(if main {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .when(main, |el| {
+                    el.bg(rgb(theme.text_primary))
+                        .text_color(rgb(theme.popover_bg))
+                })
+                .when(!main, |el| {
+                    el.bg(rgba(theme.control_active_bg))
+                        .text_color(rgb(theme.text_primary))
+                })
+                .child(label)
+        };
+        Some(
+            div()
+                .id("update-notice")
+                .absolute()
+                .bottom(px(20.0))
+                .right(px(20.0))
+                .w(px(380.0))
+                .rounded(px(16.0))
+                .bg(rgb(theme.popover_bg))
+                .border_1()
+                .border_color(rgba(theme.border_strong))
+                .shadow(vec![BoxShadow {
+                    color: shadow_color,
+                    offset: point(px(0.0), px(14.0)),
+                    blur_radius: px(32.0),
+                    spread_radius: px(0.0),
+                }])
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("update-notice-sentence")
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(14.0))
+                        .text_color(if failed {
+                            rgb(theme.accent_danger)
+                        } else {
+                            rgb(theme.text_primary)
+                        })
+                        .child(sentence),
+                )
+                .children(news.into_iter().map(|line| {
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(line)
+                }))
+                .when(buttons, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                pill("update-install", "Install and restart", true).on_click(
+                                    cx.listener(|_, _, _, cx| {
+                                        crate::sound::play(crate::sound::Moment::Select);
+                                        crate::updates::center::install_now(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill("update-not-now", "Not now", false).on_click(cx.listener(
+                                    |_, _, _, cx| {
+                                        crate::sound::play(crate::sound::Moment::Select);
+                                        crate::updates::center::not_now(cx);
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .when(failed, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .child(pill("update-close", "Close", false).on_click(cx.listener(
+                                |_, _, _, cx| {
+                                    crate::updates::center::not_now(cx);
+                                },
+                            ))),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     pub fn start_scan(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
         if self.scanning.is_some() {
             return;
@@ -571,10 +772,18 @@ impl ShellWindow {
 
         let folder_name = folder_display_name(&folder);
         self.error_message = None;
+        self.scan_count += 1;
+        let id = self.scan_count;
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        self.broken_map = None;
+        let scanned_folder = folder.clone();
         self.scanning = Some(ScanState {
+            id,
             folder_name: folder_name.clone(),
             stage_label: "looking for files".to_string(),
             fraction: 0.05,
+            stop,
         });
         cx.notify();
 
@@ -582,17 +791,32 @@ impl ShellWindow {
         let progress_writer = Arc::clone(&shared_progress);
         let bg_folder = folder.clone();
 
+        let working = crate::updates::busy();
+        #[cfg(test)]
+        let (hold, executor) = (
+            Arc::clone(&self.hold_scans),
+            cx.background_executor().clone(),
+        );
         let scan_task = cx.background_executor().spawn(async move {
+            let _working = working;
+            #[cfg(test)]
+            while hold.load(Ordering::Relaxed) {
+                executor.timer(Duration::from_millis(10)).await;
+            }
             let options = ScanOptions {
                 root: bg_folder.clone(),
                 db_path: None,
                 force: false,
             };
-            let report = scan_with_progress(&options, &move |update| {
-                if let Ok(mut guard) = progress_writer.lock() {
-                    *guard = Some(update);
-                }
-            })?;
+            let report = scan_until_stopped(
+                &options,
+                &move |update| {
+                    if let Ok(mut guard) = progress_writer.lock() {
+                        *guard = Some(update);
+                    }
+                },
+                &bg_stop,
+            )?;
             let store = Store::open(&report.db_path)?;
             let graph = store.load_graph()?;
             let files_print = store.files_print()?;
@@ -622,7 +846,7 @@ impl ShellWindow {
             let latest = progress_reader.lock().ok().and_then(|guard| *guard);
             let keep_going = this
                 .update(cx, |view, cx| {
-                    let Some(scan) = view.scanning.as_mut() else {
+                    let Some(scan) = view.scanning.as_mut().filter(|scan| scan.id == id) else {
                         return false;
                     };
                     if let Some(update) = latest {
@@ -643,6 +867,11 @@ impl ShellWindow {
             let result = scan_task.await;
             drop(poller);
             let _ = this.update(cx, |view, cx| {
+                // A reading that was stopped, maybe followed by another
+                // one, has no say any more.
+                if view.scanning.as_ref().map(|scan| scan.id) != Some(id) {
+                    return;
+                }
                 view.scanning = None;
                 match result {
                     Ok(bundle) => {
@@ -664,6 +893,7 @@ impl ShellWindow {
                         view.catch_up_put_off = false;
                         view.catch_up_read = false;
                         view.catch_up = None;
+                        view.folder_gone = false;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -719,9 +949,38 @@ impl ShellWindow {
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
                     }
+                    Err(err) if err.downcast_ref::<ScanStopped>().is_some() => {}
+                    // A read-only map says what is read-only and what to do
+                    // on its own. Over an open project the sentence names
+                    // the other one, as below.
+                    Err(err) if err.is::<und_core::trust::ReadOnlyMap>() => {
+                        sound::play(Moment::Error);
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {err}")
+                        } else {
+                            err.to_string()
+                        });
+                    }
+                    Err(err) if und_core::trust::is_broken_map(&err) => {
+                        sound::play(Moment::Error);
+                        // Over an open project the sentence names the
+                        // other one, as below.
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {BROKEN_MAP_TEXT}")
+                        } else {
+                            BROKEN_MAP_TEXT.to_string()
+                        });
+                        view.broken_map = Some(scanned_folder);
+                    }
                     Err(err) => {
                         sound::play(Moment::Error);
-                        view.error_message = Some(format!("couldn't read this project. {err}"));
+                        // Over an open project "this project" would be
+                        // the open one, so the sentence names the other.
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {err}")
+                        } else {
+                            format!("couldn't read this project. {err}")
+                        });
                     }
                 }
                 cx.notify();
@@ -785,6 +1044,7 @@ impl ShellWindow {
             let mut after = 0;
             let mut wake_at = None;
             let mut first_look = true;
+            let mut seen_gone = false;
             loop {
                 let look = {
                     let (root, executor, saved) = (root.clone(), executor.clone(), saved.clone());
@@ -803,26 +1063,34 @@ impl ShellWindow {
                                 futures::future::select(timer, woken.next()).await;
                             }
                             let saves = saved.take();
+                            let folder_gone = !root.is_dir();
                             let trail_stamp = agent::trail_stamp(&root);
                             let map_stamp = agent::map_stamp(&root);
                             let new_events = first_look || trail_stamp != seen_trail;
                             first_look = false;
                             let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
-                            let news = new_events || map_stamp != seen_map || !saves.is_empty();
+                            let news = new_events
+                                || map_stamp != seen_map
+                                || !saves.is_empty()
+                                || folder_gone != seen_gone;
                             if news || due || stopped.load(Ordering::Relaxed) {
                                 let events = new_events.then(|| agent::ask_trail(&root, after));
-                                return (events, trail_stamp, map_stamp, saves, woken);
+                                return (events, trail_stamp, map_stamp, saves, folder_gone, woken);
                             }
                         }
                     })
                 };
-                let (events, trail_stamp, map_stamp, saves, back) = look.await;
+                let (events, trail_stamp, map_stamp, saves, folder_gone, back) = look.await;
                 woken = back;
+                seen_gone = folder_gone;
                 seen_trail = trail_stamp;
                 first_look = false;
                 let next = this.update(cx, |view, cx| {
                     if view.agent_watch_gen != watch || view.project.is_none() {
                         return None;
+                    }
+                    if folder_gone != view.folder_gone {
+                        view.folder_was_lost(folder_gone, cx);
                     }
                     let now = agent::now_ms();
                     let fades = !platform::reduce_motion_enabled();
@@ -870,6 +1138,19 @@ impl ShellWindow {
         }
     }
 
+    /// The folder of the open project went away (moved, renamed or
+    /// deleted), or came back. The window says so above the project, the
+    /// Changes tab says so instead of asking for Git, and Esc or the
+    /// button goes back to the projects.
+    fn folder_was_lost(&mut self, gone: bool, cx: &mut Context<Self>) {
+        self.folder_gone = gone;
+        if gone {
+            sound::play(Moment::Error);
+        }
+        self.changes_follow(cx);
+        cx.notify();
+    }
+
     /// `UND_WATCH_LOG=1`: says how long after the last save something
     /// was shown.
     fn log_after_save(&self, shown: &str) {
@@ -904,7 +1185,10 @@ impl ShellWindow {
         self.map_reloading = true;
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
+        // No update starts while the map is scanned again.
+        let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
+            let _working = working;
             let read = || -> anyhow::Result<MapReload> {
                 let db_path = if scan_first {
                     scan(&ScanOptions {
@@ -1216,6 +1500,7 @@ impl ShellWindow {
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
+        self.folder_gone = false;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
         cx.notify();
@@ -1290,12 +1575,26 @@ impl ShellWindow {
             return;
         };
         let full_path = proj.root.join(relative_path);
+        // The editor would be told to open a file that is not there, and
+        // the window would say it opened it.
+        if !full_path.is_file() {
+            sound::play(Moment::Error);
+            proj.notice_message = Some(if self.folder_gone {
+                format!(
+                    "couldn't open {relative_path}, because the project's folder was moved or deleted"
+                )
+            } else {
+                format!("couldn't open {relative_path}, because it isn't there anymore")
+            });
+            cx.notify();
+            return;
+        }
         let pref = cx.global::<ThemeStore>().settings.editor;
         match platform::open_in_editor(&full_path, Some(line.max(1)), pref) {
             Ok(cmd) => {
                 sound::play(Moment::Press);
                 proj.notice_message = Some(format!(
-                    "opened {}:{} in {}",
+                    "opened {} at line {} in {}",
                     relative_path,
                     line.max(1),
                     cmd.editor_label
@@ -1384,6 +1683,9 @@ impl ShellWindow {
         let index = Arc::clone(&proj.index);
 
         let task = cx.background_executor().spawn(async move {
+            if !root.is_dir() {
+                anyhow::bail!(crate::views::changes::FOLDER_GONE);
+            }
             let commits = load_recent_commits(&root);
             let changes = und_core::impact::changes_since(&root, &since)?;
             let impact = index.impact(&since, &changes);
@@ -1464,7 +1766,7 @@ impl ShellWindow {
             self.camera_tween = None;
             return target;
         }
-        let now = Instant::now();
+        let now = crate::clock::now();
         if target != self.last_target_camera {
             self.last_target_camera = target;
             self.camera_tween = Some(CameraTween::start(
@@ -1503,10 +1805,22 @@ impl ShellWindow {
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
-        if self.agent_typing(event, cx) || self.ways_in_typing(event, cx) {
+        // The settings panel covers what is behind it: no key goes there,
+        // not even into a typed line; the panel's own keys do
+        // (`press_key`). Esc closes the panel (`CloseOverlay`).
+        if self.themes_open {
+            self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
             return;
         }
-        if self.parts_typing(event, cx) {
+        if self.agent_typing(event, cx) {
+            return;
+        }
+        // The agent screen covers the window too: way 3's line and a
+        // feature's typed name behind it get no key; the screen's own
+        // keys do (`press_key`).
+        if self.agent_screen.is_none()
+            && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
+        {
             return;
         }
         self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
@@ -1515,6 +1829,13 @@ impl ShellWindow {
     /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
     fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.themes_open {
+            // The keys move among the choices of the panel and pick one.
+            if !self.themes_closing {
+                if let Some(panel_key) = PanelKey::from_key(key, back) {
+                    self.themes_popover
+                        .update(cx, |panel, cx| panel.key(panel_key, window, cx));
+                }
+            }
             return;
         }
         if self.agent_key(key, cx) {
@@ -1564,10 +1885,36 @@ impl ShellWindow {
     /// file, then out of the opened folder. On Changes it is back to the
     /// list of all changes.
     fn go_back_one_level(&mut self, cx: &mut Context<Self>) {
+        if self.stop_scan(cx) {
+            return;
+        }
+        // First away: the sentence that another project could not be read.
+        let error_shows = self.project.is_some() && self.agent_screen.is_none();
+        if error_shows && self.error_message.take().is_some() {
+            sound::play(Moment::View);
+            cx.notify();
+            return;
+        }
+        // The open project's folder is gone: nothing in it can be used,
+        // so one step back is back to the projects.
+        if error_shows && self.folder_gone {
+            sound::play(Moment::View);
+            self.return_to_welcome(cx);
+            return;
+        }
         if self.agent_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        // The picture had nothing left to leave. The building waits
+        // behind it: its selection and folders are not the picture's.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() {
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -1773,7 +2120,7 @@ impl ShellWindow {
         });
         proj.notice_message = Some(match saved {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
-            Ok(()) => "unpinned".to_string(),
+            Ok(()) => "unpinned. your agent no longer sees this file first".to_string(),
             Err(err) => format!("couldn't save the pin. {err}"),
         });
         cx.notify();
@@ -1993,6 +2340,118 @@ impl ShellWindow {
         true
     }
 
+    /// While another project is read over the open one, or could not be
+    /// read: the same words, bar and sentence as on the Welcome screen,
+    /// in a strip above the open project, which stays as it is. And when
+    /// the open project's folder is gone: a sentence that says so, and
+    /// the way back to the projects.
+    fn render_scan_over_project(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.scanning.is_none() && self.error_message.is_none() && !self.folder_gone {
+            return None;
+        }
+        let strip = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(rgba(theme.border_subtle));
+        let strip = match (&self.scanning, &self.error_message) {
+            (Some(scan), _) => {
+                // The reading can be stopped by a click as well as by Esc;
+                // the open project stays.
+                let stop = glass_button(
+                    "stop-reading-over-project-btn",
+                    "Stop",
+                    "Esc",
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.stop_scan(cx);
+                    }),
+                );
+                strip
+                    .debug_selector(|| "scan-over-project".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(format!("opening {}", scan.folder_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(scan.stage_label.clone()),
+                            )
+                            .child(stop),
+                    )
+                    .child(scan_progress_bar(theme, scan.fraction))
+            }
+            (None, Some(message)) => strip
+                .debug_selector(|| "scan-error-over-project".to_string())
+                .child(scan_error_line(theme, message))
+                .children(
+                    self.broken_map
+                        .as_ref()
+                        .map(|_| make_new_map_row(theme, cx)),
+                ),
+            (None, None) => {
+                let name = self.project.as_ref()?.name.clone();
+                let back = glass_button(
+                    "folder-gone-back-btn",
+                    FOLDER_GONE_BACK,
+                    "Esc",
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        sound::play(Moment::Press);
+                        this.return_to_welcome(cx);
+                    }),
+                );
+                strip.debug_selector(|| "folder-gone-over-project".to_string()).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(
+                            scan_error_line(
+                                theme,
+                                &format!(
+                                    "the folder of {name} was moved or deleted, so its files can't be read anymore"
+                                ),
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(back),
+                )
+            }
+        };
+        Some(strip.into_any_element())
+    }
+
     fn render_welcome(
         &mut self,
         theme: &ThemeTokens,
@@ -2049,96 +2508,106 @@ impl ShellWindow {
         } else {
             "Ctrl O"
         };
-        let open_label: SharedString = match &self.scanning {
-            Some(scan) => format!("opening {}", scan.folder_name).into(),
-            None => "open a folder".into(),
-        };
-        let hint: SharedString = match &self.scanning {
-            Some(scan) => scan.stage_label.clone().into(),
-            None => "or drop one here".into(),
-        };
-        let open_button = div()
-            .id("open-project-folder-btn")
-            .h(px(38.0))
-            .px(px(18.0))
-            .rounded_full()
-            .bg(rgb(theme.primary_cta_bg))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .shadow(vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.28),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(-6.0),
-            }])
-            .hover(|s| s.opacity(0.88))
-            .active(|s| s.opacity(0.76))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+        let hint: SharedString = "or drop one here".into();
+        let open_button = glass_button(
+            "open-project-folder-btn",
+            "Open a folder",
+            shortcut,
+            true,
+            theme,
+            window,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.prompt_open_folder(cx);
-            }))
-            .child(
+            }),
+        );
+
+        // While a project is read: what is read, how far it is, and the
+        // one thing that can be done, "Stop". Nothing else looks
+        // pressable.
+        let top_line = match &self.scanning {
+            Some(scan) => {
+                let stop_button = glass_button(
+                    "stop-reading-btn",
+                    "Stop",
+                    "Esc",
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.stop_scan(cx);
+                    }),
+                );
                 div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme.primary_cta_text))
-                    .child(open_label),
-            )
-            .when(self.scanning.is_none(), |el| {
-                el.child(
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(format!("opening {}", scan.folder_name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_UI_FAMILY)
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(scan.stage_label.clone()),
+                            ),
+                    )
+                    .child(stop_button)
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .child(open_button)
+                .child(
                     div()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.5))
-                        .text_color(rgba((theme.primary_cta_text << 8) | 0x80))
-                        .child(shortcut),
-                )
-            });
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(hint),
+                ),
+        };
 
         let open_row = div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(open_button)
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(hint),
-                    ),
+            .child(top_line)
+            .children(
+                self.scanning
+                    .as_ref()
+                    .map(|scan| scan_progress_bar(theme, scan.fraction)),
             )
-            .children(self.scanning.as_ref().map(|scan| {
-                div()
-                    .w_full()
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(rgba(theme.border_subtle))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(scan.fraction.clamp(0.04, 1.0)))
-                            .rounded_full()
-                            .bg(rgb(theme.accent_primary)),
-                    )
-            }))
-            .children(self.error_message.as_ref().map(|msg| {
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.accent_danger))
-                    .child(msg.clone())
-            }));
+            .children(
+                self.error_message
+                    .as_ref()
+                    .map(|msg| scan_error_line(theme, msg)),
+            )
+            .children(
+                self.broken_map
+                    .as_ref()
+                    .map(|_| make_new_map_row(theme, cx)),
+            );
 
         let now = unix_now();
         let selected = self.welcome_selected;
+        // While a project is read the other projects wait: their rows
+        // step back and cannot be pressed.
+        let reading = self.scanning.is_some();
         // In a very low window five rows of two lines would not fit under
         // the button, so there the rows keep one line.
         let room_for_summaries =
@@ -2157,6 +2626,7 @@ impl ShellWindow {
                 let extra_height = if summary.is_some() { 20.0 } else { 0.0 };
                 div()
                     .id(SharedString::from(format!("recent-project-{idx}")))
+                    .debug_selector(move || format!("recent-project-{idx}"))
                     .group(group.clone())
                     .w_full()
                     .h(px(40.0 + extra_height))
@@ -2164,10 +2634,14 @@ impl ShellWindow {
                     .border_color(rgba(theme.border_subtle))
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.start_scan(path.clone(), cx);
-                    }))
+                    .when(reading, |el| el.opacity(0.4))
+                    .when(!reading, |el| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.start_scan(path.clone(), cx);
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2181,8 +2655,14 @@ impl ShellWindow {
                             .flex_col()
                             .justify_center()
                             .gap(px(3.0))
-                            .when(is_selected, |el| el.bg(rgba(theme.control_hover_bg)))
-                            .group_hover(group.clone(), |s| s.bg(rgba(theme.control_hover_bg)))
+                            .when(is_selected && !reading, |el| {
+                                el.bg(rgba(theme.control_hover_bg))
+                            })
+                            .when(!reading, |el| {
+                                el.group_hover(group.clone(), |s| {
+                                    s.bg(rgba(theme.control_hover_bg))
+                                })
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -2206,8 +2686,10 @@ impl ShellWindow {
                                             .font_family(FONT_MONO_FAMILY)
                                             .text_size(px(11.5))
                                             .text_color(rgb(theme.text_muted))
-                                            .group_hover(group.clone(), |s| {
-                                                s.text_color(rgb(theme.text_secondary))
+                                            .when(!reading, |el| {
+                                                el.group_hover(group.clone(), |s| {
+                                                    s.text_color(rgb(theme.text_secondary))
+                                                })
                                             })
                                             .child(abbreviate_path(&proj.path)),
                                     )
@@ -2258,7 +2740,8 @@ impl ShellWindow {
                     self.welcome_stack.turn
                 } else {
                     self.welcome_stack.turn
-                        + self.welcome_stack.started.elapsed().as_secs_f32() * WELCOME_SPIN_SPEED
+                        + crate::clock::since(self.welcome_stack.started).as_secs_f32()
+                            * WELCOME_SPIN_SPEED
                 };
                 let tilt = self.welcome_stack.tilt;
                 if !reduce_motion && !self.welcome_tick_pending {
@@ -3198,6 +3681,16 @@ impl ShellWindow {
             },
         );
 
+        // The agent a copied note is for: the one that explained this
+        // project, else the one chosen in the settings.
+        let explained_by = self.parts.picture(&proj.root).and_then(|picture| {
+            picture
+                .features
+                .as_ref()
+                .map(|features| features.said.explained.agent.clone())
+        });
+        let note_agent =
+            crate::theme::note_agent(explained_by.as_deref(), &cx.global::<ThemeStore>().settings);
         let diff_sheet_el = proj.changes.impact.as_ref().and_then(|impact| {
             let selected = proj
                 .changes
@@ -3206,6 +3699,7 @@ impl ShellWindow {
                 .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))?;
 
             let weak_copy = cx.weak_entity();
+            let copied_into = note_agent.clone();
             let weak_list = cx.weak_entity();
             let weak_map = cx.weak_entity();
             let weak_open = cx.weak_entity();
@@ -3217,15 +3711,17 @@ impl ShellWindow {
                     impact,
                     selected,
                     copied_notice: proj.changes.copied_notice.as_deref(),
+                    agent: &note_agent,
                     theme,
                 },
                 DiffSheetActions {
                     on_copy_claude_note: Rc::new(move |note, _window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(note.clone()));
+                        let pasted_into = copied_into.clone();
                         let _ = weak_copy.update(cx, |this, cx| {
                             if let Some(proj) = this.project.as_mut() {
                                 proj.changes.copied_notice =
-                                    Some("copied, paste it into Claude Code".to_string());
+                                    Some(format!("copied, paste it into {pasted_into}"));
                                 cx.notify();
                             }
                         });
@@ -3272,6 +3768,8 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The first window drawn: an update that waits hears that this app runs.
+        crate::updates::center::window_drawn(cx);
         // The picture that gets painted below says again where it is. A
         // screen without one leaves this empty, and a pinch does nothing.
         self.stack.painted_at.set(None);
@@ -3447,6 +3945,7 @@ impl Render for ShellWindow {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .children(self.render_scan_over_project(&theme, window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -3482,6 +3981,9 @@ impl Render for ShellWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| {
                 this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.toggle_themes(cx);
             }))
             .on_action(cx.listener(|this, _: &ChooseAgent, _, cx| {
                 this.open_agent_screen(cx);
@@ -3748,7 +4250,7 @@ impl Render for ShellWindow {
                                                 this.projects_closing = false;
                                                 this.return_to_welcome(cx);
                                             }))
-                                            .child("start screen"),
+                                            .child("Start screen"),
                                     ),
                             )
                             .child(
@@ -3774,7 +4276,7 @@ impl Render for ShellWindow {
                                         this.projects_closing = false;
                                         this.prompt_open_folder(cx);
                                     }))
-                                    .child("open another folder"),
+                                    .child("Open another folder"),
                             )
                             .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                             .with_animation(
@@ -3787,6 +4289,10 @@ impl Render for ShellWindow {
                             ),
                     ),
             );
+        }
+
+        if let Some(notice) = self.render_update_notice(&theme, cx) {
+            root = root.child(notice);
         }
 
         // Rex-style Themes popover overlay with smooth open + close transitions.
@@ -3828,6 +4334,66 @@ impl Render for ShellWindow {
 
         root
     }
+}
+
+/// The words on the button that leads back to the projects when the open
+/// project's folder is gone.
+pub(crate) const FOLDER_GONE_BACK: &str = "Back to projects";
+
+/// The thin bar that fills while a project is read.
+fn scan_progress_bar(theme: &ThemeTokens, fraction: f32) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(2.0))
+        .rounded_full()
+        .bg(rgba(theme.border_subtle))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction.clamp(0.04, 1.0)))
+                .rounded_full()
+                .bg(rgb(theme.accent_primary)),
+        )
+}
+
+/// The sentence that says why a project could not be read.
+fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
+    div()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(13.0))
+        .text_color(rgb(theme.accent_danger))
+        .child(message.to_string())
+}
+
+/// The "Make a new map" button under the sentence of a broken map, in a
+/// row of its own, so the button is as wide as its words.
+fn make_new_map_row(theme: &ThemeTokens, cx: &mut Context<ShellWindow>) -> gpui::Div {
+    div().flex().child(
+        div()
+            .id("make-new-map-btn")
+            .h(px(34.0))
+            .px(px(16.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .active(|s| s.opacity(0.76))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.make_new_map(cx);
+            }))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme.text_primary))
+                    .child("Make a new map"),
+            ),
+    )
 }
 
 /// The Stack of the Map tab, with the selected file and its connections
@@ -4232,8 +4798,8 @@ fn stack_element(
     // The user moved the picture away from what the panel talks about:
     // one click brings it back.
     let look_back = stack.left_its_look().then_some(match &shows {
-        StackShows::Quiz(_) => "back to the question",
-        _ => "back to where you were",
+        StackShows::Quiz(_) => "Back to the question",
+        _ => "Go back",
     });
     // A sign of the agent that gets weaker is drawn again and again.
     let sign_fades = agent_did.iter().any(|mark| mark.fading);
@@ -4340,7 +4906,7 @@ impl WelcomeStack {
             turn: 32.0,
             tilt: 27.0,
             drag_from: None,
-            started: Instant::now(),
+            started: crate::clock::now(),
             shown_gen: 0,
         }
     }
@@ -4472,6 +5038,10 @@ fn abbreviate_path(path: &Path) -> String {
     }
     path.display().to_string()
 }
+
+/// What the welcome screen says when a project's map cannot be read as
+/// a map. The button under it makes a new one.
+const BROKEN_MAP_TEXT: &str = "und's map of this project is broken, so it can't be read. a copy that stopped halfway, a full disk or another program can do that. a new map is made from the code, but the features, names and notes in the old one are lost";
 
 /// Helper used by `main.rs` to open a new ShellWindow with consistent cross-platform options.
 pub fn open_shell_window(

@@ -28,6 +28,7 @@ pub mod explain;
 pub mod export;
 pub mod extract;
 pub mod find_words;
+pub mod home;
 pub mod impact;
 pub mod json_order;
 pub mod lang;
@@ -67,4 +68,7 @@ pub mod view;
 pub mod voice;
 pub mod walk;
 
-pub use scan::{scan, scan_with_progress, ScanOptions, ScanProgress, ScanReport};
+pub use scan::{
+    scan, scan_until_stopped, scan_with_progress, ScanOptions, ScanProgress, ScanReport,
+    ScanStopped,
+};

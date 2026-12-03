@@ -563,7 +563,7 @@ A valid answer for a different, made-up project (a to-do list app). Its ids are 
 /// functions read from the project in `root`.
 pub fn way_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) -> Result<Task> {
     let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
-        bail!("no feature has the key {key}");
+        bail!("there is no feature with the key {key}");
     };
     let requests = requests_in_store(index, store)?;
     let hashes = store.file_hashes()?;

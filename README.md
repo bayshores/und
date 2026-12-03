@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/first%20scan-0.07%20s-1f2328?labelColor=0a0b0e" alt="First scan: 0.07 seconds" />
 </p>
 
-<p><b>Early alpha (v0.2).</b> und works, and parts of it will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>
+<p><b>Early alpha (v0.2).</b> und works, and some things will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>
 
 <p>
   <a href="#download-it"><b>Download</b></a>
@@ -49,14 +49,14 @@ und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)
   <tr>
     <td width="40%" valign="top">
       <h3>🗺️ Map</h3>
-      <p>Your project as a building, the Stack. Floors are a file's job (start and shell, screens, shared pieces, data and helpers). Blocks are files. Click a block to see what uses it, what it uses, and the code that proves each link. Search finds any file, function or class.</p>
+      <p>Your project as a building, the Stack. Each floor holds the files that do one kind of job: start and shell, screens, shared pieces, and data and helpers. Blocks are files. Click a block to see what uses it, what it uses, and the code that proves each link. Search finds any file, function or class.</p>
     </td>
     <td width="60%"><img src="docs/app-file.png" alt="The Map tab with rehearse.rs selected: lines on the Stack join it to the files it uses and the files that use it" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
       <h3>📖 Story</h3>
-      <p>A guided tour, one stop at a time: what the project is, its parts, where each part starts, what most code relies on. It ends with one paragraph you can say out loud.</p>
+      <p>A guided tour in short steps. It shows what the project is, its main pieces, where each piece starts, and what most of the code depends on. It ends with one paragraph you can say out loud.</p>
     </td>
     <td width="60%"><img src="docs/app-story.png" alt="The Story tab on its first stop" /></td>
   </tr>
@@ -106,7 +106,7 @@ Version 0.2 is still an early alpha. All files are on the [release page](https:/
 
 Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 
-**Without Claude Code**, there are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal, shows the map in your browser, and is what a coding agent uses. You can use one without the other.
+**Without Claude Code**, there are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal (a window where you type commands), opens the map in your browser, and is the program a coding agent uses. You can use one without the other.
 
 | Your computer | Desktop app | Command-line program |
 |---|---|---|
@@ -119,6 +119,8 @@ Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 - **Mac:** open the `.dmg` file and drag und into Applications. The app is signed, and Apple has checked it.
 - **Windows:** open the `.msi` file. It is not signed yet, so Windows shows "Windows protected your PC". Choose "More info", then "Run anyway".
 - **Linux:** install the `.deb` file with `sudo apt install ./und-gpui_0.2.0_amd64.deb`. Or make the `.AppImage` file runnable with `chmod +x und-gpui_0.2.0_x86_64.AppImage` and start it.
+
+**Updates.** The desktop app looks for a newer version once a day, and you can turn that off in the settings. On a Mac it checks Apple's signature before it installs an update, and it can install by itself if you choose. On Windows and Linux it checks the file against the release's own list of checksums and always asks before it installs.
 
 **Command-line program.** One command downloads `und` for your computer, checks it against the release's checksum, and installs it for your user account. It asks for no password.
 
@@ -140,7 +142,7 @@ Then try it, with the path of your project in place of `my-project`:
 und serve my-project
 ```
 
-The command puts `und` in `~/.local/bin` (on Windows: `%LOCALAPPDATA%\Programs\und`). If your terminal does not find `und` afterward, the command's last lines say what to do. You can also download a file from the table by hand: make it runnable with `chmod +x`, and on Windows rename it to `und.exe`.
+The command puts `und` in `~/.local/bin` (on Windows: `%LOCALAPPDATA%\Programs\und`). If your terminal does not find `und` afterward, the command's last lines say what to do. You can also download a file from the table by hand: make it runnable with `chmod +x <file>` in the folder where you saved it, and on Windows rename it to `und.exe`.
 
 With [Homebrew](https://brew.sh/), on a Mac or on Linux:
 
@@ -154,7 +156,7 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downl
 cargo binstall und-cli
 ```
 
-Both get each new release by themselves: `brew upgrade und`, or `cargo binstall und-cli` again.
+To get a new release, run `brew upgrade und`, or run `cargo binstall und-cli` again.
 
 ## Build it
 
@@ -190,7 +192,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und rehearse my-project` | Asks 5 questions in the terminal |
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
 | `und tour my-project` | Prints the tour |
-| `und explain my-project` | Shows what your coding agent would explain and what that would cost; `--run` lets it explain the project |
+| `und explain my-project` | Shows what und has stored, which agent would run, and what it would cost. `--run` lets that agent explain the project |
 | `und explain my-project --update` | Asks your coding agent again only about the features whose files changed |
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
@@ -200,11 +202,11 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und trail show last --path my-project` | Lists what a coding agent read, searched and edited in its newest session |
 | `und mcp --path my-project` | Lets a coding agent ask the map questions (an MCP server). The agent starts it; you do not run it yourself |
 
-und saves its data in a folder named `.und` inside your project. You can delete that folder at any time; the next scan makes it again.
+und saves its data in a folder named `.und` inside your project. You can delete that folder at any time. The next scan makes the map again, but what was added to it is gone: the descriptions, the features, your changes to them, your pins, your marks and the agent's trail.
 
 ## Desktop app
 
-The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/). It has four tabs: Map, Story, Quiz and Changes.
+The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/), a Rust toolkit for app windows. It has four tabs: Map, Story, Quiz and Changes.
 
 1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
@@ -221,7 +223,7 @@ The first build takes several minutes. The program is then at `target/release/un
 
 `und mcp` lets a coding agent ask the map questions directly, through MCP (the Model Context Protocol): where something is defined, what calls it, what a file imports, and what a change affects. Every answer is read from the code, with file and line.
 
-At the start of a task an agent knows no names yet. For that there is `pack`: the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its lines and its signature. The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list.
+At the start of a task an agent knows no names yet. For that there is the `pack` tool (`und pack` on the command line): the agent gives the task in plain words and gets the few files and functions that matter, most relevant first, each with the reason it is listed, its line numbers and its signature (the function's name and inputs). The ranking uses only the map: the words of the task are matched against names, paths and code comments, and the links between files carry the score to the files next to a match. The same task on the same files always gives the same list.
 
 ```sh
 und pack "fix the login redirect" --path my-project
@@ -237,7 +239,7 @@ und pin list --path my-project
 und pin remove src/auth/login.ts --path my-project
 ```
 
-In the desktop app: select a file on the Map and click "Pin: start here", or press P. A pinned block shows "Start here".
+In the desktop app: select a file on the Map and click "pin for my agent", or press P. A pinned block says "start here".
 
 > [!NOTE]
 > A pin is a hint, not a lock. It changes what und hands to the agent. The agent can still read any other file with its own tools. Pins are the file `.und/pins.json` inside your project.
@@ -248,15 +250,15 @@ In the desktop app: select a file on the Map and click "Pin: start here", or pre
 | Claude Code without the plugin | Run `claude mcp add --transport stdio und -- und mcp` once inside your project. |
 | Cursor, Codex and other agents with an MCP settings file | Add a server named `und` with the command `und` and the arguments `mcp --path /path/to/your/project`. |
 
-`und` must be on your `PATH` for these commands, or use the full path of the program you built.
+`und` must be on your `PATH` (the list of folders your terminal searches for programs) for these commands, or use the full path of the program you built.
 
-An agent uses a tool it knows about. `und agents-note` shows a short note about the map for your project's `AGENTS.md` or `CLAUDE.md`; `und agents-note --write` adds it, once.
+An agent only uses a tool it knows exists. To tell your agent, run `und agents-note`: it prints a short note for your project's `AGENTS.md` or `CLAUDE.md`. `und agents-note --write` adds the note to that file, once.
 
 ### Claude Code plugin
 
 The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
 
-**Hand the list to the agent with each prompt (off by default).** An agent often does not call a tool it could call. With the plugin's setting "Add und's file list to each prompt" on, every prompt you send gets the `und pack` list for its words, and the agent sees it together with your prompt.
+**Add the file list to each prompt (off by default).** An agent often does not call a tool it could call. With the plugin's setting "Add und's file list to each prompt" on, every prompt you send gets the `und pack` list for its words, and the agent sees it together with your prompt.
 
 - **What is added:** one line that says where the list comes from, then at most 12 files, each with the reason it is listed and the lines of the functions that match. It is about 1,500 tokens at most and never more than 10,000 characters. Your prompt itself is not changed.
 - **When nothing is added:** no word of the prompt matches a name, path or comment on the map, the prompt is a slash command, or und was never used on the project.
@@ -285,7 +287,7 @@ und explain my-project --agents   # the agents und found on this computer
 
 **No API key.** und holds no API key and no password. It starts the agent program you already installed, and the agent uses its own sign-in.
 
-**Agents und knows.** und runs each of them in its own read-only mode, as the agent's documentation describes, with this exact command. It starts the agent in an empty folder of its own, never inside your project, and gives it the task on standard input.
+**Agents und knows.** und runs each of them in its own read-only mode, as the agent's documentation describes, with this exact command. It starts the agent in an empty folder of its own, never inside your project, and gives it the task on standard input (text sent straight to the program, not through a file).
 
 | Agent | The command und runs |
 |---|---|
@@ -300,17 +302,17 @@ und explain my-project --agents   # the agents und found on this computer
 und explain my-project --run --command "/full/path/to/my-agent --print"
 ```
 
-The line is split into words the way a shell splits it, but no shell runs it, so `|`, `;` and `$(...)` are plain text. The program needs its full path, or a name that is on your `PATH`. A relative path like `./my-agent` is refused. The program starts in an empty folder of its own, gets the task on standard input, and prints its answer. In its arguments, `{task_file}` becomes a file that holds the task, and `{answer_file}` a file where it may write its answer instead of printing it. und cannot make another program read only, so pick its read-only settings yourself. und still starts it in the empty folder, and checks afterwards that no file of the last scan changed.
+Your line is not run by a shell, so special characters like `|` and `;` do nothing. The line is split into words the way a shell splits it, but no shell runs it, so `|`, `;` and `$(...)` are plain text. The program needs its full path, or a name that is on your `PATH`. A relative path like `./my-agent` is refused. The program starts in an empty folder of its own, gets the task on standard input, and prints its answer. In its arguments, `{task_file}` becomes a file that holds the task, and `{answer_file}` a file where it may write its answer instead of printing it. und cannot make another program read only, so pick its read-only settings yourself. und still starts it in the empty folder, and checks afterwards that no file of the last scan changed.
 
 **und checks that no file changed.** After each answer, und reads every file of the last scan again. If one changed, went away or could not be read, und throws that answer away, stores nothing from it, says so, and ends with an error. This is a second check after the read-only mode. It does not see new files or files that git ignores.
 
-**Stopping.** Ctrl-C stops the agent and every program it started. What und stored before that stays. A task that takes too long is stopped too: after 5 minutes for the list of features, and after 3 minutes for each feature.
+**Stopping.** Ctrl+C stops the agent and every program it started. What und stored before that stays. A task that takes too long is stopped too: after 5 minutes for the list of features, and after 3 minutes for each feature.
 
 **The copy-and-paste way.** Without an agent on this computer, `und explain my-project --task` prints the task. Paste it into any AI, save its answer in a file, and hand it in with `und explain my-project --answer --file answer.json`, or pipe it in. und prints what it stored, what it dropped and why, and the command for the next feature.
 
-**From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the ways through them, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
+**From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the walk through each one, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
 
-**Make it yours.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, also when its new answer has the same features.
+**Make it yours.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, even when its new answer has the same features.
 
 ```sh
 und explain my-project --rename looking-at-past-scans "browse scans"   # your own name for a feature
@@ -322,7 +324,7 @@ und explain my-project --look islands                                  # strips,
 und explain my-project --words programmer                              # plain or programmer
 ```
 
-A feature is named by its key, which is its first name with dashes, like `looking-at-past-scans`. `und explain my-project --json` lists the key of every feature. A function is named like `src/client.ts#getJson`, as in the map. Each command prints one sentence of what it changed, and `und explain my-project` lists your changes. If a change cannot be made, for example a name that looks like a file or a key that no feature has, und prints the reason and ends with an error.
+Each feature has a key. und makes it from the agent's name for the feature, in lowercase with dashes, like `looking-at-past-scans`. `und explain my-project --json` lists the key of every feature. A function is named like `src/client.ts#getJson`, as in the map. Each command prints one sentence of what it changed, and `und explain my-project` lists your changes. If a change cannot be made, for example a name that looks like a file or a key that no feature has, und prints the reason and ends with an error.
 
 - **Names.** A name you gave wins over the agent's name for that feature. An empty name gives the agent's name back.
 - **Hidden features.** A hidden feature stays stored. It is not drawn, and `--show` brings it back.
@@ -330,7 +332,7 @@ A feature is named by its key, which is its first name with dashes, like `lookin
 - **The look.** `strips`, `islands` or `building` is how the picture arranges the features.
 - **The words.** `plain` is for someone new to programming, `programmer` for a programmer who is new to this project. They are what the agent is asked to write in the next time. Features already stored keep the words they were written in.
 
-The agent's tools in und never write these changes. The links between files never change, whatever the agent or you do: they stay the exact map, read from the code.
+The agent's tools in und never change your edits. The links between files never change, whatever the agent or you do: they stay the exact map, read from the code.
 
 Without any of this, und shows the exact map, read from the code.
 
@@ -346,16 +348,16 @@ und trail show --path my-project        # the sessions, newest first
 und trail show last --path my-project   # the newest session, event by event
 ```
 
-**Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a sign within a second: "Agent read this", "Agent searched here" or "Agent edited this", each with its own shape. The sign goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
+**Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a mark within a second: "the agent read this", "the agent searched here" or "the agent changed this", each with its own shape. The mark goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
 
-**Without any setup, too:** the app notices every file that is saved in the project, by you in an editor or by an agent that has no hooks. The block of that file says "Being edited now" for 10 seconds, and the Changes tab lists it first, under the same words. The map and the list follow within about a second; there is no need to press Refresh. This works with every editor and every agent, and nothing leaves your computer.
+**It works without setup, too:** the app notices every file that is saved in the project, by you in an editor or by an agent that has no hooks. The block of that file says "someone is changing this now" for 10 seconds, and the Changes tab lists it first, under the same words. The map and the list follow within about a second; there is no need to press Refresh. This works with every editor and every agent, and nothing leaves your computer.
 
-**Catch up when you come back.** When an agent changed files since you last looked, the app offers "While you were away" beside the map. It takes about a minute:
+**Catch up when you come back.** When an agent changed files since you last looked, the app offers "while you were away" beside the map. It takes about a minute:
 
-1. At most 6 stops, in the order the agent worked. The map goes to the file of each stop, and one line says what happened there: "The agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 3 other files use it."
+1. At most 6 steps, in the order the agent worked. The map goes to the file of each step, and one line says what happened there: "The agent read `account.ts`, then changed `loginRedirect()` in `login.ts`. 3 other files use it."
 2. Then up to 3 questions about the changed files. You answer by clicking a block, and the answer is shown in your real code.
 
-A right answer puts a quiet mark on the block of that file: **"You know this"**. und keeps a fingerprint of the file's text with the mark. When the file changes, the same mark says **"Changed since you understood it"**. The marks say what is true now. There are no points, streaks or scores.
+A right answer puts a quiet mark on the block of that file: **"you know this"**. und keeps a fingerprint of the file's text with the mark. When the file changes, the same mark says **"changed since you learned it"**. The marks say what is true now. There are no points, streaks or scores.
 
 "Not now" folds the offer to one row, and a click on it opens it again. What you caught up with and your marks are in `.und/understood.json` inside your project.
 
@@ -381,7 +383,7 @@ An agent that uses `und mcp` can do the same with the `add_screenshot` tool.
 
 und keeps a clean copy of each image in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
 
-und deletes the screenshots of an old map only when it can prove that map is gone. und remembers every project folder where it showed a map's screenshots, that is, where you or an agent ran `und screenshot list` or `und screenshot add`, on the command line or through `und mcp`. The screenshots are deleted only when `und scan --fresh` replaced the map in every one of those folders, at least 30 days ago, and each of those folders still holds the new map.
+und deletes the screenshots of an old map only when it can prove that map is gone. und remembers every project folder where it showed a map's screenshots. Those are the folders where you or an agent ran `und screenshot list` or `und screenshot add`, on the command line or through `und mcp`. The screenshots are deleted only when `und scan --fresh` replaced the map in every one of those folders, at least 30 days ago, and each of those folders still holds the new map.
 
 In every other case the screenshots stay. That includes a folder that was moved or deleted, a drive that is not plugged in, and a project whose `.und` folder was deleted.
 
@@ -416,4 +418,4 @@ Copyright (C) 2026 bayshores.
 
 und is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
 
-Some logic is ported from Understand-Anything, which is MIT licensed. The desktop app and the web page of the map set their text in B612 and their code in JetBrains Mono, both under the SIL Open Font License. The small icons for the language of a file in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).
+Some logic is ported from Understand-Anything, which is MIT licensed. The desktop app and the web page of the map set their text in B612 and their code in JetBrains Mono, both under the SIL Open Font License. The small icons that show a file's language in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).
