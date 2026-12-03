@@ -32,6 +32,9 @@ pub const SHARED_AT_LEAST: usize = 3;
 pub struct Command {
     /// The words typed after the program's name: `scan`, `pin add`.
     pub name: String,
+    /// What a person types before this command when its own command tree
+    /// states it (`server`, `worker`), `None` otherwise.
+    pub program: Option<String>,
     /// The code that runs it. When the scan could not tell which function
     /// that is (a function of a library outside the project), the place
     /// in the tool that names it.
@@ -88,20 +91,36 @@ pub struct FileCommands {
 /// of a Go tool made with cobra are put together across its packages
 /// first, because a command of one file or package is often added to a
 /// command of another.
+type FileCommandsWithProgram = (Vec<(CliCommand, Option<String>)>, u32);
+
 pub fn by_file(facts: &[(String, FileFacts)]) -> BTreeMap<String, FileCommands> {
-    by_file_with_program(facts).0
+    by_file_with_program(facts)
+        .0
+        .into_iter()
+        .map(|(path, (commands, left_out))| {
+            (
+                path,
+                FileCommands {
+                    commands: commands.into_iter().map(|(command, _)| command).collect(),
+                    left_out,
+                },
+            )
+        })
+        .collect()
 }
 
 fn by_file_with_program(
     facts: &[(String, FileFacts)],
-) -> (BTreeMap<String, FileCommands>, Option<String>) {
-    let mut found: BTreeMap<String, FileCommands> = BTreeMap::new();
+) -> (BTreeMap<String, FileCommandsWithProgram>, Option<String>) {
+    let mut found: BTreeMap<String, FileCommandsWithProgram> = BTreeMap::new();
     let mut cobra_files: Vec<cobra::CobraFile<'_>> = Vec::new();
     for (path, file_facts) in facts {
         if !file_facts.commands.is_empty() || file_facts.commands_left_out > 0 {
             let entry = found.entry(path.clone()).or_default();
-            entry.commands.extend(file_facts.commands.iter().cloned());
-            entry.left_out += file_facts.commands_left_out;
+            entry
+                .0
+                .extend(file_facts.commands.iter().cloned().map(|c| (c, None)));
+            entry.1 += file_facts.commands_left_out;
         }
         // Go builds `_test.go` files only into its tests, never into the
         // tool, and their commands are made up for one test.
@@ -125,8 +144,8 @@ fn by_file_with_program(
             continue;
         }
         let entry = found.entry(file.path.to_string()).or_default();
-        entry.commands.extend(commands);
-        entry.left_out += left_out;
+        entry.0.extend(commands);
+        entry.1 += left_out;
     }
     (found, program)
 }
@@ -162,7 +181,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
             continue;
         };
         let library = library_side(index, part, file);
-        for command in &defined.commands {
+        for (command, cmd_program) in &defined.0 {
             let Some(handler) = handler_place(index, path, file_facts, command, part) else {
                 continue;
             };
@@ -185,6 +204,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
             reached.push(walk.as_ref().map(Walk::reach).unwrap_or_default());
             commands.push(Command {
                 name: command.name.clone(),
+                program: cmd_program.clone(),
                 handler,
                 first_library_file,
                 chain,
@@ -199,6 +219,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
             .cmp(&b.name)
             .then(a.handler.file.cmp(&b.handler.file))
             .then(a.handler.line.cmp(&b.handler.line))
+            .then(a.program.cmp(&b.program))
     });
     let commands: Vec<Command> = order.iter().map(|&i| commands[i].clone()).collect();
     let reached: Vec<BTreeMap<usize, usize>> = order.iter().map(|&i| reached[i].clone()).collect();
@@ -942,8 +963,20 @@ func main() {
             ("cmd/worker/main.go", worker.to_string()),
         ]);
         assert_eq!(equal.program, None);
-        let names: Vec<&str> = equal.commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["migrate", "run", "serve", "status"]);
+        let pairs: Vec<(&str, Option<&str>)> = equal
+            .commands
+            .iter()
+            .map(|c| (c.name.as_str(), c.program.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("migrate", Some("server")),
+                ("run", Some("worker")),
+                ("serve", Some("server")),
+                ("status", Some("worker")),
+            ]
+        );
 
         let server_larger = r#"
 package main
@@ -964,8 +997,21 @@ func main() {
             ("cmd/server/main.go", server_larger.to_string()),
             ("cmd/worker/main.go", worker.to_string()),
         ]);
-        assert_eq!(unequal.program.as_deref(), Some("server"));
-        let names: Vec<&str> = unequal.commands.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["migrate", "run", "seed", "serve", "status"]);
+        assert_eq!(unequal.program, None);
+        let pairs: Vec<(&str, Option<&str>)> = unequal
+            .commands
+            .iter()
+            .map(|c| (c.name.as_str(), c.program.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("migrate", Some("server")),
+                ("run", Some("worker")),
+                ("seed", Some("server")),
+                ("serve", Some("server")),
+                ("status", Some("worker")),
+            ]
+        );
     }
 }

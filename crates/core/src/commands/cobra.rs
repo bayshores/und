@@ -9,7 +9,7 @@
 //! Windows) is not followed, and the commands it would name are left out
 //! and counted.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::model::{CliCommand, CobraFacts, CobraRef, Import};
 
@@ -30,10 +30,13 @@ fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-/// The commands of each file, in the order of `files`, how many commands
-/// each file leaves out, and the root command's `Use` word when one root
-/// owns the tree.
-pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Option<String>) {
+pub(super) type FileJoined = (Vec<(CliCommand, Option<String>)>, u32);
+
+/// The commands of each file (with the program word of each command's own
+/// root when stated), in the order of `files`, how many commands each
+/// file leaves out, and the root command's `Use` word when one root owns
+/// all commands.
+pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<FileJoined>, Option<String>) {
     let pkg_of = |file: usize| (folder_of(files[file].path), files[file].package);
     let mut by_pkg_name: PkgNameMap<'_> = HashMap::new();
     let mut by_folder_name: HashMap<(&str, &str), BTreeSet<Id>> = HashMap::new();
@@ -133,10 +136,7 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         }
     }
 
-    // The program: the one command that is added to no other one and has
-    // commands. When several packages each have an unattached root (for
-    // example a helper tool beside the main CLI), pick the one whose tree
-    // reaches strictly more commands than any other.
+    // Roots: commands added to no other command that have subcommands.
     let has_children: BTreeSet<Id> = parent.values().flatten().copied().collect();
     let all: Vec<Id> = files
         .iter()
@@ -149,47 +149,7 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         .filter(|id| !parent.contains_key(id) && has_children.contains(id))
         .collect();
     let pkgs_with_root: HashSet<Pkg<'_>> = roots.iter().map(|&id| pkg_of(id.0)).collect();
-    let program_root = match roots.as_slice() {
-        [only] => Some(*only),
-        many if many.len() > 1 => {
-            let distinct_packages = many
-                .iter()
-                .map(|&(file, _)| pkg_of(file))
-                .collect::<BTreeSet<_>>()
-                .len()
-                == many.len();
-            if distinct_packages {
-                let mut children_of: HashMap<Id, Vec<Id>> = HashMap::new();
-                for (&child, maybe_parent) in &parent {
-                    if let Some(p) = maybe_parent {
-                        children_of.entry(*p).or_default().push(child);
-                    }
-                }
-                let subtree_size = |start: Id| -> usize {
-                    let mut seen = BTreeSet::from([start]);
-                    let mut queue = VecDeque::from([start]);
-                    while let Some(at) = queue.pop_front() {
-                        if let Some(kids) = children_of.get(&at) {
-                            for &kid in kids {
-                                if seen.insert(kid) {
-                                    queue.push_back(kid);
-                                }
-                            }
-                        }
-                    }
-                    seen.len()
-                };
-                let mut ranked: Vec<(usize, Id)> =
-                    many.iter().map(|&id| (subtree_size(id), id)).collect();
-                ranked.sort_by_key(|&(size, id)| (std::cmp::Reverse(size), id));
-                (ranked[0].0 > ranked[1].0).then_some(ranked[0].1)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let typed = |id: Id| -> Option<String> {
+    let typed = |id: Id| -> Option<(String, Id)> {
         let mut words = Vec::new();
         let mut current = id;
         for _ in 0..8 {
@@ -199,7 +159,7 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
                         return None;
                     }
                     words.reverse();
-                    return Some(words.join(" "));
+                    return Some((words.join(" "), current));
                 }
                 Some(Some(next)) => {
                     words.push(literal(current)?.word.clone()?);
@@ -211,7 +171,8 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         None
     };
 
-    let mut found: Vec<(Vec<CliCommand>, u32)> = vec![(Vec::new(), 0); files.len()];
+    let mut roots_with_commands: BTreeSet<Id> = BTreeSet::new();
+    let mut found: Vec<FileJoined> = vec![(Vec::new(), 0); files.len()];
     for id in all {
         if has_children.contains(&id) {
             continue;
@@ -230,17 +191,31 @@ pub(super) fn join(files: &[CobraFile<'_>]) -> (Vec<(Vec<CliCommand>, u32)>, Opt
         };
         let (commands, left_out) = &mut found[id.0];
         match (typed(id), &this.handler) {
-            (Some(name), Some(handler)) => commands.push(CliCommand {
-                name,
-                line: this.line,
-                handler: handler.clone(),
-            }),
+            (Some((name, top)), Some(handler)) => {
+                roots_with_commands.insert(top);
+                let cmd_program = literal(top).and_then(|root_lit| root_lit.word.clone());
+                commands.push((
+                    CliCommand {
+                        name,
+                        line: this.line,
+                        handler: handler.clone(),
+                    },
+                    cmd_program,
+                ));
+            }
             _ => *left_out += 1,
         }
     }
     for (commands, _) in &mut found {
-        commands.sort_by(|a, b| a.line.cmp(&b.line).then(a.name.cmp(&b.name)));
+        commands.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.name.cmp(&b.0.name)));
     }
-    let program = program_root.and_then(|id| literal(id)?.word.clone());
+    let program = if roots_with_commands.len() == 1 {
+        roots_with_commands
+            .into_iter()
+            .next()
+            .and_then(|id| literal(id)?.word.clone())
+    } else {
+        None
+    };
     (found, program)
 }

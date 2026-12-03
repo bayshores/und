@@ -114,13 +114,13 @@ impl CommandWords {
                 })
         };
         // Slab `k` of the tool's ground is the `k`th command drawn.
-        let names: Vec<&str> = drawn_commands(commands, page)
+        let signs = drawn_commands(commands, page)
             .into_iter()
-            .map(|number| commands.commands[number].name.as_str())
-            .collect();
-        let signs = names
-            .iter()
-            .map(|name| format!("{program} {name}"))
+            .map(|number| {
+                let command = &commands.commands[number];
+                let cmd_program = command.program.as_deref().unwrap_or(program);
+                format!("{cmd_program} {}", command.name)
+            })
             .collect();
         let shared = commands.shared.as_ref().and_then(|shared| {
             let file = index.file_of(shared.function)?;
@@ -138,8 +138,9 @@ impl CommandWords {
             let command = commands.commands.get(number)?;
             let file = command.first_library_file?;
             let line = command.chain.last().map_or(1, |place| place.line);
+            let cmd_program = command.program.as_deref().unwrap_or(program);
             Some(OddNote {
-                sign: format!("{program} {}", command.name),
+                sign: format!("{cmd_program} {}", command.name),
                 file: file_name(file),
                 spot: CodeSpot {
                     block: library_block(file)?,
@@ -1200,5 +1201,67 @@ func newListCmd() *cobra.Command {
             .map(|(text, _, _)| text)
             .collect();
         assert_eq!(signs, ["gh codespace list", "gh repo list"]);
+    }
+
+    #[test]
+    fn two_cobra_tools_use_each_tools_own_program_name_on_signs() {
+        let root = unique("two-cobra-signs");
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("go.mod", "module example.com/myrepo\n\ngo 1.24\n"),
+            (
+                "cmd/server/main.go",
+                r#"package main
+import "github.com/spf13/cobra"
+func main() {
+	root := &cobra.Command{Use: "server"}
+	root.AddCommand(
+		&cobra.Command{Use: "serve", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "migrate", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "seed", Run: func(cmd *cobra.Command, args []string) {}},
+	)
+	_ = root.Execute()
+}
+"#,
+            ),
+            (
+                "cmd/worker/main.go",
+                r#"package main
+import "github.com/spf13/cobra"
+func main() {
+	root := &cobra.Command{Use: "worker"}
+	root.AddCommand(
+		&cobra.Command{Use: "run", Run: func(cmd *cobra.Command, args []string) {}},
+		&cobra.Command{Use: "status", Run: func(cmd *cobra.Command, args []string) {}},
+	)
+	_ = root.Execute()
+}
+"#,
+            ),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let picture = picture_of(&root, "myrepo");
+        let _ = std::fs::remove_dir_all(&root);
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let frame = frame_of(&picture, (1280.0, 800.0), 12.0, true, &colors, &measure);
+        let signs: Vec<String> = texts(&frame, |thing| matches!(thing, Thing::Sign(_)))
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert_eq!(
+            signs,
+            [
+                "server migrate",
+                "worker run",
+                "server seed",
+                "server serve",
+                "worker status",
+            ]
+        );
     }
 }
