@@ -15,7 +15,7 @@ use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
 use crate::store::{FileToSave, Store};
-use crate::walk::walk;
+use crate::walk::{walk_with_skipped, WalkResult};
 
 pub struct ScanOptions {
     /// The project folder to scan.
@@ -59,6 +59,8 @@ pub struct ScanReport {
     pub files: Vec<FileSummary>,
     /// Files we could not read, with the reason.
     pub problems: Vec<(String, String)>,
+    /// Classified files left out because they exceed 1 MB.
+    pub skipped_large: Vec<String>,
     pub db_path: PathBuf,
     pub elapsed: Duration,
 }
@@ -144,7 +146,10 @@ pub fn scan_until_stopped(
         );
     }
 
-    let found = walk(&root)?;
+    let WalkResult {
+        files: found,
+        skipped_large,
+    } = walk_with_skipped(&root)?;
     let db_path = options
         .db_path
         .clone()
@@ -328,6 +333,7 @@ pub fn scan_until_stopped(
         unlinked,
         files: summaries,
         problems,
+        skipped_large,
         db_path,
         elapsed: started.elapsed(),
     })
