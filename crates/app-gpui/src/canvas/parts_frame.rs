@@ -3655,6 +3655,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .and_then(|following| following.way.bridge())
         .and_then(|b| scene.bridges.get(b))
         .map(|bridge| bridge.from_slab.slab);
+    // While a block's code is in the tray the picture is smaller too: its
+    // signs keep apart the same way, the block's own sign lit.
+    let code_shows = mode.tray.block.is_some_and(|(_, _, _, closing)| !closing);
+    let coded_slab = mode
+        .tray
+        .block
+        .filter(|(code, _, _, closing)| !closing && code.at.ground == 0)
+        .map(|(code, _, _, _)| code.at.slab);
+    let lit_slab = followed_slab.or(coded_slab);
     let dims = following.is_some()
         || found.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
@@ -5156,7 +5165,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // The followed command's sign is kept first.
         let mut kept: Vec<Bounds<f32>> = Vec::new();
         let mut left_out = vec![false; said.signs.len()];
-        if let Some(followed) = followed_slab {
+        if following.is_some() || code_shows {
             let places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
             let names: Vec<Bounds<f32>> = ops
                 .iter()
@@ -5168,8 +5177,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 .filter_map(|op| op_bounds(op, measure))
                 .collect();
-            let order =
-                std::iter::once(followed).chain((0..places.len()).filter(|&slab| slab != followed));
+            let order = lit_slab
+                .into_iter()
+                .chain((0..places.len()).filter(|&slab| Some(slab) != lit_slab));
             for slab in order {
                 let Some(Some(place)) = places.get(slab) else {
                     continue;
@@ -5179,7 +5189,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .iter()
                     .chain(names.iter())
                     .any(|other| overlaps(&b, other, 2.0));
-                if covers && slab != followed {
+                if covers && Some(slab) != lit_slab {
                     left_out[slab] = true;
                 } else {
                     kept.push(b);
@@ -5196,8 +5206,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 block: 0,
             }));
             let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
-            match followed_slab {
-                Some(followed) if followed != slab => alpha * SIGN_DIM,
+            match lit_slab {
+                Some(lit) if lit != slab => alpha * SIGN_DIM,
                 _ => alpha,
             }
         };
@@ -5216,7 +5226,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // A click on a sign follows its command, as Enter does; on a
         // command that leads nowhere it opens its code.
         for (slab, place) in places.iter().enumerate() {
-            let Some(place) = place.filter(|_| following.is_none()) else {
+            // A sign left out is not there to click.
+            let Some(place) = place.filter(|_| following.is_none() && !left_out[slab]) else {
                 continue;
             };
             let from = BlockRef {
