@@ -44,7 +44,7 @@ mod terminal;
 mod testing;
 mod trail;
 
-use answers::{impact_of, impact_text, query_text, QueryKind};
+use answers::{impact_of, impact_text, query_answer, QueryKind};
 use und_server::{ServeOptions, Server};
 
 #[derive(Parser)]
@@ -778,7 +778,7 @@ fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) ->
     if !store.is_mine() {
         return Err(und_core::trust::NotYours.into());
     }
-    print!("{}", query_text(what, &store, name)?);
+    print!("{}", query_answer(what, &store, name)?);
     Ok(())
 }
 
@@ -1156,6 +1156,9 @@ fn run_rehearse(
     seed: Option<u64>,
     as_json: bool,
 ) -> Result<()> {
+    if count == 0 {
+        bail!("ask for at least 1 question, like `und rehearse --count 5`");
+    }
     use std::io::{BufRead, IsTerminal, Write};
 
     let root = path

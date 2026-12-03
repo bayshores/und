@@ -55,7 +55,7 @@ impl WaysIn {
             shown_since: Cell::new(None),
             press: None,
             tracker: ButtonTracker::new(),
-            clock: Instant::now(),
+            clock: crate::clock::now(),
             memo: Rc::new(RefCell::new(WaysMemo::default())),
             typed: String::new(),
             found: Vec::new(),
@@ -71,15 +71,15 @@ impl WaysIn {
     /// clock, so the screen arrives when it is first seen.
     fn seconds(&self) -> f32 {
         let since = self.shown_since.get().unwrap_or_else(|| {
-            let now = Instant::now();
+            let now = crate::clock::now();
             self.shown_since.set(Some(now));
             now
         });
-        since.elapsed().as_secs_f32()
+        crate::clock::since(since).as_secs_f32()
     }
 
     fn now_ms(&self) -> Ms {
-        self.clock.elapsed().as_secs_f64() * 1000.0
+        crate::clock::since(self.clock).as_secs_f64() * 1000.0
     }
 
     /// Enter on words that match nothing cannot go on.
@@ -89,7 +89,7 @@ impl WaysIn {
 
     fn choose(&mut self, way: usize) {
         if way != self.chosen {
-            self.was = Some((self.chosen, Instant::now()));
+            self.was = Some((self.chosen, crate::clock::now()));
             self.chosen = way;
         }
     }
@@ -166,10 +166,12 @@ impl ShellWindow {
         let reduce_motion = platform::reduce_motion_enabled();
         let t = ways.seconds();
         let chosen = ways.chosen;
-        let was = ways.was.map(|(way, at)| (way, at.elapsed().as_secs_f32()));
+        let was = ways
+            .was
+            .map(|(way, at)| (way, crate::clock::since(at).as_secs_f32()));
         let press = ways
             .press
-            .map(|(key, at)| (key, at.elapsed().as_secs_f32()))
+            .map(|(key, at)| (key, crate::clock::since(at).as_secs_f32()))
             .filter(|(_, since)| *since < 1.0);
         let memo = ways.memo.clone();
         let buttons = ways.tracker.beats(ways.now_ms(), reduce_motion);
@@ -508,11 +510,11 @@ impl ShellWindow {
         // A key held down repeats; it goes once.
         if ways
             .press
-            .is_some_and(|(down, at)| down == key && at.elapsed() < PRESS_DOWN)
+            .is_some_and(|(down, at)| down == key && crate::clock::since(at) < PRESS_DOWN)
         {
             return;
         }
-        ways.press = Some((key, Instant::now()));
+        ways.press = Some((key, crate::clock::now()));
         // The way in plays as its key goes down; the screen is gone a
         // moment later.
         sound::play(Moment::View);

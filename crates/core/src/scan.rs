@@ -113,6 +113,12 @@ pub fn scan_with_progress(
         .root
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", options.root.display()))?;
+    if !root.is_dir() {
+        anyhow::bail!(
+            "{} is a file, not a folder. Give the project's folder, like `und scan .`",
+            options.root.display()
+        );
+    }
 
     let found = walk(&root)?;
     let db_path = options

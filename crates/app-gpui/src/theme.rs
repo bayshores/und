@@ -72,11 +72,11 @@ impl EditorPreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "any",
+            Self::Auto => "Any",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
             Self::VsCode => "VS Code",
-            Self::SystemDefault => "default app",
+            Self::SystemDefault => "Default app",
         }
     }
 }
@@ -793,8 +793,8 @@ impl AppSettings {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        Self::from_json(&raw).with_context(|| format!("invalid JSON in {}", path.display()))
+            .with_context(|| format!("couldn't read {}", path.display()))?;
+        Self::from_json(&raw).with_context(|| format!("{} isn't valid JSON", path.display()))
     }
 
     /// Reads settings. A theme name this version does not know reads as
@@ -854,10 +854,10 @@ impl AppSettings {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("could not create {}", parent.display()))?;
+                .with_context(|| format!("couldn't create {}", parent.display()))?;
         }
         let body = self.to_json()?;
-        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
         Ok(())
     }
 

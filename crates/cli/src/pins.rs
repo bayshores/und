@@ -127,6 +127,13 @@ pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
     let pins = Pins::load(root)?;
     let mut out = String::new();
     if pins.is_empty() {
+        // The pins of a map someone else made are not shown: say so,
+        // instead of "nothing is pinned".
+        let db_path = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+        if db_path.exists() && !Store::open(&db_path)?.is_mine() {
+            writeln!(out, "{}", und_core::trust::NotYours)?;
+            return Ok(out);
+        }
         writeln!(
             out,
             "Nothing is pinned. Pin a starting point with: und pin add <file or folder>"
