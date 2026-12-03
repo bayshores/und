@@ -382,6 +382,9 @@ enum PinCommand {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        /// Use this map file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Show what is pinned.
     List {
@@ -872,7 +875,9 @@ fn run_pin(command: PinCommand) -> Result<()> {
         PinCommand::Add { files, path, db } => {
             pins::add(&mcp::project_root(&path)?, &files, db.as_deref())?
         }
-        PinCommand::Remove { files, path } => pins::remove(&mcp::project_root(&path)?, &files)?,
+        PinCommand::Remove { files, path, db } => {
+            pins::remove(&mcp::project_root(&path)?, &files, db.as_deref())?
+        }
         PinCommand::List { path, db } => pins::list(&mcp::project_root(&path)?, db.as_deref())?,
     };
     print!("{said}");

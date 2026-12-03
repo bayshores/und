@@ -44,10 +44,10 @@ fn as_pin(root: &Path, given: &str) -> Result<String> {
         .ok()
         .map(|here| here.join(given))
         .filter(|path| path.exists() && !Path::new(given).is_absolute());
-    let inside = match &from_here {
-        Some(path) => path_in_project(root, &path.to_string_lossy()),
-        None => path_in_project(root, given),
-    };
+    let inside = from_here
+        .as_deref()
+        .and_then(|path| path_in_project(root, &path.to_string_lossy()))
+        .or_else(|| path_in_project(root, given));
     let Some(inside) = inside else {
         bail!(
             "`{}` is not inside the project {}",
@@ -88,7 +88,7 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
         }
         wanted.push(pin);
     }
-    let mut pins = Pins::load(root)?;
+    let mut pins = Pins::load_for(root, db)?;
     let mut out = String::new();
     for pin in wanted {
         if pins.add(&pin) {
@@ -97,15 +97,15 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
             writeln!(out, "{} was already pinned.", name(&pin))?;
         }
     }
-    pins.save(root)?;
+    pins.save_for(root, db)?;
     writeln!(out, "\n{WHAT_A_PIN_IS}")?;
     Ok(out)
 }
 
 /// Takes the pins of `given` away. A pin of a file that is gone from
 /// the map can be removed too.
-pub fn remove(root: &Path, given: &[String]) -> Result<String> {
-    let mut pins = Pins::load(root)?;
+pub fn remove(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
+    let mut pins = Pins::load_for(root, db)?;
     let mut out = String::new();
     for path in given {
         let pin = as_pin(root, path)?;
@@ -119,12 +119,12 @@ pub fn remove(root: &Path, given: &[String]) -> Result<String> {
             writeln!(out, "{} was not pinned.", name(&pin))?;
         }
     }
-    pins.save(root)?;
+    pins.save_for(root, db)?;
     Ok(out)
 }
 
 pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
-    let pins = Pins::load(root)?;
+    let pins = Pins::load_for(root, db)?;
     let mut out = String::new();
     if pins.is_empty() {
         // The pins of a map someone else made are not shown: say so,
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(pack.files[0].path, file);
         assert_eq!(pack.files[0].reasons[0], "you pinned it");
 
-        assert!(remove(&root, std::slice::from_ref(&file))
+        assert!(remove(&root, std::slice::from_ref(&file), None)
             .unwrap()
             .contains("Removed the pin from"));
         assert!(list(&root, None).unwrap().contains("Nothing is pinned"));
@@ -203,6 +203,54 @@ mod tests {
         .to_string();
         assert!(err.contains("is not on the map"), "{err}");
         assert!(Pins::load(&root).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_pin_resolves_inside_path_when_cwd_has_same_name() {
+        let root = project("cwd-collision");
+        // `Cargo.toml` exists in the test's current working directory (`crates/cli`),
+        // and `.` always exists in the current working directory.
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let said = add(&root, &["Cargo.toml".to_string()], None).unwrap();
+        assert!(said.contains("Pinned Cargo.toml."), "{said}");
+        let said_root = add(&root, &[".".to_string()], None).unwrap();
+        assert!(said_root.contains("Pinned /."), "{said_root}");
+        let removed = remove(&root, &["Cargo.toml".to_string(), ".".to_string()], None).unwrap();
+        assert!(
+            removed.contains("Removed the pin from Cargo.toml."),
+            "{removed}"
+        );
+        assert!(removed.contains("Removed the pin from /."), "{removed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pins_and_pack_honor_custom_db_without_default_graph_db() {
+        let root = project("custom-db");
+        let db = std::env::temp_dir().join(format!("und-pins-custom-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+
+        let said = add(&root, &["src/app.ts".to_string()], Some(&db)).unwrap();
+        assert!(said.contains("Pinned src/app.ts."), "{said}");
+        assert!(!Store::default_path(&root).exists());
+        assert!(list(&root, Some(&db)).unwrap().contains("src/app.ts"));
+
+        let pack =
+            crate::answers::pack_of(&root, "words that match nothing here", Some(&db)).unwrap();
+        assert_eq!(pack.files[0].path, "src/app.ts");
+        assert_eq!(pack.files[0].reasons[0], "you pinned it");
+
+        let removed = remove(&root, &["src/app.ts".to_string()], Some(&db)).unwrap();
+        assert!(
+            removed.contains("Removed the pin from src/app.ts."),
+            "{removed}"
+        );
+        assert!(list(&root, Some(&db))
+            .unwrap()
+            .contains("Nothing is pinned"));
+
+        let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

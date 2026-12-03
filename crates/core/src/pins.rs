@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::store::DATA_DIR;
-use crate::und_folder::{map_if_mine, own_map, read_text, remove, write_text};
+use crate::store::{Store, DATA_DIR};
+use crate::und_folder::{map_if_mine_at, own_map_at, read_text, remove, write_text};
 
 /// What is written to `pins.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -46,7 +46,14 @@ impl Pins {
     /// has none, and so has one whose map is not the person's own or is
     /// not the map the pins were written for.
     pub fn load(root: &Path) -> Result<Pins> {
-        let Some(map) = map_if_mine(root)? else {
+        Pins::load_for(root, None)
+    }
+
+    /// Like `load`, using the map at `db` instead of `<root>/.und/graph.db`
+    /// when `db` is given.
+    pub fn load_for(root: &Path, db: Option<&Path>) -> Result<Pins> {
+        let db_path = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+        let Some(map) = map_if_mine_at(&db_path)? else {
             return Ok(Pins::default());
         };
         let path = Pins::default_path(root);
@@ -67,7 +74,14 @@ impl Pins {
     /// file is written beside its place first and then moved there, so a
     /// reader never sees half of it.
     pub fn save(&self, root: &Path) -> Result<()> {
-        let map = own_map(root)?;
+        self.save_for(root, None)
+    }
+
+    /// Like `save`, binding the pins to the map at `db` instead of
+    /// `<root>/.und/graph.db` when `db` is given.
+    pub fn save_for(&self, root: &Path, db: Option<&Path>) -> Result<()> {
+        let db_path = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+        let map = own_map_at(&db_path)?;
         let path = Pins::default_path(root);
         if self.paths.is_empty() {
             return remove(&path);

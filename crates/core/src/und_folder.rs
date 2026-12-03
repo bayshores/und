@@ -513,11 +513,15 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 /// map that is there is opened (as a scan would), a missing one is not
 /// made.
 pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
-    let db = Store::default_path(root);
-    if std::fs::symlink_metadata(&db).is_err() {
+    map_if_mine_at(&Store::default_path(root))
+}
+
+/// Like `map_if_mine`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub fn map_if_mine_at(db: &Path) -> Result<Option<String>> {
+    if std::fs::symlink_metadata(db).is_err() {
         return Ok(None);
     }
-    let store = Store::open(&db)?;
+    let store = Store::open(db)?;
     if !store.is_mine() {
         return Ok(None);
     }
@@ -527,11 +531,16 @@ pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
 /// Like `map_if_mine`, for a write: an error when there is no map of the
 /// person's own to keep it with.
 pub(crate) fn own_map(root: &Path) -> Result<String> {
-    if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
+    own_map_at(&Store::default_path(root))
+}
+
+/// Like `own_map`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub(crate) fn own_map_at(db: &Path) -> Result<String> {
+    if std::fs::symlink_metadata(db).is_err() {
         bail!("this project has no map yet. run `und scan` first");
     }
-    if let Some(id) = map_if_mine(root)? {
+    if let Some(id) = map_if_mine_at(db)? {
         return Ok(id);
     }
-    Err(Store::open(&Store::default_path(root))?.refusal())
+    Err(Store::open(db)?.refusal())
 }
