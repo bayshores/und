@@ -1,5 +1,7 @@
 //! Interactive spatial canvases rendered with GPUI vector primitives.
 
+pub mod agent_pick;
+pub mod agent_runs;
 pub mod draw;
 pub mod make_yours;
 pub mod overview;
@@ -21,6 +23,7 @@ pub mod parts_tray;
 pub mod stack;
 pub mod territory;
 pub mod ways_in;
+pub mod ways_lines;
 
 #[allow(unused_imports)]
 pub use overview::{
