@@ -296,13 +296,18 @@ jobs:
         # `--config` is needed: without it the tool skips a settings file
         # it cannot read and only says that it found none.
         #
-        # The certificate is only handed over when the app is signed. The
-        # Apple account is not handed over here: with it the tool would
-        # have Apple check the app, and the next step has Apple check the
-        # whole disk image, app included. One check is enough.
+        # The certificate and the Apple account are only handed over when
+        # the app is signed. With the account the tool has Apple check the
+        # app and staples the ticket to und.app before it goes into the
+        # disk image, so the app shows as notarized even offline once it
+        # is copied out of the disk image (issue #487). The next step has
+        # Apple check the disk image too, and staples it.
         env:
           APPLE_CERTIFICATE: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_TEAM_ID || '' }}
         run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} ${{ matrix.target_args }} --out-dir ../../target/gpui-bundle
       - name: Notarize the disk image (macOS)
         if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
@@ -326,6 +331,8 @@ jobs:
           # opens, so one is typed for it.
           yes | PAGER=cat hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount" > /dev/null
           app=$(find "$mount" -maxdepth 1 -name "*.app" | head -n 1)
+          # The app carries its own ticket, not only the disk image.
+          xcrun stapler validate "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=2 "$app"
           hdiutil detach "$mount"
