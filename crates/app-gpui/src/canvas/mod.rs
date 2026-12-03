@@ -23,6 +23,7 @@ pub mod parts_tray;
 pub mod stack;
 pub mod territory;
 pub mod ways_in;
+pub mod ways_lines;
 
 #[allow(unused_imports)]
 pub use overview::{
