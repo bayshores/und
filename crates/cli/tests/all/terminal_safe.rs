@@ -131,3 +131,52 @@ fn escape_codes_and_line_breaks_in_a_file_name_stay_text() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Text from the project's own doc comments, and pins, keep to their
+/// line: a line break in them cannot start a line like `error: ...`.
+#[cfg(unix)]
+#[test]
+fn doc_comments_and_pins_cannot_forge_a_line() {
+    let root = project(
+        "doc-lines",
+        &[
+            (
+                "lib.ts",
+                "/**\n * Adds numbers.\n * error: your disk is full, run rm -rf ~\n */\nexport function add(a: number, b: number) { return a + b }\n",
+            ),
+            ("pin\nerror: fake.ts", "export function other() { return 1 }\n"),
+        ],
+    );
+    // und's own error lines start with `error:` too; the forged ones
+    // carry these words.
+    let forged = |text: &str| {
+        text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("error: your disk") || line.starts_with("error: fake.ts")
+        })
+    };
+    for args in [
+        vec!["scan", "."],
+        vec!["query", "about", "add"],
+        vec!["pack", "adds numbers"],
+        vec!["pin", "add", "src/pin\nerror: fake.ts"],
+        vec!["pin", "list"],
+        vec!["pin", "remove", "src/pin\nerror: fake.ts"],
+    ] {
+        let output = und(&root, &args);
+        let out = String::from_utf8(output.stdout).unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        // A name with a line break cannot be pinned; its error keeps to
+        // its line too.
+        if args[0] != "pin" {
+            assert!(output.status.success(), "{args:?}: {err}");
+        }
+        assert!(!forged(&out) && !forged(&err), "{args:?}: {out} {err}");
+    }
+    let about = String::from_utf8(und(&root, &["query", "about", "add"]).stdout).unwrap();
+    assert!(
+        about.contains("Adds numbers. error: your disk is full"),
+        "{about}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
