@@ -3241,3 +3241,90 @@ fn stop_on_the_strip_over_an_open_project_ends_the_reading(cx: &mut TestAppConte
         );
     });
 }
+
+/// The right edge of the element drawn with `selector`, and of the strip
+/// it stands in, less the strip's padding: equal when nothing is drawn
+/// after the button (no key printed next to it, #496).
+fn ends_the_strip(cx: &mut VisualTestContext, button: &'static str, strip: &'static str) {
+    cx.update(|window, cx| window.draw(cx).clear());
+    let button = cx
+        .debug_bounds(button)
+        .unwrap_or_else(|| panic!("{button} is drawn"));
+    let strip = cx
+        .debug_bounds(strip)
+        .unwrap_or_else(|| panic!("{strip} is drawn"));
+    let gap = f32::from(strip.right() - button.right());
+    assert!(
+        (gap - 20.0).abs() < 1.0,
+        "{gap} px after the button: something is printed next to it"
+    );
+}
+
+/// The buttons of the strips above an open project print no key next to
+/// them (the key shows on point), and the strip's Stop still stops.
+#[gpui::test]
+fn the_strips_over_an_open_project_print_no_key_beside_their_buttons(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("no-key-first");
+    let second = SampleProject::new("no-key-second");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+
+    let hold = window.read_with(cx, |window, _| Arc::clone(&window.hold_scans));
+    hold.store(true, Ordering::Relaxed);
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    ends_the_strip(cx, "stop-reading-over-project-btn", "scan-over-project");
+    click_on(cx, "stop-reading-over-project-btn");
+    assert!(window.read_with(cx, |window, _| window.scanning.is_none()));
+    hold.store(false, Ordering::Relaxed);
+
+    std::fs::remove_dir_all(&first.root).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+    ends_the_strip(cx, "folder-gone-back-btn", "folder-gone-over-project");
+}
+
+/// The welcome screen's buttons are glass buttons (as tall as the glass,
+/// not the old pills), with no key printed on them, and Stop still stops
+/// (#496).
+#[gpui::test]
+fn the_welcome_screen_s_open_and_stop_are_glass_buttons(cx: &mut TestAppContext) {
+    use crate::canvas::draw::button::HEIGHT;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("glass-welcome");
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    step(cx);
+    let height = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        f32::from(
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .size
+                .height,
+        )
+    };
+    assert_eq!(height(cx, "open-project-folder-btn"), HEIGHT);
+
+    let hold = window.read_with(cx, |window, _| Arc::clone(&window.hold_scans));
+    hold.store(true, Ordering::Relaxed);
+    let path = project.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    assert_eq!(height(cx, "stop-reading-btn"), HEIGHT);
+    click_on(cx, "stop-reading-btn");
+    assert!(
+        window.read_with(cx, |window, _| window.scanning.is_none()),
+        "Stop ends the reading"
+    );
+    hold.store(false, Ordering::Relaxed);
+}
