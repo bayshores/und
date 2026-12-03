@@ -949,6 +949,10 @@ impl PartsState {
         self.tour = false;
         self.found = None;
         self.selected = None;
+        // The code in the tray was the project before's.
+        self.walk_left = None;
+        self.tray_left = None;
+        self.block_code = None;
         self.reframe = None;
         self.by_feature = None;
         self.explain = None;
@@ -997,6 +1001,25 @@ impl PartsState {
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
         self.by_feature = self.by_feature.filter(|_| explained);
+        // A block's code stays in the tray only while its place in the
+        // picture still holds the same file: the file may be gone, or
+        // another block may stand there now.
+        let same_place = self.block_code.as_ref().is_none_or(|(code, ..)| {
+            self.picture.as_ref().is_some_and(|(_, picture)| {
+                let words = match picture.features.as_ref() {
+                    Some(features) if self.by_feature == Some(true) => &features.words,
+                    _ => &picture.words,
+                };
+                words
+                    .file_ids
+                    .get(code.at.ground)
+                    .and_then(|slabs| slabs.get(code.at.slab))
+                    .is_some_and(|path| *path == code.path)
+            })
+        });
+        if !same_place {
+            self.block_code = None;
+        }
         self.keep_edit();
     }
 

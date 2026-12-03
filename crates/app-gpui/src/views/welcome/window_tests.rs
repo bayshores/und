@@ -1692,3 +1692,99 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// Opens the code of the first block chosen with the right arrow key, on
+/// the picture of a project that was just opened.
+fn open_first_block_code(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> String {
+    cx.simulate_keystrokes("escape");
+    wait_for(window, cx, "the picture shows", |window| {
+        window.shows_parts()
+    });
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("enter");
+    wait_for(window, cx, "the block's code shows", |window| {
+        window.parts.block_code_path().is_some()
+    });
+    window
+        .read_with(cx, |window, _| window.parts.block_code_path())
+        .unwrap()
+}
+
+/// A block's code shows in the tray, and another project is opened in
+/// the same window, as from the Projects list: the new project's
+/// picture opens with no code in its tray.
+#[gpui::test]
+fn another_project_opens_with_an_empty_tray(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::web_app_and_server("tray-first");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    open_first_block_code(&window, cx);
+
+    let second = SampleProject::web_app_and_server("tray-second");
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    let name = second.path().file_name().unwrap().to_owned();
+    wait_for(&window, cx, "the second project opens", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.root.file_name() == Some(name.as_os_str()))
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        None,
+        "the code of the project before stays in the tray"
+    );
+}
+
+/// The file whose code shows in the tray is deleted: once the map is read
+/// again, the tray closes, since its block is gone.
+#[gpui::test]
+fn the_tray_closes_when_its_file_is_deleted(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-deleted");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let shown = open_first_block_code(&window, cx);
+
+    let print = window.read_with(cx, |window, _| window.map_print.clone());
+    std::fs::remove_file(project.path().join(&shown)).unwrap();
+    wait_long(&window, cx, "the map is read again", |window| {
+        window.map_print != print
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        None,
+        "the tray still shows {shown}, which is gone"
+    );
+}
+
+/// A file is saved that the code in the tray does not come from: the map
+/// is read again, and the tray stays as it is.
+#[gpui::test]
+fn the_tray_stays_when_another_file_is_saved(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-other-save");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let shown = open_first_block_code(&window, cx);
+    let other = "backend/app/main.py";
+    assert_ne!(shown, other);
+
+    let print = window.read_with(cx, |window, _| window.map_print.clone());
+    let file = project.path().join(other);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n# a note\n");
+    std::fs::write(&file, text).unwrap();
+    wait_long(&window, cx, "the map is read again", |window| {
+        window.map_print != print
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        Some(shown)
+    );
+}
