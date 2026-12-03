@@ -38,7 +38,7 @@ pub const EMPTY_FOLDER: &str = "an empty folder";
 pub const TO_AGENT: &str = "your code, as text";
 pub const FROM_AGENT: &str = "its answer";
 pub const CHECKS: &str = "und checks every line of it against the map";
-pub const NOT_READ_ONLY: &str = "und can't make this program read only";
+pub const NOT_READ_ONLY: &str = "und can't stop this program from changing your files";
 pub const SPENDS_NOTHING: &str = "und shows the exact picture and spends nothing";
 
 /// The size of every word of the picture: the quiet size of the screen.

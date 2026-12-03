@@ -54,7 +54,7 @@ pub fn apply_way_in_run(
     run: i64,
 ) -> Result<ExplainReport> {
     let Some(feature) = store.features()?.into_iter().find(|f| f.key == key) else {
-        bail!("no feature has the key {key}");
+        bail!("there is no feature with the key {key}");
     };
     let index = GraphIndex::new(store.load_graph()?);
     let requests = requests_in_store(&index, store)?;

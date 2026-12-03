@@ -359,7 +359,7 @@ pub fn render_outline_sheet(
                 .gap(px(12.0))
                 .child(what)
                 .child(
-                    quiet_pill("catch-up-open-btn", "catch me up", theme)
+                    quiet_pill("catch-up-open-btn", "Catch me up", theme)
                         .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
                 );
         }
@@ -381,11 +381,11 @@ pub fn render_outline_sheet(
                 actions_row()
                     .pt(px(6.0))
                     .child(
-                        main_pill("catch-up-start-btn", "catch me up", theme)
+                        main_pill("catch-up-start-btn", "Catch me up", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
                     )
                     .child(
-                        quiet_pill("catch-up-not-now-btn", "not now", theme)
+                        quiet_pill("catch-up-not-now-btn", "Not now", theme)
                             .on_click(move |_: &ClickEvent, window, cx| on_put_off(window, cx)),
                     ),
             )
@@ -429,7 +429,7 @@ pub fn render_outline_sheet(
                                 .text_color(rgb(theme.text_muted))
                                 // What the keys do here, said where they work.
                                 .child(if cursor.is_some() {
-                                    "arrows move, Enter opens, Esc leaves"
+                                    "use the arrows to move, Enter to open and Esc to leave"
                                 } else {
                                     "press O to use the arrow keys here"
                                 }),

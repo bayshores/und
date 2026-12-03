@@ -33,7 +33,7 @@ pub const RELIED_STOP_TITLE: &str = "What most of the code relies on";
 
 /// File names that usually hold the start of a program.
 pub(crate) const ENTRY_NAMES: &[&str] = &[
-    "main", "index", "app", "cli", "server", "__main__", "manage", "lib",
+    "main", "index", "app", "cli", "server", "__main__", "manage", "entry", "lib",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +126,24 @@ fn spoken_the(part: &Part) -> String {
     let name = plain_name(part);
     if name.ends_with('/') {
         name
+    } else {
+        format!("the {name}")
+    }
+}
+
+/// A part's name in a written sentence: "The web app", or "Code in
+/// cmd/" when a part is named after a folder so we do not write "The
+/// cmd/".
+fn written_the(part: &Part, capitalize: bool) -> String {
+    let name = plain_name(part);
+    if name.ends_with('/') {
+        if capitalize {
+            format!("Code in {name}")
+        } else {
+            format!("code in {name}")
+        }
+    } else if capitalize {
+        format!("The {name}")
     } else {
         format!("the {name}")
     }
@@ -276,7 +294,11 @@ impl GraphIndex {
             if !files.is_empty() {
                 where_text.push(match voice {
                     Voice::Written => {
-                        format!("The {} starts in {}.", plain_name(part), join_words(&files))
+                        format!(
+                            "{} starts in {}.",
+                            written_the(part, true),
+                            join_words(&files)
+                        )
                     }
                     Voice::Spoken => {
                         format!("{} starts in {}", spoken_the(part), join_words(&files))
@@ -325,10 +347,10 @@ impl GraphIndex {
                     let path = &self.nodes[*file].id;
                     match (at, voice) {
                         (0, Voice::Written) => {
-                            format!("The {} starts in {path}", plain_name(part))
+                            format!("{} starts in {path}", written_the(part, true))
                         }
                         (0, Voice::Spoken) => format!("{} starts in {path}", spoken_the(part)),
-                        (_, Voice::Written) => format!("the {} in {path}", plain_name(part)),
+                        (_, Voice::Written) => format!("{} in {path}", written_the(part, false)),
                         (_, Voice::Spoken) => format!("{} in {path}", spoken_the(part)),
                     }
                 })

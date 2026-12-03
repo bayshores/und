@@ -71,6 +71,9 @@ pub fn classify(path: &str) -> Option<FileClass> {
     if SKIP_NAMES.contains(&lower.as_str()) {
         return None;
     }
+    if lower == "go.mod" {
+        return Some(FileClass::Config);
+    }
     if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".map") {
         return None;
     }
@@ -127,6 +130,7 @@ const TEST_FOLDERS: &[&str] = &[
     "fixtures",
     "__fixtures__",
     "__mocks__",
+    "mocks",
     "testdata",
 ];
 

@@ -2450,4 +2450,91 @@ pub(crate) mod tests {
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn full_stack_fastapi_template_builds_web_app_and_server() {
+        let root =
+            std::env::temp_dir().join(format!("und-fastapi-template-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            (
+                "frontend/package.json",
+                r#"{"name":"frontend","dependencies":{"react":"^19.0.0"}}"#,
+            ),
+            (
+                "frontend/src/client/sdk.gen.ts",
+                r#"
+export class ItemsService {
+    public static readItems(options?: Options) {
+        return (options?.client ?? client).get<Res>({
+            url: '/api/v1/items/',
+            ...options
+        });
+    }
+    public static createItem(options: Options) {
+        return (options.client ?? client).post<Res>({
+            url: '/api/v1/items/',
+            ...options
+        });
+    }
+}
+export class LoginService {
+    public static loginAccessToken(options: Options) {
+        return (options.client ?? client).post<Res>({
+            url: '/api/v1/login/access-token',
+            ...options
+        });
+    }
+}
+"#,
+            ),
+            (
+                "backend/pyproject.toml",
+                "[project]\nname = \"app\"\ndependencies = [\"fastapi>=0.110.0\"]\n",
+            ),
+            (
+                "backend/app/api/routes/items.py",
+                "from fastapi import APIRouter\n\n\
+                 router = APIRouter(prefix=\"/items\", tags=[\"items\"])\n\n\
+                 @router.get(\"/\")\ndef read_items():\n    return []\n\n\
+                 @router.post(\"/\")\ndef create_item():\n    return {}\n",
+            ),
+            (
+                "backend/app/api/routes/login.py",
+                "from fastapi import APIRouter\n\n\
+                 router = APIRouter(tags=[\"login\"])\n\n\
+                 @router.post(\"/login/access-token\")\ndef login_access_token():\n    return {}\n",
+            ),
+            (
+                "scripts/prepare_release.py",
+                "import typer\n\napp = typer.Typer()\n\n\
+                 @app.command()\ndef prepare():\n    pass\n\n\
+                 @app.command()\ndef current_version():\n    pass\n\n\
+                 @app.command()\ndef release_notes():\n    pass\n",
+            ),
+        ];
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let report = crate::scan(&crate::ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = crate::store::Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let requests = crate::requests::requests_in_store(&index, &store).unwrap();
+        let scene = build_parts(&index, &requests).unwrap();
+        assert_eq!(scene.grounds.len(), 2);
+        assert_eq!(scene.grounds[0].kind, PartKind::WebApp);
+        assert_eq!(scene.grounds[1].kind, PartKind::Server);
+        assert_eq!(scene.bridges.len(), 3);
+        let commands = crate::commands::find_commands(&index, &store).unwrap();
+        assert!(commands.commands.is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
