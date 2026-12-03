@@ -848,10 +848,7 @@ const CODE_GAP: f32 = 33.0;
 const CODE_SIZE: f32 = 13.5;
 const CODE_ROW: f32 = 22.0;
 const CODE_ITEM_GAP: f32 = 6.0;
-/// The mark line under the agent's sentence, and the notes under the code.
-const MARK_GAP: f32 = 8.0;
-const MARK_SIZE: f32 = 16.0;
-const MARK_ROW: f32 = 22.0;
+/// The notes under the code.
 const NOTES_GAP: f32 = 16.0;
 const NOTE_SIZE: f32 = 15.0;
 const NOTE_ROW: f32 = 22.0;
@@ -1114,22 +1111,7 @@ fn stop_panel_ops(
         |_| (alpha, 0.0),
         Thing::PanelSentence,
     );
-    let mut sentence_bottom = PANEL_TOP + laid.size().1;
-    // The agent's words carry the mark that says who wrote them.
-    if let (Some(agent), Some(_)) = (&way.agent, &stop.said) {
-        ops.push(DrawOp::Text {
-            text: format!("{agent} wrote this"),
-            at: point(PANEL_PAD, sentence_bottom + MARK_GAP),
-            size: MARK_SIZE,
-            line_height: MARK_ROW,
-            color: colors.accent.opacity(alpha),
-            weight: FontWeight::NORMAL,
-            mono: false,
-            halo: None,
-            what: Thing::Mark,
-        });
-        sentence_bottom += MARK_GAP + MARK_ROW;
-    }
+    let sentence_bottom = PANEL_TOP + laid.size().1;
     let place_top = sentence_bottom + PLACE_GAP - SENTENCE_HEIGHT / 2.0;
     ops.push(DrawOp::Text {
         text: stop.path.clone(),

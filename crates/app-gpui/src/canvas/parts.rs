@@ -474,6 +474,9 @@ impl ModeNow {
             bare: false,
             next_request: self.next_request,
             found: self.found.as_deref(),
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64),
             explained: features.map(|features| ExplainedMode {
                 agent: &features.said.explained.agent,
                 words: Some(&features.said),
@@ -2871,10 +2874,7 @@ mod feature_screens {
             line.starts_with("scan-videos lets you upload a video"),
             "{line}"
         );
-        assert_eq!(
-            texts(&frame.ops, |what| what == Thing::Mark),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&frame.ops, |what| what == Thing::Mark), "");
         let names = texts(&frame.ops, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(
             names,
@@ -2999,10 +2999,7 @@ mod feature_screens {
             sentence.starts_with("this is where the server creates the scan"),
             "{sentence}"
         );
-        assert_eq!(
-            texts(&ops, |what| what == Thing::Mark),
-            "Claude Code wrote this"
-        );
+        assert_eq!(texts(&ops, |what| what == Thing::Mark), "");
         assert_eq!(
             texts(&ops, |what| what == Thing::PanelPlace),
             "backend/app/api/scans.py"
@@ -3224,10 +3221,7 @@ mod feature_screens {
                 })
                 .count();
             assert_eq!(names, blocks, "{name}");
-            assert_eq!(
-                texts(&b3.ops, |what| what == Thing::Mark),
-                "Claude Code wrote this"
-            );
+            assert_eq!(texts(&b3.ops, |what| what == Thing::Mark), "");
             assert!(!texts(&b3.ops, |what| what == Thing::TopLine).is_empty());
             for op in &b3.ops {
                 assert!(
@@ -3303,10 +3297,7 @@ mod feature_screens {
                 // The words are laid out piece by piece: compare the letters.
                 let letters = |text: &str| text.split_whitespace().collect::<String>();
                 assert_eq!(letters(&sentence), letters(&said), "{name}, stop {stop}");
-                assert_eq!(
-                    texts(&panel, |what| what == Thing::Mark),
-                    "Claude Code wrote this"
-                );
+                assert_eq!(texts(&panel, |what| what == Thing::Mark), "");
             }
             assert!(drawn_any, "{name}: some calls are drawn");
             // Esc: the picture by feature again, with no call lines.

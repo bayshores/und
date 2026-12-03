@@ -58,7 +58,7 @@ const LEFT: f32 = 36.0;
 const LINE_TOP: f32 = 32.0;
 const LINE_SIZE: f32 = 26.0;
 const LINE_HEIGHT: f32 = 32.5;
-const MARK_HEIGHT: f32 = 22.0;
+pub(crate) const MARK_HEIGHT: f32 = 22.0;
 const LINE_WIDTH: f32 = 700.0;
 /// The middle of the key row, up from the bottom edge.
 const ROW_FROM_BOTTOM: f32 = 48.0;
@@ -162,7 +162,8 @@ pub enum Thing {
     FeatureName(usize),
     /// The stub of the agent's warning number `n`.
     Stub(usize),
-    /// "Claude Code wrote this", under the agent's words.
+    /// The line under the headline: the features whose code is gone, or
+    /// what a command-line picture left out.
     Mark,
     /// An agent's note under the code in the reading panel.
     PanelNote,
@@ -1197,6 +1198,9 @@ pub struct PartsMode<'a> {
     /// it: on the picture by feature its name lights and its buttons
     /// (rename, hide) show, as for a chosen feature.
     pub hover_feature: Option<usize>,
+    /// Now, in milliseconds since 1970: how long ago the agent wrote
+    /// its words, for the hint over them.
+    pub now_ms: i64,
     /// How far the two buttons of the hovered feature have grown out of
     /// their one drop of glass, 0 (the drop) to 1 (two circles), a little
     /// more while they spring. `None`: they stand there.
@@ -1484,7 +1488,7 @@ fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
     boxes
 }
 
-fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>, pad: f32) -> bool {
+pub(crate) fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>, pad: f32) -> bool {
     a.origin.x < b.origin.x + b.size.width + pad
         && b.origin.x < a.origin.x + a.size.width + pad
         && a.origin.y < b.origin.y + b.size.height + pad
@@ -3180,10 +3184,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let line_origin = point(LEFT, LINE_TOP);
     word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
     let (line_w, mut line_h) = line.size();
-    // Under the agent's words, the mark that says who wrote them.
-    let mark = explained.filter(|_| following.is_none()).and_then(|ex| {
-        features::mark_pieces(&ex, colors).or_else(|| features::gone_pieces(&ex, colors))
-    });
+    // Under the headline, the features whose code is gone. Who wrote
+    // the words shows on hover (`wrote_hint`).
+    let mark = explained
+        .filter(|_| following.is_none())
+        .and_then(|ex| features::gone_pieces(&ex, colors));
     let mark = mark
         .or_else(|| commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE)))
         .map(|pieces| {
@@ -3193,6 +3198,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     if let Some((_, laid, _)) = &mark {
         line_h += 4.0 + laid.size().1;
+    } else if explained.is_some_and(|ex| ex.words.is_some() && ex.progress == Progress::Shown)
+        && following.is_none()
+    {
+        // The row where "Claude Code wrote this" stood stays free, so
+        // the picture keeps its place and its notes their room.
+        line_h += 4.0 + MARK_HEIGHT;
     }
     let line_bounds = Bounds {
         origin: line_origin,
@@ -5321,80 +5332,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 .map(|hit| hit.target)
         })
         .or(pointed);
-    if let (Some(at), Some(target)) = (pointer, under) {
+    let mut lines = Vec::new();
+    if let (Some(_), Some(target)) = (pointer, under) {
         let says = match target {
             Target::Block(_) if following.is_none() && explained.is_none() => Some("Show code"),
             Target::Bridge(_) if following.is_none() && mode.can_follow => Some("See what happens"),
             Target::Feature(_) if edit.is_some() || hovering => Some("How it works"),
             _ => None,
         };
-        if let Some(says) = says {
-            let width = measure.width(says, HINT_SIZE, FontWeight::NORMAL, true);
-            // Right and below the pointer; where that would cover a name or
-            // a button, the other corners, then farther off.
-            let covers: Vec<Bounds<f32>> = ops
-                .iter()
-                .filter(|op| {
-                    matches!(
-                        op.what(),
-                        Thing::BlockName(_)
-                            | Thing::FileName(_)
-                            | Thing::GroundName(_)
-                            | Thing::FeatureName(_)
-                            | Thing::Tag(_)
-                            | Thing::TopLine
-                            | Thing::Note(_)
-                            | Thing::Key(_)
-                            | Thing::KeyWords(_)
-                    )
-                })
-                .filter_map(|op| op_bounds(op, measure))
-                .collect();
-            let mut spot = None;
-            'search: for reach in [1.0_f32, 1.6, 2.4, 3.4] {
-                for (sx, sy) in [(1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-                    let dx = HINT_OFFSET.0 * reach;
-                    let dy = HINT_OFFSET.1 * reach;
-                    let x = if sx > 0.0 {
-                        at.x + dx
-                    } else {
-                        at.x - dx - width
-                    };
-                    let y = if sy > 0.0 {
-                        at.y + dy
-                    } else {
-                        at.y - dy - HINT_LINE
-                    };
-                    let x = x.min(room.0 - width - 8.0).max(8.0);
-                    let y = y.min(room.1 - HINT_LINE - 8.0).max(8.0);
-                    let hint = Bounds {
-                        origin: point(x, y),
-                        size: size(width, HINT_LINE),
-                    };
-                    if !covers.iter().any(|b| overlaps(b, &hint, 2.0)) {
-                        spot = Some(point(x, y));
-                        break 'search;
-                    }
-                }
-            }
-            let at = spot.unwrap_or_else(|| {
-                point(
-                    (at.x + HINT_OFFSET.0).min(room.0 - width - 8.0).max(8.0),
-                    at.y + HINT_OFFSET.1,
-                )
-            });
-            ops.push(DrawOp::Text {
-                text: says.to_string(),
-                at: point(at.x + button_by.x, at.y + button_by.y),
-                size: HINT_SIZE,
-                line_height: HINT_LINE,
-                color: colors.text,
-                weight: FontWeight::NORMAL,
-                mono: true,
-                halo: Some(colors.canvas),
-                what: Thing::PointerHint,
-            });
-        }
+        lines.extend(says.map(str::to_string));
+    }
+    // Over words the agent wrote, who wrote them and when, under what a
+    // click does.
+    if let (Some(at), Some(ex)) = (pointer, explained.as_ref()) {
+        lines.extend(wrote_hint(&ops, ex, scene, at, mode.now_ms, measure));
+    }
+    if let Some(at) = pointer {
+        hint_ops(&mut ops, &lines, at, room, button_by, measure, colors);
     }
 
     Frame {
@@ -5406,6 +5360,152 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         carry: carry_place,
         cannot,
         hover_hull,
+    }
+}
+
+/// "written by Claude Code from your code, 2 hours ago" when `at` is on
+/// words the agent wrote: the headline, a feature's name it gave, a
+/// warning and its stub. A name the person gave is theirs: no hint.
+fn wrote_hint(
+    ops: &[DrawOp],
+    ex: &ExplainedMode,
+    scene: &PartsScene,
+    at: Pt,
+    now_ms: i64,
+    measure: &dyn Measure,
+) -> Option<String> {
+    let words = ex.words.filter(|_| ex.progress == Progress::Shown)?;
+    let features = &words.explained.features;
+    let newest = features.iter().max_by_key(|feature| feature.made_at)?;
+    let on = ops.iter().find(|op| {
+        matches!(
+            op.what(),
+            Thing::TopLine | Thing::FeatureName(_) | Thing::Note(NoteKind::Said(_))
+        ) && op_bounds(op, measure).is_some_and(|b| contains(&b, at))
+    });
+    let feature = match on.map(DrawOp::what) {
+        Some(Thing::TopLine) => newest,
+        Some(Thing::FeatureName(g)) => {
+            let feature = features.get(scene.grounds.get(g)?.feature?)?;
+            if features::renamed(feature) {
+                return None;
+            }
+            feature
+        }
+        Some(Thing::Note(NoteKind::Said(n))) => {
+            features.get(words.warnings.get(usize::from(n))?.feature)?
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "written by {} from your code, {}",
+        feature.agent,
+        ago(now_ms - feature.made_at)
+    ))
+}
+
+/// "a moment ago", "5 minutes ago", "2 hours ago", "3 days ago".
+pub fn ago(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    let (n, unit) = match minutes {
+        0 => return "a moment ago".to_string(),
+        1..=59 => (minutes, "minute"),
+        60..=1439 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    match n {
+        1 => format!("1 {unit} ago"),
+        _ => format!("{n} {unit}s ago"),
+    }
+}
+
+/// The hint by the pointer at `at`, one line under the other: what a
+/// click does, who wrote the words under it. No box. It goes right and
+/// below the pointer; where that would cover a name or a button, the
+/// other corners, then farther off.
+fn hint_ops(
+    ops: &mut Vec<DrawOp>,
+    lines: &[String],
+    at: Pt,
+    room: (f32, f32),
+    button_by: Pt,
+    measure: &dyn Measure,
+    colors: &PartsColors,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let width = lines
+        .iter()
+        .map(|line| measure.width(line, HINT_SIZE, FontWeight::NORMAL, true))
+        .fold(0.0, f32::max);
+    let height = HINT_LINE * lines.len() as f32;
+    let covers: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.what(),
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Tag(_)
+                    | Thing::TopLine
+                    | Thing::Note(_)
+                    | Thing::Key(_)
+                    | Thing::KeyWords(_)
+            )
+        })
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+    let mut spot = None;
+    'search: for reach in [1.0_f32, 1.6, 2.4, 3.4] {
+        for (sx, sy) in [(1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let dx = HINT_OFFSET.0 * reach;
+            let dy = HINT_OFFSET.1 * reach;
+            let x = if sx > 0.0 {
+                at.x + dx
+            } else {
+                at.x - dx - width
+            };
+            let y = if sy > 0.0 {
+                at.y + dy
+            } else {
+                at.y - dy - height
+            };
+            let x = x.min(room.0 - width - 8.0).max(8.0);
+            let y = y.min(room.1 - height - 8.0).max(8.0);
+            let hint = Bounds {
+                origin: point(x, y),
+                size: size(width, height),
+            };
+            if !covers.iter().any(|b| overlaps(b, &hint, 2.0)) {
+                spot = Some(point(x, y));
+                break 'search;
+            }
+        }
+    }
+    let at = spot.unwrap_or_else(|| {
+        point(
+            (at.x + HINT_OFFSET.0).min(room.0 - width - 8.0).max(8.0),
+            at.y + HINT_OFFSET.1,
+        )
+    });
+    for (n, line) in lines.iter().enumerate() {
+        ops.push(DrawOp::Text {
+            text: line.clone(),
+            at: point(
+                at.x + button_by.x,
+                at.y + button_by.y + HINT_LINE * n as f32,
+            ),
+            size: HINT_SIZE,
+            line_height: HINT_LINE,
+            color: colors.text,
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: Some(colors.canvas),
+            what: Thing::PointerHint,
+        });
     }
 }
 
@@ -6051,7 +6151,7 @@ fn fade_op(op: DrawOp, share: f32) -> DrawOp {
 
 /// The box a drawing command covers on the screen, for the shapes and
 /// words the keys next to a name must not cover.
-fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
+pub(crate) fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32>> {
     let around = |points: &[Pt]| {
         let first = *points.first()?;
         let (mut lo, mut hi) = (first, first);
@@ -6936,6 +7036,7 @@ mod tests {
                 commands: None,
                 buttons: &[],
                 hover_feature: None,
+                now_ms: 0,
                 hover_morph: None,
                 glass: Glass::default(),
             },
