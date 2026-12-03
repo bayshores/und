@@ -5338,8 +5338,31 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
-    // The numbered flags on the stops of a followed request.
+    // The numbered flags on the stops of a followed request. A flag whose
+    // disc would cover a name, or another flag, stands on a longer pole.
     if let Some(following) = &following {
+        use crate::canvas::parts_follow::{FLAG_POLE, FLAG_RADIUS};
+        let names: Vec<Bounds<f32>> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.what(),
+                    Thing::BlockName(_)
+                        | Thing::FileName(_)
+                        | Thing::FeatureName(_)
+                        | Thing::GroundName(_)
+                )
+            })
+            .filter_map(|op| op_bounds(op, measure))
+            .collect();
+        let mut discs: Vec<Bounds<f32>> = Vec::new();
+        let disc_at = |roof: Pt, pole: f32| {
+            let r = FLAG_RADIUS + 2.0;
+            Bounds {
+                origin: point(roof.x - r, roof.y - pole - FLAG_RADIUS - r),
+                size: size(2.0 * r, 2.0 * r),
+            }
+        };
         for (number, stop) in following.way.stops.iter().enumerate() {
             let area = match stop.on {
                 StopOn::Block(at) => scene.block(at).area,
@@ -5353,7 +5376,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => None,
             };
             let roof = on_sign.unwrap_or_else(|| flag_foot(&view, &area));
-            flag_ops(&mut ops, following, number, roof, colors, measure, rm);
+            let pole = (0..6)
+                .map(|k| FLAG_POLE + 12.0 * k as f32)
+                .find(|&pole| {
+                    let disc = disc_at(roof, pole);
+                    !names
+                        .iter()
+                        .chain(discs.iter())
+                        .any(|other| overlaps(&disc, other, 0.0))
+                })
+                .unwrap_or(FLAG_POLE);
+            discs.push(disc_at(roof, pole));
+            flag_ops(&mut ops, following, number, roof, pole, colors, measure, rm);
         }
     }
     // The numbered flags on the found places.
