@@ -5265,7 +5265,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } else {
         scene.bridges.len()
     };
-    for (b, bridge) in scene.bridges.iter().enumerate().take(tagged) {
+    // On a crowded picture a tag that would cover another tag or a name
+    // is left out; it shows while its bridge is pointed at or chosen. The
+    // lit bridges' tags are placed first.
+    let names_here: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.what(),
+                Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+            )
+        })
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+    let mut kept_tags: Vec<Bounds<f32>> = Vec::new();
+    let mut tag_order: Vec<usize> = (0..scene.bridges.len().min(tagged)).collect();
+    tag_order.sort_by_key(|&b| !lit_bridge(b));
+    for b in tag_order {
+        let bridge = &scene.bridges[b];
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
             1.0
@@ -5291,6 +5308,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             origin,
             size: size(width, TAG_HEIGHT),
         };
+        let crowded = kept_tags
+            .iter()
+            .chain(names_here.iter())
+            .any(|other| overlaps(&bounds, other, 0.0));
+        if crowded && !lit {
+            continue;
+        }
+        kept_tags.push(bounds);
         // A click on a tag follows its request.
         hits.push(Hit {
             target: Target::Bridge(b),
@@ -7532,6 +7557,145 @@ mod tests {
             },
         };
         build_frame(&input, &CharMeasure)
+    }
+
+    /// A web app with many requests to long routes in a few files, and its
+    /// server, as on a big project: the tags have to share little room.
+    fn crowded() -> PartsPicture {
+        static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
+        PICTURE
+            .get_or_init(|| {
+                let names: [&str; 14] = [
+                    "documents.export", "documents.users", "documents.move",
+                    "groups.add_user", "groups.deleteAll", "groups.memberships",
+                    "collections.import", "collections.export", "collections.duplicate",
+                    "comments.add_reaction", "accessRequests.approve", "accessRequests.dismiss",
+                    "shares.revoke", "stars.create",
+                ];
+                // Four files of requests and four of routes, as a big app
+                // keeps them.
+                let groups = ["documents", "groups", "collections", "comments"];
+                let mut owned: Vec<(String, String)> = Vec::new();
+                let mut main = String::new();
+                let mut calls = Vec::new();
+                for (g, group) in groups.iter().enumerate() {
+                    let mut api = String::from("import { postJson } from './client';\n\n");
+                    let mut server = String::from(
+                        "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n",
+                    );
+                    for n in 0..4 {
+                        let name = &names[(g * 4 + n) % names.len()];
+                        let route = format!("/api/{group}.{}", name.split('.').nth(1).unwrap());
+                        api.push_str(&format!(
+                            "export function {group}{n}() {{\n  return postJson('{route}');\n}}\n\n"
+                        ));
+                        server.push_str(&format!(
+                            "@router.post(\"{route}\")\ndef {group}_{n}():\n    return {{}}\n\n"
+                        ));
+                        main.push_str(&format!("import {{ {group}{n} }} from './api/{group}';\n"));
+                        calls.push(format!("{group}{n}"));
+                    }
+                    owned.push((format!("src/api/{group}.ts"), api));
+                    owned.push((format!("backend/app/{group}.py"), server));
+                }
+                main.push_str("\nexport async function start() {\n");
+                for call in &calls {
+                    main.push_str(&format!("  await {call}();\n"));
+                }
+                main.push_str("}\n\nstart();\n");
+                let mut app = String::from("from fastapi import FastAPI\n\n");
+                for group in groups {
+                    app.push_str(&format!("from .{group} import router as {group}\n"));
+                }
+                app.push_str("\napp = FastAPI()\n");
+                for group in groups {
+                    app.push_str(&format!("app.include_router({group})\n"));
+                }
+                let mut files: Vec<(&str, &str)> = vec![
+                    ("package.json", "{ \"name\": \"big-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n"),
+                    ("src/main.tsx", main.as_str()),
+                    ("src/client.ts", "export async function postJson(path: string, body?: unknown) {\n  const answer = await fetch(path, { method: 'POST', body: JSON.stringify(body) });\n  return answer.json();\n}\n"),
+                    ("backend/pyproject.toml", "[project]\nname = \"big-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n"),
+                    ("backend/app/__init__.py", ""),
+                    ("backend/app/main.py", app.as_str()),
+                ];
+                for (path, text) in &owned {
+                    files.push((path.as_str(), text.as_str()));
+                }
+                sample::picture_of("crowded", &[&files]).1
+            })
+            .clone()
+    }
+
+    #[test]
+    fn on_a_crowded_picture_no_tag_covers_a_tag_or_a_name() {
+        let picture = crowded();
+        assert!(
+            picture.scene.bridges.len() >= 12,
+            "{} bridges",
+            picture.scene.bridges.len()
+        );
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let tags: Vec<Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Rect {
+                        bounds,
+                        what: Thing::Tag(_),
+                        ..
+                    } => Some(*bounds),
+                    _ => None,
+                })
+                .collect();
+            assert!(!tags.is_empty(), "{room:?}: some tags");
+            let names: Vec<(String, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.what(),
+                        Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+                    )
+                })
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                        op_bounds(op, &measure).map(|b| (text.clone(), b))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (i, a) in tags.iter().enumerate() {
+                for b in &tags[i + 1..] {
+                    assert!(!overlaps(a, b, 0.0), "{room:?}: two tags meet: {a:?} {b:?}");
+                }
+                for (text, b) in &names {
+                    assert!(!overlaps(a, b, 0.0), "{room:?}: a tag on {text}");
+                }
+            }
+        }
     }
 
     fn idle(picture: &PartsPicture) -> Frame {
