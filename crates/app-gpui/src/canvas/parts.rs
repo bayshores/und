@@ -26,7 +26,7 @@ use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way,
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -362,6 +362,9 @@ pub struct ModeNow {
     /// The followed way, the stop, seconds since the step, and the stop
     /// before.
     pub follow: Option<(WayAt, usize, f32, Option<usize>)>,
+    /// The followed way changed with a saved file: the sentence that says
+    /// so.
+    pub walk_changed: Option<&'static str>,
     /// `Some(true)` while the picture by feature shows, `Some(false)`
     /// while the exact picture shows in its place.
     pub by_feature: Option<bool>,
@@ -507,6 +510,7 @@ impl ModeNow {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
             following,
+            walk_changed: self.walk_changed.filter(|_| following.is_some()),
             fit_width: self
                 .reframe
                 .filter(|_| !reduce_motion)
@@ -629,6 +633,125 @@ pub struct FollowState {
     camera_before: StackCamera,
     /// When following began.
     pub(crate) began: Instant,
+    /// The sentence that says the way changed with a saved file, until
+    /// the next step.
+    pub(crate) changed: Option<&'static str>,
+}
+
+/// What the picture says when a saved file changed the followed request.
+pub const WALK_CHANGED_FROM_HERE: &str =
+    "the code of this request changed, so the walk starts again from this stop.";
+pub const WALK_CHANGED_FROM_START: &str =
+    "the code of this request changed, so the walk starts again from the start.";
+
+/// Where a followed request stands on the picture read again: its way,
+/// the stop, and whether its stops changed. Its own stop when they are as
+/// they were, else the same function when it is still on the way, else
+/// the first stop. `None` when the request is gone, and for a feature's
+/// walk, which ends as before.
+fn walk_again(
+    before: &PartsPicture,
+    after: &PartsPicture,
+    at: WayAt,
+    stop: usize,
+) -> Option<(WayAt, usize, bool)> {
+    let WayAt::Request(_) = at else {
+        return None;
+    };
+    let way = before.way(at)?;
+    let place = |stop: &WayStop| (stop.path.clone(), stop.name.clone());
+    let places = |way: &Way| way.stops.iter().map(place).collect::<Vec<_>>();
+    let was = places(way);
+    let kind = std::mem::discriminant(&way.source);
+    let same_request =
+        |new: &Way| std::mem::discriminant(&new.source) == kind && new.title == way.title;
+    let found = after
+        .ways
+        .iter()
+        .enumerate()
+        .filter_map(|(bridge, new)| Some((bridge, new.as_ref().filter(|new| same_request(new))?)))
+        .collect::<Vec<_>>();
+    // The same stops first, when the request is sent from two places.
+    let (bridge, new) = found
+        .iter()
+        .find(|(_, new)| places(new) == was)
+        .or(found.first())?;
+    if places(new) == was {
+        return Some((WayAt::Request(*bridge), stop, false));
+    }
+    let here = way.stops.get(stop).map(place);
+    let now = here
+        .and_then(|here| new.stops.iter().position(|stop| place(stop) == here))
+        .unwrap_or(0);
+    Some((WayAt::Request(*bridge), now, true))
+}
+
+/// The block or bridge chosen on `before`, on `after`: the block with the
+/// same name in the same file, or the bridge of the same request. `None`
+/// when it is gone.
+fn chosen_again(
+    before: &PartsPicture,
+    after: &PartsPicture,
+    by_feature: bool,
+    chosen: Target,
+) -> Option<Target> {
+    let shown = |picture: &PartsPicture| -> (PartsScene, PartsWords) {
+        match picture.features.as_ref() {
+            Some(features) if by_feature => (features.scene.clone(), features.words.clone()),
+            _ => (picture.scene.clone(), picture.words.clone()),
+        }
+    };
+    let (_, old_words) = shown(before);
+    let (scene, words) = shown(after);
+    match chosen {
+        Target::Block(at) => {
+            let file = old_words.file_ids.get(at.ground)?.get(at.slab)?;
+            let name = old_words
+                .blocks
+                .get(at.ground)?
+                .get(at.slab)?
+                .get(at.block)?;
+            words
+                .file_ids
+                .iter()
+                .enumerate()
+                .flat_map(|(ground, files)| {
+                    files
+                        .iter()
+                        .enumerate()
+                        .map(move |(slab, id)| (ground, slab, id))
+                })
+                .filter(|(_, _, id)| *id == file)
+                .find_map(|(ground, slab, _)| {
+                    let block = words
+                        .blocks
+                        .get(ground)?
+                        .get(slab)?
+                        .iter()
+                        .position(|b| b == name)?;
+                    scene
+                        .grounds
+                        .get(ground)?
+                        .slabs
+                        .get(slab)?
+                        .blocks
+                        .get(block)
+                        .map(|_| {
+                            Target::Block(BlockRef {
+                                ground,
+                                slab,
+                                block,
+                            })
+                        })
+                })
+        }
+        Target::Bridge(bridge) => {
+            let tag = old_words.tags.get(bridge)?;
+            let now = words.tags.iter().position(|t| t == tag)?;
+            (now < scene.bridges.len()).then_some(Target::Bridge(now))
+        }
+        _ => None,
+    }
 }
 
 /// A note's text following its dot.
@@ -992,6 +1115,46 @@ impl PartsState {
             self.hid = None;
         }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        // A saved file often leaves the followed request and the chosen
+        // block as they were: they stay. A request whose stops changed
+        // starts again from the stop still there, and says so.
+        let before = old
+            .as_ref()
+            .filter(|(built_for, _)| built_for == root)
+            .map(|(_, picture)| picture.clone());
+        let after = self.picture.as_ref().map(|(_, picture)| picture.clone());
+        let (kept, selected) = match (before, after) {
+            (Some(before), Some(after)) => (
+                self.follow.and_then(|follow| {
+                    let (way, stop, changed) =
+                        walk_again(&before, &after, follow.way, follow.stop)?;
+                    Some(FollowState {
+                        way,
+                        stop,
+                        step_at: if changed {
+                            crate::clock::now()
+                        } else {
+                            follow.step_at
+                        },
+                        came_from: follow.came_from.filter(|_| !changed),
+                        changed: if changed {
+                            Some(if stop == 0 {
+                                WALK_CHANGED_FROM_START
+                            } else {
+                                WALK_CHANGED_FROM_HERE
+                            })
+                        } else {
+                            follow.changed
+                        },
+                        ..follow
+                    })
+                }),
+                self.selected.and_then(|selected| {
+                    chosen_again(&before, &after, self.by_feature == Some(true), selected)
+                }),
+            ),
+            _ => (None, None),
+        };
         if old_look.is_some() && look(&self.picture) != old_look {
             self.shown_since.set(None);
             self.old_look = old
@@ -999,11 +1162,11 @@ impl PartsState {
                 .map(|(_, picture)| picture);
         }
         self.pointed = None;
-        // The ways may have changed with the code.
-        self.follow = None;
-        self.tour = false;
+        // A request that is gone ends its walk, and the tour with it.
+        self.tour = self.tour && kept.is_some();
+        self.follow = kept;
         self.found = None;
-        self.selected = None;
+        self.selected = selected;
         let explained = self
             .picture
             .as_ref()
@@ -1406,6 +1569,7 @@ impl PartsState {
             came_from: None,
             camera_before,
             began,
+            changed: None,
         });
         self.selected = None;
         self.pointed = None;
@@ -1594,6 +1758,7 @@ impl PartsState {
         follow.came_from = Some(follow.stop);
         follow.stop = next as usize;
         follow.step_at = crate::clock::now();
+        follow.changed = None;
         true
     }
 
@@ -2002,6 +2167,7 @@ impl PartsState {
                     follow.came_from,
                 )
             }),
+            walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
             found: self.found.clone(),

@@ -22,7 +22,7 @@ use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
 
-use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_text, rescan, QueryKind};
+use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_answer, rescan, QueryKind};
 
 /// Protocol versions this server can speak, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -127,6 +127,11 @@ impl Server {
             }
             Some("ping") => ok(id, json!({})),
             Some("tools/list") => ok(id, json!({ "tools": tools() })),
+            Some("tools/call") if params.get("name").and_then(Value::as_str).is_none() => error(
+                id,
+                -32602,
+                "`tools/call` needs `params` with the `name` of a tool",
+            ),
             Some("tools/call") => ok(id, self.call(&params)),
             Some(other) => error(id, -32601, &format!("unknown method `{other}`")),
             None => error(id, -32600, "the message has no method"),
@@ -204,7 +209,7 @@ impl Server {
         };
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
-        query_text(kind, &store, name.trim())
+        query_answer(kind, &store, name.trim())
     }
 }
 
@@ -837,6 +842,16 @@ mod tests {
         let result = &reply["result"];
         let text = result["content"][0]["text"].as_str().unwrap().to_string();
         (text, result["isError"] == true)
+    }
+
+    #[test]
+    fn a_tool_call_without_a_name_is_an_invalid_request() {
+        let (server, dir) = server();
+        for params in [Value::Null, json!({}), json!({ "name": 3 })] {
+            let reply = server.handle(&request(9, "tools/call", params)).unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

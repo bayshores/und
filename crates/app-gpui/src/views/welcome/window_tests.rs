@@ -684,6 +684,105 @@ fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
 }
 
+/// Writes `text` into the project's file `path` and waits until the map
+/// is read again, as after a save in an editor.
+fn save_and_read_again(
+    project: &SampleProject,
+    path: &str,
+    text: &str,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    std::fs::write(project.path().join(path), text).unwrap();
+    let before = window.read_with(cx, |window, _| window.map_print.clone());
+    wait_for(window, cx, "no other reading of the map", |window| {
+        !window.map_reloading
+    });
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(window, cx, "the map is read again", |window| {
+        !window.map_reloading && window.map_print != before
+    });
+    step(cx);
+}
+
+/// A saved file that leaves the followed request as it was keeps the
+/// walk at its stop, and the chosen block; a save that changes the
+/// request's stops starts the walk again from the stop still there, and
+/// says so (#410).
+#[gpui::test]
+fn a_saved_file_keeps_the_walk_and_the_chosen_block(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keep-walk");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let changed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().walk_changed)
+    };
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the second stop", |window| {
+        window.parts.reading() == Some(("src/api.ts".to_string(), 4))
+    });
+
+    // A comment in a server file that is not on the walk.
+    let main = "from fastapi import FastAPI\n\nfrom .scans import router\n\n# The app.\napp = FastAPI()\napp.include_router(router)\n";
+    save_and_read_again(&project, "backend/app/main.py", main, &window, cx);
+    assert_eq!(
+        reading(&window, cx),
+        Some(("src/api.ts".to_string(), 4)),
+        "the walk stays at its stop"
+    );
+    assert_eq!(changed(&window, cx), None, "nothing to say");
+
+    // The request no longer goes through the helper: the walk starts
+    // again from the stop that is still there, and says so.
+    let api = crate::canvas::parts::sample::FILES
+        .iter()
+        .find(|(path, _)| *path == "src/api.ts")
+        .unwrap()
+        .1
+        .replace(
+            "return postJson('/scans');",
+            "return fetch('/scans', { method: 'POST' });",
+        );
+    save_and_read_again(&project, "src/api.ts", &api, &window, cx);
+    assert_eq!(reading(&window, cx), Some(("src/api.ts".to_string(), 4)));
+    assert_eq!(
+        changed(&window, cx),
+        Some(crate::canvas::parts::WALK_CHANGED_FROM_HERE),
+        "the walk says it changed"
+    );
+    // The next step goes on along the new way, and the sentence goes.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the server's stop", |window| {
+        window.parts.reading() == Some(("backend/app/scans.py".to_string(), 6))
+    });
+    assert_eq!(changed(&window, cx), None);
+
+    // A chosen block stays chosen.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc stops following", |window| {
+        window.parts.reading().is_none()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = window.read_with(cx, |window, _| window.parts.selected);
+    assert!(chosen.is_some());
+    let main = format!("{main}# More.\n");
+    save_and_read_again(&project, "backend/app/main.py", &main, &window, cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.selected),
+        chosen,
+        "the chosen block stays"
+    );
+}
+
 /// Esc on the picture with nothing left to leave there does nothing: the
 /// building behind it keeps its selected file, and no sound says that
 /// something changed.
@@ -1891,6 +1990,61 @@ fn a_hidden_feature_shows_again_and_the_last_one_stays(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_hidden_feature_shows_again_with_less_motion(cx: &mut TestAppContext) {
     hide_and_show_again(true, cx);
+}
+
+/// A map that cannot be read as a map (a file that is not a database, and
+/// one cut short) is said in plain words, with a button that makes a new
+/// map; the project then opens.
+#[gpui::test]
+fn a_broken_map_is_said_plainly_and_a_new_one_opens(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    for (name, cut_short) in [("broken-not-db", false), ("broken-cut", true)] {
+        let project = SampleProject::new(name);
+        let db = und_core::store::Store::default_path(project.path());
+        und_core::scan(&und_core::ScanOptions {
+            root: project.path().to_path_buf(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        if cut_short {
+            let bytes = std::fs::read(&db).unwrap();
+            std::fs::write(&db, &bytes[..bytes.len() / 3]).unwrap();
+        } else {
+            std::fs::write(&db, "these are not the bytes of a map").unwrap();
+        }
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the broken map is said", |window| {
+            window.broken_map.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert_eq!(
+                window.error_message.as_deref(),
+                Some(BROKEN_MAP_TEXT),
+                "{name}"
+            );
+            assert!(window.project.is_none());
+        });
+        window.update(cx, |window, cx| window.make_new_map(cx));
+        wait_for(&window, cx, "the project opens with a new map", |window| {
+            window.project.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert!(window.broken_map.is_none() && window.error_message.is_none());
+        });
+    }
 }
 
 /// Another project opened over an open one (from the Projects list, with

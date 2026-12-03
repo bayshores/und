@@ -129,6 +129,9 @@ pub struct ShellWindow {
     hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
     error_message: Option<String>,
+    /// The folder whose map could not be read as a map: the welcome
+    /// screen offers to make a new one (`make_new_map`).
+    pub(crate) broken_map: Option<PathBuf>,
     /// The folder of the open project was moved or deleted while it was
     /// open (`watch_agent` looks). The window says so and offers the way
     /// back to the projects.
@@ -278,6 +281,7 @@ impl ShellWindow {
             hovered_card_id: None,
             scanning: None,
             error_message: None,
+            broken_map: None,
             folder_gone: false,
             project: None,
             story_state: None,
@@ -339,6 +343,22 @@ impl ShellWindow {
             this.start_scan(path, cx);
         }
         this
+    }
+
+    /// The person agreed to replace a broken map: und deletes it, makes
+    /// a new one and opens the project.
+    pub(crate) fn make_new_map(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.broken_map.take() else {
+            return;
+        };
+        match Store::start_fresh(&Store::default_path(&root)) {
+            Ok(_) => self.start_scan(root, cx),
+            Err(err) => {
+                sound::play(Moment::Error);
+                self.error_message = Some(format!("couldn't make a new map. {err}"));
+                cx.notify();
+            }
+        }
     }
 
     pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
@@ -577,6 +597,8 @@ impl ShellWindow {
 
         let folder_name = folder_display_name(&folder);
         self.error_message = None;
+        self.broken_map = None;
+        let scanned_folder = folder.clone();
         self.scanning = Some(ScanState {
             folder_name: folder_name.clone(),
             stage_label: "looking for files".to_string(),
@@ -725,6 +747,17 @@ impl ShellWindow {
                         }
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
+                    }
+                    Err(err) if und_core::trust::is_broken_map(&err) => {
+                        sound::play(Moment::Error);
+                        // Over an open project the sentence names the
+                        // other one, as below.
+                        view.error_message = Some(if view.project.is_some() {
+                            format!("couldn't read {folder_name}. {BROKEN_MAP_TEXT}")
+                        } else {
+                            BROKEN_MAP_TEXT.to_string()
+                        });
+                        view.broken_map = Some(scanned_folder);
                     }
                     Err(err) => {
                         sound::play(Moment::Error);
@@ -2120,7 +2153,12 @@ impl ShellWindow {
                 .child(scan_progress_bar(theme, scan.fraction)),
             (None, Some(message)) => strip
                 .debug_selector(|| "scan-error-over-project".to_string())
-                .child(scan_error_line(theme, message)),
+                .child(scan_error_line(theme, message))
+                .children(
+                    self.broken_map
+                        .as_ref()
+                        .map(|_| make_new_map_row(theme, cx)),
+                ),
             (None, None) => {
                 let name = self.project.as_ref()?.name.clone();
                 let back = glass_button(
@@ -2294,6 +2332,11 @@ impl ShellWindow {
                 self.error_message
                     .as_ref()
                     .map(|msg| scan_error_line(theme, msg)),
+            )
+            .children(
+                self.broken_map
+                    .as_ref()
+                    .map(|_| make_new_map_row(theme, cx)),
             );
 
         let now = unix_now();
@@ -4021,6 +4064,36 @@ fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
         .child(message.to_string())
 }
 
+/// The "Make a new map" button under the sentence of a broken map, in a
+/// row of its own, so the button is as wide as its words.
+fn make_new_map_row(theme: &ThemeTokens, cx: &mut Context<ShellWindow>) -> gpui::Div {
+    div().flex().child(
+        div()
+            .id("make-new-map-btn")
+            .h(px(34.0))
+            .px(px(16.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .active(|s| s.opacity(0.76))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.make_new_map(cx);
+            }))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme.text_primary))
+                    .child("Make a new map"),
+            ),
+    )
+}
+
 /// The Stack of the Map tab, with the selected file and its connections
 /// marked, and the mouse wired to turn, move, zoom and select.
 /// What the Stack marks on a tab.
@@ -4663,6 +4736,10 @@ fn abbreviate_path(path: &Path) -> String {
     }
     path.display().to_string()
 }
+
+/// What the welcome screen says when a project's map cannot be read as
+/// a map. The button under it makes a new one.
+const BROKEN_MAP_TEXT: &str = "und's map of this project is broken, so it can't be read. a copy that stopped halfway, a full disk or another program can do that. a new map is made from the code, but the features, names and notes in the old one are lost";
 
 /// Helper used by `main.rs` to open a new ShellWindow with consistent cross-platform options.
 pub fn open_shell_window(

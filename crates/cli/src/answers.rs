@@ -14,6 +14,8 @@ use und_core::store::{EdgeRow, Store};
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions, ScanReport};
 
+use crate::terminal::name as shown_name;
+
 /// Adds one line of text to `out`, like `println!` does on the screen.
 macro_rules! say {
     ($out:expr) => {
@@ -52,13 +54,34 @@ pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
     })
 }
 
+/// `query_text`, and when nothing is called `name`, up to three names
+/// on the map that hold it, so `create` leads to `createScan`.
+pub fn query_answer(what: QueryKind, store: &Store, name: &str) -> Result<String> {
+    query_text(what, store, name).map_err(|error| {
+        let holding = store.names_holding(name, 3).unwrap_or_default();
+        if holding.is_empty() || store.find_nodes(name).is_ok_and(|nodes| !nodes.is_empty()) {
+            return error;
+        }
+        let names: Vec<String> = holding
+            .iter()
+            .map(|id| format!("`{}`", id.replace(['\n', '\r', '\t'], " ")))
+            .collect();
+        let names = match names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        anyhow::anyhow!("{error}. Did you mean {names}?")
+    })
+}
+
 /// Answers one question about `name` from the map in `store`.
 pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     let nodes = store.find_nodes(name)?;
     if nodes.is_empty() {
         bail!(
             "nothing in the map is called `{}`",
-            und_core::manifest::shorten(name, 120)
+            shown_name(&und_core::manifest::shorten(name, 120))
         );
     }
     if matches!(what, QueryKind::About) {
@@ -167,20 +190,21 @@ pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
             .lines
             .map(|n| format!("  ({n} lines)"))
             .unwrap_or_default();
-        say!(entry, "\n{}. {}{lines}", number + 1, file.path);
+        say!(entry, "\n{}. {}{lines}", number + 1, shown_name(&file.path));
         if let Some(text) = &file.description {
-            say!(entry, "   what it is: {text}");
+            say!(entry, "   what it is: {}", one_line(text));
         }
         say!(entry, "   why: {}", file.reasons.join("; "));
         for symbol in &file.symbols {
             let location = match (symbol.start_line, symbol.end_line) {
-                (Some(start), Some(end)) => format!("{}:{start}-{end}", file.path),
-                _ => file.path.clone(),
+                (Some(start), Some(end)) => format!("{}:{start}-{end}", shown_name(&file.path)),
+                _ => shown_name(&file.path).into_owned(),
             };
             let what = symbol
                 .signature
                 .clone()
-                .unwrap_or_else(|| format!("{} {}", symbol.kind, symbol.name));
+                .map(|signature| shown_name(&signature).into_owned())
+                .unwrap_or_else(|| format!("{} {}", symbol.kind, shown_name(&symbol.name)));
             say!(entry, "   {location}  {what}");
         }
         if shown > 0 && out.len() + entry.len() > limit {
@@ -224,7 +248,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
             say!(out, "  part: {layer}");
         }
         if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
-            say!(out, "  description: {text}");
+            say!(out, "  description: {}", one_line(text));
         }
         // A function or class: say what its file is for, too.
         if let Some(file) = detail
@@ -237,7 +261,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
                 .node_detail(file)
                 .and_then(|d| d.node.doc.or(d.node.summary));
             if let Some(text) = about_file {
-                say!(out, "  its file: {text}");
+                say!(out, "  its file: {}", one_line(&text));
             }
         }
         for (title, links) in [("uses", &detail.uses), ("used by", &detail.used_by)] {
@@ -248,7 +272,12 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
                 } else {
                     ""
                 };
-                say!(out, "    {}  [{}{guess}]", link.id, link.edge_kind);
+                say!(
+                    out,
+                    "    {}  [{}{guess}]",
+                    shown_name(&link.id),
+                    link.edge_kind
+                );
             }
             if links.len() > LINKS {
                 say!(out, "    and {} more", links.len() - LINKS);
@@ -272,7 +301,7 @@ fn names(symbols: &[Symbol]) -> String {
     let mut text = symbols
         .iter()
         .take(SHOWN)
-        .map(|s| s.name.as_str())
+        .map(|s| shown_name(&s.name))
         .collect::<Vec<_>>()
         .join(", ");
     if symbols.len() > SHOWN {
@@ -316,7 +345,7 @@ pub fn impact_text(impact: &Impact) -> String {
         say!(
             out,
             "  {status:<8} {}{}",
-            file.path,
+            shown_name(&file.path),
             if off_map { "  (not on the map)" } else { "" }
         );
         if file.status != ChangeStatus::Added && !file.symbols.is_empty() {
@@ -327,7 +356,7 @@ pub fn impact_text(impact: &Impact) -> String {
     if !impact.affected.is_empty() {
         say!(out, "\nFiles that use what changed");
         for file in &impact.affected {
-            say!(out, "  {}", file.path);
+            say!(out, "  {}", shown_name(&file.path));
             if !file.uses.is_empty() {
                 let who = if file.symbols.is_empty() {
                     "it".to_string()
@@ -341,7 +370,15 @@ pub fn impact_text(impact: &Impact) -> String {
                 };
                 say!(out, "      {who} {verb} {}", names(&file.uses));
             } else if !file.imports.is_empty() {
-                say!(out, "      imports {}", file.imports.join(", "));
+                say!(
+                    out,
+                    "      imports {}",
+                    file.imports
+                        .iter()
+                        .map(|path| shown_name(path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
             }
         }
     }
@@ -349,22 +386,31 @@ pub fn impact_text(impact: &Impact) -> String {
     if !impact.tests.is_empty() {
         say!(out, "\nTests to run");
         for test in &impact.tests {
-            say!(out, "  {test}");
+            say!(out, "  {}", shown_name(test));
         }
     }
     out
+}
+
+/// Text from the project's own doc comments, on one line: its line
+/// breaks become spaces, and other hidden signs are shown.
+fn one_line(text: &str) -> String {
+    shown_name(&text.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
 }
 
 /// `function  src/math.ts:1-3  src/math.ts#add  function add(a, b)`
 pub fn describe(node: &Node) -> String {
     let kind = node.subkind.as_deref().unwrap_or(node.kind.as_str());
     let location = match (&node.path, node.start_line, node.end_line) {
-        (Some(path), Some(start), Some(end)) => format!("{path}:{start}-{end}"),
-        (Some(path), _, _) => path.clone(),
-        _ => node.id.clone(),
+        (Some(path), Some(start), Some(end)) => format!("{}:{start}-{end}", shown_name(path)),
+        (Some(path), _, _) => shown_name(path).into_owned(),
+        _ => shown_name(&node.id).into_owned(),
     };
-    let signature = node.signature.as_deref().unwrap_or("");
-    format!("{kind:<10} {location:<40} {}  {signature}", node.id)
+    let signature = shown_name(node.signature.as_deref().unwrap_or(""));
+    format!(
+        "{kind:<10} {location:<40} {}  {signature}",
+        shown_name(&node.id)
+    )
 }
 
 pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool) -> String {
@@ -372,14 +418,14 @@ pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool) -> String {
     say!(
         out,
         "{} ({} {}):",
-        node.id,
+        shown_name(&node.id),
         edges.len(),
         if incoming { "incoming" } else { "outgoing" }
     );
     for edge in edges {
         let other = if incoming { &edge.src } else { &edge.dst };
         let line = edge.line.map(|l| format!(" line {l}")).unwrap_or_default();
-        say!(out, "  {other}  [{}{line}]", edge.confidence);
+        say!(out, "  {}  [{}{line}]", shown_name(other), edge.confidence);
     }
     out
 }
