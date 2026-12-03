@@ -48,6 +48,24 @@ const WORD_KEYS: [&str; 8] = [
     "words_dropped",
 ];
 
+/// The keys of `meta` that belong to what an agent explained and to the
+/// person's choices about it. When the stored features were written for
+/// another project (`Store::explained_elsewhere`), they read as missing.
+const EXPLAIN_KEYS: [&str; 6] = [
+    "explain_summary",
+    "explain_recipe",
+    "explain_agent",
+    "recipe_edits",
+    "shown_by",
+    "explain_words",
+];
+
+/// At least one in this many of the places the stored features name
+/// (functions, classes and files, stops and notes) must be in the map of
+/// the last scan. With fewer, the features were written for another
+/// project: a `.und` folder copied from one project into another.
+const HERE_SHARE: usize = 10;
+
 /// How long a connection waits for another und program that is writing to
 /// the same map, before it gives up with "database is busy". Set on every
 /// connection in `Store::open`, and only there.
@@ -413,12 +431,89 @@ impl Store {
         }
     }
 
+    /// True when the features stored in this database were written for
+    /// another project: (almost) none of the places they name are in the
+    /// map the last scan made of this project (see `HERE_SHARE`). That is
+    /// a `.und` folder copied from one project into another. A project
+    /// folder that was moved or renamed keeps its code, so it keeps its
+    /// features.
+    ///
+    /// Then the features, the agent's words and the person's choices
+    /// about them read as none, as in a map someone else made. The first
+    /// write of such words deletes them (`own_explained`), so this project
+    /// starts clean. The exact map is not touched: the scan made it.
+    pub fn explained_elsewhere(&self) -> Result<bool> {
+        let mut statement = self.conn.prepare("SELECT body FROM features")?;
+        let bodies = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut places: BTreeSet<String> = BTreeSet::new();
+        for body in bodies {
+            let body: FeatureBody = serde_json::from_str(&body).unwrap_or_default();
+            places.extend(body.functions);
+            places.extend(body.way.into_iter().map(|stop| stop.at));
+            places.extend(body.notes.into_iter().map(|note| note.at));
+        }
+        if places.is_empty() {
+            return Ok(false);
+        }
+        // A map with no code at all is not another project: the folder
+        // was scanned while its code was away, as on a branch without it.
+        // `explain::map_looks_different` keeps the features for it.
+        let any_code: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM nodes WHERE kind IN ('function', 'class'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if !any_code {
+            return Ok(false);
+        }
+        let mut in_map = self.conn.prepare("SELECT 1 FROM nodes WHERE id = ?1")?;
+        let mut found = 0;
+        for place in &places {
+            if in_map.exists(params![place])? {
+                found += 1;
+            }
+        }
+        Ok(found * HERE_SHARE < places.len())
+    }
+
+    /// True when what an agent explained in this database can be shown as
+    /// this project's: the person's own map, explained for this project.
+    fn explained_here(&self) -> Result<bool> {
+        Ok(self.mine && !self.explained_elsewhere()?)
+    }
+
+    /// `own`, before a write of what an agent explained or of the
+    /// person's choices about it. When the stored features were written
+    /// for another project, they are deleted first with everything that
+    /// hangs on them, so this project starts clean.
+    fn own_explained(&self) -> Result<()> {
+        self.own()?;
+        if !self.explained_elsewhere()? {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM features; DELETE FROM feature_files; DELETE FROM feature_edits;
+             DELETE FROM function_moves; DELETE FROM explain_runs;",
+        )?;
+        for key in EXPLAIN_KEYS {
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         if !self.mine && WORD_KEYS.contains(&key) {
+            return Ok(None);
+        }
+        if EXPLAIN_KEYS.contains(&key) && self.explained_elsewhere()? {
             return Ok(None);
         }
         let mut statement = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
@@ -939,7 +1034,7 @@ impl Store {
         agent_version: Option<&str>,
         estimate: u64,
     ) -> Result<i64> {
-        self.own()?;
+        self.own_explained()?;
         self.conn.execute(
             "INSERT INTO explain_runs (agent, agent_version, started_at, estimate, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -980,7 +1075,7 @@ impl Store {
 
     /// The tokens agents used on this project so far, over all runs.
     pub fn explain_tokens_used(&self) -> Result<u64> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(0);
         }
         let used: i64 = self.conn.query_row(
@@ -997,7 +1092,7 @@ impl Store {
     /// checked in `stale_files`. A feature stays when a file changes; it
     /// is only marked.
     pub fn features(&self) -> Result<Vec<Feature>> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(Vec::new());
         }
         let mut statement = self.conn.prepare(
@@ -1193,7 +1288,7 @@ impl Store {
     /// agent's is shown again. The name follows the rules of an agent's
     /// name and must differ from every other shown feature's.
     pub fn rename_feature(&self, key: &str, name: Option<&str>) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         self.stored_feature(key)?;
         let name = name.map(clean_person_text).unwrap_or_default();
         if name.is_empty() {
@@ -1221,7 +1316,7 @@ impl Store {
     /// Hide a feature from the picture, or show it again. A hidden
     /// feature stays stored and is listed in `Explained::hidden`.
     pub fn hide_feature(&self, key: &str, hidden: bool) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         if hidden {
             self.stored_feature(key)?;
             self.conn.execute(
@@ -1242,7 +1337,7 @@ impl Store {
     /// agent said. Moving it back to the only feature the agent put it in
     /// removes the move.
     pub fn move_function(&self, function: &str, to_key: &str) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         let path: Option<String> = self
             .conn
             .prepare("SELECT path FROM nodes WHERE id = ?1 AND kind = 'function'")?
@@ -1294,7 +1389,7 @@ impl Store {
     /// moved to), by function id. A move whose function or feature is gone
     /// is left out, as `features` leaves it out.
     pub fn function_moves(&self) -> Result<Vec<(String, String)>> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(Vec::new());
         }
         let mut statement = self.conn.prepare(
@@ -1407,7 +1502,7 @@ impl Store {
     /// is not one und knows counts as not chosen: a `.und` folder can come
     /// with a project someone else made.
     pub fn recipe_edits(&self) -> Result<RecipeEdits> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(RecipeEdits::default());
         }
         let Some(text) = self.meta("recipe_edits")? else {
@@ -1446,7 +1541,7 @@ impl Store {
     /// Store the recipe fields the person chose; a field left `None` is the
     /// agent's again. The agent's own recipe is not changed.
     pub fn set_recipe_edits(&self, edits: &RecipeEdits) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         if edits.is_empty() {
             self.remove_meta("recipe_edits")?;
             return self.mark_changed();
@@ -1474,7 +1569,7 @@ impl Store {
     /// the building of folders. Whether "where it runs" can be shown is
     /// the caller's to check (`ShownBy::offered`).
     pub fn shown_by(&self) -> Result<ShownBy> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(ShownBy::Folder);
         }
         if let Some(shown_by) = self
@@ -1494,7 +1589,7 @@ impl Store {
     }
 
     pub fn set_shown_by(&self, shown_by: ShownBy) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         self.set_meta("shown_by", shown_by.as_str())?;
         self.mark_changed()
     }
@@ -1502,7 +1597,7 @@ impl Store {
     /// The words the agent is asked to write in; `Plain` unless the person
     /// chose otherwise.
     pub fn words(&self) -> Result<Words> {
-        if !self.mine {
+        if !self.explained_here()? {
             return Ok(Words::Plain);
         }
         Ok(self
@@ -1514,7 +1609,7 @@ impl Store {
     /// Choose the words for the next questions to the agent. The stored
     /// features keep the words they were written in.
     pub fn set_words(&self, words: Words) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         self.set_meta("explain_words", words.as_str())
     }
 
@@ -1531,7 +1626,7 @@ impl Store {
         recipe_json: &str,
         features: &[NewFeature],
     ) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         let made_at = now_ms();
         let tx = self
             .conn
@@ -1646,7 +1741,7 @@ impl Store {
         body: &str,
         files: &[(String, String)],
     ) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1680,7 +1775,7 @@ impl Store {
         files: &[(String, String)],
         run: i64,
     ) -> Result<()> {
-        self.own()?;
+        self.own_explained()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -1152,6 +1152,86 @@ fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A `.und` folder copied from one of the person's projects into another
+/// (#398): the features name code the second project does not have, so
+/// the second opens as a project nobody explained. Way 1 offers the agent
+/// on the exact picture instead of showing the first project's features.
+#[gpui::test]
+fn a_map_copied_from_another_project_shows_none_of_its_features(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    // The first project, explained with the canned answer.
+    let first = SampleProject::fixture_webapp("copied-map-first");
+    let report = und_core::scan(&und_core::ScanOptions {
+        root: first.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let answer = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json"),
+    )
+    .unwrap();
+    let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+    und_core::explain::apply_features(&mut store, &answer, "Claude Code").unwrap();
+    assert!(store.explained().unwrap().is_some());
+    drop(store);
+
+    // Another web app with a server, which shares one function with the
+    // first (`src/main.tsx#start`), and the first one's `.und` folder.
+    let second = SampleProject {
+        root: std::env::temp_dir().join(format!(
+            "und-window-test-copied-map-second-{}",
+            std::process::id()
+        )),
+    };
+    let mut files = crate::canvas::parts::sample::FETCH_FILES.to_vec();
+    files[1] = (
+        "src/main.tsx",
+        "import { loadNotes } from './notes';\n\nexport function start() {\n  loadNotes();\n}\n\nstart();\n",
+    );
+    crate::canvas::parts::sample::write_files(&second.root, &files);
+    crate::canvas::parts::sample::copy_folder(&first.root.join(".und"), &second.root.join(".und"));
+
+    let folder = second.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&second, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    assert!(asks(&window, cx));
+    assert!(shows_parts(&window, cx), "the exact picture of the second");
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 leaves the question", |window| {
+        window.ways_in.is_none()
+    });
+    step(cx);
+    assert!(
+        !window.read_with(cx, |window, _| window.parts.shows_by_feature()),
+        "the first project's features are not shown"
+    );
+    assert_eq!(
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        }),
+        Some(Step::Offer),
+        "way 1 offers the agent"
+    );
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// A window that closes stops its own agent (`ShellWindow::stop_explain`,
 /// called by the window's close hook in `open_shell_window`): the
 /// agent's process ends.

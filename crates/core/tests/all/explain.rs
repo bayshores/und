@@ -700,3 +700,89 @@ fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
     }
     let _ = fs::remove_dir_all(&work);
 }
+
+/// A `.und` folder copied from one of the person's projects into another
+/// one: the features name code the second project does not have, so they
+/// and the choices about them read as none there (#398). The first write
+/// of such words there starts clean. The first project, also after its
+/// folder moved, keeps them.
+#[test]
+fn features_written_for_another_project_are_left_out() {
+    use und_core::explain::{RecipeEdits, ShownBy, Words};
+    let webapp = Project::new("webapp", "elsewhere-a");
+    let mut store = webapp.store();
+    apply_features(&mut store, &answer("good.json"), "Claude Code").unwrap();
+    store.rename_feature(KEYS[1], Some("my scans")).unwrap();
+    store.set_words(Words::Programmer).unwrap();
+    store.set_shown_by(ShownBy::WhatItDoes).unwrap();
+    let edits = RecipeEdits {
+        arrangement: Some(Arrangement::Islands),
+        ..RecipeEdits::default()
+    };
+    store.set_recipe_edits(&edits).unwrap();
+    assert!(!store.explained_elsewhere().unwrap());
+    drop(store);
+
+    // The webapp's folder moves: the same project, so the same features.
+    let moved = webapp.work.join("moved");
+    fs::rename(&webapp.root, &moved).unwrap();
+    scan(&ScanOptions {
+        root: moved.clone(),
+        db_path: Some(webapp.db.clone()),
+        force: false,
+    })
+    .unwrap();
+    let store = webapp.store();
+    assert!(!store.explained_elsewhere().unwrap());
+    let explained = store.explained().unwrap().expect("still explained");
+    assert_eq!(explained.features.len(), 3);
+    assert_eq!(explained.features[1].name, "my scans");
+    assert_eq!(store.words().unwrap(), Words::Programmer);
+    drop(store);
+
+    // The webapp's map, copied into another project, then scanned there.
+    let other = Project::new("typescript", "elsewhere-b");
+    fs::copy(&webapp.db, &other.db).unwrap();
+    other.scan();
+    let store = other.store();
+    assert!(store.is_mine(), "the person's own map");
+    assert!(store.explained_elsewhere().unwrap());
+    assert!(store.features().unwrap().is_empty());
+    assert!(store.explained().unwrap().is_none());
+    assert!(store.function_moves().unwrap().is_empty());
+    assert_eq!(store.words().unwrap(), Words::Plain);
+    assert_eq!(store.shown_by().unwrap(), ShownBy::Folder);
+    assert!(store.recipe_edits().unwrap().is_empty());
+    assert_eq!(store.meta("explain_summary").unwrap(), None);
+    assert_eq!(store.explain_tokens_used().unwrap(), 0);
+    // The exact map is this project's.
+    let graph = store.load_graph().unwrap();
+    assert!(graph
+        .nodes
+        .iter()
+        .any(|node| node.id == "src/store.ts#Store"));
+    assert!(!graph
+        .nodes
+        .iter()
+        .any(|node| node.id == "src/api.ts#createScan"));
+    // A feature of the other project cannot be renamed here.
+    assert!(store.rename_feature(KEYS[0], Some("mine")).is_err());
+
+    // A choice made here starts clean: the other project's words are gone.
+    store.set_words(Words::Programmer).unwrap();
+    assert!(!store.explained_elsewhere().unwrap());
+    assert_eq!(store.words().unwrap(), Words::Programmer);
+    assert!(store.recipe_edits().unwrap().is_empty());
+    assert_eq!(store.shown_by().unwrap(), ShownBy::Folder);
+    drop(store);
+    assert!(other.rows().is_empty(), "{:?}", other.rows());
+    let conn = Connection::open(&other.db).unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM feature_edits) + (SELECT COUNT(*) FROM explain_runs)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+}

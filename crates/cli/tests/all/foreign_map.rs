@@ -155,3 +155,63 @@ fn without_a_usable_key_und_stops_and_deletes_nothing() {
     assert!(und(&me, &["explain", path]).status.success());
     let _ = fs::remove_dir_all(&work);
 }
+
+/// A `.und` folder that the person copies from one of their own projects
+/// into another one: the map is theirs, but its features were written for
+/// the first project, so the second shows none of them (#398). The first
+/// project keeps them, also after its folder moved.
+#[test]
+fn features_from_another_project_of_the_person_are_left_out() {
+    use und_core::trust::OTHER_PROJECT;
+    let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("und-other-project-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let first = work.join("first");
+    copy_folder(&fixtures.join("webapp"), &first);
+    let me = work.join("me");
+    let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json");
+    let path = first.to_str().unwrap();
+    assert!(und(&me, &["scan", path]).status.success());
+    let stored = und(
+        &me,
+        &[
+            "explain",
+            path,
+            "--answer",
+            "--file",
+            good.to_str().unwrap(),
+        ],
+    );
+    assert!(stored.status.success(), "{}", text(&stored));
+
+    // The folder moves: the same project, with the same features.
+    let moved = work.join("moved");
+    fs::rename(&first, &moved).unwrap();
+    let path = moved.to_str().unwrap();
+    let shown = und(&me, &["explain", path]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    assert!(
+        text(&shown).contains("uploading a video"),
+        "{}",
+        text(&shown)
+    );
+    assert!(!text(&shown).contains(OTHER_PROJECT), "{}", text(&shown));
+
+    // Its `.und` folder, copied into another project.
+    let second = work.join("second");
+    copy_folder(&fixtures.join("typescript"), &second);
+    let _ = fs::remove_dir_all(second.join(".und"));
+    copy_folder(&moved.join(".und"), &second.join(".und"));
+    let path = second.to_str().unwrap();
+    let shown = und(&me, &["explain", path]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let said = text(&shown);
+    assert!(said.contains(OTHER_PROJECT), "{said}");
+    assert!(said.contains("Nothing is explained yet."), "{said}");
+    assert!(!said.contains("uploading a video"), "{said}");
+    let json = und(&me, &["explain", path, "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["features"], serde_json::json!([]), "{value}");
+    let _ = fs::remove_dir_all(&work);
+}

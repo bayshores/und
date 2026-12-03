@@ -265,7 +265,10 @@ fn estimate_for(root: &Path, db_path: &Path, agent: Option<&AgentCommand>) -> Re
 /// `und explain [path]`: what is stored, which agent would run, and what
 /// a run would cost. Spends nothing.
 fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool) -> Result<()> {
-    let features = Store::open(db_path)?.features()?;
+    let store = Store::open(db_path)?;
+    let features = store.features()?;
+    let elsewhere = store.explained_elsewhere()?;
+    drop(store);
     let estimate = estimate_for(root, db_path, agent)?;
     if as_json {
         let value = json!({
@@ -298,6 +301,9 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
+    }
+    if elsewhere {
+        println!("{}.", und_core::trust::OTHER_PROJECT);
     }
     print_features(&features);
     edits::print(db_path)?;

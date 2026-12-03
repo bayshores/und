@@ -33,6 +33,10 @@ pub const FOREIGN_MAP: &str =
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
 pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+/// The sentence und says about features that were written for another
+/// project (`Store::explained_elsewhere`): a `.und` folder copied from one
+/// project into another.
+pub const OTHER_PROJECT: &str = "the features stored in this map name code that this project does not have, so an agent wrote them for another project. und leaves them out";
 /// The command that deletes such a map and makes the person's own.
 pub const FRESH_COMMAND: &str = "und scan --fresh";
 
