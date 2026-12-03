@@ -149,6 +149,8 @@ pub struct Player {
     close_after: Duration,
     /// Sounds were turned off: the device closes at this time.
     close_at: Option<Instant>,
+    /// When an open device was last lost.
+    lost_at: Option<Instant>,
 }
 
 impl Player {
@@ -168,6 +170,7 @@ impl Player {
             quiet_from: None,
             close_after: CLOSE_AFTER,
             close_at: None,
+            lost_at: None,
         }
     }
 
@@ -270,6 +273,16 @@ impl Player {
             self.output = None;
             self.playing.clear();
             self.quiet_from = None;
+            // One quick reopen after a loss; a device lost again soon
+            // after (a flaky USB or Bluetooth one) waits like a failed
+            // open, so it is not set up again at every sound.
+            if self
+                .lost_at
+                .is_some_and(|lost| now.duration_since(lost) < RETRY_AFTER)
+            {
+                self.failed_at = Some(now);
+            }
+            self.lost_at = Some(now);
         }
         if self.output.is_none() {
             if self
@@ -530,6 +543,8 @@ mod tests {
         samples: usize,
         /// The open device went away.
         lost: bool,
+        /// Each device it opens goes away at once.
+        flaky: bool,
     }
 
     struct FakeOpener {
@@ -545,7 +560,7 @@ mod tests {
         fn open(&mut self) -> Option<Box<dyn Output>> {
             let mut log = self.log.lock().unwrap();
             log.opened += 1;
-            log.lost = false;
+            log.lost = log.flaky;
             drop(log);
             self.works.then(|| {
                 Box::new(FakeOutput {
@@ -679,6 +694,27 @@ mod tests {
             log.started.iter().map(|s| s.0).collect::<Vec<_>>(),
             [Moment::Press, Moment::Select]
         );
+    }
+
+    #[test]
+    fn a_device_that_is_lost_again_and_again_is_not_reopened_at_every_sound() {
+        let (mut player, log) = player(true, true);
+        log.lock().unwrap().flaky = true;
+        let t0 = Instant::now();
+        // Steady sounds for 10 s, 50 ms apart.
+        for n in 0..200 {
+            player.ask(Request::Play(Moment::Select), t0 + ms(50 * n));
+        }
+        assert_eq!(
+            log.lock().unwrap().opened,
+            2,
+            "one open and one quick reopen"
+        );
+        player.ask(
+            Request::Play(Moment::Select),
+            t0 + ms(100) + RETRY_AFTER + ms(1),
+        );
+        assert_eq!(log.lock().unwrap().opened, 3, "tried again after a while");
     }
 
     #[test]
