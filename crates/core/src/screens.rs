@@ -198,7 +198,7 @@ impl Shelf {
         match settings_folder()? {
             Some(folder) => Ok(Shelf { folder }),
             None => Err(anyhow!(
-                "und keeps screenshots in your settings folder, and this program named none"
+                "und keeps screenshots in your settings folder, but this program could not find one"
             )),
         }
     }

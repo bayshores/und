@@ -46,21 +46,22 @@ impl ShellWindow {
         true
     }
 
-    /// While the offer shows, the agent chosen on the agent screen: the
-    /// offer names the new one when the person comes back.
+    /// While the offer or a failed run shows, the agent chosen on the
+    /// agent screen: the offer names the new one when the person comes
+    /// back, and "try again" does not run the agent that failed.
     pub(super) fn refresh_offer(&mut self, cx: &mut Context<Self>) {
         let Some(run) = self
             .parts
             .explain
             .as_mut()
-            .filter(|run| run.step == Step::Offer)
+            .filter(|run| run.step != Step::Running)
         else {
             return;
         };
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
         match crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found) {
             Some(agent) => run.change_agent(agent),
-            // "no agent" now: no offer, nothing spent.
+            // "no agent" now: no offer, no failed run, nothing spent.
             None => {
                 self.parts.end_explain();
             }

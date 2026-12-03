@@ -178,7 +178,15 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        Store::open_as(db_path, &key_for_store()?)
+        Store::open_as(db_path, &key_for_store()?).map_err(|error| {
+            if crate::trust::is_read_only(&error) {
+                crate::trust::ReadOnlyMap::at(db_path).into()
+            } else if crate::trust::is_broken_map(&error) {
+                crate::trust::BrokenMap.into()
+            } else {
+                error
+            }
+        })
     }
 
     /// Move the database at `db_path`, someone else's map, aside and make
@@ -344,6 +352,8 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN loc INTEGER", [])?;
+            // The new column fills at the next scan, so it must write.
+            store.forget_graph_hash()?;
         }
 
         // Upgrade older databases that predate `nodes.body_hash`. The
@@ -360,6 +370,8 @@ impl Store {
             store
                 .conn
                 .execute("ALTER TABLE nodes ADD COLUMN body_hash TEXT", [])?;
+            // The new column fills at the next scan, so it must write.
+            store.forget_graph_hash()?;
         }
 
         // Upgrade a `screens` table from before `screens.label`.
@@ -512,6 +524,14 @@ impl Store {
         })
     }
 
+    /// The next `save_scan` writes the map in full, also when it is the
+    /// same map: after a change to how the nodes are kept.
+    fn forget_graph_hash(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![GRAPH_HASH])?;
+        Ok(())
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         if WORD_KEYS.contains(&key) {
             self.own()?;
@@ -595,14 +615,28 @@ impl Store {
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
+        // A scan where nothing changed makes the same map again. Writing
+        // it takes most of the scan's time on a big project, so only the
+        // time of the scan is written then. Only in the person's own map,
+        // with a file cache of their own: the hash in a map that came with a
+        // project proves nothing.
+        let hash = graph_hash(graph)?;
+        if self.mine
+            && self.files_mine
+            && changed.is_empty()
+            && removed.is_empty()
+            && self.meta(GRAPH_HASH)?.as_deref() == Some(hash.as_str())
+        {
+            return self.set_meta("scanned_at", &now_millis().to_string());
+        }
         let replace = (!self.files_mine).then(|| self.files_seal.clone());
         let saved = if self.wal {
             let mut no_wait = NoDiskWait::start(&mut self.conn)?;
-            let saved = Self::write_scan(no_wait.conn(), changed, removed, graph, &replace);
+            let saved = Self::write_scan(no_wait.conn(), changed, removed, graph, &hash, &replace);
             let back = no_wait.end();
             saved.and(back)
         } else {
-            Self::write_scan(&mut self.conn, changed, removed, graph, &replace)
+            Self::write_scan(&mut self.conn, changed, removed, graph, &hash, &replace)
         };
         saved?;
         if let Some(seal) = replace {
@@ -618,6 +652,7 @@ impl Store {
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
+        hash: &str,
         replace: &Option<Option<String>>,
     ) -> Result<()> {
         #[cfg(test)]
@@ -694,13 +729,11 @@ impl Store {
                 ])?;
             }
             // The server compares this value to know when to reload.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
+            let now = now_millis();
             // What the manifests and READMEs say. See `manifest.rs`.
             let facts = [
                 ("scanned_at", now.to_string()),
+                (GRAPH_HASH, hash.to_string()),
                 ("manifests", serde_json::to_string(&graph.manifests)?),
                 ("readmes", serde_json::to_string(&graph.readmes)?),
             ];
@@ -740,6 +773,27 @@ impl Store {
             "WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 50",
             &pattern,
         )
+    }
+
+    /// The ids of up to `limit` functions, classes and files whose name
+    /// holds `text`, any case, shortest name first: the names a person who
+    /// typed `text` may have meant.
+    pub fn names_holding(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        let text = text.trim();
+        // A name this short or this long would not narrow anything down.
+        if text.chars().count() < 3 || text.len() > 200 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(text));
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM nodes WHERE name LIKE ?1 ESCAPE '\\'
+               AND kind IN ('function', 'class', 'file')
+             ORDER BY length(name), id LIMIT ?2",
+        )?;
+        let ids = statement
+            .query_map(params![pattern, limit as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
     }
 
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
@@ -1368,7 +1422,7 @@ impl Store {
             .transpose()?
             .flatten();
         let Some(path) = path else {
-            bail!("there is no function {function} in the map");
+            bail!("there is no function {function} on the map");
         };
         self.stored_feature(to_key)?;
         // The features the agent put the function in.
@@ -1807,7 +1861,7 @@ impl Store {
             params![key, body, about, run, now_ms()],
         )?;
         if changed == 0 {
-            anyhow::bail!("no feature has the key {key}");
+            anyhow::bail!("there is no feature with the key {key}");
         }
         tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         {
@@ -1958,6 +2012,26 @@ fn escape_like(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+/// The key in `meta` of the hash of the map that was written last.
+const GRAPH_HASH: &str = "graph_hash";
+
+/// A hash of everything `write_scan` writes of `graph`, made without a
+/// copy of the map in memory.
+fn graph_hash(graph: &Graph) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    // A new und may write the same map in another way: it writes once.
+    hasher.update(concat!("und ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+    serde_json::to_writer(&mut hasher, graph)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2135,15 +2209,48 @@ mod tests {
     #[test]
     fn only_the_scan_does_not_wait_for_the_disk() {
         let db = fresh_db("wait");
-        for _ in 0..2 {
+        for number in 0..2 {
             let mut store = Store::open(&db).unwrap();
             assert!(store.wal);
             assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
             SEEN.set(None);
-            store.save_scan(&[], &[], &Graph::default()).unwrap();
+            // Another map each time: the same map is not written again.
+            store.save_scan(&[], &[], &map_number(number)).unwrap();
             assert_eq!(SEEN.get(), Some(DiskWait::Normal));
             assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
         }
+        remove_db(&db);
+    }
+
+    /// A map that differs from any other by its number.
+    fn map_number(number: usize) -> Graph {
+        let mut graph = Graph::default();
+        graph.readmes.insert(String::new(), format!("map {number}"));
+        graph
+    }
+
+    /// A scan that makes the same map again writes only its time; a
+    /// changed map, or a changed file, is written in full.
+    #[test]
+    fn the_same_map_is_not_written_again() {
+        let db = fresh_db("same-map");
+        let mut store = Store::open(&db).unwrap();
+        let scanned = |store: &Store| store.meta("scanned_at").unwrap().unwrap();
+        SEEN.set(None);
+        store.save_scan(&[], &[], &map_number(1)).unwrap();
+        assert!(SEEN.take().is_some(), "the first map is written");
+        let first = scanned(&store);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.save_scan(&[], &[], &map_number(1)).unwrap();
+        assert!(SEEN.take().is_none(), "the same map is written again");
+        assert_ne!(scanned(&store), first, "the time of the scan is kept");
+        store.save_scan(&[], &[], &map_number(2)).unwrap();
+        assert!(SEEN.take().is_some(), "a changed map is not written");
+        store
+            .save_scan(&[], &["src/gone.ts".to_string()], &map_number(2))
+            .unwrap();
+        assert!(SEEN.take().is_some(), "a removed file is not written");
+        drop(store);
         remove_db(&db);
     }
 
@@ -2153,12 +2260,12 @@ mod tests {
         let db = fresh_db("wait-fail");
         let mut store = Store::open(&db).unwrap();
         SCAN_ENDS.set(1);
-        assert!(store.save_scan(&[], &[], &Graph::default()).is_err());
+        assert!(store.save_scan(&[], &[], &map_number(1)).is_err());
         assert_eq!(SEEN.get(), Some(DiskWait::Normal));
         assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
         SCAN_ENDS.set(2);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.save_scan(&[], &[], &Graph::default())
+            store.save_scan(&[], &[], &map_number(2))
         }));
         assert!(panicked.is_err());
         assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);
