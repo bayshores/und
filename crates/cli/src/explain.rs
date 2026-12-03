@@ -244,7 +244,7 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
         Err(error) => match error.downcast::<Refused>() {
             Ok(refused) => bail!(
                 "the answer was refused, and nothing was stored: {}",
-                shown(&refused.to_string())
+                shown(&refused.0)
             ),
             Err(error) => Err(error),
         },
@@ -296,7 +296,10 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "leaves_out": ESTIMATE_LEAVES_OUT,
             },
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!(
+            "{}",
+            crate::terminal::json_text(&serde_json::to_string_pretty(&value)?)
+        );
         return Ok(());
     }
     print_features(&features);

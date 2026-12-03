@@ -81,7 +81,13 @@ fn pins_and_a_trail_from_someone_else_are_not_shown() {
 
     // The folder comes to this person with its `.und` folder.
     let list = und(&me, &["pin", "list", "--path", path], "");
-    assert!(text(&list).contains("Nothing is pinned"), "{}", text(&list));
+    // Their pins are not shown, and the list says why.
+    assert!(
+        text(&list).contains(und_core::trust::NOT_YOURS),
+        "{}",
+        text(&list)
+    );
+    assert!(!text(&list).contains("src/api.ts"), "{}", text(&list));
     let shown = und(&me, &["trail", "show", "--json", "--path", path], "");
     assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "[]");
     let add = und(&me, &["pin", "add", "src/client.ts", "--path", path], "");
