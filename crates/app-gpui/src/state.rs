@@ -39,6 +39,16 @@ impl ActiveTab {
         }
     }
 
+    /// Its words on its tab: a button, so sentence case.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Map => "Map",
+            Self::Story => "Story",
+            Self::Quiz => "Quiz",
+            Self::Changes => "Changes",
+        }
+    }
+
     pub fn from_cli_arg(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "map" => Some(Self::Map),
@@ -659,9 +669,9 @@ impl RepoPreferencesStore {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
+            .with_context(|| format!("couldn't read {}", path.display()))?;
         let parsed = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON in {}", path.display()))?;
+            .with_context(|| format!("{} isn't valid JSON", path.display()))?;
         Ok(parsed)
     }
 
@@ -675,10 +685,10 @@ impl RepoPreferencesStore {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("could not create {}", parent.display()))?;
+                .with_context(|| format!("couldn't create {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
-        fs::write(path, body).with_context(|| format!("could not write {}", path.display()))?;
+        fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
         Ok(())
     }
 

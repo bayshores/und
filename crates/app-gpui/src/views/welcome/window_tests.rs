@@ -105,6 +105,27 @@ impl SampleProject {
         Self { root }
     }
 
+    /// `fixture_webapp`, scanned, with the canned features of `good.json`
+    /// stored as if an agent explained it: way 1 shows the picture by
+    /// feature with its three features at once.
+    fn explained_webapp(name: &str) -> Self {
+        let project = Self::fixture_webapp(name);
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the fixture scans");
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let answer =
+            std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                .unwrap();
+        und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+            .expect("the answer is stored");
+        project
+    }
+
     /// A web app with its own server, as on board A1
     /// (`canvas::parts::sample`).
     fn web_app_and_server(name: &str) -> Self {
@@ -244,7 +265,7 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
     assert!(
         notice
             .as_deref()
-            .is_some_and(|notice| notice.starts_with(&format!("opened {second}:1"))),
+            .is_some_and(|notice| notice.starts_with(&format!("opened {second} at line 1"))),
         "{notice:?}"
     );
 
@@ -661,6 +682,105 @@ fn a_web_app_with_a_server_opens_on_the_parts_picture(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
+}
+
+/// Writes `text` into the project's file `path` and waits until the map
+/// is read again, as after a save in an editor.
+fn save_and_read_again(
+    project: &SampleProject,
+    path: &str,
+    text: &str,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    std::fs::write(project.path().join(path), text).unwrap();
+    let before = window.read_with(cx, |window, _| window.map_print.clone());
+    wait_for(window, cx, "no other reading of the map", |window| {
+        !window.map_reloading
+    });
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(window, cx, "the map is read again", |window| {
+        !window.map_reloading && window.map_print != before
+    });
+    step(cx);
+}
+
+/// A saved file that leaves the followed request as it was keeps the
+/// walk at its stop, and the chosen block; a save that changes the
+/// request's stops starts the walk again from the stop still there, and
+/// says so (#410).
+#[gpui::test]
+fn a_saved_file_keeps_the_walk_and_the_chosen_block(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keep-walk");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc shows the map", |window| {
+        window.ways_in.is_none()
+    });
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.reading())
+    };
+    let changed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().walk_changed)
+    };
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the second stop", |window| {
+        window.parts.reading() == Some(("src/api.ts".to_string(), 4))
+    });
+
+    // A comment in a server file that is not on the walk.
+    let main = "from fastapi import FastAPI\n\nfrom .scans import router\n\n# The app.\napp = FastAPI()\napp.include_router(router)\n";
+    save_and_read_again(&project, "backend/app/main.py", main, &window, cx);
+    assert_eq!(
+        reading(&window, cx),
+        Some(("src/api.ts".to_string(), 4)),
+        "the walk stays at its stop"
+    );
+    assert_eq!(changed(&window, cx), None, "nothing to say");
+
+    // The request no longer goes through the helper: the walk starts
+    // again from the stop that is still there, and says so.
+    let api = crate::canvas::parts::sample::FILES
+        .iter()
+        .find(|(path, _)| *path == "src/api.ts")
+        .unwrap()
+        .1
+        .replace(
+            "return postJson('/scans');",
+            "return fetch('/scans', { method: 'POST' });",
+        );
+    save_and_read_again(&project, "src/api.ts", &api, &window, cx);
+    assert_eq!(reading(&window, cx), Some(("src/api.ts".to_string(), 4)));
+    assert_eq!(
+        changed(&window, cx),
+        Some(crate::canvas::parts::WALK_CHANGED_FROM_HERE),
+        "the walk says it changed"
+    );
+    // The next step goes on along the new way, and the sentence goes.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "the server's stop", |window| {
+        window.parts.reading() == Some(("backend/app/scans.py".to_string(), 6))
+    });
+    assert_eq!(changed(&window, cx), None);
+
+    // A chosen block stays chosen.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc stops following", |window| {
+        window.parts.reading().is_none()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = window.read_with(cx, |window, _| window.parts.selected);
+    assert!(chosen.is_some());
+    let main = format!("{main}# More.\n");
+    save_and_read_again(&project, "backend/app/main.py", &main, &window, cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.selected),
+        chosen,
+        "the chosen block stays"
+    );
 }
 
 /// Esc on the picture with nothing left to leave there does nothing: the
@@ -1746,6 +1866,514 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     drop(window);
 }
 
+/// A project whose `.und` folder is read-only says so in one sentence,
+/// with no SQLite words. Unix only: there a folder can be made read-only
+/// for its owner.
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    let project = SampleProject::new("read-only-und");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.path().to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let und_folder = project.path().join(".und");
+    let mode = |m| std::fs::set_permissions(&und_folder, std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    let path = project.path().to_path_buf();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+    });
+    wait_for(&window, cx, "the error shows", |window| {
+        window.error_message.is_some()
+    });
+    mode(0o755).unwrap();
+    // The scan names the folder by its real path (`/private/var` on macOS).
+    let db = und_core::store::Store::default_path(&project.path().canonicalize().unwrap());
+    window.read_with(cx, |window, _| {
+        assert_eq!(
+            window.error_message.as_deref(),
+            Some(und_core::trust::ReadOnlyMap::at(&db).to_string().as_str())
+        );
+        assert!(window.project.is_none());
+    });
+}
+
+/// Opens the explained `project` on the picture by feature (way 1).
+fn open_by_feature<'a>(
+    project: &SampleProject,
+    less_motion: bool,
+    cx: &'a mut TestAppContext,
+) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+    let (window, cx) = open_window(project, less_motion, cx);
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the picture by feature shows", |window| {
+        window.ways_in.is_none() && window.parts.shows_by_feature()
+    });
+    (window, cx)
+}
+
+/// The keys of the features on the picture by feature, in `Tab` order.
+fn shown_features(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> Vec<String> {
+    window.read_with(cx, |window, _| {
+        window.parts.features().map_or_else(Vec::new, |features| {
+            crate::canvas::parts_edit::shown(&features.scene, &features.said)
+                .into_iter()
+                .map(|shown| shown.key)
+                .collect()
+        })
+    })
+}
+
+/// Right after `H` hides a feature, a line says so and `U` or its button
+/// shows it again; the last feature on the picture cannot be hidden, so
+/// the picture is never empty (#426).
+fn hide_and_show_again(less_motion: bool, cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::KEYS;
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::explained_webapp(if less_motion {
+        "show-again-less"
+    } else {
+        "show-again"
+    });
+    let (window, cx) = open_by_feature(&project, less_motion, cx);
+    assert_eq!(shown_features(&window, cx), KEYS);
+    let hid = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().hid)
+    };
+    assert_eq!(hid(&window, cx), None);
+
+    // H hides the first feature; the line names it.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the feature is hidden", |window| {
+        window.parts.hid.is_some()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS[1..]);
+    assert_eq!(hid(&window, cx).as_deref(), Some("uploading a video"));
+    // U shows it again, selected.
+    button_place(&window, cx, ActionKey::ShowAgain);
+    cx.simulate_keystrokes("u");
+    wait_for(&window, cx, "U shows it again", |window| {
+        window.parts.hid.is_none()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.edit.selected.clone()),
+        Some(KEYS[0].to_string())
+    );
+    assert_eq!(hid(&window, cx), None);
+
+    // Its button does the same.
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the feature is hidden again", |window| {
+        window.parts.hid.is_some()
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    let show = button_place(&window, cx, ActionKey::ShowAgain);
+    cx.simulate_click(show, Modifiers::none());
+    wait_for(&window, cx, "the button shows it again", |window| {
+        window.parts.hid.is_none()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+
+    // Hiding them all: the last one stays, and says why.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("tab");
+    for left in [2, 1] {
+        cx.simulate_keystrokes("h");
+        wait_for(&window, cx, "one feature less", |window| {
+            window.parts.features().is_some_and(|features| {
+                crate::canvas::parts_edit::shown(&features.scene, &features.said).len() == left
+            })
+        });
+        for _ in 0..4 {
+            step(cx);
+        }
+    }
+    let last = shown_features(&window, cx);
+    assert_eq!(last.len(), 1);
+    heard.take();
+    cx.simulate_keystrokes("h");
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert_eq!(shown_features(&window, cx), last, "the last feature stays");
+    assert!(heard.take().contains(&Moment::Error));
+    window.read_with(cx, |window, _| {
+        assert_eq!(window.parts.edit.selected.as_ref(), last.first());
+        assert_eq!(
+            window.parts.edit.refused.as_deref(),
+            Some(crate::canvas::parts_edit::LAST_FEATURE)
+        );
+    });
+}
+
+#[gpui::test]
+fn a_hidden_feature_shows_again_and_the_last_one_stays(cx: &mut TestAppContext) {
+    hide_and_show_again(false, cx);
+}
+
+#[gpui::test]
+fn a_hidden_feature_shows_again_with_less_motion(cx: &mut TestAppContext) {
+    hide_and_show_again(true, cx);
+}
+
+/// A store that refuses (here a map that is no longer the person's own):
+/// a refused hide plays the error sound, the feature stays where it was,
+/// selected, and the store's sentence shows next to its name; a refused
+/// move puts the block back and shows the sentence next to it (#444).
+fn refused_hide_and_move(less_motion: bool, cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::KEYS;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::explained_webapp(if less_motion {
+        "refused-less"
+    } else {
+        "refused"
+    });
+    let (window, cx) = open_by_feature(&project, less_motion, cx);
+    let db = und_core::store::Store::default_path(&project.root);
+    und_core::store::Store::open(&db)
+        .unwrap()
+        .set_meta("map_seal", "broken")
+        .unwrap();
+    let refused = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.edit.refused.clone())
+    };
+
+    // H: refused.
+    cx.simulate_keystrokes("tab");
+    heard.take();
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the hide is refused", |window| {
+        window.parts.edit.refused.is_some()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert!(heard.take().contains(&Moment::Error));
+    assert_eq!(shown_features(&window, cx), KEYS, "nothing is hidden");
+    window.read_with(cx, |window, _| {
+        let now = window.parts.mode_now();
+        assert_eq!(now.hiding, None, "the feature does not stay sunk");
+        assert_eq!(window.parts.edit.selected.as_deref(), Some(KEYS[0]));
+        assert_eq!(window.parts.hid, None);
+        let edit = now.edit.expect("the feature stays selected");
+        assert!(edit.refused.is_some_and(|said| !said.is_empty()));
+    });
+
+    // Moving a block: refused too, and said next to the block.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("right");
+    let block = window.read_with(cx, |window, _| window.parts.edit.block.clone());
+    assert!(block.is_some(), "a block is selected");
+    cx.simulate_keystrokes("space");
+    cx.simulate_keystrokes("down");
+    for _ in 0..10 {
+        step(cx);
+    }
+    heard.take();
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "the move is refused", |window| {
+        window.parts.edit.refused.is_some()
+    });
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert!(heard.take().contains(&Moment::Error));
+    assert!(refused(&window, cx).is_some_and(|said| !said.is_empty()));
+    window.read_with(cx, |window, _| {
+        assert!(!window.parts.edit.carrying());
+        assert_eq!(window.parts.edit.selected.as_deref(), Some(KEYS[0]));
+        assert_eq!(window.parts.edit.block, block, "the block stays selected");
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+}
+
+#[gpui::test]
+fn a_refused_hide_or_move_says_why(cx: &mut TestAppContext) {
+    refused_hide_and_move(false, cx);
+}
+
+#[gpui::test]
+fn a_refused_hide_or_move_says_why_with_less_motion(cx: &mut TestAppContext) {
+    refused_hide_and_move(true, cx);
+}
+
+/// A map that cannot be read as a map (a file that is not a database, and
+/// one cut short) is said in plain words, with a button that makes a new
+/// map; the project then opens.
+#[gpui::test]
+fn a_broken_map_is_said_plainly_and_a_new_one_opens(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    for (name, cut_short) in [("broken-not-db", false), ("broken-cut", true)] {
+        let project = SampleProject::new(name);
+        let db = und_core::store::Store::default_path(project.path());
+        und_core::scan(&und_core::ScanOptions {
+            root: project.path().to_path_buf(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        if cut_short {
+            let bytes = std::fs::read(&db).unwrap();
+            std::fs::write(&db, &bytes[..bytes.len() / 3]).unwrap();
+        } else {
+            std::fs::write(&db, "these are not the bytes of a map").unwrap();
+        }
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the broken map is said", |window| {
+            window.broken_map.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert_eq!(
+                window.error_message.as_deref(),
+                Some(BROKEN_MAP_TEXT),
+                "{name}"
+            );
+            assert!(window.project.is_none());
+        });
+        window.update(cx, |window, cx| window.make_new_map(cx));
+        wait_for(&window, cx, "the project opens with a new map", |window| {
+            window.project.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert!(window.broken_map.is_none() && window.error_message.is_none());
+        });
+    }
+}
+
+/// Another project opened over an open one (from the Projects list, with
+/// Open Folder, or by a drop): while it is read, a strip above the open
+/// project says which project is being read and how far along it is.
+#[gpui::test]
+fn another_project_read_over_an_open_one_shows_its_progress(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("over-first");
+    let second = SampleProject::new("over-second");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    assert!(cx.debug_bounds("scan-over-project").is_none());
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    // Drawn at once, before the reading has begun.
+    let shown = window.read_with(cx, |window, _| {
+        window
+            .scanning
+            .as_ref()
+            .map(|scan| scan.folder_name.clone())
+    });
+    assert_eq!(
+        shown.as_deref(),
+        second.path().file_name().and_then(|name| name.to_str())
+    );
+    assert!(
+        cx.debug_bounds("scan-over-project").is_some(),
+        "the strip with the progress is drawn over the open project"
+    );
+    assert_eq!(
+        window.read_with(cx, |window, _| window
+            .project
+            .as_ref()
+            .unwrap()
+            .root
+            .clone()),
+        first.path().canonicalize().unwrap(),
+        "the open project stays while the other one is read"
+    );
+
+    let second_root = second.path().canonicalize().unwrap();
+    wait_for(&window, cx, "the second project opens", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.root == second_root)
+    });
+    // (The test window keeps the place of everything it ever drew, so
+    // what is gone is checked in the window's own state.)
+    assert!(window.read_with(cx, |window, _| {
+        window.scanning.is_none() && window.error_message.is_none()
+    }));
+}
+
+/// Another project that cannot be read: the open project stays, and a
+/// sentence the person can see says which project could not be read and
+/// why. Esc takes the sentence away.
+#[gpui::test]
+fn another_project_that_cannot_be_read_says_why_over_the_open_one(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::new("broken-first");
+    let second = SampleProject::new("broken-second");
+    let db = und_core::store::Store::default_path(second.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, "these few words are not a database\n").unwrap();
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    let first_root = first.path().canonicalize().unwrap();
+
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    wait_for(&window, cx, "the reading ends", |window| {
+        window.scanning.is_none()
+    });
+    step(cx);
+    let (root, message) = window.read_with(cx, |window, _| {
+        (
+            window.project.as_ref().map(|proj| proj.root.clone()),
+            window.error_message.clone(),
+        )
+    });
+    assert_eq!(root, Some(first_root), "the open project stays");
+    let name = second.path().file_name().unwrap().to_str().unwrap();
+    let message = message.expect("the window keeps a sentence");
+    assert!(
+        message.starts_with(&format!("couldn't read {name}. ")),
+        "{message}"
+    );
+    assert!(
+        cx.debug_bounds("scan-error-over-project").is_some(),
+        "the sentence is drawn over the open project"
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.error_message.is_none()));
+    assert!(window.read_with(cx, |window, _| window.project.is_some()));
+}
+
+/// Runs the window until the element `selector` has been drawn.
+fn wait_until_drawn(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    for _ in 0..400 {
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        step(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = window;
+    panic!("never drawn: {selector}");
+}
+
+/// What the Changes tab shows once its reading is done.
+fn changes_kind(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) -> crate::views::changes::ChangesViewKind {
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(window, cx, "the changes are read", |window| {
+        let changes = &window.project.as_ref().unwrap().changes;
+        !changes.loading && (changes.impact.is_some() || changes.error.is_some())
+    });
+    window.read_with(cx, |window, _| {
+        crate::views::changes::classify_changes_state(&window.project.as_ref().unwrap().changes)
+    })
+}
+
+/// The folder of the open project is renamed: the window says so, Enter
+/// on a file does not claim to open it, the Changes tab does not ask for
+/// `git init`, and the button leads back to the projects.
+#[gpui::test]
+fn a_renamed_project_folder_is_said_and_the_button_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("folder-renamed");
+    let moved = project.root.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&moved);
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The question away, and a file of the building selected.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("right");
+    assert!(selected(&window, cx).is_some());
+
+    std::fs::rename(&project.root, &moved).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+
+    // Enter on the file: no "opened" for a file that is not there.
+    cx.simulate_keystrokes("enter");
+    let notice = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().notice_message.clone()
+    });
+    let notice = notice.expect("Enter says something");
+    assert!(!notice.starts_with("opened"), "{notice}");
+    assert!(notice.contains("moved or deleted"), "{notice}");
+
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    // A click on "Back to projects".
+    cx.simulate_keystrokes("secondary-1");
+    let button = wait_until_drawn(&window, cx, "folder-gone-back-btn");
+    cx.simulate_click(button.center(), Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+    let _ = std::fs::remove_dir_all(&moved);
+}
+
+/// The folder of the open project is deleted: the window says so, the
+/// Changes tab does not ask for `git init`, and Esc goes back to the
+/// projects.
+#[gpui::test]
+fn a_deleted_project_folder_is_said_and_esc_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("folder-deleted");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+
+    std::fs::remove_dir_all(&project.root).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+}
+
 /// While a block is carried, a click on "put it back" and on "put it
 /// here" does what `Esc` and `Enter` do.
 #[gpui::test]
@@ -1818,4 +2446,554 @@ fn a_click_on_the_buttons_of_a_carried_block_puts_it_down(cx: &mut TestAppContex
     });
     assert!(in_new_feature, "the function stands in the new feature");
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Opens the code of the first block chosen with the right arrow key, on
+/// the picture of a project that was just opened.
+fn open_first_block_code(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> String {
+    cx.simulate_keystrokes("escape");
+    wait_for(window, cx, "the picture shows", |window| {
+        window.shows_parts()
+    });
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("enter");
+    wait_for(window, cx, "the block's code shows", |window| {
+        window.parts.block_code_path().is_some()
+    });
+    window
+        .read_with(cx, |window, _| window.parts.block_code_path())
+        .unwrap()
+}
+
+/// A block's code shows in the tray, and another project is opened in
+/// the same window, as from the Projects list: the new project's
+/// picture opens with no code in its tray.
+#[gpui::test]
+fn another_project_opens_with_an_empty_tray(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::web_app_and_server("tray-first");
+    let (window, cx) = open_window(&first, true, cx);
+    step(cx);
+    open_first_block_code(&window, cx);
+
+    let second = SampleProject::web_app_and_server("tray-second");
+    let path = second.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    let name = second.path().file_name().unwrap().to_owned();
+    wait_for(&window, cx, "the second project opens", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.root.file_name() == Some(name.as_os_str()))
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        None,
+        "the code of the project before stays in the tray"
+    );
+}
+
+/// The file whose code shows in the tray is deleted: once the map is read
+/// again, the tray closes, since its block is gone.
+#[gpui::test]
+fn the_tray_closes_when_its_file_is_deleted(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-deleted");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let shown = open_first_block_code(&window, cx);
+
+    let print = window.read_with(cx, |window, _| window.map_print.clone());
+    std::fs::remove_file(project.path().join(&shown)).unwrap();
+    wait_long(&window, cx, "the map is read again", |window| {
+        window.map_print != print
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        None,
+        "the tray still shows {shown}, which is gone"
+    );
+}
+
+/// A file is saved that the code in the tray does not come from: the map
+/// is read again, and the tray stays as it is.
+#[gpui::test]
+fn the_tray_stays_when_another_file_is_saved(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-other-save");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let shown = open_first_block_code(&window, cx);
+    let other = "backend/app/main.py";
+    assert_ne!(shown, other);
+
+    let print = window.read_with(cx, |window, _| window.map_print.clone());
+    let file = project.path().join(other);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n# a note\n");
+    std::fs::write(&file, text).unwrap();
+    wait_long(&window, cx, "the map is read again", |window| {
+        window.map_print != print
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.block_code_path()),
+        Some(shown)
+    );
+}
+
+/// The wheel over a block's code in the tray scrolls it as GPUI's own
+/// lists scroll: a negative delta (down, toward the end) shows later
+/// lines, a positive one earlier lines.
+#[gpui::test]
+fn the_wheel_scrolls_a_block_s_code_like_any_other_list(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-wheel");
+    // A function longer than the tray.
+    let file = project.path().join("src/main.tsx");
+    let text = std::fs::read_to_string(&file).unwrap().replacen(
+        "{\n",
+        &format!("{{\n{}", "  console.log('step');\n".repeat(60)),
+        1,
+    );
+    std::fs::write(&file, text).unwrap();
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    // The block where the web app starts, and its code.
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "the code shows in the tray", |window| {
+        window.parts.block_code_path().as_deref() == Some("src/main.tsx")
+            && window.parts.memo.borrow().tray.is_some()
+    });
+    let on_tray = window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let (origin, tray) = (memo.origin.unwrap(), memo.tray.unwrap());
+        gpui::point(
+            gpui::px(origin.x + tray.origin.x + tray.size.width / 2.0),
+            gpui::px(origin.y + tray.origin.y + tray.size.height / 2.0),
+        )
+    });
+    cx.simulate_mouse_move(on_tray, None, Modifiers::none());
+    step(cx);
+    let wheel = |lines: f32, cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: on_tray,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        step(cx);
+    };
+    let scroll = |cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.block_code_scroll())
+    };
+    assert_eq!(scroll(cx), Some(0));
+    wheel(-3.0, cx);
+    assert_eq!(scroll(cx), Some(1), "down shows later lines");
+    wheel(-3.0, cx);
+    assert_eq!(scroll(cx), Some(2));
+    wheel(3.0, cx);
+    assert_eq!(scroll(cx), Some(1), "up shows earlier lines");
+}
+
+/// A click on a block's code in the tray leaves it open; a click on empty
+/// canvas outside the tray closes it.
+#[gpui::test]
+fn a_click_on_the_tray_keeps_a_block_s_code_open(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-click");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "the code shows in the tray", |window| {
+        window.parts.block_code_path().as_deref() == Some("src/main.tsx")
+            && window.parts.memo.borrow().tray.is_some()
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    let (on_tray, empty) = window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let (origin, tray) = (memo.origin.unwrap(), memo.tray.unwrap());
+        let on_tray = gpui::point(
+            gpui::px(origin.x + tray.origin.x + tray.size.width * 0.3),
+            gpui::px(origin.y + tray.origin.y + tray.size.height * 0.6),
+        );
+        // A place on the canvas with nothing on it, outside the tray.
+        let empty = (0..40)
+            .flat_map(|row| (0..60).map(move |col| (col, row)))
+            .map(|(col, row)| {
+                gpui::point(
+                    gpui::px(origin.x + 10.0 + col as f32 * 20.0),
+                    gpui::px(origin.y + 10.0 + row as f32 * 20.0),
+                )
+            })
+            .find(|&at| window.parts.target_at(at).is_none() && !window.parts.over_tray(at))
+            .expect("some empty canvas");
+        (on_tray, empty)
+    });
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.target_at(on_tray)),
+        None,
+        "nothing else is under the tray's code"
+    );
+    cx.simulate_click(on_tray, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        selected(&window, cx).as_deref(),
+        Some("src/main.tsx"),
+        "a click on the code leaves it open"
+    );
+    cx.simulate_click(empty, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        selected(&window, cx),
+        None,
+        "a click on empty canvas closes it"
+    );
+}
+
+/// After a failed run, the agent chosen since is the one offered and run,
+/// not the one that failed; "no agent" takes the failed run away.
+#[gpui::test]
+fn after_a_failed_run_the_agent_chosen_since_is_the_one_run(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("retry-new-agent");
+    let fails = project.root.with_extension("fails");
+    let answers = project.root.with_extension("answers");
+    let command = |folder: &Path, does: fake::Step| {
+        let _ = std::fs::remove_dir_all(folder);
+        match fake::agent(folder, &[does], &[]) {
+            und_core::agents::AgentCommand::Other(words) => words,
+            _ => unreachable!(),
+        }
+    };
+    let (failing, answering) = (
+        command(&fails, fake::Step::Fail),
+        command(&answers, fake::Step::Answer),
+    );
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(failing));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+    let step_of = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        })
+    };
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the first agent fails", |window| {
+        matches!(
+            window.parts.explain.as_ref().map(|run| &run.step),
+            Some(Step::Failed(_))
+        )
+    });
+
+    // Another agent, chosen on the agent screen: the failed row makes
+    // room for the offer of the new one, and Enter runs it.
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ChooseAgent), cx));
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(answering.clone()));
+    });
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    let agent = window.read_with(cx, |window, _| {
+        window.parts.explain.as_ref().map(|run| run.agent.clone())
+    });
+    assert!(
+        matches!(agent, Some(und_core::agents::AgentCommand::Other(words)) if words == answering),
+        "the offer is for the agent chosen since"
+    );
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "the new agent explains the project",
+        |window| window.parts.explain.is_none() && window.parts.shows_by_feature(),
+    );
+
+    // "no agent" after a failed run: the failed row goes away.
+    let _ = std::fs::remove_file(und_core::store::Store::default_path(&project.root));
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(command(&fails, fake::Step::Fail)));
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "the agent fails again", |window| {
+        matches!(
+            window.parts.explain.as_ref().map(|run| &run.step),
+            Some(Step::Failed(_))
+        )
+    });
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+    assert_eq!(step_of(&window, cx), None, "no failed run with no agent");
+    let _ = std::fs::remove_dir_all(&fails);
+    let _ = std::fs::remove_dir_all(&answers);
+}
+
+/// A kept "other command" whose program is in a folder with an
+/// apostrophe: `O` shows it so that `Enter`, with no change, keeps the
+/// same words. (Unix: the program is a shell script.)
+#[cfg(unix)]
+#[gpui::test]
+fn a_command_with_an_apostrophe_is_kept_as_it_was(cx: &mut TestAppContext) {
+    use crate::theme::AgentChoice;
+    let _config = TestConfigFolder::new();
+    let folder = std::env::temp_dir().join(format!(
+        "und-window-test-Bob's tools-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("agent");
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let words = vec![program.to_string_lossy().into_owned(), "--json".to_string()];
+    let (window, cx) = open_agent_screen(Vec::new(), true, cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(words.clone()));
+    });
+    cx.simulate_keystrokes("o");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        window.agent_screen.as_ref().unwrap().line.is_some()
+    }));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let refused = window.read_with(cx, |window, _| {
+        let line = window.agent_screen.as_ref()?.line.as_ref()?;
+        Some((line.text.clone(), line.refused.clone()))
+    });
+    assert_eq!(refused, None, "the line closes once kept");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Command(words));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// While the settings panel or the agent screen is open, letters do not
+/// go into a typed line hidden behind it: way 3's line and the agent
+/// screen's "other command" line keep what they had.
+#[gpui::test]
+fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("keys-over-settings");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    let themes_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.themes_open)
+    };
+
+    // Way 3's line.
+    cx.simulate_keystrokes("3 m a");
+    let typed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.ways_in.as_ref().map(|ways| ways.typed.clone())
+        })
+    };
+    assert_eq!(typed(&window, cx).as_deref(), Some("ma"));
+    window.update(cx, |window, cx| window.toggle_themes(cx));
+    step(cx);
+    assert!(themes_open(&window, cx));
+    cx.simulate_keystrokes("k e");
+    assert_eq!(typed(&window, cx).as_deref(), Some("ma"), "way 3's line");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes the panel", |window| {
+        !window.themes_open
+    });
+    assert!(asks(&window, cx), "Esc closed only the panel");
+    cx.simulate_keystrokes("k e");
+    assert_eq!(typed(&window, cx).as_deref(), Some("make"));
+
+    // The agent screen covers way 3's line: its keys are its own, and
+    // the line behind it keeps what it had.
+    cx.update(|_, cx| cx.set_global(agent_view::FoundAgents(Some(Vec::new()))));
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::ChooseAgent), cx));
+    step(cx);
+    cx.simulate_keystrokes("o");
+    let line = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            Some(window.agent_screen.as_ref()?.line.as_ref()?.text.clone())
+        })
+    };
+    assert_eq!(line(&window, cx).as_deref(), Some(""), "O opens the line");
+    assert_eq!(typed(&window, cx).as_deref(), Some("make"), "behind it");
+
+    // The settings panel over the agent screen's line.
+    window.update(cx, |window, cx| window.toggle_themes(cx));
+    step(cx);
+    cx.simulate_keystrokes("a b c enter");
+    assert_eq!(line(&window, cx).as_deref(), Some(""), "the agent's line");
+}
+
+/// Once a chosen block's code shows, its "Show code" button goes: a press
+/// there would change nothing. Enter on it says so. When the code flows
+/// back, the button is there again (#400).
+#[gpui::test]
+fn once_a_block_s_code_shows_its_show_code_button_goes(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::sound::{Heard, Moment::*};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("open-once");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "a block is chosen", |window| {
+        matches!(window.parts.selected, Some(Target::Block(_)))
+    });
+    wait_for(&window, cx, "Show code is offered", |window| {
+        has_button(window, ActionKey::Open)
+    });
+    let open = button_place(&window, cx, ActionKey::Open);
+    cx.simulate_click(open, Modifiers::none());
+    wait_for(&window, cx, "the code shows", |window| {
+        window.parts.block_code_at().is_some()
+    });
+    wait_for(&window, cx, "Show code goes", |window| {
+        !has_button(window, ActionKey::Open)
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(window.read_with(cx, |window, _| !has_button(window, ActionKey::Open)));
+    heard.take();
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(heard.take(), [Cannot], "Enter says it has nothing to do");
+    assert!(window.read_with(cx, |window, _| window.parts.block_code_at().is_some()));
+
+    // Esc puts the code back; a chosen block offers it again.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the code goes back", |window| {
+        window.parts.block_code_at().is_none() && !window.parts.tray_leaving()
+    });
+    if window.read_with(cx, |window, _| {
+        !matches!(window.parts.selected, Some(Target::Block(_)))
+    }) {
+        cx.simulate_keystrokes("right");
+    }
+    wait_for(&window, cx, "Show code is offered again", |window| {
+        matches!(window.parts.selected, Some(Target::Block(_)))
+            && has_button(window, ActionKey::Open)
+    });
+}
+
+/// Clicks the middle of the element drawn with `selector`.
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.update(|window, cx| window.draw(cx).clear());
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// While a project is read the welcome screen offers one thing, "Stop":
+/// a recent project's row does nothing and does not look pressable, and
+/// "Stop" or Esc ends the reading and brings the welcome screen back as
+/// it was (#408).
+#[gpui::test]
+fn while_a_project_is_read_only_stop_can_be_pressed(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("stop-reading");
+    let other = SampleProject::new("stop-reading-other");
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        let mut store = ThemeStore::new(AppSettings::default(), ThemeMode::Dark, false);
+        store.settings.recent_projects = vec![RecentProject {
+            path: other.path().to_path_buf(),
+            name: "other".into(),
+            summary: String::new(),
+            file_count: 8,
+            code_file_count: 8,
+            opened_at: None,
+        }];
+        cx.set_global(store);
+        crate::register_menus(cx);
+    });
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    step(cx);
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window
+                .scanning
+                .as_ref()
+                .map(|scan| (scan.id, scan.folder_name.clone()))
+        })
+    };
+    let back_as_it_was = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        for _ in 0..20 {
+            step(cx);
+        }
+        window.read_with(cx, |window, _| {
+            assert!(window.scanning.is_none(), "the reading is over");
+            assert!(window.project.is_none(), "no project opened");
+            assert_eq!(window.error_message, None, "a stop is not an error");
+        });
+    };
+
+    // By "Stop". The reading waits while the clicks are made.
+    let hold = window.read_with(cx, |window, _| Arc::clone(&window.hold_scans));
+    hold.store(true, Ordering::Relaxed);
+    let path = project.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path.clone(), cx));
+    let first = reading(&window, cx).expect("the project is read");
+    // The other project's row does nothing while this one is read.
+    click_on(cx, "recent-project-0");
+    assert_eq!(reading(&window, cx), Some(first.clone()));
+    click_on(cx, "stop-reading-btn");
+    assert_eq!(reading(&window, cx), None, "Stop ends the reading");
+    hold.store(false, Ordering::Relaxed);
+    back_as_it_was(&window, cx);
+
+    // By Esc.
+    window.update(cx, |window, cx| window.start_scan(path.clone(), cx));
+    assert!(reading(&window, cx).is_some());
+    cx.simulate_keystrokes("escape");
+    back_as_it_was(&window, cx);
+
+    // Not stopped, the project opens.
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    wait_for(&window, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
 }

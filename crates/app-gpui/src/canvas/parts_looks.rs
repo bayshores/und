@@ -566,7 +566,7 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
 }
 
 /// What the picture leaves out, as one plain sentence: "2 more features
-/// and 3 requests are not drawn". `None` when it leaves nothing out.
+/// and 3 requests are not shown here". `None` when it leaves nothing out.
 pub fn left_out_pieces(scene: &PartsScene, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
     let functions: usize = scene
         .grounds
@@ -603,7 +603,7 @@ pub fn left_out_pieces(scene: &PartsScene, colors: &PartsColors, size: f32) -> O
     };
     let verb = if one { "is" } else { "are" };
     Some(vec![Piece::plain(
-        &format!("{list} {verb} not drawn"),
+        &format!("{list} {verb} not shown here"),
         colors.text,
         size,
     )])
@@ -1372,7 +1372,7 @@ mod tests {
         scene.left_out_bridges = 3;
         let said = said_of(&scene).unwrap();
         assert!(
-            said.contains("3 requests are not drawn"),
+            said.contains("3 requests are not shown here"),
             "{said} after {base:?}"
         );
         scene.left_out_bridges = 1;
@@ -1385,16 +1385,19 @@ mod tests {
         }
         assert!(said_of(&scene)
             .unwrap()
-            .contains("\"1 request is not drawn\""));
+            .contains("\"1 request is not shown here\""));
         scene.left_out_features = 2;
         assert!(said_of(&scene)
             .unwrap()
-            .contains("\"2 more features and 1 request are not drawn\""));
+            .contains("\"2 more features and 1 request are not shown here\""));
         // Drawn under the mark, inside the window, on no other words.
         let mut picture = in_look(Project::Many(3), "building");
         picture.features.scene.left_out_bridges = 3;
         let frame = shown(&picture, (1100.0, 720.0));
-        assert_eq!(sentence(&frame, Thing::LeftOut), "3 requests are not drawn");
+        assert_eq!(
+            sentence(&frame, Thing::LeftOut),
+            "3 requests are not shown here"
+        );
     }
 
     #[test]
