@@ -2543,3 +2543,61 @@ fn the_tray_stays_when_another_file_is_saved(cx: &mut TestAppContext) {
         Some(shown)
     );
 }
+
+/// The wheel over a block's code in the tray scrolls it as GPUI's own
+/// lists scroll: a negative delta (down, toward the end) shows later
+/// lines, a positive one earlier lines.
+#[gpui::test]
+fn the_wheel_scrolls_a_block_s_code_like_any_other_list(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-wheel");
+    // A function longer than the tray.
+    let file = project.path().join("src/main.tsx");
+    let text = std::fs::read_to_string(&file).unwrap().replacen(
+        "{\n",
+        &format!("{{\n{}", "  console.log('step');\n".repeat(60)),
+        1,
+    );
+    std::fs::write(&file, text).unwrap();
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    // The block where the web app starts, and its code.
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "the code shows in the tray", |window| {
+        window.parts.block_code_path().as_deref() == Some("src/main.tsx")
+            && window.parts.memo.borrow().tray.is_some()
+    });
+    let on_tray = window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let (origin, tray) = (memo.origin.unwrap(), memo.tray.unwrap());
+        gpui::point(
+            gpui::px(origin.x + tray.origin.x + tray.size.width / 2.0),
+            gpui::px(origin.y + tray.origin.y + tray.size.height / 2.0),
+        )
+    });
+    cx.simulate_mouse_move(on_tray, None, Modifiers::none());
+    step(cx);
+    let wheel = |lines: f32, cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: on_tray,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, lines)),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        step(cx);
+    };
+    let scroll = |cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.block_code_scroll())
+    };
+    assert_eq!(scroll(cx), Some(0));
+    wheel(-3.0, cx);
+    assert_eq!(scroll(cx), Some(1), "down shows later lines");
+    wheel(-3.0, cx);
+    assert_eq!(scroll(cx), Some(2));
+    wheel(3.0, cx);
+    assert_eq!(scroll(cx), Some(1), "up shows earlier lines");
+}
