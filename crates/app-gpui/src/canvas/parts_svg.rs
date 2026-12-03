@@ -699,6 +699,7 @@ mod tests {
             follow: [None; 3],
             mode: PartsMode {
                 can_follow: true,
+                foreign: false,
                 selected: None,
                 following: following(moment),
                 fit_width: None,

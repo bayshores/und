@@ -446,6 +446,15 @@ impl ShellWindow {
                     sound::play(Moment::Cannot);
                 }
             }
+            // On a map someone else made, F starts fresh (its button
+            // stands in the row).
+            "f" if self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign) =>
+            {
+                self.press_action(ActionKey::StartFresh, cx);
+            }
             // The building's outline and folder keys have nothing to do
             // here.
             "o" | "f" | "p" => {}
@@ -795,7 +804,26 @@ impl ShellWindow {
                 self.parts.switch(&root);
                 cx.notify();
             }
+            ActionKey::StartFresh => self.start_fresh(&root, cx),
         }
+    }
+
+    /// Deletes the map someone else made and scans the project into a new
+    /// one of the person's own (`Store::start_fresh`); the picture is then
+    /// read again from it.
+    fn start_fresh(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let db = und_core::store::Store::default_path(root);
+        match und_core::store::Store::start_fresh(&db) {
+            Ok(store) => {
+                drop(store);
+                // The files are the same, so the map would read as
+                // unchanged: it is read again in any case.
+                self.map_print.clear();
+                self.reload_map(true, cx);
+            }
+            Err(_) => sound::play(Moment::Error),
+        }
+        cx.notify();
     }
 
     /// The zoom keys and "Fit" on the picture. `false` when it does not

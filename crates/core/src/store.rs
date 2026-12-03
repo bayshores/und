@@ -60,6 +60,14 @@ pub struct Store {
     /// When not, what an agent or a person wrote in it reads as nothing,
     /// and nothing of the kind is written to it.
     mine: bool,
+    /// The file cache (`files`) was written by a scan of this person: in
+    /// their own map always, in a map someone else made once their scan
+    /// replaced the cache and sealed it (`files_seal`). Only then is it
+    /// read (`cached_files`).
+    files_mine: bool,
+    /// The seal this person gives the file cache of this map, `None` for a
+    /// map without an id.
+    files_seal: Option<String>,
     /// The `screens` table has the `label` column. When a map from before
     /// it cannot be given the column (another program kept it busy for
     /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
@@ -251,6 +259,8 @@ impl Store {
             conn,
             path: db_path.to_path_buf(),
             mine: false,
+            files_mine: false,
+            files_seal: None,
             screens_label: true,
             wal,
         };
@@ -299,6 +309,12 @@ impl Store {
         // choices in this file cannot be made again by a scan.
         set_disk_wait(&store.conn, DiskWait::Full)?;
         store.mine = store.whose(key, made_now)?;
+        store.files_seal = store
+            .meta("map_id")?
+            .filter(|id| is_map_id(id))
+            .map(|id| key.seal_files(&id));
+        store.files_mine = store.mine
+            || (store.files_seal.is_some() && store.meta("files_seal")? == store.files_seal);
         Ok(store)
     }
 
@@ -469,9 +485,11 @@ impl Store {
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    /// Every cached file: path -> (hash, facts).
+    /// Every cached file: path -> (hash, facts). Empty while the cache
+    /// is not this person's: a map someone else made, before this
+    /// person's first scan of it.
     pub fn cached_files(&self) -> Result<HashMap<String, CachedFile>> {
-        if !self.mine {
+        if !self.files_mine {
             return Ok(HashMap::new());
         }
         let mut statement = self.conn.prepare("SELECT path, hash, facts FROM files")?;
@@ -499,32 +517,56 @@ impl Store {
     ///
     /// The next scan makes all of it again, so in WAL mode this commit
     /// does not wait for the disk (`DiskWait::Normal`).
+    ///
+    /// While the file cache is not this person's (`files_mine`), the scan
+    /// read every file again (`cached_files` was empty), so `changed`
+    /// holds every file: the old cache is replaced as a whole and sealed
+    /// as this person's.
     pub fn save_scan(
         &mut self,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
     ) -> Result<()> {
-        if !self.wal {
-            return Self::write_scan(&mut self.conn, changed, removed, graph);
-        }
-        let mut no_wait = NoDiskWait::start(&mut self.conn)?;
-        let saved = Self::write_scan(no_wait.conn(), changed, removed, graph);
-        let back = no_wait.end();
+        let replace = (!self.files_mine).then(|| self.files_seal.clone());
+        let saved = if self.wal {
+            let mut no_wait = NoDiskWait::start(&mut self.conn)?;
+            let saved = Self::write_scan(no_wait.conn(), changed, removed, graph, &replace);
+            let back = no_wait.end();
+            saved.and(back)
+        } else {
+            Self::write_scan(&mut self.conn, changed, removed, graph, &replace)
+        };
         saved?;
-        back
+        if let Some(seal) = replace {
+            self.files_mine = seal.is_some();
+        }
+        Ok(())
     }
 
+    /// `replace`: the old file cache is deleted first, and with a seal,
+    /// the new one is sealed as this person's.
     fn write_scan(
         conn: &mut Connection,
         changed: &[FileToSave],
         removed: &[String],
         graph: &Graph,
+        replace: &Option<Option<String>>,
     ) -> Result<()> {
         #[cfg(test)]
         tests::in_write_scan(conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
+            if let Some(seal) = replace {
+                tx.execute("DELETE FROM files", [])?;
+                if let Some(seal) = seal {
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES ('files_seal', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![seal],
+                    )?;
+                }
+            }
             let mut upsert = tx.prepare(
                 "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(path) DO UPDATE SET
@@ -1871,6 +1913,8 @@ mod tests {
             conn: reader,
             path: db.clone(),
             mine: true,
+            files_mine: true,
+            files_seal: None,
             screens_label: true,
             wal: false,
         };

@@ -253,6 +253,15 @@ impl PersonKey {
             .to_hex()
             .to_string()
     }
+
+    /// The seal of the file cache of the database with `id`, written by
+    /// a scan of this person into a map someone else made: the cached
+    /// facts are then this person's own, though the map is not.
+    pub(crate) fn seal_files(&self, id: &str) -> String {
+        blake3::keyed_hash(&self.0, format!("und files {id}").as_bytes())
+            .to_hex()
+            .to_string()
+    }
 }
 
 /// The key in `path`: `None` when there is no file, an error when the file

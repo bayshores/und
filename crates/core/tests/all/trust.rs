@@ -178,6 +178,54 @@ fn a_scan_of_a_foreign_database_reads_every_file_again() {
     assert!(!project.store().is_mine(), "a scan does not adopt it");
 }
 
+/// After this person's scan, the facts in the file cache are theirs, so
+/// the picture of the parts can be made from them, as for any project
+/// (#401). What the other person left in the cache is gone, and a third
+/// person does not trust the cache this person wrote.
+#[test]
+fn a_scan_makes_the_file_cache_of_a_foreign_map_ones_own() {
+    let project = Project::new("cache");
+    let requests = |store: &Store| {
+        let index = und_core::view::GraphIndex::new(store.load_graph().unwrap());
+        und_core::requests::requests_in_store(&index, store)
+            .unwrap()
+            .requests
+            .len()
+    };
+    let own = requests(&project.store());
+    assert!(own > 0, "the web app sends requests");
+    project.make_foreign();
+    // A file the code does not have, left in the cache by the other one.
+    let conn = Connection::open(project.db()).unwrap();
+    conn.execute(
+        "INSERT INTO files (path, hash, lang, facts)
+         SELECT 'src/ghost.ts', hash, lang, facts FROM files WHERE path = 'src/api.ts'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let store = project.store();
+    assert!(store.cached_files().unwrap().is_empty());
+    assert_eq!(requests(&store), 0, "before the scan, nothing is trusted");
+    drop(store);
+
+    project.scan();
+    let store = project.store();
+    assert!(!store.is_mine(), "the map is still someone else's");
+    let cached = store.cached_files().unwrap();
+    assert!(cached.contains_key("src/api.ts"));
+    assert!(!cached.contains_key("src/ghost.ts"), "their cache is gone");
+    assert_eq!(requests(&store), own, "the same picture as with one's own");
+    assert!(store.features().unwrap().is_empty(), "their words stay out");
+    drop(store);
+    // The next scan uses the cache.
+    let report = project.scan();
+    assert!(report.files.iter().all(|file| !file.reparsed));
+
+    let someone = Store::open_as(&project.db(), &PersonKey::random()).unwrap();
+    assert!(someone.cached_files().unwrap().is_empty());
+}
+
 #[test]
 fn starting_fresh_gives_a_map_of_ones_own() {
     let project = Project::new("fresh");

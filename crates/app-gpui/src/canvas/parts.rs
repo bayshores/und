@@ -56,6 +56,9 @@ pub struct PartsPicture {
     /// A command-line tool's picture: every page of its commands. The
     /// scene, words and ways above are those of the page shown.
     pub commands: Option<CommandsPicture>,
+    /// Someone else made the project's map (`Store::is_mine` is false):
+    /// the picture says so and offers to start fresh.
+    pub foreign: bool,
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -212,6 +215,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: None,
+            foreign: false,
         })
     }
 
@@ -232,6 +236,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: Some(commands),
+            foreign: false,
         })
     }
 
@@ -248,6 +253,7 @@ impl PartsPicture {
             requests: self.requests.clone(),
             features: self.features.clone(),
             commands: Some(commands),
+            foreign: self.foreign,
         })
     }
 
@@ -288,6 +294,7 @@ impl PartsPicture {
             picture.features =
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
         }
+        picture.foreign = !store.is_mine();
         Some(picture)
     }
 
@@ -313,6 +320,7 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
+            foreign: false,
         })
     }
 
@@ -502,6 +510,7 @@ impl ModeNow {
         };
         PartsMode {
             can_follow: picture.first_way().is_some(),
+            foreign: picture.foreign,
             selected: self.selected,
             following,
             fit_width: self

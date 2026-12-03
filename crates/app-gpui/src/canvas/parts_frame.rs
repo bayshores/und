@@ -329,6 +329,9 @@ pub enum ActionKey {
     /// On a command-line tool's picture with more commands than fit, the
     /// right arrow: the next page of commands.
     OtherCommands,
+    /// On the picture of a map someone else made, F: deletes the map and
+    /// scans the project into a new one of the person's own.
+    StartFresh,
 }
 
 /// How many slabs and blocks rise when the picture builds itself, one
@@ -344,7 +347,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 36] = [
+    pub const ALL: [ActionKey; 37] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -381,6 +384,7 @@ impl ActionKey {
         ActionKey::PutBack,
         ActionKey::FollowCommand,
         ActionKey::OtherCommands,
+        ActionKey::StartFresh,
     ];
 
     /// Its sound, played as its button goes down: what the action is
@@ -438,6 +442,7 @@ impl ActionKey {
             ActionKey::Rename => "R",
             ActionKey::Hide => "H",
             ActionKey::Exact | ActionKey::ByFeature => "E",
+            ActionKey::StartFresh => "F",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
@@ -487,6 +492,7 @@ impl ActionKey {
             ActionKey::Stop => "Stop",
             ActionKey::TryAgain => "Try again",
             ActionKey::ShowExact => "Exact picture",
+            ActionKey::StartFresh => "Start fresh",
         }
     }
 
@@ -1211,6 +1217,9 @@ pub struct FrameInput<'a> {
 pub struct PartsMode<'a> {
     /// A request can be followed: the main key is shown.
     pub can_follow: bool,
+    /// Someone else made the map: a sentence says so under the headline,
+    /// and the row offers to start fresh.
+    pub foreign: bool,
     /// The block or bridge chosen with the keyboard.
     pub selected: Option<Target>,
     /// The request being followed.
@@ -3722,9 +3731,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .collect();
         (!pieces.is_empty()).then_some(pieces)
     });
+    // A map someone else made: one sentence says so (`trust::FOREIGN_MAP`),
+    // and the row offers to start fresh.
+    let foreign = mode.foreign && following.is_none() && found.is_none() && mode.run.is_none();
+    let foreign_note = foreign.then(|| {
+        vec![Piece::plain(
+            und_core::trust::FOREIGN_MAP,
+            colors.warning,
+            NOTE_SIZE,
+        )]
+    });
     let mark = mark
         .or(said_mark)
-        .or_else(|| commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE)))
+        .or_else(|| {
+            let left_out = commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE));
+            match (foreign_note, left_out) {
+                (Some(mut note), Some(left_out)) => {
+                    note.extend(left_out.into_iter().enumerate().map(|(n, piece)| {
+                        if n == 0 {
+                            piece.on_new_row()
+                        } else {
+                            piece
+                        }
+                    }));
+                    Some(note)
+                }
+                (note, left_out) => note.or(left_out),
+            }
+        })
         .map(|pieces| {
             let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
             let origin = point(LEFT, line_origin.y + line_h + 4.0);
@@ -3838,6 +3872,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && run.is_none()
     {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
+    }
+    if foreign {
+        keys.push(ActionKey::StartFresh);
     }
     if bare {
         keys.clear();
@@ -7616,6 +7653,64 @@ mod tests {
         );
     }
 
+    /// A map someone else made: one sentence under the headline says so,
+    /// and the row has the button that starts fresh, next to the usual
+    /// ones (#401). The person's own map has neither.
+    #[test]
+    fn a_map_someone_else_made_says_so_and_offers_to_start_fresh() {
+        let picture = picture();
+        let colors = colors();
+        let frame_for = |foreign: bool| {
+            let input = FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    foreign,
+                    ..PartsMode::default()
+                },
+            };
+            build_frame(&input, &CharMeasure)
+        };
+        let keys = |frame: &Frame| -> Vec<ActionKey> {
+            frame
+                .hits
+                .iter()
+                .filter_map(|hit| match hit.target {
+                    Target::Key(key) => Some(key),
+                    _ => None,
+                })
+                .collect()
+        };
+        let theirs = frame_for(true);
+        let said = texts(&theirs, |_| true).join(" ");
+        assert!(said.contains(und_core::trust::FOREIGN_MAP), "{said}");
+        assert_eq!(
+            keys(&theirs),
+            [
+                ActionKey::Main,
+                ActionKey::Quiz,
+                ActionKey::Building,
+                ActionKey::StartFresh
+            ]
+        );
+        assert_eq!(ActionKey::StartFresh.label(), "F");
+        assert_eq!(ActionKey::StartFresh.words(), "Start fresh");
+
+        let mine = frame_for(false);
+        let said = texts(&mine, |_| true).join(" ");
+        assert!(!said.contains("someone else"), "{said}");
+        assert!(!keys(&mine).contains(&ActionKey::StartFresh));
+    }
+
     #[test]
     fn the_three_notes_say_what_the_board_says() {
         let picture = picture();
@@ -8059,6 +8154,7 @@ mod tests {
             follow: [None; 3],
             mode: PartsMode {
                 can_follow: true,
+                foreign: false,
                 selected: None,
                 following: Some(Following {
                     way: picture.ways[bridge].as_ref().unwrap(),
