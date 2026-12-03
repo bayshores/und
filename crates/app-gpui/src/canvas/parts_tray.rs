@@ -1422,4 +1422,73 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn the_block_whose_code_shows_is_lit_and_tied_to_the_tray() {
+        use crate::canvas::parts_frame::{build_frame, FrameInput, PartsMode, FIRST_CAMERA};
+        let measure = FontMeasure::new(&fonts_folder());
+        let (picture, codes) = sample_blocks();
+        let colors = colors();
+        let fills = |frame: &crate::canvas::parts_frame::Frame, thing: Thing| -> Vec<Hsla> {
+            frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Polygon { fill, what, .. } if *what == thing => Some(*fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        for room in [(1280.0_f32, 800.0_f32), (1424.0, 838.0)] {
+            let plain = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            for code in &codes {
+                let block = Thing::Block(code.at);
+                let shown = block_frame(&picture, code, 0, 30.0, false, room, true, &measure);
+                assert_ne!(
+                    fills(&shown, block),
+                    fills(&plain, block),
+                    "{} {room:?}: the block is lit",
+                    code.path
+                );
+                let tray = shown.tray.unwrap();
+                let leader = shown.ops.iter().find_map(|op| match op {
+                    DrawOp::Line {
+                        from,
+                        to,
+                        what: Thing::TrayLeader,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                });
+                let (from, to) =
+                    leader.unwrap_or_else(|| panic!("{} {room:?}: a leader", code.path));
+                assert!(
+                    (to.y - tray.origin.y).abs() < 1.0,
+                    "it ends on the tray's top edge"
+                );
+                assert!(from.y < to.y, "it comes from the block, above");
+                // While the drop still flows, no line yet.
+                let flowing = block_frame(&picture, code, 0, 0.05, false, room, false, &measure);
+                assert!(!flowing.ops.iter().any(|op| op.what() == Thing::TrayLeader));
+            }
+        }
+    }
 }

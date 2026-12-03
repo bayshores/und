@@ -161,6 +161,8 @@ pub enum Thing {
     PanelBand,
     /// The glass tray of a walked step's code (`parts_tray`).
     Tray,
+    /// The line from a block to the tray that shows its code.
+    TrayLeader,
     /// A feature's name lying on its strip, by ground.
     FeatureName(usize),
     /// The stub of the agent's warning number `n`.
@@ -4514,7 +4516,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
         _ => false,
     };
-    let chosen = |target: Target| pointed == Some(target) || mode.selected == Some(target);
+    // The block whose code is in the tray stays chosen while it shows.
+    let coded = mode
+        .tray
+        .block
+        .filter(|(_, _, _, closing)| !closing)
+        .map(|(code, _, _, _)| Target::Block(code.at));
+    let chosen = |target: Target| {
+        pointed == Some(target) || mode.selected == Some(target) || coded == Some(target)
+    };
     let lit_bridge = |b: usize| bridge_lit(pointed, b) || mode.selected == Some(Target::Bridge(b));
 
     let Some(view) = view else {
@@ -5439,6 +5449,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 )
             });
             let shape = tray.shape(origin, rm);
+            // A block's code keeps a thin line from the block to the tray's
+            // top edge, as the notes do, once the drop has landed.
+            if let (TrayFrom::Block(_), Some((shape, _, glass))) = (tray.from, shape) {
+                let landed = (tray.code * glass).min(1.0);
+                if landed > 0.0 && origin.y < shape.origin.y {
+                    let to = point(
+                        origin.x.clamp(
+                            shape.origin.x + 12.0,
+                            shape.origin.x + shape.size.width - 12.0,
+                        ),
+                        shape.origin.y,
+                    );
+                    ops.push(DrawOp::Line {
+                        from: origin,
+                        to,
+                        width: 1.0,
+                        color: colors.note_line.opacity(landed),
+                        what: Thing::TrayLeader,
+                    });
+                    ops.push(DrawOp::Ellipse {
+                        center: origin,
+                        rx: DOT_RADIUS,
+                        ry: DOT_RADIUS,
+                        color: colors.text.opacity(landed),
+                        what: Thing::TrayLeader,
+                    });
+                }
+            }
             if let Some((shape, radius, glass)) = shape {
                 parts_tray::glass_ops(&mut ops, shape, radius, glass, colors);
                 if let Some(before) = &tray.before {
