@@ -52,6 +52,27 @@ pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
     })
 }
 
+/// `query_text`, and when nothing is called `name`, up to three names
+/// on the map that hold it, so `create` leads to `createScan`.
+pub fn query_answer(what: QueryKind, store: &Store, name: &str) -> Result<String> {
+    query_text(what, store, name).map_err(|error| {
+        let holding = store.names_holding(name, 3).unwrap_or_default();
+        if holding.is_empty() || store.find_nodes(name).is_ok_and(|nodes| !nodes.is_empty()) {
+            return error;
+        }
+        let names: Vec<String> = holding
+            .iter()
+            .map(|id| format!("`{}`", id.replace(['\n', '\r', '\t'], " ")))
+            .collect();
+        let names = match names.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        anyhow::anyhow!("{error}. Did you mean {names}?")
+    })
+}
+
 /// Answers one question about `name` from the map in `store`.
 pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     let nodes = store.find_nodes(name)?;

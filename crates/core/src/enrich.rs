@@ -598,6 +598,17 @@ pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport
     let Some(json) = json_part(answer) else {
         bail!("the answer holds no JSON. Expected {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}");
     };
+    // An answer that holds none of the lists would store nothing and
+    // still look fine.
+    let known = ["summaries", "tour", "lessons", "groups"];
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(json) {
+        if !known.iter().any(|key| fields.contains_key(*key)) {
+            bail!(
+                "the answer holds none of the lists und reads ({}), so nothing was stored. Expected {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}",
+                known.join(", ")
+            );
+        }
+    }
     let answer: Answer = match serde_json::from_str(json) {
         Ok(answer) => answer,
         Err(error) => bail!("the answer is not valid JSON: {error}"),

@@ -16,5 +16,6 @@ mod explain;
 mod explain_edits;
 mod foreign_map;
 mod foreign_und_files;
+mod rough_edges;
 mod screenshots;
 mod understood_private;

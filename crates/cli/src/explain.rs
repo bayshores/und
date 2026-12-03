@@ -244,7 +244,7 @@ fn take_answer(root: &Path, db_path: &Path, options: &Options) -> Result<()> {
         Err(error) => match error.downcast::<Refused>() {
             Ok(refused) => bail!(
                 "the answer was refused, and nothing was stored: {}",
-                shown(&refused.to_string())
+                shown(&refused.0)
             ),
             Err(error) => Err(error),
         },
