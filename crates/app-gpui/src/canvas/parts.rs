@@ -631,7 +631,7 @@ struct GlassSmooth {
     at: Pt,
     presence: f32,
     parallax: Pt,
-    last: Option<Instant>,
+    last: Option<Ms>,
 }
 
 /// The two buttons of a hovered feature growing out of one drop of glass,
@@ -650,7 +650,7 @@ struct MorphState {
 
 /// How long the buttons of a hovered name stay after the pointer left
 /// their corridor.
-const HOVER_GRACE: Duration = Duration::from_millis(300);
+const HOVER_GRACE_MS: Ms = 300.0;
 /// How long the buttons take to grow out of the drop and back.
 const MORPH_MS: f32 = 260.0;
 /// How the light trails the pointer, and the parallax (seconds).
@@ -786,6 +786,8 @@ pub struct PartsState {
     buttons: ButtonTracker<ActionKey>,
     /// Where the tracker's clock starts.
     clock: Instant,
+    /// A test holds the clock still and moves it by hand (`freeze_clock`).
+    frozen_ms: Cell<Option<Ms>>,
     /// The light and the parallax as they trail the pointer.
     glass_state: RefCell<GlassSmooth>,
     /// How far the buttons of the hovered feature have grown from their
@@ -795,7 +797,7 @@ pub struct PartsState {
     glass_moves: Cell<bool>,
     /// Since when the pointer has been outside the corridor of the
     /// hovered feature (`hover_active`).
-    hover_out: Cell<Option<Instant>>,
+    hover_out: Cell<Option<Ms>>,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
@@ -877,6 +879,7 @@ impl PartsState {
             press: None,
             buttons: ButtonTracker::new(),
             clock: Instant::now(),
+            frozen_ms: Cell::new(None),
             glass_state: RefCell::new(GlassSmooth::default()),
             morph_state: RefCell::new(MorphState::default()),
             glass_moves: Cell::new(false),
@@ -1901,10 +1904,10 @@ impl PartsState {
     pub fn glass_now(&self) -> Glass {
         let reduce = crate::platform::reduce_motion_enabled();
         let mut st = self.glass_state.borrow_mut();
-        let now = Instant::now();
+        let now = self.now_ms();
         let dt = st
             .last
-            .map_or(1.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
+            .map_or(1.0, |last| ((now - last) / 1000.0).clamp(0.0, 0.1) as f32);
         st.last = Some(now);
         let memo = self.memo.borrow();
         let origin = memo.origin.unwrap_or(point(0.0, 0.0));
@@ -1958,7 +1961,7 @@ impl PartsState {
 
     /// The feature the pointer is on, on its buttons, or in the corridor
     /// between them (its name, the gap and the buttons together): it stays
-    /// the hovered one for `HOVER_GRACE` after the pointer left the
+    /// the hovered one for `HOVER_GRACE_MS` after the pointer left the
     /// corridor, so the buttons are still there when the pointer reaches
     /// them.
     fn hover_active(&self) -> Option<usize> {
@@ -1983,12 +1986,12 @@ impl PartsState {
             self.hover_out.set(None);
             return Some(g);
         }
+        let now = self.now_ms();
         let since = self.hover_out.get().unwrap_or_else(|| {
-            let now = Instant::now();
             self.hover_out.set(Some(now));
             now
         });
-        let waiting = since.elapsed() < HOVER_GRACE;
+        let waiting = now - since < HOVER_GRACE_MS;
         if waiting {
             self.glass_moves.set(true);
         }
@@ -2056,7 +2059,24 @@ impl PartsState {
 
     /// The tracker's clock, in milliseconds.
     fn now_ms(&self) -> Ms {
-        self.clock.elapsed().as_secs_f64() * 1000.0
+        self.frozen_ms
+            .get()
+            .unwrap_or_else(|| self.clock.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// For a test: the state's clock (the buttons' timing, the light, the
+    /// hover grace and the morph) stands still where it is, and moves only
+    /// by `advance_clock`, so what a test sees does not depend on how fast
+    /// the machine is.
+    #[cfg(test)]
+    pub fn freeze_clock(&self) {
+        self.frozen_ms.set(Some(self.now_ms()));
+    }
+
+    /// For a test: moves the frozen clock on by `ms` milliseconds.
+    #[cfg(test)]
+    pub fn advance_clock(&self, ms: f64) {
+        self.frozen_ms.set(Some(self.now_ms() + ms));
     }
 
     /// The action whose button is at this place of the window.
