@@ -701,6 +701,7 @@ mod tests {
                 can_follow: true,
                 selected: None,
                 following: following(moment),
+                walk_changed: None,
                 fit_width: None,
                 bare: false,
                 next_request: false,
@@ -712,6 +713,7 @@ mod tests {
                 run: None,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 held_fit: None,
                 commands: None,
@@ -1259,6 +1261,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1277,6 +1280,7 @@ mod tests {
                 },
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,
@@ -1419,6 +1423,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1437,6 +1442,7 @@ mod tests {
                 },
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,
@@ -1669,6 +1675,7 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
@@ -1677,6 +1684,7 @@ mod tests {
                 walk_view: None,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 lift_times: (None, None),
                 held: None,

@@ -548,7 +548,7 @@ fn clean_group_name(raw: &str) -> Result<String, String> {
     }
     if name.chars().count() > GROUP_NAME_LIMIT || words > GROUP_NAME_WORDS {
         return Err(format!(
-            "\"{name}\" is too long: at most {GROUP_NAME_WORDS} words and {GROUP_NAME_LIMIT} characters"
+            "\"{name}\" is too long. a name has at most {GROUP_NAME_WORDS} words and {GROUP_NAME_LIMIT} characters"
         ));
     }
     if name.contains(['.', '/', '\\']) {
@@ -596,7 +596,7 @@ fn clean_summary(raw: &str) -> Result<String, String> {
 /// `root` is the project folder, used to count the lines of a file.
 pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport> {
     let Some(json) = json_part(answer) else {
-        bail!("the answer holds no JSON. Expected {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}");
+        bail!("the answer has no JSON in it. It should look like {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}");
     };
     // An answer that holds none of the lists would store nothing and
     // still look fine.

@@ -28,7 +28,7 @@ impl RunLock {
     /// file cannot be made or is not a plain file.
     pub fn take(root: &Path) -> Result<Option<RunLock>> {
         let canonical = std::fs::canonicalize(root)
-            .with_context(|| format!("could not find the folder {}", root.display()))?;
+            .with_context(|| format!("the folder {} does not exist", root.display()))?;
         let folder = crate::agents::private_cache_folder("locks")
             .context("could not make the folder for und's locks")?;
         let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());

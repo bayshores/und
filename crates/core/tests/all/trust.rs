@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use und_core::explain::{apply_features, RecipeEdits, ShownBy, Words};
 use und_core::store::Store;
-use und_core::trust::{LinkedMap, NotYours, PersonKey, FOREIGN_MAP, LINKED_MAP};
+use und_core::trust::{LinkedMap, NotYours, PersonKey, LINKED_MAP};
 use und_core::{scan, ScanOptions};
 
 fn copy_folder(from: &Path, to: &Path) {
@@ -153,7 +153,7 @@ fn a_foreign_database_shows_none_of_its_words() {
         assert!(error.is::<NotYours>());
         assert_eq!(
             error.to_string(),
-            format!("{FOREIGN_MAP}. run `und scan --fresh` to replace it with a map of your own")
+            "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own"
         );
     }
 }

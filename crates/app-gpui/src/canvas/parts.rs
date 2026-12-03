@@ -26,7 +26,7 @@ use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way,
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -362,6 +362,9 @@ pub struct ModeNow {
     /// The followed way, the stop, seconds since the step, and the stop
     /// before.
     pub follow: Option<(WayAt, usize, f32, Option<usize>)>,
+    /// The followed way changed with a saved file: the sentence that says
+    /// so.
+    pub walk_changed: Option<&'static str>,
     /// `Some(true)` while the picture by feature shows, `Some(false)`
     /// while the exact picture shows in its place.
     pub by_feature: Option<bool>,
@@ -383,6 +386,9 @@ pub struct ModeNow {
     pub edit: Option<crate::canvas::parts_edit::FeatureEdit>,
     /// A feature being hidden: its ground, and how far it has sunk.
     pub hiding: Option<(usize, f32)>,
+    /// The name of the feature the person hid last, while the picture by
+    /// feature shows.
+    pub hid: Option<String>,
     /// After a feature was hidden: the picture before, and how far the
     /// others have come from their old places.
     pub closing: Option<(Rc<PartsPicture>, f32)>,
@@ -504,6 +510,7 @@ impl ModeNow {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
             following,
+            walk_changed: self.walk_changed.filter(|_| following.is_some()),
             fit_width: self
                 .reframe
                 .filter(|_| !reduce_motion)
@@ -566,6 +573,7 @@ impl ModeNow {
                     })
                 }),
             hiding: self.hiding.filter(|_| features.is_some()),
+            hid: self.hid.as_deref().filter(|_| explained.is_some()),
             held_fit: features.and(self.held.as_deref()).map(|pictures| {
                 (
                     pictures,
@@ -625,6 +633,125 @@ pub struct FollowState {
     camera_before: StackCamera,
     /// When following began.
     pub(crate) began: Instant,
+    /// The sentence that says the way changed with a saved file, until
+    /// the next step.
+    pub(crate) changed: Option<&'static str>,
+}
+
+/// What the picture says when a saved file changed the followed request.
+pub const WALK_CHANGED_FROM_HERE: &str =
+    "the code of this request changed, so the walk starts again from this stop.";
+pub const WALK_CHANGED_FROM_START: &str =
+    "the code of this request changed, so the walk starts again from the start.";
+
+/// Where a followed request stands on the picture read again: its way,
+/// the stop, and whether its stops changed. Its own stop when they are as
+/// they were, else the same function when it is still on the way, else
+/// the first stop. `None` when the request is gone, and for a feature's
+/// walk, which ends as before.
+fn walk_again(
+    before: &PartsPicture,
+    after: &PartsPicture,
+    at: WayAt,
+    stop: usize,
+) -> Option<(WayAt, usize, bool)> {
+    let WayAt::Request(_) = at else {
+        return None;
+    };
+    let way = before.way(at)?;
+    let place = |stop: &WayStop| (stop.path.clone(), stop.name.clone());
+    let places = |way: &Way| way.stops.iter().map(place).collect::<Vec<_>>();
+    let was = places(way);
+    let kind = std::mem::discriminant(&way.source);
+    let same_request =
+        |new: &Way| std::mem::discriminant(&new.source) == kind && new.title == way.title;
+    let found = after
+        .ways
+        .iter()
+        .enumerate()
+        .filter_map(|(bridge, new)| Some((bridge, new.as_ref().filter(|new| same_request(new))?)))
+        .collect::<Vec<_>>();
+    // The same stops first, when the request is sent from two places.
+    let (bridge, new) = found
+        .iter()
+        .find(|(_, new)| places(new) == was)
+        .or(found.first())?;
+    if places(new) == was {
+        return Some((WayAt::Request(*bridge), stop, false));
+    }
+    let here = way.stops.get(stop).map(place);
+    let now = here
+        .and_then(|here| new.stops.iter().position(|stop| place(stop) == here))
+        .unwrap_or(0);
+    Some((WayAt::Request(*bridge), now, true))
+}
+
+/// The block or bridge chosen on `before`, on `after`: the block with the
+/// same name in the same file, or the bridge of the same request. `None`
+/// when it is gone.
+fn chosen_again(
+    before: &PartsPicture,
+    after: &PartsPicture,
+    by_feature: bool,
+    chosen: Target,
+) -> Option<Target> {
+    let shown = |picture: &PartsPicture| -> (PartsScene, PartsWords) {
+        match picture.features.as_ref() {
+            Some(features) if by_feature => (features.scene.clone(), features.words.clone()),
+            _ => (picture.scene.clone(), picture.words.clone()),
+        }
+    };
+    let (_, old_words) = shown(before);
+    let (scene, words) = shown(after);
+    match chosen {
+        Target::Block(at) => {
+            let file = old_words.file_ids.get(at.ground)?.get(at.slab)?;
+            let name = old_words
+                .blocks
+                .get(at.ground)?
+                .get(at.slab)?
+                .get(at.block)?;
+            words
+                .file_ids
+                .iter()
+                .enumerate()
+                .flat_map(|(ground, files)| {
+                    files
+                        .iter()
+                        .enumerate()
+                        .map(move |(slab, id)| (ground, slab, id))
+                })
+                .filter(|(_, _, id)| *id == file)
+                .find_map(|(ground, slab, _)| {
+                    let block = words
+                        .blocks
+                        .get(ground)?
+                        .get(slab)?
+                        .iter()
+                        .position(|b| b == name)?;
+                    scene
+                        .grounds
+                        .get(ground)?
+                        .slabs
+                        .get(slab)?
+                        .blocks
+                        .get(block)
+                        .map(|_| {
+                            Target::Block(BlockRef {
+                                ground,
+                                slab,
+                                block,
+                            })
+                        })
+                })
+        }
+        Target::Bridge(bridge) => {
+            let tag = old_words.tags.get(bridge)?;
+            let now = words.tags.iter().position(|t| t == tag)?;
+            (now < scene.bridges.len()).then_some(Target::Bridge(now))
+        }
+        _ => None,
+    }
 }
 
 /// A note's text following its dot.
@@ -851,6 +978,9 @@ pub struct PartsState {
     pub edit: crate::canvas::parts_edit::FeatureEdit,
     /// A feature being hidden: its ground, and when it began to sink.
     hiding: Option<(usize, Instant)>,
+    /// The feature the person hid last, by key and name, until it shows
+    /// again: `U` or its button shows it again.
+    pub hid: Option<(String, String)>,
     /// After a feature was hidden: the picture before, and when the
     /// others began to close up.
     closing: Option<(Rc<PartsPicture>, Instant)>,
@@ -918,6 +1048,7 @@ impl PartsState {
             explain: None,
             edit: Default::default(),
             hiding: None,
+            hid: None,
             closing: None,
             carry_base: None,
             lifted: None,
@@ -980,7 +1111,50 @@ impl PartsState {
         };
         let old_look = look(&self.picture);
         let old = self.picture.take();
+        if old.as_ref().is_none_or(|(built_for, _)| built_for != root) {
+            self.hid = None;
+        }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        // A saved file often leaves the followed request and the chosen
+        // block as they were: they stay. A request whose stops changed
+        // starts again from the stop still there, and says so.
+        let before = old
+            .as_ref()
+            .filter(|(built_for, _)| built_for == root)
+            .map(|(_, picture)| picture.clone());
+        let after = self.picture.as_ref().map(|(_, picture)| picture.clone());
+        let (kept, selected) = match (before, after) {
+            (Some(before), Some(after)) => (
+                self.follow.and_then(|follow| {
+                    let (way, stop, changed) =
+                        walk_again(&before, &after, follow.way, follow.stop)?;
+                    Some(FollowState {
+                        way,
+                        stop,
+                        step_at: if changed {
+                            crate::clock::now()
+                        } else {
+                            follow.step_at
+                        },
+                        came_from: follow.came_from.filter(|_| !changed),
+                        changed: if changed {
+                            Some(if stop == 0 {
+                                WALK_CHANGED_FROM_START
+                            } else {
+                                WALK_CHANGED_FROM_HERE
+                            })
+                        } else {
+                            follow.changed
+                        },
+                        ..follow
+                    })
+                }),
+                self.selected.and_then(|selected| {
+                    chosen_again(&before, &after, self.by_feature == Some(true), selected)
+                }),
+            ),
+            _ => (None, None),
+        };
         if old_look.is_some() && look(&self.picture) != old_look {
             self.shown_since.set(None);
             self.old_look = old
@@ -988,11 +1162,11 @@ impl PartsState {
                 .map(|(_, picture)| picture);
         }
         self.pointed = None;
-        // The ways may have changed with the code.
-        self.follow = None;
-        self.tour = false;
+        // A request that is gone ends its walk, and the tour with it.
+        self.tour = self.tour && kept.is_some();
+        self.follow = kept;
         self.found = None;
-        self.selected = None;
+        self.selected = selected;
         let explained = self
             .picture
             .as_ref()
@@ -1018,6 +1192,22 @@ impl PartsState {
     fn keep_edit(&mut self) {
         let shown = self.shown_features();
         self.edit.keep_to(&shown);
+        // A hidden feature that shows again needs no button to show it.
+        if self
+            .hid
+            .as_ref()
+            .is_some_and(|(key, _)| shown.iter().any(|s| &s.key == key))
+        {
+            self.hid = None;
+        }
+    }
+
+    /// The name feature `key` shows on the picture by feature.
+    pub fn shown_name(&self, key: &str) -> Option<String> {
+        self.shown_features()
+            .into_iter()
+            .find(|s| s.key == key)
+            .map(|s| s.name)
     }
 
     /// The features on the picture by feature, in the order of `Tab`.
@@ -1144,6 +1334,36 @@ impl PartsState {
             crate::canvas::parts_edit::ground_of(&features.scene, &features.said.explained, key)
         });
         self.hiding = ground.map(|g| (g, crate::clock::now()));
+    }
+
+    /// The store refused to hide the feature: it rises back at once, and
+    /// stays selected with the store's sentence next to its name.
+    pub fn hide_refused(&mut self, key: &str, sentence: &str) {
+        self.hiding = None;
+        self.edit = crate::canvas::parts_edit::FeatureEdit {
+            selected: Some(key.to_string()),
+            ..Default::default()
+        };
+        self.edit.refuse(sentence);
+        self.keep_edit();
+    }
+
+    /// The store refused to move function `id`: the block is back where it
+    /// stood, and it stays selected in its feature with the store's
+    /// sentence next to it.
+    pub fn move_refused(&mut self, id: &str, sentence: &str) {
+        let from = self
+            .shown_features()
+            .into_iter()
+            .find(|shown| shown.blocks.iter().any(|block| block == id));
+        if let Some(from) = from {
+            self.edit = crate::canvas::parts_edit::FeatureEdit {
+                selected: Some(from.key),
+                block: Some(id.to_string()),
+                ..Default::default()
+            };
+        }
+        self.edit.refuse(sentence);
     }
 
     /// The place of feature `key` in `Explained::features`.
@@ -1379,6 +1599,7 @@ impl PartsState {
             came_from: None,
             camera_before,
             began,
+            changed: None,
         });
         self.selected = None;
         self.pointed = None;
@@ -1486,6 +1707,7 @@ impl PartsState {
                 {
                     FeatureKey::Press(ActionKey::Exact)
                 }
+                "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
                     let number = key.parse::<usize>().unwrap_or(1);
                     match self.features().and_then(|f| f.feature_at(number)) {
@@ -1566,6 +1788,7 @@ impl PartsState {
         follow.came_from = Some(follow.stop);
         follow.stop = next as usize;
         follow.step_at = crate::clock::now();
+        follow.changed = None;
         true
     }
 
@@ -1974,6 +2197,7 @@ impl PartsState {
                     follow.came_from,
                 )
             }),
+            walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
             found: self.found.clone(),
@@ -1991,6 +2215,11 @@ impl PartsState {
             },
             edit: Some(self.edit.clone()).filter(|edit| edit.selected.is_some()),
             hiding: self.hide_share(),
+            hid: self
+                .hid
+                .as_ref()
+                .map(|(_, name)| name.clone())
+                .filter(|_| self.shows_by_feature()),
             closing: self.close_share(),
             lift_times: self.lift_times(),
             held: (self.edit.carrying() || self.lift_times().1.is_some())

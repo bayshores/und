@@ -1311,7 +1311,7 @@ impl Store {
             .transpose()?
             .flatten();
         let Some(path) = path else {
-            bail!("there is no function {function} in the map");
+            bail!("there is no function {function} on the map");
         };
         self.stored_feature(to_key)?;
         // The features the agent put the function in.
@@ -1750,7 +1750,7 @@ impl Store {
             params![key, body, about, run, now_ms()],
         )?;
         if changed == 0 {
-            anyhow::bail!("no feature has the key {key}");
+            anyhow::bail!("there is no feature with the key {key}");
         }
         tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         {
