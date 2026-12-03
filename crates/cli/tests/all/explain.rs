@@ -197,7 +197,7 @@ fn a_run_stores_features_and_ways_with_one_line_per_feature() {
 
     let said = ok(und(&[project, "--run", "--command", &command, "--yes"], ""));
     for key in KEYS {
-        let line = format!("{}, done", key.replace('-', " "));
+        let line = format!("Done: \"{}\".", key.replace('-', " "));
         assert_eq!(said.matches(&line).count(), 1, "{said}");
     }
     assert!(
@@ -485,7 +485,7 @@ fn ctrl_c_stops_the_run_and_twice_ends_und() {
         let started = lines
             .by_ref()
             .map_while(Result::ok)
-            .any(|line| line.contains("Ctrl-C stops it"));
+            .any(|line| line.contains("Ctrl+C stops it"));
         assert!(started);
         let net = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !note("agent.txt").exists() && std::time::Instant::now() < net {
@@ -698,7 +698,7 @@ fn an_update_asks_again_only_about_what_is_out_of_date() {
 
     let said = ok(und(&[path, "--update", "--command", &command, "--yes"], ""));
     for key in KEYS {
-        let line = format!("{}, updated", key.replace('-', " "));
+        let line = format!("Updated \"{}\".", key.replace('-', " "));
         assert_eq!(said.matches(&line).count(), 1, "{said}");
     }
     assert!(said.contains("Updated 3 of 3 features."), "{said}");
