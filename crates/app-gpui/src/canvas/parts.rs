@@ -407,6 +407,9 @@ pub struct ModeNow {
     pub block_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize, f32, bool)>,
     /// The light and the parallax (`PartsState::glass_now`).
     pub glass: Glass,
+    /// "What it does" brings the offer of the agent back
+    /// (`PartsState::offers_again`).
+    pub offer_back: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -526,6 +529,7 @@ impl ModeNow {
                     )
                 }),
             exact_back: self.by_feature == Some(false),
+            offer_back: self.offer_back,
             walk_view: self
                 .walk_view
                 .map(|(at, stop, share)| match reduce_motion {
@@ -847,6 +851,11 @@ pub struct PartsState {
     /// failed. Dropping it stops the run, so opening another project
     /// stops it.
     pub explain: Option<ExplainRun>,
+    /// The person's agent can be offered (an agent is chosen and found).
+    /// Set by the window from the settings; with no features stored, the
+    /// exact picture then offers "What it does" again after "not now" or a
+    /// stop (issue #427).
+    pub can_offer: bool,
     /// The feature selected on the picture by feature, and its typed name.
     pub edit: crate::canvas::parts_edit::FeatureEdit,
     /// A feature being hidden: its ground, and when it began to sink.
@@ -916,6 +925,7 @@ impl PartsState {
             reframe: None,
             by_feature: None,
             explain: None,
+            can_offer: false,
             edit: Default::default(),
             hiding: None,
             closing: None,
@@ -1497,8 +1507,25 @@ impl PartsState {
             Some(false) if key == "e" && self.follow.is_none() && self.found.is_none() => {
                 Some(FeatureKey::Press(ActionKey::ByFeature))
             }
+            None if key == "e" && self.offers_again() => {
+                Some(FeatureKey::Press(ActionKey::ByFeature))
+            }
             _ => None,
         }
+    }
+
+    /// The exact picture of a project no agent explained yet, with nothing
+    /// else going on, while an agent can be offered: "What it does" (E)
+    /// brings the offer back.
+    pub fn offers_again(&self) -> bool {
+        self.can_offer
+            && self.by_feature.is_none()
+            && self.explain.is_none()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && self.picture.as_ref().is_some_and(|(_, picture)| {
+                picture.features.is_none() && picture.commands.is_none()
+            })
     }
 
     /// Runs an action of the picture by feature. `false` when it changed
@@ -1959,6 +1986,7 @@ impl PartsState {
         let on = self.hover_active();
         let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
+            offer_back: self.offers_again(),
             run: self.explain.as_ref().map(ExplainRun::now),
             selected: self.selected,
             by_feature: self.by_feature,

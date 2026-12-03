@@ -1692,3 +1692,101 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     assert_eq!(clicked, 12);
     drop(window);
 }
+
+/// After "not now", the exact picture keeps a way back to the person's
+/// agent where its other buttons are: "What it does", by a click or by
+/// its key, brings the offer back in the same visit (issue #427). With no
+/// agent chosen, there is no such button.
+#[gpui::test]
+fn not_now_keeps_a_way_back_to_the_agent(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("offer-again");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Answer], &[])
+    else {
+        unreachable!()
+    };
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+    let offered = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone()) == Some(Step::Offer)
+        })
+    };
+    // The button of "What it does", in window coordinates, once drawn.
+    let way_back = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin?;
+            memo.hits
+                .iter()
+                .find(|hit| hit.target == Target::Key(ActionKey::ByFeature))
+                .map(|hit| {
+                    gpui::point(
+                        gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                        gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                    )
+                })
+        })
+    };
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // "Not now": the exact picture, with "What it does" among its buttons.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the way back is drawn", |window| {
+        window.parts.explain.is_none()
+            && window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::ByFeature))
+    });
+    let place = way_back(&window, cx).expect("the button is drawn");
+    cx.simulate_click(place, Modifiers::none());
+    wait_for(&window, cx, "a click brings the offer back", |window| {
+        window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // Its key does the same.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "not now again", |window| {
+        window.parts.explain.is_none()
+    });
+    cx.simulate_keystrokes("e");
+    wait_for(&window, cx, "the key brings the offer back", |window| {
+        window.parts.explain.is_some()
+    });
+    assert!(offered(&window, cx));
+
+    // With no agent chosen there is nothing to offer, and no button.
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(way_back(&window, cx), None);
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.explain.is_none()));
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -708,6 +708,7 @@ mod tests {
                 explained: None,
                 walk: None,
                 exact_back: false,
+                offer_back: false,
                 walk_view: None,
                 run: None,
                 edit: None,
@@ -1285,6 +1286,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                offer_back: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1445,6 +1447,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                offer_back: false,
                 tray: (None, None),
                 block_code: None,
             };
@@ -1685,6 +1688,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                offer_back: false,
                 tray: (
                     began.filter(|_| following).map(|at| t - at),
                     left.map(|(way, stop, at)| (way, stop, t - at))
