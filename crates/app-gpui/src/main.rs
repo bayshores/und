@@ -44,6 +44,7 @@ actions!(
         TabStory,
         TabQuiz,
         TabChanges,
+        ChooseAgent,
     ]
 );
 

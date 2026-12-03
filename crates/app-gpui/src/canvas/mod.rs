@@ -1,5 +1,7 @@
 //! Interactive spatial canvases rendered with GPUI vector primitives.
 
+pub mod agent_pick;
+pub mod agent_runs;
 pub mod draw;
 pub mod make_yours;
 pub mod overview;

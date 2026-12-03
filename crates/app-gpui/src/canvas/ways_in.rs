@@ -49,20 +49,20 @@ pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
 
 /// Where the question and the bottom row start from the left edge, and
 /// the margin on the right: as on the picture (`parts_frame`).
-const LEFT: f32 = 36.0;
-const TITLE_TOP: f32 = 32.0;
-const TITLE_SIZE: f32 = 26.0;
-const TITLE_HEIGHT: f32 = 32.5;
+pub(crate) const LEFT: f32 = 36.0;
+pub(crate) const TITLE_TOP: f32 = 32.0;
+pub(crate) const TITLE_SIZE: f32 = 26.0;
+pub(crate) const TITLE_HEIGHT: f32 = 32.5;
 /// The gap between two columns.
 const COLUMN_GAP: f32 = 44.0;
-const LINE_SIZE: f32 = 16.0;
-const LINE_HEIGHT: f32 = 23.0;
+pub(crate) const LINE_SIZE: f32 = 16.0;
+pub(crate) const LINE_HEIGHT: f32 = 23.0;
 /// From the bottom of a small picture to the middle of its button, and
 /// from there to the middle of the line under it.
 const PICTURE_TO_KEY: f32 = 86.0;
 const KEY_TO_LINE: f32 = 46.0;
 /// The middle of the bottom row, up from the bottom edge.
-const ROW_FROM_BOTTOM: f32 = 48.0;
+pub(crate) const ROW_FROM_BOTTOM: f32 = 48.0;
 /// How much of the window's height a small picture takes, and its limits.
 const PICTURE_SHARE: f32 = 0.26;
 const PICTURE_LOW: f32 = 90.0;
@@ -78,7 +78,7 @@ const CARET_BLINKS: f32 = 1.1;
 const CHOOSE_LEN: f32 = 0.2;
 
 /// The question arrives first, word by word.
-const QUESTION_WORDS: WordTiming = WordTiming {
+pub(crate) const QUESTION_WORDS: WordTiming = WordTiming {
     start: 0.05,
     end: 0.6,
     span: 0.32,
@@ -90,11 +90,11 @@ const PICTURE_SPEED: f32 = 1.6;
 const PICTURE_STAGGER: f32 = 0.12;
 /// The buttons drop from this time on (the third one of the columns, then
 /// the bottom row), and the lines under them come right after.
-const KEYS_START: f32 = 1.1;
+pub(crate) const KEYS_START: f32 = 1.1;
 /// When `motion::key_drop` drops its first key: the keys here are moved
 /// to `KEYS_START`.
-const PRESET_KEYS_START: f32 = 4.1;
-const KEY_STEP: f32 = 0.12;
+pub(crate) const PRESET_KEYS_START: f32 = 4.1;
+pub(crate) const KEY_STEP: f32 = 0.12;
 /// The outlines of what changed come when the blocks stand.
 const OUTLINE_START: f32 = 1.6;
 
@@ -325,7 +325,7 @@ pub fn minutes_for(stops: usize) -> u32 {
 /// A dim picture: every box in one dark tone with the cool tint of the
 /// grounds (`tint`), a little lighter for what stands higher, so the
 /// shapes still read (board C1).
-fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
+pub(crate) fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
     let l = match mode {
         ThemeMode::Dark => 0.05 + color.l * 0.28,
         ThemeMode::Light => 0.75 + color.l * 0.2,
@@ -339,7 +339,7 @@ fn dim(color: Hsla, tint: Hsla, mode: ThemeMode) -> Hsla {
 }
 
 /// Moves a command by `by`.
-fn moved(op: DrawOp, by: Pt) -> DrawOp {
+pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
     let at = |p: Pt| point(p.x + by.x, p.y + by.y);
     match op {
         DrawOp::Polygon {
@@ -691,48 +691,25 @@ fn typed_line(
     if input.typed.is_empty() && !typing {
         return;
     }
-    let mut shown = input.typed;
-    let width = |text: &str| measure.width(text, LINE_SIZE, FontWeight::NORMAL, false);
-    while !shown.is_empty() && width(shown) > room - CARET_GAP * 2.0 {
-        let mut chars = shown.chars();
-        chars.next();
-        shown = chars.as_str();
+    let on = caret_on(input.t, input.reduce_motion);
+    let (text, caret) = typing_ops(
+        ops,
+        input.typed,
+        typing && on,
+        at,
+        room,
+        colors.text.opacity(alpha),
+        colors.accent.opacity(alpha),
+        measure,
+    );
+    if text {
+        let last = ops.len() - usize::from(caret);
+        parts.resize(last, Part::Line(2));
     }
-    let top = at.y - LINE_HEIGHT / 2.0;
-    if !shown.is_empty() {
-        ops.push(DrawOp::Text {
-            text: shown.to_string(),
-            at: point(at.x, top),
-            size: LINE_SIZE,
-            line_height: LINE_HEIGHT,
-            color: colors.text.opacity(alpha),
-            weight: FontWeight::NORMAL,
-            mono: false,
-            halo: None,
-            what: Thing::TopLine,
-        });
-        parts.resize(ops.len(), Part::Line(2));
-    }
-    // The caret blinks while the line takes the typing.
-    let on = input.reduce_motion || (input.t * CARET_BLINKS).fract() < 0.6;
-    if typing && on {
-        let x = if shown.is_empty() {
-            at.x
-        } else {
-            at.x + width(shown) + CARET_GAP
-        };
-        ops.push(DrawOp::Rect {
-            bounds: Bounds {
-                origin: point(x, at.y - CARET_HEIGHT / 2.0),
-                size: size(2.0, CARET_HEIGHT),
-            },
-            radius: 0.0,
-            fill: colors.accent.opacity(alpha),
-            border: None,
-            what: Thing::TopLine,
-        });
+    if caret {
         parts.resize(ops.len(), Part::Caret);
     }
+    let top = at.y - LINE_HEIGHT / 2.0;
     if input.nothing_found {
         ops.push(DrawOp::Text {
             text: NOTHING_FOUND.to_string(),
@@ -747,6 +724,68 @@ fn typed_line(
         });
         parts.resize(ops.len(), Part::NothingFound);
     }
+}
+
+/// `true` while a blinking caret shows, `t` seconds after its line
+/// opened: always with less motion.
+pub(crate) fn caret_on(t: f32, reduce_motion: bool) -> bool {
+    reduce_motion || (t * CARET_BLINKS).fract() < 0.6
+}
+
+/// A line that takes typing, at `at` (its left end and middle): the
+/// typed text, only its end when it is longer than `room`, as in a field
+/// that scrolls, and the caret after it when `caret`. No box around it.
+/// Returns whether the text and the caret were drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn typing_ops(
+    ops: &mut Vec<DrawOp>,
+    typed: &str,
+    caret: bool,
+    at: Pt,
+    room: f32,
+    color: Hsla,
+    caret_color: Hsla,
+    measure: &dyn Measure,
+) -> (bool, bool) {
+    let mut shown = typed;
+    let width = |text: &str| measure.width(text, LINE_SIZE, FontWeight::NORMAL, false);
+    while !shown.is_empty() && width(shown) > room - CARET_GAP * 2.0 {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    let top = at.y - LINE_HEIGHT / 2.0;
+    if !shown.is_empty() {
+        ops.push(DrawOp::Text {
+            text: shown.to_string(),
+            at: point(at.x, top),
+            size: LINE_SIZE,
+            line_height: LINE_HEIGHT,
+            color,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+    }
+    if caret {
+        let x = if shown.is_empty() {
+            at.x
+        } else {
+            at.x + width(shown) + CARET_GAP
+        };
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(x, at.y - CARET_HEIGHT / 2.0),
+                size: size(2.0, CARET_HEIGHT),
+            },
+            radius: 0.0,
+            fill: caret_color,
+            border: None,
+            what: Thing::TopLine,
+        });
+    }
+    (!shown.is_empty(), caret)
 }
 
 /// Builds the whole screen.
