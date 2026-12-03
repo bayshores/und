@@ -1221,9 +1221,6 @@ pub struct PartsMode<'a> {
     pub selected: Option<Target>,
     /// The request being followed.
     pub following: Option<Following<'a>>,
-    /// The name of the feature the person just hid: a line says so, and
-    /// a button shows it again.
-    pub hid: Option<&'a str>,
     /// While the picture glides to a new width (the reading panel came or
     /// went), the width it is fitted to.
     pub fit_width: Option<f32>,
@@ -1255,6 +1252,9 @@ pub struct PartsMode<'a> {
     /// A feature being hidden: its ground, and how far it has sunk (0 to
     /// 1). It sinks and fades out.
     pub hiding: Option<(usize, f32)>,
+    /// The name of the feature the person just hid: a line says so, and
+    /// a button shows it again.
+    pub hid: Option<&'a str>,
     /// After a feature was hidden: the picture before, and how far the
     /// other features have come from their old places (0 to 1).
     pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,

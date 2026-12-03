@@ -507,7 +507,6 @@ impl ModeNow {
             can_follow: picture.first_way().is_some(),
             selected: self.selected,
             following,
-            hid: self.hid.as_deref().filter(|_| explained.is_some()),
             fit_width: self
                 .reframe
                 .filter(|_| !reduce_motion)
@@ -570,6 +569,7 @@ impl ModeNow {
                     })
                 }),
             hiding: self.hiding.filter(|_| features.is_some()),
+            hid: self.hid.as_deref().filter(|_| explained.is_some()),
             held_fit: features.and(self.held.as_deref()).map(|pictures| {
                 (
                     pictures,
