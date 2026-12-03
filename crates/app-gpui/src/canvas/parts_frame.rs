@@ -6196,7 +6196,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         match (block, edit.carrying, edit.typing) {
             (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
             (Some(_), false, _) => &[ActionKey::Move],
-            (None, _, Some(_)) => &[ActionKey::KeepName],
+            (None, _, Some(_)) => &[ActionKey::KeepName, ActionKey::PutBack],
             // Under the pointer a click already walks the feature: its
             // buttons are the other two.
             (None, _, None) if hovering => &[ActionKey::Rename, ActionKey::Hide],
@@ -7572,27 +7572,47 @@ fn beside_name_ops(
         }
         x += 5.0;
     }
-    // A refused name, hide or move says why, in place of the keys until
-    // the next key.
+    // A refused name, hide or move says why in warning color; while typing a
+    // name, keep Cancel clickable beside the message so mouse users can exit
+    // rename mode (#532).
+    let mut keys = keys;
+    let mut refused_hull: Option<Vec<Pt>> = None;
     if let Some(refused) = edit.refused {
+        let refused_x = x + BESIDE_GAP;
+        let refused_y = middle - KEY_WORDS_HEIGHT / 2.0;
+        let refused_w = measure.width(refused, KEY_WORDS_SIZE, FontWeight::NORMAL, false);
         ops.push(DrawOp::Text {
             text: refused.to_string(),
-            at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
+            at: point(refused_x, refused_y),
             size: KEY_WORDS_SIZE,
             line_height: KEY_WORDS_HEIGHT,
-            color: colors.text,
+            color: colors.warning,
             weight: FontWeight::NORMAL,
             mono: false,
             halo: None,
             what: Thing::Refused,
         });
-        return Vec::new();
+        if edit.typing.is_none() {
+            return Vec::new();
+        }
+        refused_hull = Some(rect_hull(&Bounds {
+            origin: point(refused_x, refused_y),
+            size: size(refused_w, KEY_WORDS_HEIGHT),
+        }));
+        x = refused_x + refused_w;
+        keys = &[ActionKey::PutBack];
     }
     x += BESIDE_GAP;
     // Each button, as one piece on the line.
     let plans: Vec<ButtonPlan> = keys
         .iter()
-        .map(|&key| ButtonPlan::plain(key, measure))
+        .map(|&key| {
+            if key == ActionKey::PutBack && edit.typing.is_some() {
+                ButtonPlan::new(key, "Cancel".to_string(), measure)
+            } else {
+                ButtonPlan::plain(key, measure)
+            }
+        })
         .collect();
     let pieces: Vec<f32> = plans.iter().map(|plan| plan.width).collect();
     let band = |x: f32, width: f32, middle: f32| Bounds {
@@ -7642,7 +7662,11 @@ fn beside_name_ops(
                         size: size(width, line),
                     }
                 };
-                piece.origin.y >= 0.0 && !obstacles.iter().any(|o| box_meets_outline(&piece, o))
+                piece.origin.y >= 0.0
+                    && !obstacles
+                        .iter()
+                        .chain(refused_hull.iter())
+                        .any(|o| box_meets_outline(&piece, o))
             })
     };
     // First on the name's line, right of it: every piece past anything it
@@ -10062,5 +10086,108 @@ mod tests {
         ];
         assert!(!rect_meets_outline(&at(7.5, 7.5), &diamond));
         assert!(rect_meets_outline(&at(4.0, 4.0), &diamond));
+    }
+
+    #[test]
+    fn renaming_a_feature_shows_clickable_cancel_and_warning_color_on_refusal() {
+        // #532: While typing a feature name, a clickable Cancel button stands
+        // alongside Keep this name; when the typed name is refused, the
+        // refusal message uses warning color and Cancel stays clickable.
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        let (_, picture) = sample::explained("rename-cancel-test", |_| {});
+        let features = picture.features.as_ref().expect("features");
+        let build = |edit: EditView| {
+            build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&features.said),
+                            progress: features::Progress::Shown,
+                        }),
+                        edit: Some(edit),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            )
+        };
+        let typing = build(EditView {
+            ground: 0,
+            typing: Some("old scans"),
+            refused: None,
+            block: None,
+            lift: 0.0,
+            carrying: false,
+        });
+        assert_eq!(
+            said(&typing, Thing::KeyWords(ActionKey::KeepName)),
+            "Keep this name"
+        );
+        assert_eq!(
+            said(&typing, Thing::KeyWords(ActionKey::PutBack)),
+            "Cancel",
+            "typing state shows a Cancel button"
+        );
+        assert!(
+            typing
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::PutBack)),
+            "Cancel button is clickable while typing"
+        );
+        let refused = build(EditView {
+            ground: 0,
+            typing: Some("looking at past scans"),
+            refused: Some("another feature is already called looking at past scans"),
+            block: None,
+            lift: 0.0,
+            carrying: false,
+        });
+        let refused_color = refused
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    color,
+                    what: Thing::Refused,
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .expect("refused text");
+        assert_eq!(
+            refused_color, colors.warning,
+            "refused text uses warning color"
+        );
+        assert_eq!(
+            said(&refused, Thing::KeyWords(ActionKey::KeepName)),
+            "",
+            "Keep this name stays hidden on refusal"
+        );
+        assert_eq!(
+            said(&refused, Thing::KeyWords(ActionKey::PutBack)),
+            "Cancel",
+            "Cancel stays visible on refusal"
+        );
+        assert!(
+            refused
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::PutBack)),
+            "Cancel stays clickable on refusal"
+        );
     }
 }

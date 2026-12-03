@@ -2187,10 +2187,14 @@ mod frames {
             .map(|(key, _)| key)
             .filter(|key| !matches!(key, ActionKey::Exact))
             .collect();
-        assert_eq!(beside, [ActionKey::KeepName]);
+        assert_eq!(beside, [ActionKey::KeepName, ActionKey::PutBack]);
         assert_eq!(
             text_of(&frame, Thing::KeyWords(ActionKey::KeepName))[0].0,
             "Keep this name"
+        );
+        assert_eq!(
+            text_of(&frame, Thing::KeyWords(ActionKey::PutBack))[0].0,
+            "Cancel"
         );
     }
 
