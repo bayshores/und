@@ -144,8 +144,8 @@ jobs:
         id: apt-key
         run: |
           list=$(echo "$GPUI_PACKAGES" | sha256sum | cut -c1-16)
-          echo "prefix=gpui-apt-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
-          echo "key=gpui-apt-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
+          echo "prefix=gpui-apt-emptycheck2-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
+          echo "key=gpui-apt-emptycheck2-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Restore the downloaded packages
         id: apt-cache
         uses: actions/cache/restore@v4
@@ -174,7 +174,6 @@ jobs:
             # A package missing from the kept files makes it fail, and the
             # step then downloads as without a cache.
             mkdir -p ~/gpui-debs/partial
-            rm -f ~/gpui-debs/libxau-dev_*.deb  # Measuring aid: a kept set with a package missing
             if sudo --preserve-env=NEEDRESTART_SUSPEND apt-get install -y --no-install-recommends \
               -o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/dev/null \
               -o Dir::State::Lists=/nonexistent \
