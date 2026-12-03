@@ -269,7 +269,7 @@ impl StackState {
             Some(_) => self.opened.clear(),
             None => {}
         }
-        let started = Instant::now();
+        let started = Instant::now(); // real clock: how long the layout took
         let most = self.settings.max_blocks;
         let mut scene = match (self.settings.stress_faces, self.opened.last()) {
             (Some(faces), _) => stress_scene(faces),
@@ -309,7 +309,7 @@ impl StackState {
                 } else {
                     ""
                 },
-                started.elapsed().as_secs_f64() * 1000.0,
+                started.elapsed().as_secs_f64() * 1000.0, // real clock: how long the layout took
                 bands.join(", "),
                 scene.no_start,
                 100.0 * scene.no_start as f32 / scene.files.max(1) as f32,
@@ -710,7 +710,7 @@ impl FrameLog {
 
     /// Notes one frame. `true` when the wanted number of frames is reached.
     fn record(&mut self, began: Instant, shapes: usize, faces: usize) -> bool {
-        let paint = began.elapsed();
+        let paint = began.elapsed(); // real clock: how long a paint took
         let between = self.last_paint.map(|last| began.duration_since(last));
         self.last_paint = Some(began);
         self.seen += 1;
@@ -1252,7 +1252,7 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
                     painted_at.set(Some(bounds));
-                    let began = Instant::now();
+                    let began = Instant::now(); // real clock: how long a paint took
                     let (shapes, faces) = paint_stack(
                         &scene, camera, bounds, &colors, &marks, &frame, labels, window, cx,
                     );

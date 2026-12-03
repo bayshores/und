@@ -57,3 +57,35 @@ mod tests {
         assert_eq!(since(now() + Duration::from_secs(60)), Duration::ZERO);
     }
 }
+
+#[cfg(test)]
+mod no_real_clock {
+    /// The picture's motion reads `crate::clock` only. An `Instant` made by
+    /// one clock and read by the other never ends in a test (or ends at
+    /// once), so a window test would wait forever. A line that must time
+    /// real work says so with `// real clock:`.
+    #[test]
+    fn the_picture_reads_only_its_own_clock() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for file in [
+            "canvas/parts.rs",
+            "canvas/stack.rs",
+            "views/welcome.rs",
+            "views/welcome/agent_view.rs",
+            "views/welcome/parts_view.rs",
+            "views/welcome/ways_view.rs",
+        ] {
+            let text = std::fs::read_to_string(src.join(file)).unwrap();
+            // Only the app's code: the tests at the end may use either.
+            let code = text.split("\n#[cfg(test)]").next().unwrap();
+            for (n, line) in code.lines().enumerate() {
+                let reads = line.contains("Instant::now()") || line.contains(".elapsed()");
+                assert!(
+                    !reads || line.contains("// real clock:"),
+                    "{file}:{}: use crate::clock::now() or crate::clock::since()",
+                    n + 1
+                );
+            }
+        }
+    }
+}

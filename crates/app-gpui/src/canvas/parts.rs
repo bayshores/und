@@ -1295,15 +1295,15 @@ impl PartsState {
         });
         // The code tray: its drop, its glide and its resizing.
         let tray = self.follow.is_some_and(|follow| {
-            follow.began.elapsed().as_secs_f32() < 1.0
-                || follow.step_at.elapsed().as_secs_f32() < 0.6
+            crate::clock::since(follow.began).as_secs_f32() < 1.0
+                || crate::clock::since(follow.step_at).as_secs_f32() < 0.6
         }) || self
             .tray_left
-            .is_some_and(|(_, _, when)| when.elapsed().as_secs_f32() < 1.0)
+            .is_some_and(|(_, _, when)| crate::clock::since(when).as_secs_f32() < 1.0)
             || self
                 .block_code
                 .as_ref()
-                .is_some_and(|(_, _, when, _)| when.elapsed().as_secs_f32() < 1.0);
+                .is_some_and(|(_, _, when, _)| crate::clock::since(*when).as_secs_f32() < 1.0);
         build
             || idle
             || press
@@ -1603,7 +1603,7 @@ impl PartsState {
             self.leave(false);
             self.tray_left = None;
         }
-        self.block_code = Some((Rc::new(code), 0, Instant::now(), false));
+        self.block_code = Some((Rc::new(code), 0, crate::clock::now(), false));
     }
 
     /// The block whose code shows in the tray, while it shows.
@@ -1620,7 +1620,7 @@ impl PartsState {
         match &mut self.block_code {
             Some((_, _, when, closing)) if !*closing => {
                 *closing = true;
-                *when = Instant::now();
+                *when = crate::clock::now();
                 true
             }
             _ => false,
@@ -2016,7 +2016,7 @@ impl PartsState {
                     (
                         code.clone(),
                         *scroll,
-                        when.elapsed().as_secs_f32(),
+                        crate::clock::since(*when).as_secs_f32(),
                         *closing,
                     )
                 })
