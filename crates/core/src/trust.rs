@@ -111,6 +111,38 @@ pub fn is_read_only(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The sentence und says when a project's map cannot be read as a map:
+/// a file that is not a database, or one that is cut short or damaged.
+pub const BROKEN_MAP: &str = "und's map of this project, in its .und folder, is broken, so und cannot read it. a copy that stopped halfway, a full disk or another program can do that. und can make a new map from the code, but the features, names and notes kept in the old one are lost";
+
+/// The error of a map that cannot be read as a map (`BROKEN_MAP`).
+#[derive(Debug)]
+pub struct BrokenMap;
+
+impl std::fmt::Display for BrokenMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{BROKEN_MAP}. run `{FRESH_COMMAND}` to make a new one")
+    }
+}
+
+impl std::error::Error for BrokenMap {}
+
+/// True when `error` comes from a map file that is not a database, or
+/// one that is damaged, also when SQLite only finds out after opening.
+pub fn is_broken_map(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<BrokenMap>()
+            || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if matches!(
+                        failure.code,
+                        rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+                    )
+            )
+    })
+}
+
 /// The sentence und says when a project's `.und` folder, or a file in it,
 /// is a link to another place.
 pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. delete the .und folder, then run `und scan`";

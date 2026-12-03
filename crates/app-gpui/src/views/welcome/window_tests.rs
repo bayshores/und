@@ -1792,6 +1792,61 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
     });
 }
 
+/// A map that cannot be read as a map (a file that is not a database, and
+/// one cut short) is said in plain words, with a button that makes a new
+/// map; the project then opens.
+#[gpui::test]
+fn a_broken_map_is_said_plainly_and_a_new_one_opens(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings::default(),
+            ThemeMode::Dark,
+            false,
+        ));
+        crate::register_menus(cx);
+    });
+    for (name, cut_short) in [("broken-not-db", false), ("broken-cut", true)] {
+        let project = SampleProject::new(name);
+        let db = und_core::store::Store::default_path(project.path());
+        und_core::scan(&und_core::ScanOptions {
+            root: project.path().to_path_buf(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        if cut_short {
+            let bytes = std::fs::read(&db).unwrap();
+            std::fs::write(&db, &bytes[..bytes.len() / 3]).unwrap();
+        } else {
+            std::fs::write(&db, "these are not the bytes of a map").unwrap();
+        }
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the broken map is said", |window| {
+            window.broken_map.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert_eq!(
+                window.error_message.as_deref(),
+                Some(BROKEN_MAP_TEXT),
+                "{name}"
+            );
+            assert!(window.project.is_none());
+        });
+        window.update(cx, |window, cx| window.make_new_map(cx));
+        wait_for(&window, cx, "the project opens with a new map", |window| {
+            window.project.is_some()
+        });
+        window.read_with(cx, |window, _| {
+            assert!(window.broken_map.is_none() && window.error_message.is_none());
+        });
+    }
+}
+
 /// Another project opened over an open one (from the Projects list, with
 /// Open Folder, or by a drop): while it is read, a strip above the open
 /// project says which project is being read and how far along it is.

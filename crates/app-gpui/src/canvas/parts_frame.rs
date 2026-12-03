@@ -4996,8 +4996,33 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // File names beside the slabs, below the corner farthest left, or
-    // where no block or bridge covers them.
+    // where no block or bridge covers them. On a crowded ground a name
+    // that would cover a name already there, or the ground's own name, is
+    // left out (its blocks still say what they are).
     let outlines = box_outlines(scene, &view);
+    let mut name_room: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| matches!(op.what(), Thing::BlockName(_)))
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+    // The notes' sentences, placed already, keep their room too.
+    for plan in &plans {
+        let (w, h) = plan.laid.size();
+        name_room.push(Bounds {
+            origin: note_origin(plan.text_at, plan.on_left, plan.laid.width),
+            size: size(w, h),
+        });
+    }
+    for (g, name) in words.grounds.iter().enumerate() {
+        if let Some(at) = ground_name_at(scene, &view, g) {
+            let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+            name_room.push(Bounds {
+                origin: at,
+                size: size(width, GROUND_NAME_HEIGHT),
+            });
+        }
+    }
+    let mut file_names: Vec<Bounds<f32>> = Vec::new();
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
             // A file whose one block stands for the whole file already
@@ -5021,6 +5046,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
             let place = file_name_place(&corners, width, &outlines);
+            let bounds = Bounds {
+                origin: place,
+                size: size(width, 18.0),
+            };
+            if name_room
+                .iter()
+                .chain(file_names.iter())
+                .any(|other| overlaps(&bounds, other, 0.0))
+            {
+                continue;
+            }
+            file_names.push(bounds);
             ops.push(DrawOp::Text {
                 text: name.clone(),
                 at: place,
@@ -5449,7 +5486,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let alpha = if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+            // Under the headline: after its words have come.
+            crate::anim::ease_out_cubic(span(t, crate::anim::motion::TOP_LINE_WORDS.end, 0.4))
         };
         text_ops(
             &mut ops,
@@ -5468,7 +5506,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let alpha = if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, 0.6, 0.4))
+            // Under the headline: after its words have come.
+            crate::anim::ease_out_cubic(span(t, crate::anim::motion::TOP_LINE_WORDS.end, 0.4))
         };
         text_ops(
             &mut ops,
@@ -7617,6 +7656,110 @@ mod tests {
             },
         };
         build_frame(&input, &CharMeasure)
+    }
+
+    /// A web app of many files and its server, as on a big project.
+    fn many_files() -> PartsPicture {
+        static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
+        PICTURE
+            .get_or_init(|| {
+                let count = 36;
+                let mut owned: Vec<(String, String)> = Vec::new();
+                for n in 0..count {
+                    let next = if n + 1 < count {
+                        format!("import {{ step{} }} from './Step{}';\n\n", n + 1, n + 1)
+                    } else {
+                        "import { send } from './api';\n\n".to_string()
+                    };
+                    let body = if n + 1 < count {
+                        format!("  return step{}();\n", n + 1)
+                    } else {
+                        "  return send();\n".to_string()
+                    };
+                    owned.push((
+                        format!("src/Step{n}.tsx"),
+                        format!("{next}export function step{n}() {{\n{body}}}\n"),
+                    ));
+                }
+                let mut api = String::from(
+                    "export async function send() {\n  const answer = await fetch('/api/items', { method: 'POST' });\n  return answer.json();\n}\n\n",
+                );
+                api.push_str("export async function list() {\n  const answer = await fetch('/api/items');\n  return answer.json();\n}\n");
+                let main = "import { step0 } from './Step0';\nimport { list } from './api';\n\nexport async function start() {\n  await list();\n  await step0();\n}\n\nstart();\n";
+                let mut files: Vec<(&str, &str)> = vec![
+                    ("package.json", "{ \"name\": \"many-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n"),
+                    ("src/main.tsx", main),
+                    ("src/api.ts", api.as_str()),
+                    ("backend/pyproject.toml", "[project]\nname = \"many-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n"),
+                    ("backend/app/__init__.py", ""),
+                    ("backend/app/main.py", "from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.post(\"/api/items\")\ndef add_item():\n    return {}\n\n@app.get(\"/api/items\")\ndef list_items():\n    return []\n"),
+                ];
+                for (path, text) in &owned {
+                    files.push((path.as_str(), text.as_str()));
+                }
+                sample::picture_of("many-files", &[&files]).1
+            })
+            .clone()
+    }
+
+    #[test]
+    fn on_a_ground_of_many_files_no_file_name_covers_a_name_or_a_note() {
+        let picture = many_files();
+        let files: usize = picture.scene.grounds.iter().map(|g| g.slabs.len()).sum();
+        assert!(files >= 12, "{files} files are drawn");
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let boxes = |what: fn(Thing) -> bool| -> Vec<(String, Bounds<f32>)> {
+                frame
+                    .ops
+                    .iter()
+                    .filter(|op| what(op.what()))
+                    .filter_map(|op| match op {
+                        DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                            op_bounds(op, &measure).map(|b| (text.clone(), b))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let files = boxes(|what| matches!(what, Thing::FileName(_)));
+            assert!(!files.is_empty(), "{room:?}: some file names");
+            let others = boxes(|what| {
+                matches!(
+                    what,
+                    Thing::BlockName(_) | Thing::GroundName(_) | Thing::Note(_)
+                )
+            });
+            for (i, (a, ab)) in files.iter().enumerate() {
+                for (b, bb) in &files[i + 1..] {
+                    assert!(!overlaps(ab, bb, 0.0), "{room:?}: {a} on {b}");
+                }
+                for (b, bb) in &others {
+                    assert!(!overlaps(ab, bb, 0.0), "{room:?}: {a} on {b}");
+                }
+            }
+        }
     }
 
     /// A web app with many requests to long routes in a few files, and its
