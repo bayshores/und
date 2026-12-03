@@ -312,7 +312,9 @@ pub fn scan_until_stopped(
         return Err(ScanStopped.into());
     }
     progress(ScanProgress::Saving);
+    let before = store.home_places()?;
     store.save_scan(&to_save, &removed, &graph)?;
+    store.settle_home(&root, &before)?;
 
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     let code_files = project_files

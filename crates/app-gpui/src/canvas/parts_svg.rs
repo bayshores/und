@@ -701,6 +701,7 @@ mod tests {
                 can_follow: true,
                 foreign: false,
                 fresh_asked: false,
+                from_folder: None,
                 selected: None,
                 following: following(moment),
                 walk_changed: None,
