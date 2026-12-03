@@ -1156,6 +1156,9 @@ fn run_rehearse(
     seed: Option<u64>,
     as_json: bool,
 ) -> Result<()> {
+    if count == 0 {
+        bail!("ask for at least 1 question, like `und rehearse --count 5`");
+    }
     use std::io::{BufRead, IsTerminal, Write};
 
     let root = path

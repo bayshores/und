@@ -11,6 +11,7 @@
 mod agents_note;
 mod closed_pipe;
 mod common;
+mod error_sentences;
 mod explain;
 mod explain_edits;
 mod foreign_map;
