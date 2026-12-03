@@ -512,7 +512,28 @@ pub(crate) mod tests {
     }
 
     /// The picture of the tool in `root`, scanned, by the app's own way.
+    /// Each folder is scanned once per test run: scanning `und` itself
+    /// took about 2.5 s, and many tests ask for the same pictures. A
+    /// folder made for one test has a name of its own, so it is never
+    /// mixed up with another.
     pub(crate) fn picture_of(root: &Path, name: &str) -> PartsPicture {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        type Once = Arc<OnceLock<PartsPicture>>;
+        static SCANNED: OnceLock<Mutex<HashMap<(PathBuf, String), Once>>> = OnceLock::new();
+        let once: Once = SCANNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry((root.to_path_buf(), name.to_string()))
+            .or_default()
+            .clone();
+        // Outside the lock of the list: two different folders are scanned
+        // side by side, two asks for one folder wait for one scan.
+        once.get_or_init(|| scan_picture(root, name)).clone()
+    }
+
+    fn scan_picture(root: &Path, name: &str) -> PartsPicture {
         let db = unique(name).with_extension("db");
         scan(&ScanOptions {
             root: root.to_path_buf(),
