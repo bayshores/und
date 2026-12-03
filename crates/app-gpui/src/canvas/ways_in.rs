@@ -667,6 +667,8 @@ fn key_button(
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
         lens_what: Thing::TopLine,
+        light: crate::canvas::draw::button::ButtonLight::REST,
+        stretch: 0.0,
     };
     button_commands(ops, Some(under), &look, at.0, at.1, arrival, measure);
     width

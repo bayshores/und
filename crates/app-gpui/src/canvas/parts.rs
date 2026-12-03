@@ -21,6 +21,7 @@ use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
@@ -388,6 +389,10 @@ pub struct ModeNow {
     pub buttons: Vec<(ActionKey, ButtonBeat)>,
     /// The feature the pointer is on (`PartsState::hover_feature`).
     pub hover_feature: Option<usize>,
+    /// How far its buttons have grown out of their drop (`None`: fully).
+    pub hover_morph: Option<f32>,
+    /// The light and the parallax (`PartsState::glass_now`).
+    pub glass: Glass,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -541,6 +546,8 @@ impl ModeNow {
                 .map(|commands| &commands.pages[commands.page].said),
             buttons: &self.buttons,
             hover_feature: self.hover_feature,
+            hover_morph: self.hover_morph,
+            glass: self.glass,
         }
     }
 
@@ -575,6 +582,38 @@ struct Follow {
     y: Spring,
 }
 
+/// How the light on the glass and its parallax trail the pointer.
+#[derive(Default)]
+struct GlassSmooth {
+    at: Pt,
+    presence: f32,
+    parallax: Pt,
+    last: Option<Instant>,
+}
+
+/// The two buttons of a hovered feature growing out of one drop of glass,
+/// and merging back into it when the pointer leaves.
+#[derive(Default)]
+struct MorphState {
+    /// The feature whose buttons they are while they show.
+    feature: Option<usize>,
+    /// Whether they grow (the pointer is on the name) or shrink back.
+    entering: bool,
+    /// When that began, in `PartsState::now_ms`, and how far they had
+    /// grown then.
+    since: Ms,
+    from: f32,
+}
+
+/// How long the buttons of a hovered name stay after the pointer left
+/// their corridor.
+const HOVER_GRACE: Duration = Duration::from_millis(300);
+/// How long the buttons take to grow out of the drop and back.
+const MORPH_MS: f32 = 260.0;
+/// How the light trails the pointer, and the parallax (seconds).
+const LIGHT_TRAIL: f32 = 0.12;
+const PARALLAX_TRAIL: f32 = 0.2;
+
 /// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
 pub struct PartsMemo {
@@ -592,6 +631,8 @@ pub struct PartsMemo {
     /// The actions of the last frame that could not be done: their
     /// buttons were dim.
     pub cannot: Vec<ActionKey>,
+    /// The corridor of the feature hovered in the last frame (`Frame::hover_hull`).
+    pub hover_hull: Option<(usize, Bounds<f32>)>,
 }
 
 impl PartsMemo {
@@ -698,6 +739,16 @@ pub struct PartsState {
     buttons: ButtonTracker<ActionKey>,
     /// Where the tracker's clock starts.
     clock: Instant,
+    /// The light and the parallax as they trail the pointer.
+    glass_state: RefCell<GlassSmooth>,
+    /// How far the buttons of the hovered feature have grown from their
+    /// drop.
+    morph_state: RefCell<MorphState>,
+    /// `true` while either still moves, after the last frame.
+    glass_moves: Cell<bool>,
+    /// Since when the pointer has been outside the corridor of the
+    /// hovered feature (`hover_active`).
+    hover_out: Cell<Option<Instant>>,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
@@ -771,6 +822,10 @@ impl PartsState {
             press: None,
             buttons: ButtonTracker::new(),
             clock: Instant::now(),
+            glass_state: RefCell::new(GlassSmooth::default()),
+            morph_state: RefCell::new(MorphState::default()),
+            glass_moves: Cell::new(false),
+            hover_out: Cell::new(None),
             memo: Rc::new(RefCell::new(PartsMemo::default())),
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
@@ -1115,6 +1170,7 @@ impl PartsState {
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
         let buttons = self.buttons.moving(self.now_ms());
+        let glass = self.glass_moves.get();
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
                 && follow.came_from.is_some()
@@ -1124,6 +1180,7 @@ impl PartsState {
             || idle
             || press
             || buttons
+            || glass
             || step
             || self.reframe_share().is_some()
             || self.glide_running()
@@ -1587,6 +1644,11 @@ impl PartsState {
     /// What is chosen now, for the painter: it holds no borrow, so it can
     /// go into the paint step.
     pub fn mode_now(&self) -> ModeNow {
+        // The light first: it says whether anything still moves.
+        let glass = self.glass_now();
+        // The feature the pointer is on, or travelling to the buttons of.
+        let on = self.hover_active();
+        let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
             selected: self.selected,
             by_feature: self.by_feature,
@@ -1629,15 +1691,169 @@ impl PartsState {
             buttons: self
                 .buttons
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
-            // Only while the pointer is still on the name or beside it.
-            hover_feature: self.hover_feature.filter(|_| {
-                matches!(
-                    self.pointed,
-                    Some(Target::Feature(_))
-                        | Some(Target::Key(ActionKey::Rename | ActionKey::Hide))
-                )
-            }),
+            hover_feature,
+            hover_morph,
+            glass,
         }
+    }
+
+    /// The light and the parallax now: the pointer's place trails the
+    /// pointer over about 120 ms and the parallax over 200 ms. With
+    /// Motion: Less the light stays at rest and nothing moves.
+    pub fn glass_now(&self) -> Glass {
+        let reduce = crate::platform::reduce_motion_enabled();
+        let mut st = self.glass_state.borrow_mut();
+        let now = Instant::now();
+        let dt = st
+            .last
+            .map_or(1.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
+        st.last = Some(now);
+        let memo = self.memo.borrow();
+        let origin = memo.origin.unwrap_or(point(0.0, 0.0));
+        let room = memo.room.unwrap_or((1424.0, 838.0));
+        let target = self
+            .pointer
+            .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y));
+        let k = |tau: f32| 1.0 - (-dt / tau).exp();
+        let was = st.presence;
+        let want = if target.is_some() && !reduce {
+            1.0
+        } else {
+            0.0
+        };
+        if let Some(t) = target {
+            // The light is not carried across the picture from the last
+            // place when the pointer comes back: it starts there.
+            st.at = if was < 0.02 {
+                t
+            } else {
+                point(
+                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL),
+                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL),
+                )
+            };
+        }
+        st.presence += (want - st.presence) * k(LIGHT_TRAIL);
+        let aim = match target {
+            Some(t) if !reduce => point(
+                -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
+                -((t.y - room.1 / 2.0) / (room.1 / 2.0)).clamp(-1.0, 1.0),
+            ),
+            _ => point(0.0, 0.0),
+        };
+        st.parallax = point(
+            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL),
+            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL),
+        );
+        let moving = !reduce
+            && ((st.presence - want).abs() > 0.01
+                || (st.parallax.x - aim.x).abs() > 0.002
+                || (st.parallax.y - aim.y).abs() > 0.002
+                || target.is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 0.3));
+        self.glass_moves.set(moving);
+        Glass {
+            at: st.at,
+            presence: if reduce { 0.0 } else { st.presence },
+            parallax: if reduce { point(0.0, 0.0) } else { st.parallax },
+        }
+    }
+
+    /// The feature the pointer is on, on its buttons, or in the corridor
+    /// between them (its name, the gap and the buttons together): it stays
+    /// the hovered one for `HOVER_GRACE` after the pointer left the
+    /// corridor, so the buttons are still there when the pointer reaches
+    /// them.
+    fn hover_active(&self) -> Option<usize> {
+        let g = self.hover_feature?;
+        let inside = matches!(
+            self.pointed,
+            Some(Target::Feature(_) | Target::Key(ActionKey::Rename | ActionKey::Hide))
+        ) || {
+            let memo = self.memo.borrow();
+            match (self.pointer, memo.origin, memo.hover_hull) {
+                (Some(p), Some(origin), Some((hg, hull))) if hg == g => {
+                    let (x, y) = (f32::from(p.x) - origin.x, f32::from(p.y) - origin.y);
+                    x >= hull.origin.x
+                        && x <= hull.origin.x + hull.size.width
+                        && y >= hull.origin.y
+                        && y <= hull.origin.y + hull.size.height
+                }
+                _ => false,
+            }
+        };
+        if inside {
+            self.hover_out.set(None);
+            return Some(g);
+        }
+        let since = self.hover_out.get().unwrap_or_else(|| {
+            let now = Instant::now();
+            self.hover_out.set(Some(now));
+            now
+        });
+        let waiting = since.elapsed() < HOVER_GRACE;
+        if waiting {
+            self.glass_moves.set(true);
+        }
+        waiting.then_some(g)
+    }
+
+    /// The feature whose buttons show beside its name now, and how far
+    /// they have grown out of their drop of glass (`None`: they stand
+    /// there). They grow with a spring when the pointer comes onto the
+    /// name and merge back when it leaves.
+    fn morph_now(&self, on: Option<usize>) -> (Option<usize>, Option<f32>) {
+        if crate::platform::reduce_motion_enabled() {
+            return (on, None);
+        }
+        let now = self.now_ms();
+        let mut st = self.morph_state.borrow_mut();
+        let value = |st: &MorphState| -> f32 {
+            let x = ((now - st.since) as f32 / MORPH_MS).max(0.0);
+            if st.entering {
+                if x >= 1.0 {
+                    1.0
+                } else {
+                    // A spring: it goes a little past 1 once, then settles.
+                    st.from
+                        + (1.0 - st.from)
+                            * (1.0 - (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x))
+                }
+            } else {
+                st.from * (1.0 - ease_out_cubic(x))
+            }
+        };
+        let current = if st.feature.is_some() {
+            value(&st)
+        } else {
+            0.0
+        };
+        match (on, st.feature) {
+            (Some(g), feature) if feature != Some(g) || !st.entering => {
+                st.from = if feature == Some(g) { current } else { 0.0 };
+                st.feature = Some(g);
+                st.entering = true;
+                st.since = now;
+            }
+            (None, Some(_)) if st.entering => {
+                st.from = current;
+                st.entering = false;
+                st.since = now;
+            }
+            _ => {}
+        }
+        let current = if st.feature.is_some() {
+            value(&st)
+        } else {
+            0.0
+        };
+        let settled_in = st.entering && (now - st.since) as f32 >= MORPH_MS;
+        let settled_out = !st.entering && (now - st.since) as f32 >= MORPH_MS;
+        if settled_out {
+            st.feature = None;
+        }
+        let animating = st.feature.is_some() && !settled_in;
+        self.glass_moves.set(self.glass_moves.get() || animating);
+        (st.feature, animating.then_some(current))
     }
 
     /// The tracker's clock, in milliseconds.
@@ -1783,11 +1999,18 @@ impl PartsState {
             let under = self.target_at(position);
             let changed = under != self.pointed;
             self.pointed = under;
-            self.hover_feature = match under {
-                Some(Target::Feature(g)) => Some(g),
-                Some(Target::Key(ActionKey::Rename | ActionKey::Hide)) => self.hover_feature,
-                _ => None,
-            };
+            // On a name or on its buttons the feature is the hovered one;
+            // anywhere else it stays until the pointer has been out of its
+            // corridor for `HOVER_GRACE` (`hover_active`).
+            if let Some(Target::Feature(g)) = under {
+                self.hover_feature = Some(g);
+            }
+            if matches!(
+                under,
+                Some(Target::Feature(_) | Target::Key(ActionKey::Rename | ActionKey::Hide))
+            ) {
+                self.hover_out.set(None);
+            }
             let over = match under {
                 Some(Target::Key(key)) => Some(key),
                 _ => None,
@@ -1796,7 +2019,8 @@ impl PartsState {
             let rm = crate::platform::reduce_motion_enabled();
             // Pointing at a button, or leaving it, starts its light.
             let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
-            return changed || lights || self.buttons.moving(now);
+            // The light and the parallax follow the pointer.
+            return changed || lights || self.buttons.moving(now) || !rm;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;

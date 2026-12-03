@@ -33,7 +33,7 @@ use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::draw::Faces;
 use crate::canvas::parts_buttons::{
-    button_ops, ButtonPlan, ButtonsNow, GAP as BUTTON_GAP, ROW_ABOVE, ROW_BELOW,
+    blob_ops, button_ops, ButtonPlan, ButtonsNow, Glass, GAP as BUTTON_GAP, ROW_ABOVE, ROW_BELOW,
 };
 use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
@@ -1197,6 +1197,12 @@ pub struct PartsMode<'a> {
     /// it: on the picture by feature its name lights and its buttons
     /// (rename, hide) show, as for a chosen feature.
     pub hover_feature: Option<usize>,
+    /// How far the two buttons of the hovered feature have grown out of
+    /// their one drop of glass, 0 (the drop) to 1 (two circles), a little
+    /// more while they spring. `None`: they stand there.
+    pub hover_morph: Option<f32>,
+    /// The light and the parallax of the glass.
+    pub glass: Glass,
 }
 
 /// The selected feature as the frame draws it.
@@ -1230,6 +1236,10 @@ pub struct Frame {
     pub carry: Option<CarryPlace>,
     /// The actions shown that cannot be done now: their buttons are dim.
     pub cannot: Vec<ActionKey>,
+    /// While a feature's name is hovered: the feature and the corridor from
+    /// its name over the gap to its two buttons, where the pointer keeps
+    /// them shown.
+    pub hover_hull: Option<(usize, Bounds<f32>)>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -3863,6 +3873,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             pointed,
             carry: None,
             cannot,
+            hover_hull: None,
         };
     };
 
@@ -4041,6 +4052,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             pointed,
             carry: None,
             cannot,
+            hover_hull: None,
         };
     }
 
@@ -4735,6 +4747,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         cannot: &cannot,
         press,
         reduce_motion: rm,
+        glass: mode.glass,
     };
     // A button that has not arrived yet is not there to click.
     let mut unseen: Vec<ActionKey> = Vec::new();
@@ -4905,6 +4918,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // it will stand, where it covers no name and its keys have room.
     let lifted = edit.and_then(|edit| Some((edit.block?, edit)));
     let mut carry_place: Option<CarryPlace> = None;
+    let mut hover_hull: Option<(usize, Bounds<f32>)> = None;
     type Spot = ((Vec<f32>, f32), Vec<Bounds<f32>>);
     let mut beside: Option<(Bounds<f32>, Option<BlockRef>, Option<Spot>)> = None;
     let keys_of = |block: Option<BlockRef>, edit: EditView| -> &'static [ActionKey] {
@@ -5178,6 +5192,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             Some((spot, under)) => (Some(spot), under),
             None => (None, Vec::new()),
         };
+        let mut row = None;
         let mut covered = beside_name_ops(
             &mut ops,
             &mut hits,
@@ -5190,11 +5205,31 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             width_now,
             colors,
             &buttons_now,
+            mode.hover_morph.filter(|_| hovering && block.is_none()),
+            &mut row,
             t,
             rm,
             measure,
         );
         covered.extend(under);
+        // The hovered feature's corridor: its name, the gap and both
+        // buttons together, with a margin, so that the pointer can travel
+        // from the name to them without losing them.
+        if hovering && block.is_none() {
+            if let Some(row) = row {
+                let hull = union(&name, &row);
+                hover_hull = Some((
+                    edit.ground,
+                    Bounds {
+                        origin: point(hull.origin.x - HULL_MARGIN, hull.origin.y - HULL_MARGIN),
+                        size: size(
+                            hull.size.width + 2.0 * HULL_MARGIN,
+                            hull.size.height + 2.0 * HULL_MARGIN,
+                        ),
+                    },
+                ));
+            }
+        }
         // What the keys still lie over steps back, so they read clearly.
         if !covered.is_empty() {
             // A block steps back whole, with its name.
@@ -5226,6 +5261,35 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 {
                     *op = fade_op(op.clone(), UNDER_KEYS);
                 }
+            }
+        }
+    }
+
+    // The foreground floats a little over the picture: the glass and the
+    // top line and notes move against it with the pointer's place in the
+    // window (the buttons themselves were drawn moved; their click boxes
+    // move with them).
+    let glass = if rm { Glass::default() } else { mode.glass };
+    let (text_by, button_by) = (glass.text_shift(), glass.button_shift());
+    if text_by.x != 0.0 || text_by.y != 0.0 {
+        for op in &mut ops {
+            if let DrawOp::Text {
+                at,
+                what: Thing::TopLine | Thing::Note(_),
+                ..
+            } = op
+            {
+                *at = point(at.x + text_by.x, at.y + text_by.y);
+            }
+        }
+    }
+    if button_by.x != 0.0 || button_by.y != 0.0 {
+        for hit in &mut hits {
+            if matches!(hit.target, Target::Key(_)) {
+                hit.area.origin = point(
+                    hit.area.origin.x + button_by.x,
+                    hit.area.origin.y + button_by.y,
+                );
             }
         }
     }
@@ -5305,7 +5369,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             });
             ops.push(DrawOp::Text {
                 text: says.to_string(),
-                at,
+                at: point(at.x + button_by.x, at.y + button_by.y),
                 size: HINT_SIZE,
                 line_height: HINT_LINE,
                 color: colors.text,
@@ -5325,6 +5389,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         pointed,
         carry: carry_place,
         cannot,
+        hover_hull,
     }
 }
 
@@ -5753,6 +5818,8 @@ const BESIDE_PAD: f32 = 6.0;
 /// What the keys next to a name lie over is drawn at this share of its
 /// opacity.
 const UNDER_KEYS: f32 = 0.22;
+/// The margin round the corridor from a hovered name to its buttons.
+const HULL_MARGIN: f32 = 14.0;
 /// The words by the pointer that tell what a click does: their size, their
 /// line, and where they start from the pointer.
 const HINT_SIZE: f32 = 12.0;
@@ -6018,6 +6085,8 @@ fn beside_name_ops(
     room: f32,
     colors: &PartsColors,
     now: &ButtonsNow,
+    morph: Option<f32>,
+    buttons_box: &mut Option<Bounds<f32>>,
     t: f32,
     rm: bool,
     measure: &dyn Measure,
@@ -6176,6 +6245,45 @@ fn beside_name_ops(
         }
         None => places,
     };
+    // Where the buttons stand, for the corridor the pointer may travel in.
+    *buttons_box = plans
+        .iter()
+        .zip(&places)
+        .map(|(plan, &x)| band(x, plan.width, middle))
+        .reduce(|a, b| union(&a, &b));
+    // Rename and hide of a hovered name grow out of one drop of glass at
+    // the name's end and split into their two circles, and merge back into
+    // it when the pointer leaves.
+    if let (Some(m), [first, second], [x0, x1]) = (morph, &plans[..], &places[..]) {
+        let ease = |from: f32, to: f32, v: f32| {
+            let k = ((v - from) / (to - from)).clamp(0.0, 1.0);
+            k * k * (3.0 - 2.0 * k)
+        };
+        let apart = x1 - x0;
+        let grown = m.clamp(0.0, 1.0);
+        // The drop stretches into a capsule as wide as both circles, then
+        // gives way to them.
+        let blob_width = first.width + apart * grown;
+        let blob = ease(0.0, 0.2, m) * (1.0 - ease(0.8, 1.0, m));
+        if blob > 0.0 {
+            blob_ops(ops, first.key, blob_width, *x0, middle, blob, now, measure);
+        }
+        let circles = ease(0.7, 1.0, m);
+        if circles > 0.0 {
+            for (plan, &x) in [first, second].into_iter().zip([x0, x1]) {
+                // The second circle goes a little past its place with the
+                // spring, and back.
+                let at = x0 + (x - x0) * m.max(0.0);
+                button_ops(ops, plan, at, middle, (circles, 0.0), now, measure);
+            }
+        }
+        if m >= 0.3 {
+            for (plan, &x) in plans.iter().zip(&places) {
+                hits.push(plan.hit(x, middle));
+            }
+        }
+        return covered;
+    }
     for (plan, &x) in plans.iter().zip(&places) {
         button_ops(ops, plan, x, middle, (1.0, 0.0), now, measure);
         hits.push(plan.hit(x, middle));
@@ -6812,6 +6920,8 @@ mod tests {
                 commands: None,
                 buttons: &[],
                 hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             },
         };
         build_frame(&input, &CharMeasure)
@@ -7423,6 +7533,163 @@ mod tests {
         assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
     }
 
+    /// The idle frame with `glass` on it.
+    fn frame_with_glass(picture: &PartsPicture, glass: Glass, rm: bool) -> Frame {
+        let colors = colors();
+        let input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: (1424.0, 838.0),
+            t: 30.0,
+            reduce_motion: rm,
+            pointer: None,
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                glass,
+                ..PartsMode::default()
+            },
+        };
+        build_frame(&input, &CharMeasure)
+    }
+
+    #[test]
+    fn the_pointers_place_moves_the_foreground_a_few_pixels_and_the_picture_not_at_all() {
+        let picture = picture();
+        let still = frame_with_glass(&picture, Glass::default(), false);
+        let moved = frame_with_glass(
+            &picture,
+            Glass {
+                parallax: point(1.0, -1.0),
+                ..Glass::default()
+            },
+            false,
+        );
+        assert_eq!(still.ops.len(), moved.ops.len());
+        let (mut buttons, mut lines, mut picture_ops) = (0, 0, 0);
+        for (a, b) in still.ops.iter().zip(&moved.ops) {
+            match (a, b) {
+                (DrawOp::Button { drawing: da, .. }, DrawOp::Button { drawing: db, .. }) => {
+                    buttons += 1;
+                    let (oa, ob) = (da.ring.bounds.origin, db.ring.bounds.origin);
+                    assert!((ob.x - oa.x - 4.0).abs() < 1e-3 && (ob.y - oa.y + 4.0).abs() < 1e-3);
+                }
+                (DrawOp::Text { at: pa, what, .. }, DrawOp::Text { at: pb, .. })
+                    if *what == Thing::TopLine =>
+                {
+                    lines += 1;
+                    assert!((pb.x - pa.x - 2.0).abs() < 1e-3 && (pb.y - pa.y + 2.0).abs() < 1e-3);
+                }
+                (
+                    DrawOp::Polygon {
+                        points: pa,
+                        what: Thing::Block(_) | Thing::Ground(_) | Thing::Slab(_),
+                        ..
+                    },
+                    DrawOp::Polygon { points: pb, .. },
+                ) => {
+                    picture_ops += 1;
+                    assert_eq!(pa, pb, "the picture does not move");
+                }
+                _ => {}
+            }
+        }
+        assert!(buttons >= 3 && lines >= 1 && picture_ops >= 20);
+        // The click boxes move with the glass.
+        for (a, b) in still.hits.iter().zip(&moved.hits) {
+            if matches!(a.target, Target::Key(_)) {
+                assert!((b.area.origin.x - a.area.origin.x - 4.0).abs() < 1e-3);
+            }
+        }
+        // With Motion: Less nothing moves.
+        let calm = frame_with_glass(
+            &picture,
+            Glass {
+                parallax: point(1.0, -1.0),
+                presence: 1.0,
+                at: point(10.0, 10.0),
+            },
+            true,
+        );
+        let rest = frame_with_glass(&picture, Glass::default(), true);
+        for (a, b) in rest.ops.iter().zip(&calm.ops) {
+            if let (DrawOp::Button { drawing: da, .. }, DrawOp::Button { drawing: db, .. }) = (a, b)
+            {
+                assert_eq!(da.ring.bounds, db.ring.bounds);
+                assert_eq!(da.rim, db.rim, "the light stays at rest with Motion: Less");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rim_light_sits_on_the_side_of_the_button_nearest_the_pointer() {
+        let picture = picture();
+        let button_at = |frame: &Frame| {
+            frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Button { drawing, .. } => Some((drawing.center, drawing.rim.clone())),
+                    _ => None,
+                })
+                .expect("a button")
+        };
+        let at_rest = frame_with_glass(&picture, Glass::default(), false);
+        let (center, _) = button_at(&at_rest);
+        let brightest = |glass: Glass| {
+            let frame = frame_with_glass(&picture, glass, false);
+            let (center, rim) = button_at(&frame);
+            let best = rim
+                .iter()
+                .max_by(|a, b| a.1.a.total_cmp(&b.1.a))
+                .expect("a rim");
+            let p = best.0[0];
+            (p.x - center.x, p.y - center.y)
+        };
+        let right = brightest(Glass {
+            at: point(center.x + 80.0, center.y),
+            presence: 1.0,
+            parallax: point(0.0, 0.0),
+        });
+        let below = brightest(Glass {
+            at: point(center.x, center.y + 80.0),
+            presence: 1.0,
+            parallax: point(0.0, 0.0),
+        });
+        let rest = brightest(Glass::default());
+        assert!(right.0 > 5.0, "{right:?}");
+        assert!(below.1 > 5.0, "{below:?}");
+        assert!(
+            rest.0 < 0.0 && rest.1 < 0.0,
+            "at rest from the top left: {rest:?}"
+        );
+    }
+
+    #[test]
+    fn no_test_forgets_the_cost_of_the_glass() {
+        // A frame with every kind of glass on it stays under 2 ms in a
+        // release build; the debug build is only checked to be sane.
+        let picture = picture();
+        let glass = Glass {
+            at: point(300.0, 700.0),
+            presence: 1.0,
+            parallax: point(0.6, -0.4),
+        };
+        let mut best = f64::MAX;
+        for _ in 0..30 {
+            let at = Instant::now();
+            let frame = frame_with_glass(&picture, glass, false);
+            best = best.min(at.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(frame);
+        }
+        eprintln!("a frame with all the glass on: {best:.3} ms");
+        let limit = if cfg!(debug_assertions) { 40.0 } else { 2.0 };
+        assert!(best < limit, "a frame took {best:.2} ms");
+    }
+
     #[test]
     fn no_note_dot_covers_a_name() {
         let picture = picture();
@@ -7617,6 +7884,7 @@ mod tests {
                     pointed: None,
                     carry: None,
                     cannot: Vec::new(),
+                    hover_hull: None,
                 };
                 let stop = &way.stops[at];
                 assert_eq!(

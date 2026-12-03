@@ -42,7 +42,24 @@ pub const SQUASH: f32 = 0.05;
 /// A hit box reaches this far above and below the button.
 pub const HIT_REACH: f32 = 4.0;
 /// Where the light comes from: up and to the left.
-const LIGHT: (f32, f32) = (-0.5, -0.866);
+pub const LIGHT: (f32, f32) = (-0.5, -0.866);
+
+/// Where the light on the glass comes from, and how strong it is: at rest
+/// from the top left, and turned toward the pointer when it is near.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonLight {
+    /// The direction toward the light, a unit vector.
+    pub dir: (f32, f32),
+    /// 1 at rest, more near the pointer.
+    pub boost: f32,
+}
+
+impl ButtonLight {
+    pub const REST: ButtonLight = ButtonLight {
+        dir: LIGHT,
+        boost: 1.0,
+    };
+}
 
 /// The colors of the buttons, from the screen's own.
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +141,12 @@ pub struct ButtonSpec {
     /// place it still is.
     pub opacity: f32,
     pub drop_px: f32,
+    /// Where the light comes from now (`ButtonLight::REST` with Motion:
+    /// Less).
+    pub light: ButtonLight,
+    /// How far a pressed button stretches along its width, as a share of
+    /// it, anchored at its left edge (it leads that way).
+    pub stretch: f32,
 }
 
 /// A rounded shape with a vertical gradient, top color to bottom color.
@@ -251,8 +274,8 @@ fn outline_of(bounds: Bounds<f32>) -> Vec<(Pt, f32)> {
 /// How bright the rim is where the outward normal has angle `theta`: a
 /// strong highlight toward the light (top left), a faint one opposite it
 /// (bottom right), and a little all round.
-fn rim_light(theta: f32) -> f32 {
-    let toward = theta.cos() * LIGHT.0 + theta.sin() * LIGHT.1;
+fn rim_light(theta: f32, dir: (f32, f32)) -> f32 {
+    let toward = theta.cos() * dir.0 + theta.sin() * dir.1;
     0.10 + 0.70 * toward.max(0.0).powf(1.6) + 0.26 * (-toward).max(0.0).powf(2.2)
 }
 
@@ -261,6 +284,7 @@ fn rim_pieces(
     light: Hsla,
     opacity: f32,
     strength: f32,
+    dir: (f32, f32),
 ) -> Vec<(Vec<Pt>, Hsla)> {
     let n = outline.len();
     (0..n)
@@ -284,7 +308,7 @@ fn rim_pieces(
             } else {
                 (inward(a, ta), inward(b, tb))
             };
-            let alpha = (rim_light(theta) * strength).min(1.0);
+            let alpha = (rim_light(theta, dir) * strength).min(1.0);
             (
                 vec![a, b, ib, ia],
                 faded(Hsla { a: alpha, ..light }, opacity),
@@ -293,30 +317,39 @@ fn rim_pieces(
         .collect()
 }
 
-/// The highlight inside the top (`up`) or the shade inside the bottom of
-/// the shape: a thin crescent that tapers to nothing at its ends.
-fn crescent(outline: &[(Pt, f32)], up: bool, inset: f32, depth: f32) -> Vec<Pt> {
-    let chain: Vec<(Pt, f32)> = outline
+/// The highlight inside the side facing `dir` (toward the light), or the
+/// shade inside the opposite side when `dir` points away from the light:
+/// a thin crescent that tapers to nothing at its ends.
+fn crescent(outline: &[(Pt, f32)], dir: (f32, f32), inset: f32, depth: f32) -> Vec<Pt> {
+    let angle = dir.1.atan2(dir.0);
+    // The corners whose outward normal is within about 63 degrees of the
+    // direction, in order round the loop.
+    let mut chain: Vec<(Pt, f32, f32)> = outline
         .iter()
-        .copied()
-        .filter(|(_, t)| if up { t.sin() < -0.35 } else { t.sin() > 0.35 })
+        .filter_map(|&(p, t)| {
+            let mut around = t - angle;
+            while around > std::f32::consts::PI {
+                around -= std::f32::consts::TAU;
+            }
+            while around < -std::f32::consts::PI {
+                around += std::f32::consts::TAU;
+            }
+            (around.abs() < 1.1).then_some((p, t, around))
+        })
         .collect();
     if chain.len() < 3 {
         return Vec::new();
     }
-    // Left to right, whichever side of the loop it came from.
-    let mut chain = chain;
-    chain.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    chain.sort_by(|a, b| a.2.total_cmp(&b.2));
     let count = chain.len() as f32 - 1.0;
     let outer: Vec<Pt> = chain
         .iter()
-        .map(|(p, t)| point(p.x - t.cos() * inset, p.y - t.sin() * inset))
+        .map(|(p, t, _)| point(p.x - t.cos() * inset, p.y - t.sin() * inset))
         .collect();
-    let toward = if up { 1.0 } else { -1.0 };
     let mut shape = outer.clone();
     for (i, p) in outer.iter().enumerate().rev() {
         let k = (std::f32::consts::PI * i as f32 / count).sin();
-        shape.push(point(p.x, p.y + toward * depth * k));
+        shape.push(point(p.x - dir.0 * depth * k, p.y - dir.1 * depth * k));
     }
     shape
 }
@@ -333,6 +366,8 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         reduce_motion,
         opacity,
         drop_px,
+        light,
+        stretch,
     } = *spec;
     let lit = if can { beat.lit } else { 0.0 };
     // How far the glass is squashed: 1 pressed, a little under 0 as it
@@ -347,9 +382,11 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     let x = left + dx;
     let center = point(x + width / 2.0, top_y + HEIGHT / 2.0);
     let (sx, sy) = (1.0 + SQUASH * squash, 1.0 - SQUASH * squash);
-    let (w, h) = (width * sx, HEIGHT * sy);
+    // Pressed it also leads a little to the right, from its left edge.
+    let lead = 1.0 + stretch * sunk;
+    let (w, h) = (width * sx * lead, HEIGHT * sy);
     let bounds = Bounds {
-        origin: point(x + (width - w) / 2.0, top_y + (HEIGHT - h) / 2.0),
+        origin: point(x + (width - width * sx) / 2.0, top_y + (HEIGHT - h) / 2.0),
         size: size(w, h),
     };
     let outline = outline_of(bounds);
@@ -436,7 +473,13 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     } else {
         0.35
     };
-    let rim = rim_pieces(&outline, colors.light, opacity, strength);
+    let rim = rim_pieces(
+        &outline,
+        colors.light,
+        opacity,
+        strength * light.boost,
+        light.dir,
+    );
     let glint_alpha = if can {
         0.11 + 0.05 * lit + 0.05 * sunk
     } else {
@@ -444,7 +487,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     };
     let glints = vec![
         (
-            crescent(&outline, true, RIM + 1.4, 3.4),
+            crescent(&outline, light.dir, RIM + 1.4, 3.4),
             faded(
                 Hsla {
                     a: glint_alpha,
@@ -454,7 +497,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
             ),
         ),
         (
-            crescent(&outline, false, RIM + 0.6, 2.2),
+            crescent(&outline, (-light.dir.0, -light.dir.1), RIM + 0.6, 2.2),
             faded(
                 Hsla {
                     a: 0.12,
@@ -489,7 +532,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         marks,
         main: main && can,
         ink: faded(ink, opacity),
-        center,
+        center: point(center.x + (w - width * sx) / 2.0, center.y),
         opacity,
         hit,
     }
@@ -575,6 +618,8 @@ mod tests {
             reduce_motion: false,
             opacity: 1.0,
             drop_px: 0.0,
+            light: ButtonLight::REST,
+            stretch: 0.0,
         }
     }
 

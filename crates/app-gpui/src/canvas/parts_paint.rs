@@ -288,6 +288,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     paint_ops(&frame.ops, origin, window, cx);
                     let mut memo = memo.borrow_mut();
                     memo.cannot = frame.cannot;
+                    memo.hover_hull = frame.hover_hull;
                     memo.take(
                         frame.view,
                         frame.hits,

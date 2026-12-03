@@ -360,6 +360,7 @@ mod tests {
 
     use super::*;
     use crate::canvas::parts::PartsPicture;
+    use crate::canvas::parts_buttons::Glass;
     use crate::canvas::parts_follow::{build_panel, Following, PanelInput};
     use crate::canvas::parts_frame::{
         build_frame, ActionKey, FrameInput, Names, PartsColors, PartsMode, Target, FIRST_CAMERA,
@@ -513,6 +514,8 @@ mod tests {
                 commands: None,
                 buttons: &[],
                 hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             },
         };
         let at_rest = |name, t| Moment {
@@ -1136,6 +1139,8 @@ mod tests {
                 carrying: false,
                 buttons: Vec::new(),
                 hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1309,6 +1314,8 @@ mod tests {
                 carrying: false,
                 buttons: Vec::new(),
                 hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1557,6 +1564,8 @@ mod tests {
                 carrying: false,
                 buttons: Vec::new(),
                 hover_feature: None,
+                hover_morph: None,
+                glass: Glass::default(),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1737,6 +1746,7 @@ mod tests {
                 {
                     let mut memo = state.memo.borrow_mut();
                     memo.cannot = frame.cannot.clone();
+                    memo.hover_hull = frame.hover_hull;
                     memo.take_dt(
                         frame.view,
                         frame.hits.clone(),
@@ -1890,6 +1900,10 @@ mod tests {
                         } else if state.key_down(key) {
                             self.pending = Some((key, Instant::now()));
                         }
+                    }
+                    PartsClick::Target(Some(Target::Bridge(bridge))) => {
+                        // One click on a bridge: what happens along it.
+                        state.start_following(bridge);
                     }
                     PartsClick::Target(target) => {
                         state.click_feature(target);
@@ -2052,6 +2066,193 @@ mod tests {
                 reel.hold(&mut state, root, 1.2);
             }
         };
+
+        // The glass alive, for the owner: one scene on the picture by
+        // feature (`UND_BUTTONS_ALIVE` set): the pointer sweeps over the
+        // picture (the light on the buttons turns toward it, the glass and
+        // the words float against the picture), rests on a feature's name
+        // (its buttons grow out of one drop of glass), leaves (they merge
+        // back), and presses "How it works" (it stretches before the walk).
+        if std::env::var("UND_BUTTONS_ALIVE").is_ok() {
+            let (root, picture) = crate::canvas::parts::sample::explained("buttons-alive", |_| {});
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            assert!(state.show_by_feature());
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Walk);
+            reel.hold(&mut state, &root, 0.4);
+            for (x, y, secs) in [
+                (180.0, 700.0, 0.9),
+                (700.0, 640.0, 1.2),
+                (1150.0, 420.0, 1.4),
+                (820.0, 150.0, 1.2),
+                (250.0, 330.0, 1.4),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            reel.glide(&mut state, &root, name, 0.9);
+            reel.hold(&mut state, &root, 1.5);
+            let rename = reel
+                .centre(&state, ActionKey::Rename)
+                .expect("rename beside the name");
+            reel.glide(&mut state, &root, rename, 0.6);
+            reel.hold(&mut state, &root, 0.8);
+            reel.glide(&mut state, &root, point(160.0, 640.0), 0.8);
+            reel.hold(&mut state, &root, 0.9);
+            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            reel.glide(&mut state, &root, walk, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.5);
+            reel.hold(&mut state, &root, 1.4);
+            let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+            std::fs::write(out.join("times.txt"), times).unwrap();
+            eprintln!(
+                "wrote {} frames in {:.1} s",
+                reel.times.len(),
+                reel.times.last().copied().unwrap_or(0.0)
+            );
+            return;
+        }
+
+        // The whole of it, for the owner to watch before the merge
+        // (`UND_BUTTONS_FINAL` set): the picture of a web app and a server
+        // (hover and one click on a bridge, hover on a block, the walk with
+        // its back and next), then the picture by feature (hover on a
+        // name, rename and hide splitting out and being reached), then a
+        // command-line tool.
+        if std::env::var("UND_BUTTONS_FINAL").is_ok() {
+            let find = |reel: &Reel,
+                        state: &PartsState,
+                        scene: &und_core::layout_parts::PartsScene,
+                        pick: &dyn Fn(&PartsItem) -> bool,
+                        from_x: f32|
+             -> Pt {
+                let view = state.memo.borrow().view.expect("a view");
+                let _ = reel;
+                for y in (0..window.1 as i32).step_by(4) {
+                    for x in (from_x as i32..window.0 as i32).step_by(4) {
+                        let at = point(x as f32, y as f32);
+                        let hit = state.memo.borrow().hits.iter().any(|hit| {
+                            at.x >= hit.area.origin.x
+                                && at.x < hit.area.origin.x + hit.area.size.width
+                                && at.y >= hit.area.origin.y
+                                && at.y < hit.area.origin.y + hit.area.size.height
+                        });
+                        if !hit && view.item_at(scene, at).is_some_and(|item| pick(&item)) {
+                            return at;
+                        }
+                    }
+                }
+                panic!("nothing to point at");
+            };
+            // The picture of a web app and a server.
+            let (root, picture) = crate::canvas::parts::sample::picture("buttons-final");
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Main);
+            let scene = state.picture(&root).unwrap().scene.clone();
+            for (x, y, secs) in [
+                (200.0, 640.0, 1.0),
+                (760.0, 560.0, 1.3),
+                (1050.0, 300.0, 1.2),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            // A block: what a click does.
+            let block = find(
+                &reel,
+                &state,
+                &scene,
+                &|i| matches!(i, PartsItem::Block(_)),
+                500.0,
+            );
+            reel.glide(&mut state, &root, block, 1.0);
+            reel.hold(&mut state, &root, 1.6);
+            // A bridge: what a click does, and one click does it.
+            let bridge = find(
+                &reel,
+                &state,
+                &scene,
+                &|i| matches!(i, PartsItem::Bridge(1)),
+                500.0,
+            );
+            reel.glide(&mut state, &root, bridge, 1.0);
+            reel.hold(&mut state, &root, 1.6);
+            reel.click(&mut state, &root, 0.15);
+            reel.hold(&mut state, &root, 2.2);
+            // The walk: back cannot be pressed at the first stop.
+            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            reel.glide(&mut state, &root, at, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.2);
+            reel.hold(&mut state, &root, 1.0);
+            for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
+                let at = reel.centre(&state, key).expect("a step button");
+                reel.glide(&mut state, &root, at, 0.7);
+                reel.hold(&mut state, &root, 0.5);
+                reel.click(&mut state, &root, 0.2);
+                reel.hold(&mut state, &root, 1.2);
+            }
+            // The picture by feature.
+            let (root, picture) =
+                crate::canvas::parts::sample::explained("buttons-final-features", |_| {});
+            let mut state = PartsState::new();
+            state.open(&root, Some(picture));
+            assert!(state.show_by_feature());
+            reel.pointer = None;
+            reel.until(&mut state, &root, ActionKey::Walk);
+            for (x, y, secs) in [
+                (180.0, 700.0, 0.9),
+                (800.0, 600.0, 1.2),
+                (420.0, 330.0, 1.2),
+            ] {
+                reel.glide(&mut state, &root, point(x, y), secs);
+            }
+            let name = (0..8)
+                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .expect("a feature's name");
+            for _ in 0..2 {
+                // Onto the name: the drop grows into two buttons; on to
+                // rename, then hide; away, and the buttons merge back.
+                reel.glide(&mut state, &root, name, 0.9);
+                reel.hold(&mut state, &root, 1.4);
+                for key in [ActionKey::Rename, ActionKey::Hide] {
+                    let at = reel.centre(&state, key).expect("a button beside the name");
+                    reel.glide(&mut state, &root, at, 0.7);
+                    reel.hold(&mut state, &root, 0.9);
+                    reel.glide(&mut state, &root, name, 0.5);
+                }
+                reel.glide(&mut state, &root, point(200.0, 620.0), 0.9);
+                reel.hold(&mut state, &root, 1.2);
+            }
+            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            reel.glide(&mut state, &root, walk, 0.8);
+            reel.hold(&mut state, &root, 0.6);
+            reel.click(&mut state, &root, 0.5);
+            reel.hold(&mut state, &root, 1.4);
+            // A command-line tool.
+            let root = folder("und");
+            let picture = picture_of(&root, "und");
+            play(
+                &mut reel,
+                &root,
+                picture,
+                Some(ActionKey::OtherCommands),
+                false,
+            );
+            let times: String = reel.times.iter().map(|t| format!("{t:.4}\n")).collect();
+            std::fs::write(out.join("times.txt"), times).unwrap();
+            eprintln!(
+                "wrote {} frames in {:.1} s",
+                reel.times.len(),
+                reel.times.last().copied().unwrap_or(0.0)
+            );
+            return;
+        }
 
         let (root, picture) = crate::canvas::parts::sample::picture("buttons-clip");
         play(&mut reel, &root, picture, None, true);

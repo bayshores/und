@@ -11,12 +11,77 @@ use gpui::{point, size, Bounds, FontWeight, Hsla};
 
 use crate::anim::button::{sink, ButtonBeat};
 use crate::canvas::draw::button::{
-    button_drawing, hit_box, ButtonColors, ButtonSpec, EDGE, HEIGHT, WORDS_PAD, WORDS_SIZE,
+    button_drawing, hit_box, ButtonColors, ButtonLight, ButtonSpec, EDGE, HEIGHT, WORDS_PAD,
+    WORDS_SIZE,
 };
 use crate::canvas::draw::lens::lens_ops;
 use crate::canvas::draw::marks::MarkId;
+use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::PRESS_DOWN;
 use crate::canvas::parts_frame::{mix, ActionKey, DrawOp, Hit, Measure, Target, Thing};
+
+/// How the pointer moves the glass, smoothed by the picture's state
+/// (`PartsState::glass_now`): where the light sits, and the parallax.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Glass {
+    /// The pointer as the light follows it (it trails the pointer by about
+    /// 120 ms), in the picture's own coordinates.
+    pub at: Pt,
+    /// 1 while the pointer is on the picture, 0 when it is away (the light
+    /// goes back to its place at the top left).
+    pub presence: f32,
+    /// The pointer's place in the window from -1 to 1 on each side, turned
+    /// round and smoothed over 200 ms: the foreground moves by this times
+    /// `BUTTON_PARALLAX` or `TEXT_PARALLAX`. Zero with Motion: Less.
+    pub parallax: Pt,
+}
+
+/// How far the glass and the words of the foreground move, at most.
+pub const BUTTON_PARALLAX: f32 = 4.0;
+pub const TEXT_PARALLAX: f32 = 2.0;
+/// The light on a button falls off over this distance from the pointer.
+pub const LIGHT_REACH: f32 = 300.0;
+
+impl Glass {
+    /// How far the glass of buttons is moved.
+    pub fn button_shift(&self) -> Pt {
+        point(
+            self.parallax.x * BUTTON_PARALLAX,
+            self.parallax.y * BUTTON_PARALLAX,
+        )
+    }
+
+    /// How far the foreground words are moved.
+    pub fn text_shift(&self) -> Pt {
+        point(
+            self.parallax.x * TEXT_PARALLAX,
+            self.parallax.y * TEXT_PARALLAX,
+        )
+    }
+
+    /// The light on a button whose middle is `center`: from the top left
+    /// at rest, turned toward the pointer by how near it is.
+    pub fn light_on(&self, center: Pt) -> ButtonLight {
+        let rest = ButtonLight::REST;
+        let (dx, dy) = (self.at.x - center.x, self.at.y - center.y);
+        let d = (dx * dx + dy * dy).sqrt();
+        let near = (1.0 - d / LIGHT_REACH).clamp(0.0, 1.0);
+        let w = self.presence.clamp(0.0, 1.0) * near * near * (3.0 - 2.0 * near);
+        if w <= 0.0 || d < 1.0 {
+            return rest;
+        }
+        let (tx, ty) = (dx / d, dy / d);
+        let (x, y) = (
+            rest.dir.0 * (1.0 - w) + tx * w,
+            rest.dir.1 * (1.0 - w) + ty * w,
+        );
+        let len = (x * x + y * y).sqrt().max(1e-3);
+        ButtonLight {
+            dir: (x / len, y / len),
+            boost: 1.0 + 0.45 * w,
+        }
+    }
+}
 
 /// The line box of the words on a button.
 pub const WORDS_LINE: f32 = 20.0;
@@ -126,6 +191,8 @@ pub struct ButtonsNow<'a> {
     /// A key going down: which, and seconds since.
     pub press: Option<(ActionKey, f32)>,
     pub reduce_motion: bool,
+    /// The light and the parallax (`Glass::default()` is none).
+    pub glass: Glass,
 }
 
 impl ButtonsNow<'_> {
@@ -171,6 +238,8 @@ pub struct ButtonLook<'a> {
     pub words_what: Thing,
     pub hint_what: Thing,
     pub lens_what: Thing,
+    pub light: ButtonLight,
+    pub stretch: f32,
 }
 
 /// The drawing commands of one button: the glass first (the picture in
@@ -199,6 +268,8 @@ pub fn button_commands(
             reduce_motion: look.reduce_motion,
             opacity,
             drop_px,
+            light: look.light,
+            stretch: look.stretch,
         },
         look.colors,
     );
@@ -241,7 +312,7 @@ pub fn button_commands(
         drawing: Box::new(drawing),
         what: look.what,
     });
-    if look.mark.is_none() {
+    if look.mark.is_none() && !look.words.is_empty() {
         ops.push(DrawOp::Text {
             text: look.words.to_string(),
             at: point(
@@ -280,6 +351,52 @@ pub fn button_commands(
     }
 }
 
+/// A blob of plain glass `width` wide with nothing in it, the drop the
+/// buttons of a hovered feature grow out of and merge back into. It is no
+/// button: it takes no clicks and is not counted as one.
+#[allow(clippy::too_many_arguments, reason = "what one blob needs")]
+pub fn blob_ops(
+    ops: &mut Vec<DrawOp>,
+    key: ActionKey,
+    width: f32,
+    left: f32,
+    middle: f32,
+    opacity: f32,
+    now: &ButtonsNow,
+    measure: &dyn Measure,
+) {
+    let shift = if now.reduce_motion {
+        point(0.0, 0.0)
+    } else {
+        now.glass.button_shift()
+    };
+    let (left, middle) = (left + shift.x, middle + shift.y);
+    let light = if now.reduce_motion {
+        ButtonLight::REST
+    } else {
+        now.glass.light_on(point(left + width / 2.0, middle))
+    };
+    let look = ButtonLook {
+        label: "",
+        words: "",
+        words_width: 0.0,
+        mark: None,
+        width,
+        main: false,
+        can: true,
+        beat: ButtonBeat::default(),
+        reduce_motion: now.reduce_motion,
+        colors: now.colors,
+        what: Thing::KeyLens(key),
+        words_what: Thing::KeyLens(key),
+        hint_what: Thing::KeyLens(key),
+        lens_what: Thing::KeyLens(key),
+        light,
+        stretch: 0.0,
+    };
+    button_commands(ops, None, &look, left, middle, (opacity, 0.0), measure);
+}
+
 /// The drawing commands of the button of an action: `button_commands`
 /// with what the frame knows about it.
 pub fn button_ops(
@@ -292,6 +409,20 @@ pub fn button_ops(
     measure: &dyn Measure,
 ) {
     let key = plan.key;
+    // The glass floats over the picture: it moves with the pointer's place
+    // in the window, a few pixels, and the light on it turns toward the
+    // pointer. With Motion: Less it stays and the light stays at rest.
+    let shift = if now.reduce_motion {
+        point(0.0, 0.0)
+    } else {
+        now.glass.button_shift()
+    };
+    let (left, middle) = (left + shift.x, middle + shift.y);
+    let light = if now.reduce_motion {
+        ButtonLight::REST
+    } else {
+        now.glass.light_on(point(left + plan.width / 2.0, middle))
+    };
     let look = ButtonLook {
         label: key.label(),
         words: &plan.words,
@@ -307,6 +438,13 @@ pub fn button_ops(
         words_what: Thing::KeyWords(key),
         hint_what: Thing::KeyHint(key),
         lens_what: Thing::KeyLens(key),
+        light,
+        // "How it works" leads a little when it is pressed.
+        stretch: if key == ActionKey::WalkThis {
+            0.08
+        } else {
+            0.0
+        },
     };
     button_commands(ops, None, &look, left, middle, arrival, measure);
 }
@@ -491,6 +629,7 @@ mod tests {
                 cannot: &[],
                 press: None,
                 reduce_motion: false,
+                glass: Glass::default(),
             };
             let mut ops = Vec::new();
             button_ops(
@@ -564,6 +703,42 @@ mod tests {
             };
             assert!(starts_properly(&said.next_words()), "{}", said.next_words());
         }
+    }
+
+    #[test]
+    fn the_light_turns_toward_a_near_pointer_and_rests_far_from_it() {
+        let center = gpui::point(500.0, 400.0);
+        let rest = ButtonLight::REST;
+        let glass = |x: f32, y: f32, presence: f32| Glass {
+            at: gpui::point(x, y),
+            presence,
+            parallax: gpui::point(0.0, 0.0),
+        };
+        // Away from the picture, or too far: at rest.
+        assert_eq!(glass(520.0, 410.0, 0.0).light_on(center), rest);
+        assert_eq!(glass(900.0, 400.0, 1.0).light_on(center), rest);
+        // Close on the right: the light comes from the right, and stronger.
+        let near = glass(560.0, 400.0, 1.0).light_on(center);
+        assert!(near.dir.0 > 0.5, "{near:?}");
+        assert!(near.boost > rest.boost);
+        // Halfway, it is between the two.
+        let half = glass(650.0, 400.0, 1.0).light_on(center);
+        assert!(
+            half.dir.0 > rest.dir.0 && half.dir.0 < near.dir.0,
+            "{half:?}"
+        );
+        // A unit direction always.
+        for light in [near, half] {
+            let len = (light.dir.0.powi(2) + light.dir.1.powi(2)).sqrt();
+            assert!((len - 1.0).abs() < 1e-4);
+        }
+        // The foreground moves at most 4 px for glass and 2 px for words.
+        let far = Glass {
+            parallax: gpui::point(1.0, -1.0),
+            ..Glass::default()
+        };
+        assert_eq!(far.button_shift(), gpui::point(4.0, -4.0));
+        assert_eq!(far.text_shift(), gpui::point(2.0, -2.0));
     }
 
     #[test]

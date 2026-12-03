@@ -922,6 +922,7 @@ mod frames {
         /// The pointer, and the feature whose name it is on.
         pointer: Option<gpui::Point<f32>>,
         hover_feature: Option<usize>,
+        hover_morph: Option<f32>,
     }
 
     impl<'a> Moment<'a> {
@@ -938,6 +939,7 @@ mod frames {
                 room: ROOM,
                 pointer: None,
                 hover_feature: None,
+                hover_morph: None,
             }
         }
     }
@@ -976,6 +978,7 @@ mod frames {
                     }),
                     held_fit: m.held,
                     hover_feature: m.hover_feature,
+                    hover_morph: m.hover_morph,
                     ..PartsMode::default()
                 },
             },
@@ -1557,6 +1560,77 @@ mod frames {
     }
 
     #[test]
+    fn the_buttons_of_a_hovered_name_grow_out_of_one_drop_split_and_merge_back() {
+        let picture = landed();
+        let g = ground(picture, UPLOAD);
+        let at = |m: f32| {
+            frame(&Moment {
+                hover_feature: Some(g),
+                hover_morph: Some(m),
+                ..Moment::of(picture)
+            })
+        };
+        // The drop (a blob of glass, no button) and the blobs' widths.
+        let blob_width = |frame: &Frame| {
+            frame.ops.iter().find_map(|op| match op {
+                DrawOp::Button {
+                    drawing,
+                    what: Thing::KeyLens(ActionKey::Rename),
+                } => Some((drawing.ring.bounds.size.width, drawing.face.top.a)),
+                _ => None,
+            })
+        };
+        let circles = |frame: &Frame| -> Vec<f32> {
+            frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(ActionKey::Rename | ActionKey::Hide),
+                    } => Some(drawing.ring.bounds.origin.x),
+                    _ => None,
+                })
+                .collect()
+        };
+        let start = at(0.0);
+        // At the very start it is still faint, and no wider than a circle.
+        if let Some((width, _)) = blob_width(&start) {
+            assert!(width <= 40.5, "{width}");
+        }
+        assert!(
+            circles(&start).is_empty(),
+            "at the start there is only the drop"
+        );
+        let growing = at(0.5);
+        let wider = blob_width(&growing).expect("a stretching blob");
+        assert!(wider.0 > 40.0 + 10.0, "the drop stretches: {wider:?}");
+        assert!(circles(&growing).is_empty());
+        // Two circles at the end, apart; the click boxes are there.
+        let full = at(1.0);
+        let xs = circles(&full);
+        assert_eq!(xs.len(), 2);
+        assert!(xs[1] - xs[0] >= 40.0, "split into two: {xs:?}");
+        assert!(blob_width(&full).is_none(), "the drop is gone");
+        assert!(full
+            .hits
+            .iter()
+            .any(|hit| hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::Hide)));
+        // The spring takes the second one a little past its place.
+        let over = circles(&at(1.12));
+        assert!(over[1] > xs[1], "{over:?} {xs:?}");
+        // On the way back it is a blob again, narrowing to the drop.
+        let back = blob_width(&at(0.3)).expect("a blob on the way back");
+        assert!(back.0 < wider.0);
+        // Settled (None) it is the two circles.
+        let settled = frame(&Moment {
+            hover_feature: Some(g),
+            ..Moment::of(picture)
+        });
+        assert_eq!(circles(&settled), xs);
+    }
+
+    #[test]
     fn the_feature_stays_lit_while_the_pointer_moves_from_its_name_to_its_buttons() {
         use crate::canvas::parts::PartsState;
         use crate::canvas::parts_frame::Target;
@@ -1614,6 +1688,16 @@ mod frames {
         // On the name: it is the feature that is lit.
         state.pointer_moved(to(middle(&name)), false);
         assert_eq!(state.mode_now().hover_feature, Some(g));
+        // Its buttons grow out of a drop of glass first (about 260 ms).
+        let early = paint(&state, Some(middle(&name)));
+        assert!(
+            !early
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::Rename)),
+            "the buttons are not there before they grew"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(320));
         let frame = paint(&state, Some(middle(&name)));
         let rename = frame
             .hits
@@ -1634,7 +1718,130 @@ mod frames {
         );
         // Away from both, it goes.
         state.pointer_moved(to(gpui::point(5.0, ROOM.1 - 5.0)), false);
-        assert_eq!(state.mode_now().hover_feature, None);
+        // Away from both, they stay for a moment (the grace), then merge
+        // back into the drop, which then goes.
+        let grace = state.mode_now();
+        assert_eq!((grace.hover_feature, grace.hover_morph), (Some(g), None));
+        std::thread::sleep(std::time::Duration::from_millis(340));
+        let leaving = state.mode_now();
+        assert_eq!(leaving.hover_feature, Some(g));
+        assert!(leaving.hover_morph.is_some_and(|m| m <= 1.0));
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let gone = state.mode_now();
+        assert_eq!((gone.hover_feature, gone.hover_morph), (None, None));
+    }
+
+    #[test]
+    fn the_buttons_stay_while_the_pointer_travels_from_the_name_to_each_of_them() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::Target;
+        let _switch = crate::platform::motion_switch_lock();
+        let to = |p: gpui::Point<f32>| gpui::point(gpui::px(p.x), gpui::px(p.y));
+        let middle = |b: &Bounds<f32>| {
+            gpui::point(
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            )
+        };
+        let mut steps_checked = 0;
+        for less_motion in [false, true] {
+            crate::platform::set_less_motion(less_motion);
+            for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let (root, picture) = sample::explained("edit-hover-path", |_| {});
+                let mut state = PartsState::new();
+                state.open(&root, Some(picture));
+                assert!(state.show_by_feature());
+                let picture = state.picture(&root).unwrap();
+                let f = features(&picture);
+                let g = ground_of(
+                    &f.scene,
+                    &f.said.explained,
+                    &f.said.explained.features[0].key,
+                )
+                .unwrap();
+                let paint = |state: &PartsState, pointer: Option<gpui::Point<f32>>| {
+                    let mode = state.mode_now();
+                    let (scene, words) = mode.scene(&picture);
+                    let frame = build_frame(
+                        &FrameInput {
+                            scene,
+                            words,
+                            camera: FIRST_CAMERA,
+                            colors: colors(),
+                            size: room,
+                            t: 30.0,
+                            reduce_motion: less_motion,
+                            pointer,
+                            press: None,
+                            follow: [None; 3],
+                            mode: mode.with(&picture, room.0, less_motion),
+                        },
+                        measure(),
+                    );
+                    {
+                        let mut memo = state.memo.borrow_mut();
+                        memo.hover_hull = frame.hover_hull;
+                        memo.take_dt(
+                            frame.view,
+                            frame.hits.clone(),
+                            frame.notes.clone(),
+                            gpui::point(0.0, 0.0),
+                            less_motion,
+                            room,
+                            0.0,
+                        );
+                    }
+                    frame
+                };
+                let rest = paint(&state, None);
+                let name = text_of(&rest, Thing::FeatureName(g))[0].1;
+                let from = middle(&name);
+                for target in [ActionKey::Rename, ActionKey::Hide] {
+                    // Onto the name, and let its buttons grow.
+                    state.pointer_moved(to(from), false);
+                    for _ in 0..12 {
+                        paint(&state, Some(from));
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                    let frame = paint(&state, Some(from));
+                    let aim = frame
+                        .hits
+                        .iter()
+                        .find(|hit| hit.target == Target::Key(target))
+                        .map(|hit| middle(&hit.area))
+                        .expect("the button beside the name");
+                    for step in 1..=10 {
+                        let k = step as f32 / 10.0;
+                        let at = gpui::point(
+                            from.x + (aim.x - from.x) * k,
+                            from.y + (aim.y - from.y) * k,
+                        );
+                        state.pointer_moved(to(at), false);
+                        let frame = paint(&state, Some(at));
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        let both = [ActionKey::Rename, ActionKey::Hide]
+                            .map(|key| frame.hits.iter().any(|hit| hit.target == Target::Key(key)));
+                        assert_eq!(
+                            both,
+                            [true, true],
+                            "step {step} toward {target:?} at {room:?} (less motion {less_motion})"
+                        );
+                        assert_eq!(state.mode_now().hover_feature, Some(g), "step {step}");
+                        steps_checked += 1;
+                    }
+                    // The button is reached and can be clicked.
+                    let end = paint(&state, Some(aim));
+                    assert_eq!(
+                        state.target_at(to(aim)),
+                        Some(Target::Key(target)),
+                        "{target:?} is under the pointer at the end"
+                    );
+                    assert!(end.hits.iter().any(|hit| hit.target == Target::Key(target)));
+                }
+            }
+        }
+        crate::platform::set_less_motion(false);
+        assert_eq!(steps_checked, 2 * 2 * 2 * 10);
     }
 
     #[test]
@@ -2519,6 +2726,7 @@ mod frames {
                 room: ROOM,
                 pointer: None,
                 hover_feature: None,
+                hover_morph: None,
             };
             write(&folder, &format!("f{i:04}"), &frame(&moment));
         }
