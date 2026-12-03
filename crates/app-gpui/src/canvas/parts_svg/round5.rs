@@ -22,13 +22,14 @@ use std::path::PathBuf;
 use gpui::{point, FontWeight, Hsla};
 
 use super::round3::{rgba, smooth, ARROW, FPS, HAND, SLOW, TOTAL_S};
+use super::round5_marks::{self, Mark};
 use super::tests::{take_actions, RowAction};
 use super::{escape, fonts_folder, to_svg, FontMeasure};
 use crate::anim::button::{
-    cannot_dip, cannot_shake_dx, press_sweep, sink_px, white_flash, ButtonEvent, ButtonFeel,
-    ButtonLook, ButtonTracker, SELECT_MS,
+    cannot_dip, cannot_shake_dx, press_sweep, select_sweep, sink_px, white_flash, ButtonEvent,
+    ButtonFeel, ButtonLook, ButtonTracker, SELECT_MS,
 };
-use crate::anim::lerp;
+use crate::anim::{ease_out_cubic, lerp};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{
     build_frame, mix, ActionKey, FrameInput, Measure, PartsColors, FIRST_CAMERA,
@@ -48,6 +49,15 @@ const CURSOR_H: f32 = 26.0;
 const CURSOR_W: f32 = 9.0;
 const PAD: f32 = 10.0;
 const KEY_GAP: f32 = 8.0;
+/// The width of a block that holds only a mark: the mark is 16 px and sits 6 px from each side.
+const ICON_W: f32 = 28.0;
+/// The pointer rests this long on a block before the word comes as help.
+const HELP_AFTER_MS: f32 = 700.0;
+/// The key is revealed in this long on the blocks with a mark.
+const ICON_POINT_MS: f32 = 110.0;
+/// The same room after every block of looks `5` and `6`, enough for the key to be revealed
+/// without pushing the next block (and so without moving a block under the pointer).
+const ICON_GAP: f32 = 50.0;
 
 /// Whole or half pixels, so edges are hard.
 fn snap(v: f32) -> f32 {
@@ -86,6 +96,10 @@ struct Slot {
     key_box_x1: f32,
     /// Left of the cursor block before the main action of look `2`.
     cursor_x: f32,
+    key_w: f32,
+    /// Width at rest of the blocks of looks `5` and `6`.
+    rest_w: f32,
+    mark: Option<&'static Mark>,
 }
 
 impl Slot {
@@ -132,7 +146,14 @@ fn slots_of(variant: char, actions: &[RowAction], measure: &dyn Measure) -> Vec<
             let words = short(action.key, &action.words);
             let word_w = measure.width(&words, WORDS, weight, false);
             let key_w = measure.width(action.key.label(), KEY, FontWeight::NORMAL, true);
-            let (word_x, key_x, key_box_x1, x1, gap) = if variant == '3' {
+            let mark = icon_mark(action.key, variant);
+            let rest_w = match (variant, mark) {
+                ('5' | '6', Some(_)) => ICON_W,
+                _ => snap(word_w + 20.0),
+            };
+            let (word_x, key_x, key_box_x1, x1, gap) = if matches!(variant, '5' | '6') {
+                (x + 10.0, x, x, x + rest_w, ICON_GAP)
+            } else if variant == '3' {
                 let box_w = key_w + 14.0;
                 let word_x = x + box_w + KEY_GAP;
                 (word_x, x + 7.0, x + box_w, word_x + word_w + KEY_GAP, 14.0)
@@ -166,6 +187,9 @@ fn slots_of(variant: char, actions: &[RowAction], measure: &dyn Measure) -> Vec<
                 } else {
                     x
                 },
+                key_w,
+                rest_w,
+                mark,
             });
             x = x1 + gap;
         }
@@ -180,6 +204,8 @@ struct Beat {
     since_press: f32,
     since_release: Option<f32>,
     since_cannot: Option<f32>,
+    /// How far the word has come as help, 0 to 1.
+    help: f32,
 }
 
 impl Beat {
@@ -646,6 +672,226 @@ fn draw_3(
     svg.out
 }
 
+/// The mark of an action in look `5` (a mark for all) or `6` (only where a
+/// new person reads it without the word: rename and hide).
+fn icon_mark(key: ActionKey, variant: char) -> Option<&'static Mark> {
+    match (variant, key) {
+        ('5', ActionKey::WalkThis | ActionKey::Walk) => Some(round5_marks::by_id("W3")),
+        ('5' | '6', ActionKey::Rename) => Some(round5_marks::by_id("R2")),
+        ('5' | '6', ActionKey::Hide) => Some(round5_marks::by_id("H3")),
+        _ => None,
+    }
+}
+
+/// Width of a block of look `5` or `6` now: `ext` is how far the key has
+/// been revealed, `help` how far the word has come in place of the mark.
+fn live_width(slot: &Slot, ext: f32, help: f32) -> f32 {
+    let ext_w = slot.rest_w + slot.key_w + 8.0;
+    let base = lerp(slot.rest_w, ext_w, ext);
+    if slot.mark.is_some() {
+        lerp(base, (slot.word_w + slot.key_w + 24.0).max(ext_w), help)
+    } else {
+        base
+    }
+}
+
+/// Left and width of every block now. The lefts do not move: the room for
+/// the key is kept after every block, and the word as help covers what is
+/// next to it for as long as the pointer rests.
+fn live_layout(slots: &[Slot], progress: &HashMap<ActionKey, (f32, f32)>) -> Vec<(f32, f32)> {
+    slots
+        .iter()
+        .map(|slot| {
+            let (ext, help) = progress.get(&slot.key).copied().unwrap_or((0.0, 0.0));
+            (slot.x0, snap(live_width(slot, ext, help)))
+        })
+        .collect()
+}
+
+impl Svg {
+    /// A mark in the light ink right of `edge` and the dark ink left of it.
+    #[allow(clippy::too_many_arguments, reason = "one mark in two inks")]
+    fn mark(
+        &mut self,
+        mark: &Mark,
+        x: f32,
+        y: f32,
+        middle: f32,
+        light: Hsla,
+        dark: Hsla,
+        edge: f32,
+    ) {
+        let size = 16.0;
+        if light == dark || edge <= x {
+            self.out
+                .push_str(&round5_marks::draw(mark, x, y, 2.0, light));
+        } else if edge >= x + size {
+            self.out
+                .push_str(&round5_marks::draw(mark, x, y, 2.0, dark));
+        } else {
+            for (from, to, color) in [(edge, x + size + 4.0, light), (x - 4.0, edge, dark)] {
+                self.clips += 1;
+                let id = format!("m{}", self.clips);
+                let _ = writeln!(
+                    self.out,
+                    "<clipPath id=\"{id}\"><rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"60\"/></clipPath>\n<g clip-path=\"url(#{id})\">{}</g>",
+                    snap(from),
+                    middle - 30.0,
+                    snap(to) - snap(from),
+                    round5_marks::draw(mark, x, y, 2.0, color)
+                );
+            }
+        }
+    }
+}
+
+/// Looks `5` and `6`: blocks that hold a mark or a short word. The key
+/// shows on point, and the word only as help after a rest.
+fn draw_icons(
+    slots: &[Slot],
+    lives: &[(f32, f32)],
+    beats: &dyn Fn(ActionKey) -> Beat,
+    colors: &PartsColors,
+    reduce: bool,
+) -> String {
+    let p = Palette::of(colors);
+    let mut svg = Svg {
+        out: String::new(),
+        clips: 0,
+    };
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by(|a, b| {
+        let (ha, hb) = (
+            beats(slots[*a].key).help > 0.02,
+            beats(slots[*b].key).help > 0.02,
+        );
+        ha.cmp(&hb)
+    });
+    for n in order {
+        let (slot, (lx, lw)) = (&slots[n], &lives[n]);
+        let beat = beats(slot.key);
+        let wipe = beat.wipe(slot);
+        let help = if slot.can { beat.help } else { 0.0 };
+        let sink = beat.sink(slot, reduce);
+        let dx = beat.shake(slot, reduce);
+        let (x, w) = (*lx + dx, *lw);
+        let top = slot.middle - BLOCK_H / 2.0;
+        let body_h = BLOCK_H - EDGE_H;
+        if !slot.can {
+            let dim = beat.dim(colors);
+            svg.outline(x, top, w, BLOCK_H, mix(dim, p.dark, 0.1));
+            match slot.mark {
+                Some(mark) => svg.mark(mark, x + 6.0, top + 7.0, slot.middle, dim, dim, 0.0),
+                None => svg.inks(slot, dx, 0.0, (dim, dim), (dim, dim), 0.0, 0.0),
+            }
+            continue;
+        }
+        let flash = white_flash(beat.held, beat.since_press, reduce);
+        let (base, edge_color) = if slot.main {
+            (p.light, p.light_edge)
+        } else {
+            (p.graphite, p.graphite_edge)
+        };
+        svg.rect(x, top + EDGE_H, w, body_h, RADIUS, edge_color);
+        let body_y = top + sink;
+        svg.rect(x, body_y, w, body_h, RADIUS, base);
+        let point_fill = if slot.main { p.bright } else { p.light };
+        // The square part is lit by a wipe from the left; what grew out of
+        // it to the right is the cursor light, lit at once.
+        svg.wiped(x, body_y, w, body_h, x, x + slot.rest_w * wipe, point_fill);
+        if w > slot.rest_w {
+            svg.wiped(
+                x,
+                body_y,
+                w,
+                body_h,
+                x + slot.rest_w - 1.0,
+                x + w,
+                point_fill,
+            );
+        }
+        if flash {
+            svg.rect(x, body_y, w, body_h, RADIUS, p.white);
+        }
+        let lit_edge = if flash { x + w } else { x + slot.rest_w * wipe };
+        let base_y = (slot.middle + BASE + sink - 1.0).round();
+        let dark = p.dark;
+        let light_ink = if slot.main { p.dark } else { p.text };
+        match (slot.mark, help > 0.02) {
+            (Some(mark), false) => {
+                svg.mark(
+                    mark,
+                    x + 6.0,
+                    body_y + 6.0,
+                    slot.middle,
+                    light_ink,
+                    dark,
+                    lit_edge,
+                );
+            }
+            (Some(_), true) => {
+                // The word comes in place of the mark, never beside it.
+                svg.text(
+                    x + 8.0,
+                    base_y,
+                    false,
+                    slot.main,
+                    dark,
+                    &slot.words,
+                    Some((x, x + w, slot.middle)),
+                );
+            }
+            (None, _) => {
+                let (wx0, wx1) = (x + 10.0, x + 10.0 + slot.word_w);
+                if slot.main || lit_edge >= wx1 {
+                    svg.text(wx0, base_y, false, slot.main, dark, &slot.words, None);
+                } else if lit_edge <= wx0 {
+                    svg.text(wx0, base_y, false, false, light_ink, &slot.words, None);
+                } else {
+                    svg.text(
+                        wx0,
+                        base_y,
+                        false,
+                        false,
+                        light_ink,
+                        &slot.words,
+                        Some((lit_edge, wx1 + 4.0, slot.middle)),
+                    );
+                    svg.text(
+                        wx0,
+                        base_y,
+                        false,
+                        false,
+                        dark,
+                        &slot.words,
+                        Some((x, lit_edge, slot.middle)),
+                    );
+                }
+            }
+        }
+        // The key, revealed as the block grows (and moved over by the word).
+        if wipe > 0.0 || flash {
+            let key_x = if slot.mark.is_some() && help > 0.02 {
+                x + 8.0 + slot.word_w + 8.0
+            } else if slot.mark.is_some() {
+                x + ICON_W
+            } else {
+                x + slot.rest_w
+            };
+            svg.text(
+                key_x,
+                base_y,
+                true,
+                false,
+                dark,
+                slot.key.label(),
+                Some((x, x + w, slot.middle)),
+            );
+        }
+    }
+    svg.out
+}
+
 /// The scene of round 3 for look `1`, `2` or `3`.
 #[test]
 #[ignore]
@@ -683,7 +929,11 @@ fn parts_svg_writes_the_round5_clips() {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&frames).unwrap();
             let mut tracker: ButtonTracker<ActionKey> = ButtonTracker::with_feel(ButtonFeel {
-                point_in_ms: SELECT_MS,
+                point_in_ms: if matches!(variant, '5' | '6') {
+                    ICON_POINT_MS
+                } else {
+                    SELECT_MS
+                },
                 spent_by_release: false,
             });
             let mut slots: Vec<Slot> = Vec::new();
@@ -693,6 +943,10 @@ fn parts_svg_writes_the_round5_clips() {
             let mut release_at: HashMap<ActionKey, f32> = HashMap::new();
             let mut cannot_at: HashMap<ActionKey, f32> = HashMap::new();
             let mut held: Option<ActionKey> = None;
+            let mut pointed_at: HashMap<ActionKey, f32> = HashMap::new();
+            let mut left_help: HashMap<ActionKey, (f32, f32)> = HashMap::new();
+            let mut progress: HashMap<ActionKey, (f32, f32)> = HashMap::new();
+            let mut last_over: Option<ActionKey> = None;
             let mut legs: Vec<(f32, f32, Pt)> = Vec::new();
             let mut real: Vec<String> = Vec::new();
             let mut slow: Vec<String> = Vec::new();
@@ -727,22 +981,36 @@ fn parts_svg_writes_the_round5_clips() {
                 if slots.is_empty() {
                     slots = slots_of(variant, &actions, &measure);
                     let main_middle = slots.iter().find(|s| s.main).map_or(0.0, |m| m.middle);
-                    let row: Vec<&Slot> = slots
+                    let rest = live_layout(&slots, &HashMap::new());
+                    let row: Vec<(f32, f32)> = slots
                         .iter()
-                        .filter(|s| (s.middle - main_middle).abs() < 1.0)
+                        .zip(&rest)
+                        .filter(|(s, _)| (s.middle - main_middle).abs() < 1.0)
+                        .map(|(s, (x, w))| {
+                            if matches!(variant, '5' | '6') {
+                                (*x, *x + *w)
+                            } else {
+                                (s.hit().0, s.x1)
+                            }
+                        })
                         .collect();
-                    let first = row.iter().map(|s| s.hit().0).fold(f32::MAX, f32::min);
-                    let last = row.iter().map(|s| s.x1).fold(0.0_f32, f32::max);
+                    let first = row.iter().map(|r| r.0).fold(f32::MAX, f32::min);
+                    let last = row.iter().map(|r| r.1).fold(0.0_f32, f32::max);
                     eprintln!(
                         "G{variant}: the row of the main action is {:.0} wide",
                         last - first
                     );
                     let aim = |key: ActionKey| {
-                        slots
+                        let n = slots
                             .iter()
-                            .find(|s| s.key == key)
-                            .expect("the action is on the screen")
-                            .aim()
+                            .position(|s| s.key == key)
+                            .expect("the action is on the screen");
+                        if matches!(variant, '5' | '6') {
+                            let (x, w) = rest[n];
+                            point(x + (w - 6.0).min(20.0), slots[n].middle + 10.0)
+                        } else {
+                            slots[n].aim()
+                        }
                     };
                     legs = vec![
                         (0.30, 0.50, aim(ActionKey::WalkThis)),
@@ -761,13 +1029,27 @@ fn parts_svg_writes_the_round5_clips() {
                     pointer = point(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k);
                     from = *to;
                 }
+                let live = live_layout(&slots, &progress);
                 let over = slots
                     .iter()
-                    .find(|s| {
-                        let (x0, y0, x1, y1) = s.hit();
+                    .enumerate()
+                    .find(|(n, s)| {
+                        let (x0, y0, x1, y1) = if matches!(variant, '5' | '6') {
+                            // The help covers the neighbors but does not catch
+                            // the pointer: a click goes to the block under it.
+                            let ext = progress.get(&s.key).map_or(0.0, |p| p.0);
+                            (
+                                live[*n].0,
+                                s.middle - 20.0,
+                                live[*n].0 + snap(live_width(s, ext, 0.0)),
+                                s.middle + 20.0,
+                            )
+                        } else {
+                            s.hit()
+                        };
                         pointer.x >= x0 && pointer.x < x1 && pointer.y >= y0 && pointer.y < y1
                     })
-                    .map(|s| s.key);
+                    .map(|(_, s)| s.key);
                 let can = |key: ActionKey| key != ActionKey::Hide;
                 let mut fired = tracker.pointer_moved(over, now_ms, reduce);
                 for (down, up) in [(press1, release1), (press2, release2), (press3, release3)] {
@@ -796,10 +1078,57 @@ fn parts_svg_writes_the_round5_clips() {
                         _ => {}
                     }
                 }
+                // Help: the word comes after a rest on a block, and goes when
+                // the pointer leaves.
+                let help_of =
+                    |key: ActionKey,
+                     pointed_at: &HashMap<ActionKey, f32>,
+                     left_help: &HashMap<ActionKey, (f32, f32)>| {
+                        if reduce || !matches!(variant, '5' | '6') {
+                            return 0.0;
+                        }
+                        if let Some(at) = pointed_at.get(&key) {
+                            let since = now_ms - at - HELP_AFTER_MS;
+                            if since > 0.0 {
+                                return select_sweep(since, false);
+                            }
+                            0.0
+                        } else if let Some((at, value)) = left_help.get(&key) {
+                            (value * (1.0 - ease_out_cubic((now_ms - at) / SELECT_MS))).max(0.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                if over != last_over {
+                    if let Some(old) = last_over {
+                        let value = help_of(old, &pointed_at, &left_help);
+                        pointed_at.remove(&old);
+                        left_help.insert(old, (now_ms, value));
+                    }
+                    if let Some(new) = over {
+                        pointed_at.insert(new, now_ms);
+                        left_help.remove(&new);
+                    }
+                    last_over = over;
+                }
+                for slot in &slots {
+                    let ext = if slot.can {
+                        tracker.look(slot.key, now_ms, reduce).lit
+                    } else {
+                        0.0
+                    };
+                    let help = if slot.can {
+                        help_of(slot.key, &pointed_at, &left_help)
+                    } else {
+                        0.0
+                    };
+                    progress.insert(slot.key, (ext, help));
+                }
                 if !needed {
                     continue;
                 }
                 let beats = |key: ActionKey| Beat {
+                    help: progress.get(&key).map_or(0.0, |p| p.1),
                     look: tracker.look(key, now_ms, reduce),
                     held: held == Some(key),
                     since_press: press_at.get(&key).map_or(0.0, |at| now_ms - at),
@@ -809,7 +1138,14 @@ fn parts_svg_writes_the_round5_clips() {
                 let layer = match variant {
                     '1' => draw_1(&slots, &beats, &colors, reduce),
                     '2' => draw_2(&slots, &beats, &colors, reduce),
-                    _ => draw_3(&slots, &beats, &colors, reduce),
+                    '3' => draw_3(&slots, &beats, &colors, reduce),
+                    _ => draw_icons(
+                        &slots,
+                        &live_layout(&slots, &progress),
+                        &beats,
+                        &colors,
+                        reduce,
+                    ),
                 };
                 let mut svg = to_svg(&ops, window.0, window.1, colors.canvas, &fonts);
                 let glyph = if over.is_some_and(can) { HAND } else { ARROW };
