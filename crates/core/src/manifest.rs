@@ -415,6 +415,9 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             in_code = !in_code;
             continue;
         }
+        if !in_code && line.starts_with("##") && !is_intro_heading(line) {
+            break;
+        }
         let skip = in_code
             || line.starts_with('#')
             || line.starts_with('<')
@@ -444,6 +447,14 @@ pub fn first_paragraph(text: &str) -> Option<String> {
     }
     let text = plain(&paragraph.join(" "));
     Some(shorten(&text, 600))
+}
+
+fn is_intro_heading(line: &str) -> bool {
+    let heading = line.trim_start_matches('#').trim().to_ascii_lowercase();
+    matches!(
+        heading.as_str(),
+        "about" | "overview" | "introduction" | "description" | "summary"
+    ) || heading.starts_with("what is ")
 }
 
 /// Enough words to say something: a line of a title page does not count.
