@@ -449,17 +449,52 @@ impl<'a> ExplainedMode<'a> {
             .collect()
     }
 
-    /// On board B6, the grounds of the features that did not change.
+    /// On board B6, the grounds of the features that did not change,
+    /// ordered farthest from any changed ground first so the shared note
+    /// anchors away from the changed feature's outline and callout.
     pub fn unchanged_grounds(&self, scene: &PartsScene) -> Vec<usize> {
         let Some(out) = self.out_of_date() else {
             return Vec::new();
         };
-        (0..scene.grounds.len())
+        let center = |g: usize| {
+            let a = scene.grounds[g].area;
+            (a.x + a.width / 2.0, a.z + a.depth / 2.0)
+        };
+        let changed: Vec<(f32, f32)> = self
+            .changed_grounds(scene)
+            .into_iter()
+            .map(|(g, _)| center(g))
+            .collect();
+        let mut unchanged: Vec<usize> = (0..scene.grounds.len())
             .filter(|&g| {
                 self.key_of(scene, g)
                     .is_some_and(|key| out.changed(key).is_none())
             })
-            .collect()
+            .collect();
+        if !changed.is_empty() {
+            let dist_sq = |g: usize| -> f32 {
+                let (gx, gz) = center(g);
+                changed
+                    .iter()
+                    .map(|&(cx, cz)| (gx - cx).powi(2) + (gz - cz).powi(2))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            unchanged.sort_by(|&a, &b| dist_sq(b).total_cmp(&dist_sq(a)));
+        }
+        unchanged
+    }
+
+    /// How many shown features did not change, on board B6.
+    fn unchanged_count(&self) -> usize {
+        let (Some(out), Some(words)) = (self.out_of_date(), self.words) else {
+            return 0;
+        };
+        words
+            .explained
+            .features
+            .iter()
+            .filter(|feature| out.changed(&feature.key).is_none())
+            .count()
     }
 
     /// The names of the features whose code is gone, on board B6.
@@ -683,17 +718,21 @@ pub fn changed_pieces(paths: &[String], colors: &PartsColors, size: f32) -> Vec<
 
 /// The one note on the features that did not change.
 pub fn unchanged_pieces(mode: &ExplainedMode, colors: &PartsColors, size: f32) -> Vec<Piece> {
+    let one = mode.unchanged_count() == 1;
     // Two sentences, each on its own row, broken where a person pauses.
     let kept = match mode.kept() {
         Kept::Nothing => None,
+        Kept::Renamed if one => Some("and the name you gave it stays"),
         Kept::Renamed => Some("and the names you gave them stay"),
+        Kept::Changed if one => Some("and your changes to it stay"),
         Kept::Changed => Some("and your changes to them stay"),
     };
-    let mut pieces = vec![Piece::plain(
-        "these features didn't change",
-        colors.text,
-        size,
-    )];
+    let lead = if one {
+        "this feature didn't change"
+    } else {
+        "these features didn't change"
+    };
+    let mut pieces = vec![Piece::plain(lead, colors.text, size)];
     if let Some(kept) = kept {
         pieces.push(Piece::plain(kept, colors.text, size).on_new_row());
     }
@@ -2857,5 +2896,101 @@ mod tests {
         let frame = shown(&picture);
         let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(names.len(), 8);
+    }
+
+    #[test]
+    fn a_single_unchanged_feature_uses_singular_wording() {
+        let (_, frame) = changed_frame(
+            "b6-single-unchanged",
+            sample::Arrange::Strips,
+            1424.0,
+            |e| {
+                sample::changed(e, UPLOAD, &["src/main.tsx"]);
+                sample::gone(e, KEEP);
+            },
+        );
+        assert_eq!(
+            joined(&frame, |what| what == Thing::Note(NoteKind::Unchanged)),
+            "this feature didn't change"
+        );
+        let (_, renamed) = changed_frame(
+            "b6-single-unchanged-renamed",
+            sample::Arrange::Strips,
+            1424.0,
+            |e| {
+                sample::changed(e, UPLOAD, &["src/main.tsx"]);
+                sample::gone(e, KEEP);
+                let past = e.features.iter_mut().find(|f| f.key == PAST).unwrap();
+                past.name = "browsing old scans".into();
+                past.edited.push("name".into());
+            },
+        );
+        assert_eq!(
+            joined(&renamed, |what| what == Thing::Note(NoteKind::Unchanged)),
+            "this feature didn't change and the name you gave it stays"
+        );
+    }
+
+    #[test]
+    fn unchanged_note_clears_changed_feature_dot_at_narrow_width() {
+        use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+        let measure = FontMeasure::new(&fonts_folder());
+        let picture =
+            sample::webapp_with("b6-narrow-clear", sample::Arrange::Strips, &measure, |e| {
+                sample::changed(e, UPLOAD, &["src/main.tsx"]);
+            });
+        let out = OutOfDate::of(&picture.said.explained, 600).expect("something changed");
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::OutOfDate(&out),
+        };
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        for room in [(1100.0, 838.0), (1100.0, 720.0), (1424.0, 838.0)] {
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(mode),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            let unchanged = frame
+                .notes
+                .iter()
+                .find(|note| note.kind == NoteKind::Unchanged)
+                .expect("unchanged note");
+            let b = unchanged.bounds;
+            for op in &frame.ops {
+                if let DrawOp::Ellipse {
+                    center,
+                    rx,
+                    ry,
+                    what: Thing::Note(NoteKind::Changed(_)),
+                    ..
+                } = op
+                {
+                    let clear = center.x + rx + 4.0 <= b.origin.x
+                        || center.x - rx - 4.0 >= b.origin.x + b.size.width
+                        || center.y + ry + 4.0 <= b.origin.y
+                        || center.y - ry - 4.0 >= b.origin.y + b.size.height;
+                    assert!(
+                        clear,
+                        "at {room:?} unchanged note {b:?} collides with changed anchor dot ({center:?}, r=({rx},{ry}))"
+                    );
+                }
+            }
+        }
     }
 }
