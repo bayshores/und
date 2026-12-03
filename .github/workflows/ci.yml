@@ -206,3 +206,20 @@ jobs:
         run: cargo clippy -p und-app-gpui --all-targets -- -D warnings
       - name: Tests
         run: cargo test -p und-app-gpui
+      - name: Measuring aid, time each GPUI test
+        run: |
+          exe=$(cargo test -p und-app-gpui --no-run --message-format=json 2>/dev/null | python3 -c "import sys,json
+          for l in sys.stdin:
+              m=json.loads(l)
+              if m.get('reason')=='compiler-artifact' and m.get('executable') and m['target']['name']=='und_app_gpui': print(m['executable'])" | head -1)
+          echo "exe $exe"
+          nproc
+          for t in default 1; do
+            if [ $t = default ]; then a=""; else a="--test-threads=$t"; fi
+            s=$(date +%s.%N)
+            RUSTC_BOOTSTRAP=1 "$exe" -Z unstable-options --report-time $a > out-$t.txt 2>&1 || true
+            e=$(date +%s.%N)
+            python3 -c "print('PROBE threads=$t total=%.1f' % ($e-$s))"
+            grep -E '^test .* <[0-9.]+s>' out-$t.txt | sed -E 's/^test (.*) \.\.\. ok <([0-9.]+)s>/\2 \1/' | sort -rn | head -40 | sed 's/^/PROBE /'
+            grep -E '^test .* <[0-9.]+s>' out-$t.txt | sed -E 's/.*<([0-9.]+)s>/\1/' | python3 -c "import sys; v=[float(x) for x in sys.stdin]; print('PROBE sum=%.1f n=%d' % (sum(v), len(v)))"
+          done
