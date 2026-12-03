@@ -82,7 +82,7 @@ fn room_in(_state: &PartsState, window: (f32, f32)) -> (f32, f32) {
 /// The step and the walk as if they began long ago: their motion is over.
 fn settle(state: &mut PartsState) {
     if let Some(follow) = state.follow.as_mut() {
-        let long_ago = std::time::Instant::now()
+        let long_ago = crate::clock::now()
             .checked_sub(std::time::Duration::from_secs(30))
             .unwrap();
         follow.step_at = long_ago;
@@ -371,7 +371,7 @@ fn follow_command_writes_the_stills() {
         loop {
             // Settled: the step's own motion is over.
             if let Some(follow) = state.follow.as_mut() {
-                follow.step_at = std::time::Instant::now()
+                follow.step_at = crate::clock::now()
                     .checked_sub(std::time::Duration::from_secs(30))
                     .unwrap();
             }
@@ -435,7 +435,7 @@ fn follow_command_writes_the_clip() {
         // The step's own clock, in the clip's time.
         if let Some(follow) = state.follow.as_mut() {
             let since = (t - (next_at - step_every)).max(0.0);
-            follow.step_at = std::time::Instant::now()
+            follow.step_at = crate::clock::now()
                 .checked_sub(std::time::Duration::from_secs_f32(since))
                 .unwrap();
         }
@@ -721,6 +721,64 @@ fn zooming_in_is_kept_when_a_ground_name_would_leave_the_window() {
     assert!(left < 24.0, "a name leaves the room: {left}");
     let grown = span(&zoomed) / span(&one);
     assert!((grown - 1.6).abs() < 0.02, "the picture grew {grown} times");
+}
+
+/// With a block's code open in the tray the picture is smaller: on und
+/// itself no sign covers another sign or a name, at every size, and the
+/// block's own sign stays.
+#[test]
+fn with_a_block_s_code_open_no_sign_covers_a_sign_or_a_name() {
+    use crate::canvas::parts_frame::PartsMode;
+    use crate::canvas::parts_tray::{BlockCode, TrayMode};
+    let measure = FontMeasure::new(&fonts_folder());
+    let colors = colors();
+    let root = folder("und");
+    let picture = picture_of(&root, "und");
+    let commands = picture.commands.as_ref().unwrap();
+    let at = und_core::layout_parts::BlockRef {
+        ground: 0,
+        slab: 0,
+        block: 0,
+    };
+    let text: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    let code = BlockCode::of(at, "cli/src/main.rs", &text, Some(1), Some(60));
+    for window in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: window,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: true,
+                    commands: Some(&commands.pages[commands.page].said),
+                    tray: TrayMode {
+                        since_begin: None,
+                        leaving: None,
+                        block: Some((&code, 0, 30.0, false)),
+                    },
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let signs = signs(&frame);
+        assert!(signs.len() > 2, "{window:?}: signs are drawn");
+        for (i, a) in signs.iter().enumerate() {
+            for b in &signs[i + 1..] {
+                assert!(!meet(a, b), "{window:?}: {a:?} and {b:?}");
+            }
+            for (text, name) in names(&frame, &measure) {
+                assert!(!meet(a, &name), "{window:?}: a sign on {text}");
+            }
+        }
+    }
 }
 
 /// A command-line tool none of whose commands can be followed offers no

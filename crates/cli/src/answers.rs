@@ -77,7 +77,10 @@ pub fn query_answer(what: QueryKind, store: &Store, name: &str) -> Result<String
 pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     let nodes = store.find_nodes(name)?;
     if nodes.is_empty() {
-        bail!("nothing in the map is called `{name}`");
+        bail!(
+            "nothing in the map is called `{}`",
+            und_core::manifest::shorten(name, 120)
+        );
     }
     if matches!(what, QueryKind::About) {
         return about_text(store, &nodes);

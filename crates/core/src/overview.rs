@@ -8,7 +8,7 @@ use crate::layout_stack::with_commas;
 use crate::lights::{Mark, Piece};
 use crate::manifest::{first_sentence, is_readme};
 use crate::model::NodeKind;
-use crate::parts::PartKind;
+use crate::parts::{Part, PartKind};
 use crate::view::GraphIndex;
 use crate::voice::Voice;
 
@@ -193,28 +193,7 @@ impl GraphIndex {
     /// kind of program and the names of what it is made with. The texts of
     /// the pieces make up the sentence exactly.
     pub fn summary_pieces(&self, voice: Voice) -> Vec<Piece> {
-        let programs: Vec<Vec<Piece>> = self
-            .parts
-            .iter()
-            .filter(|part| part.kind.is_program())
-            .map(|part| {
-                let mut pieces = match part.kind {
-                    PartKind::PhoneApp => with_kind("a ", "phone app", part.kind),
-                    PartKind::DesktopApp => with_kind("a ", "desktop app", part.kind),
-                    PartKind::WebApp => with_kind("a ", "web app", part.kind),
-                    PartKind::Server => with_kind("a ", "server", part.kind),
-                    PartKind::CommandLine => with_kind("a ", "command-line tool", part.kind),
-                    PartKind::MachineLearning => with_kind("", "machine-learning code", part.kind),
-                    PartKind::Library => with_kind("a ", "library", part.kind),
-                    _ => vec![Piece::plain(format!("code in {}", part.folder))],
-                };
-                if let Some(name) = part.made_with {
-                    pieces.push(Piece::plain(" made with "));
-                    pieces.push(Piece::new(name, Mark::Code));
-                }
-                pieces
-            })
-            .collect();
+        let programs = program_pieces(&self.parts);
         let (nothing, lead) = match voice {
             Voice::Written => (
                 "It holds no code that und reads, only documents and settings.",
@@ -245,6 +224,81 @@ impl GraphIndex {
     }
 }
 
+/// Up to this many folders of code of no known kind are named one by one;
+/// more are counted.
+const CODE_FOLDERS_NAMED: usize = 3;
+
+/// The programs among `parts`, each as the words of the summary.
+/// Parts of the same kind, made with the same thing, are said once with
+/// their number: a monorepo can hold dozens of them. Code that is no known
+/// kind of program is said once for all its folders.
+fn program_pieces(parts: &[Part]) -> Vec<Vec<Piece>> {
+    let mut kinds: Vec<(PartKind, Option<&'static str>, usize)> = Vec::new();
+    let mut code_folders: Vec<&str> = Vec::new();
+    let mut code_at = None;
+    for part in parts.iter().filter(|part| part.kind.is_program()) {
+        if kind_words(part.kind).is_none() {
+            code_at.get_or_insert(kinds.len());
+            code_folders.push(&part.folder);
+            continue;
+        }
+        match kinds
+            .iter_mut()
+            .find(|(kind, made_with, _)| *kind == part.kind && *made_with == part.made_with)
+        {
+            Some((_, _, count)) => *count += 1,
+            None => kinds.push((part.kind, part.made_with, 1)),
+        }
+    }
+    let mut programs: Vec<Vec<Piece>> = kinds
+        .into_iter()
+        .map(|(kind, made_with, count)| {
+            let (one, many) = kind_words(kind).unwrap_or(("", ""));
+            let mut pieces = match (kind, count) {
+                (PartKind::MachineLearning, _) => with_kind("", one, kind),
+                (_, 1) => with_kind("a ", one, kind),
+                (_, n) => with_kind(&format!("{n} "), many, kind),
+            };
+            if let Some(name) = made_with {
+                pieces.push(Piece::plain(" made with "));
+                pieces.push(Piece::new(name, Mark::Code));
+            }
+            pieces
+        })
+        .collect();
+    if let Some(at) = code_at {
+        let named = |folder: &str| match folder {
+            "" => "top-level code".to_string(),
+            folder => format!("code in {folder}"),
+        };
+        let texts = if code_folders.len() > CODE_FOLDERS_NAMED {
+            vec![format!("code in {} folders", code_folders.len())]
+        } else {
+            code_folders.into_iter().map(named).collect()
+        };
+        programs.splice(
+            at..at,
+            texts.into_iter().map(|text| vec![Piece::plain(text)]),
+        );
+    }
+    programs
+}
+
+/// The words for one part of `kind` and for several, `None` for code
+/// that is no known kind of program.
+fn kind_words(kind: PartKind) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        PartKind::PhoneApp => ("phone app", "phone apps"),
+        PartKind::DesktopApp => ("desktop app", "desktop apps"),
+        PartKind::WebApp => ("web app", "web apps"),
+        PartKind::Server => ("server", "servers"),
+        PartKind::CommandLine => ("command-line tool", "command-line tools"),
+        PartKind::MachineLearning => ("machine-learning code", "machine-learning code"),
+        PartKind::Library => ("library", "libraries"),
+        _ => return None,
+    })
+}
+
 /// "a " + "web app" marked as the part's kind.
 fn with_kind(before: &str, kind_name: &str, kind: PartKind) -> Vec<Piece> {
     let mut pieces = Vec::new();
@@ -257,7 +311,73 @@ fn with_kind(before: &str, kind_name: &str, kind: PartKind) -> Vec<Piece> {
 
 #[cfg(test)]
 mod tests {
-    use super::files_line;
+    use super::{files_line, program_pieces};
+    use crate::parts::{Part, PartKind};
+
+    fn part(kind: PartKind, folder: &str, made_with: Option<&'static str>) -> Part {
+        Part {
+            id: folder.to_string(),
+            name: folder.to_string(),
+            description: String::new(),
+            kind,
+            folder: folder.to_string(),
+            made_with,
+            manifest: None,
+            named_by_ai: false,
+        }
+    }
+
+    fn said(parts: &[Part]) -> Vec<String> {
+        program_pieces(parts)
+            .into_iter()
+            .map(|pieces| pieces.into_iter().map(|piece| piece.text).collect())
+            .collect()
+    }
+
+    #[test]
+    fn parts_of_one_kind_are_said_once_with_their_number() {
+        let mut parts = vec![part(PartKind::DesktopApp, "devtools/", Some("Electron"))];
+        for n in 0..25 {
+            parts.push(part(PartKind::WebApp, &format!("web{n}/"), Some("React")));
+        }
+        parts.push(part(PartKind::WebApp, "plain/", None));
+        for n in 0..39 {
+            parts.push(part(PartKind::Library, &format!("lib{n}/"), None));
+        }
+        parts.push(part(PartKind::Tests, "tests/", None));
+        assert_eq!(
+            said(&parts),
+            [
+                "a desktop app made with Electron",
+                "25 web apps made with React",
+                "a web app",
+                "39 libraries",
+            ]
+        );
+    }
+
+    #[test]
+    fn code_of_no_known_kind_is_said_once_and_never_with_an_empty_folder() {
+        let top = part(PartKind::Code, "", None);
+        assert_eq!(said(std::slice::from_ref(&top)), ["top-level code"]);
+        let api = part(PartKind::Code, "api/", None);
+        let server = part(PartKind::Server, "api/", Some("Flask"));
+        assert_eq!(
+            said(&[server.clone(), api.clone()]),
+            ["a server made with Flask", "code in api/"]
+        );
+        let cmd = part(PartKind::Code, "cmd/", None);
+        let library = part(PartKind::Library, "evals/", None);
+        assert_eq!(
+            said(&[library.clone(), top.clone(), cmd.clone()]),
+            ["a library", "top-level code", "code in cmd/"]
+        );
+        let pkg = part(PartKind::Code, "pkg/", None);
+        assert_eq!(
+            said(&[library, top, cmd, api, pkg]),
+            ["a library", "code in 4 folders"]
+        );
+    }
 
     #[test]
     fn the_count_of_files_names_the_code_and_the_rest_once() {
