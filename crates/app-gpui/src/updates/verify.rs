@@ -73,60 +73,91 @@ pub fn check_sum(
     }
 }
 
-/// What a Mac says about an app: the tools of `codesign`, `spctl` and
-/// `hdiutil`, behind a trait so the rest can be tested with no Mac.
+/// Who signed an app: the Team ID and the identifier of its signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signer {
+    pub team: String,
+    pub identifier: String,
+}
+
+/// What a Mac says about an app: the tools of `codesign` and `hdiutil`,
+/// behind a trait so the rest can be tested with no Mac.
 pub trait MacTools: Send + Sync {
-    /// The app is signed, whole, and none of it was changed
-    /// (`codesign --verify --deep --strict`).
-    fn verify_signature(&self, app: &Path) -> Result<(), String>;
-    /// The Team ID the app is signed with, if it has one.
-    fn team_id(&self, app: &Path) -> Result<Option<String>, String>;
-    /// Gatekeeper's answer (`spctl --assess`): `Ok` when it accepts the
-    /// app or cannot answer in this setting, `Err` when it refuses.
-    fn assess(&self, app: &Path) -> Result<(), String>;
+    /// Who signed the app that runs (read from `codesign -dv`, which only
+    /// ever reads the running app: it is not what proves the new one).
+    fn signer_of(&self, app: &Path) -> Result<Option<Signer>, String>;
+    /// `codesign --verify --deep --strict -R=<requirement>`: the app is
+    /// whole, none of it was changed, and the signature meets the
+    /// requirement. One call does both, so a text that says one thing and
+    /// a signature that says another cannot differ.
+    fn verify_meets(&self, app: &Path, requirement: &str) -> Result<(), String>;
     /// Opens the disk image read only, copies `und.app` out of it into
     /// `into`, and closes the image. Returns the copy.
     fn extract_app(&self, dmg: &Path, into: &Path) -> Result<std::path::PathBuf, String>;
 }
 
-/// The Team ID in the text `codesign -dv --verbose=4` prints. Only a Mac
-/// runs `codesign`; the tests read its text on every computer.
+/// The Team ID and the identifier in the text `codesign -dv --verbose=4`
+/// prints. Only a Mac runs `codesign`; the tests read its text everywhere.
 #[cfg(any(target_os = "macos", test))]
-pub fn team_id_from(output: &str) -> Option<String> {
-    output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && *id != "not set")
-        .map(str::to_string)
+pub fn signer_from(output: &str) -> Option<Signer> {
+    let value = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name))
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && *text != "not set")
+            .map(str::to_string)
+    };
+    Some(Signer {
+        team: value("TeamIdentifier=")?,
+        identifier: value("Identifier=")?,
+    })
 }
 
-/// Checks the new app: whole and signed, Gatekeeper not refusing it, and
-/// signed with the same Team ID as the app that is running. The Team ID of
-/// neither is written down in und: both are read.
+/// The requirement a new app must meet: signed by Apple's chain for
+/// Developer ID (the certificate Apple gives a developer to share an app
+/// outside the Mac App Store), by the team that signed the running app,
+/// with the running app's identifier. Both come from the running app:
+/// nothing is written down in und. A Team ID has ten capital letters or
+/// digits and an identifier only letters, digits, dots and dashes, so no
+/// sign of the requirement's own language can be put into it.
+pub fn requirement(signer: &Signer) -> Result<String, UpdateError> {
+    let team_ok = signer.team.len() == 10
+        && signer
+            .team
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let id_ok = !signer.identifier.is_empty()
+        && signer.identifier.len() <= 128
+        && signer
+            .identifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !team_ok || !id_ok {
+        return Err(UpdateError::UnsignedHere);
+    }
+    Ok(format!(
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{}\" and identifier \"{}\"",
+        signer.team, signer.identifier
+    ))
+}
+
+/// Checks the new app: whole, signed by Apple's Developer ID chain, by
+/// the team that signed the app that runs, and with its identifier.
 pub fn check_app(
     tools: &dyn MacTools,
     new_app: &Path,
     running_app: &Path,
 ) -> Result<(), UpdateError> {
-    tools
-        .verify_signature(new_app)
-        .map_err(UpdateError::Signature)?;
-    let Some(theirs) = tools.team_id(new_app).map_err(UpdateError::Signature)? else {
-        return Err(UpdateError::Signature(
-            "the new app has no Team ID".to_string(),
-        ));
-    };
-    let ours = match tools.team_id(running_app) {
-        Ok(Some(id)) => id,
+    let signer = match tools.signer_of(running_app) {
+        Ok(Some(signer)) => signer,
         // A copy of und that is not signed has nothing to compare with.
         _ => return Err(UpdateError::UnsignedHere),
     };
-    if ours != theirs {
-        return Err(UpdateError::TeamMismatch);
-    }
-    tools.assess(new_app).map_err(UpdateError::Signature)?;
-    Ok(())
+    let requirement = requirement(&signer)?;
+    tools
+        .verify_meets(new_app, &requirement)
+        .map_err(UpdateError::Signature)
 }
 
 /// The real tools, on a Mac.
@@ -134,9 +165,21 @@ pub struct SystemMacTools;
 
 #[cfg(target_os = "macos")]
 impl MacTools for SystemMacTools {
-    fn verify_signature(&self, app: &Path) -> Result<(), String> {
+    fn signer_of(&self, app: &Path) -> Result<Option<Signer>, String> {
         let output = std::process::Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
+            .args(["-dv", "--verbose=4"])
+            .arg(app)
+            .output()
+            .map_err(|error| error.to_string())?;
+        // `codesign -d` writes what it found to standard error.
+        Ok(signer_from(&String::from_utf8_lossy(&output.stderr)))
+    }
+
+    fn verify_meets(&self, app: &Path, requirement: &str) -> Result<(), String> {
+        // A requirement that starts with `=` is the text itself.
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-R"])
+            .arg(format!("={requirement}"))
             .arg(app)
             .output()
             .map_err(|error| error.to_string())?;
@@ -148,35 +191,6 @@ impl MacTools for SystemMacTools {
                 .next()
                 .unwrap_or("codesign refused it")
                 .to_string())
-        }
-    }
-
-    fn team_id(&self, app: &Path) -> Result<Option<String>, String> {
-        let output = std::process::Command::new("/usr/bin/codesign")
-            .args(["-dv", "--verbose=4"])
-            .arg(app)
-            .output()
-            .map_err(|error| error.to_string())?;
-        // `codesign -d` writes what it found to standard error.
-        Ok(team_id_from(&String::from_utf8_lossy(&output.stderr)))
-    }
-
-    fn assess(&self, app: &Path) -> Result<(), String> {
-        let output = match std::process::Command::new("/usr/sbin/spctl")
-            .args(["--assess", "--type", "execute"])
-            .arg(app)
-            .output()
-        {
-            Ok(output) => output,
-            // Cannot run here: not a reason to refuse.
-            Err(_) => return Ok(()),
-        };
-        // `spctl` says 3 when it rejects an app; any other failure is
-        // that it could not answer.
-        match output.status.code() {
-            Some(0) => Ok(()),
-            Some(3) => Err("macOS would not open the new app".to_string()),
-            _ => Ok(()),
         }
     }
 
@@ -223,13 +237,10 @@ impl MacTools for SystemMacTools {
 
 #[cfg(not(target_os = "macos"))]
 impl MacTools for SystemMacTools {
-    fn verify_signature(&self, _: &Path) -> Result<(), String> {
+    fn signer_of(&self, _: &Path) -> Result<Option<Signer>, String> {
         Err("this is not a Mac".to_string())
     }
-    fn team_id(&self, _: &Path) -> Result<Option<String>, String> {
-        Err("this is not a Mac".to_string())
-    }
-    fn assess(&self, _: &Path) -> Result<(), String> {
+    fn verify_meets(&self, _: &Path, _: &str) -> Result<(), String> {
         Err("this is not a Mac".to_string())
     }
     fn extract_app(&self, _: &Path, _: &Path) -> Result<std::path::PathBuf, String> {
@@ -244,16 +255,18 @@ pub(crate) mod fake {
 
     use super::*;
 
-    /// A Mac with no Mac: what each app is signed with, and what the
-    /// checks say.
+    /// A Mac with no Mac: who signed each app, and what the checks say.
+    /// `verify_meets` reads the requirement it is given, as `codesign`
+    /// does: the new app passes only when the requirement names the
+    /// team and the identifier it is signed with.
     pub struct FakeMac {
         pub signature_ok: bool,
-        pub assess_ok: bool,
-        pub new_team: Option<String>,
-        pub running_team: Option<String>,
+        pub new_team: String,
+        pub new_identifier: String,
+        pub running: Option<Signer>,
         /// Every call, in order.
         pub calls: Mutex<Vec<String>>,
-        /// The app `extract_app` makes (a folder with a marker file).
+        /// Whether `extract_app` finds an app in the image.
         pub extracts: bool,
     }
 
@@ -261,9 +274,12 @@ pub(crate) mod fake {
         pub fn good(team: &str) -> Self {
             Self {
                 signature_ok: true,
-                assess_ok: true,
-                new_team: Some(team.to_string()),
-                running_team: Some(team.to_string()),
+                new_team: team.to_string(),
+                new_identifier: "dev.und.app".to_string(),
+                running: Some(Signer {
+                    team: team.to_string(),
+                    identifier: "dev.und.app".to_string(),
+                }),
                 calls: Mutex::new(Vec::new()),
                 extracts: true,
             }
@@ -271,34 +287,24 @@ pub(crate) mod fake {
     }
 
     impl MacTools for FakeMac {
-        fn verify_signature(&self, app: &Path) -> Result<(), String> {
+        fn signer_of(&self, app: &Path) -> Result<Option<Signer>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("signer {}", app.display()));
+            Ok(self.running.clone())
+        }
+        fn verify_meets(&self, app: &Path, requirement: &str) -> Result<(), String> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("verify {}", app.display()));
-            if self.signature_ok {
+            let names_us = requirement.contains(&format!("subject.OU] = \"{}\"", self.new_team))
+                && requirement.contains(&format!("identifier \"{}\"", self.new_identifier));
+            if self.signature_ok && names_us {
                 Ok(())
             } else {
-                Err("a sealed resource is missing or invalid".to_string())
-            }
-        }
-        fn team_id(&self, app: &Path) -> Result<Option<String>, String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("team {}", app.display()));
-            if app.to_string_lossy().contains(".und-update-") {
-                Ok(self.new_team.clone())
-            } else {
-                Ok(self.running_team.clone())
-            }
-        }
-        fn assess(&self, _: &Path) -> Result<(), String> {
-            self.calls.lock().unwrap().push("assess".to_string());
-            if self.assess_ok {
-                Ok(())
-            } else {
-                Err("macOS would not open the new app".to_string())
+                Err("the signature does not meet the requirement".to_string())
             }
         }
         fn extract_app(&self, _: &Path, into: &Path) -> Result<PathBuf, String> {
@@ -367,15 +373,52 @@ mod tests {
     }
 
     #[test]
-    fn the_team_id_is_read_from_what_codesign_prints() {
+    fn the_signer_is_read_from_what_codesign_prints() {
         let said = "Executable=/Applications/und.app/Contents/MacOS/und\nIdentifier=dev.und.app\nTeamIdentifier=ABCDE12345\nSealed Resources version=2\n";
-        assert_eq!(team_id_from(said).as_deref(), Some("ABCDE12345"));
-        assert_eq!(team_id_from("TeamIdentifier=not set\n"), None);
-        assert_eq!(team_id_from("nothing here"), None);
+        assert_eq!(
+            signer_from(said),
+            Some(Signer {
+                team: "ABCDE12345".to_string(),
+                identifier: "dev.und.app".to_string()
+            })
+        );
+        assert_eq!(signer_from("Identifier=x\nTeamIdentifier=not set\n"), None);
+        assert_eq!(signer_from("nothing here"), None);
+    }
+
+    fn signer(team: &str, identifier: &str) -> Signer {
+        Signer {
+            team: team.to_string(),
+            identifier: identifier.to_string(),
+        }
     }
 
     #[test]
-    fn a_new_app_signed_by_the_same_team_passes() {
+    fn the_requirement_names_apple_s_chain_the_team_and_the_identifier() {
+        let text = requirement(&signer("ABCDE12345", "dev.und.app")).unwrap();
+        assert_eq!(
+            text,
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"ABCDE12345\" and identifier \"dev.und.app\""
+        );
+        // Nothing of the requirement's own language gets in through a name.
+        for (team, id) in [
+            ("ABCDE12345\" or anchor apple", "dev.und.app"),
+            ("abcde12345", "dev.und.app"),
+            ("ABC", "dev.und.app"),
+            ("ABCDE12345", "dev.und.app\" or \"x"),
+            ("ABCDE12345", ""),
+            ("ABCDE12345", "a b"),
+        ] {
+            assert_eq!(
+                requirement(&signer(team, id)),
+                Err(UpdateError::UnsignedHere),
+                "{team} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_app_signed_by_the_same_team_and_name_passes() {
         let tools = FakeMac::good("ABCDE12345");
         assert!(check_app(
             &tools,
@@ -385,13 +428,17 @@ mod tests {
         .is_ok());
         let calls = tools.calls.lock().unwrap().join(" | ");
         assert!(
-            calls.contains("verify") && calls.contains("assess"),
+            calls.contains("verify /Apps/.und-update-1/und.app"),
             "{calls}"
+        );
+        assert!(
+            !calls.contains("signer /Apps/.und-update-1"),
+            "the new app is not asked who signed it: {calls}"
         );
     }
 
     #[test]
-    fn a_bad_signature_a_different_team_and_an_unsigned_copy_are_refused() {
+    fn a_bad_signature_another_team_another_name_or_an_unsigned_copy_are_refused() {
         let new = Path::new("/Apps/.und-update-1/und.app");
         let running = Path::new("/Apps/und.app");
         let mut tools = FakeMac::good("ABCDE12345");
@@ -400,29 +447,31 @@ mod tests {
             check_app(&tools, new, running),
             Err(UpdateError::Signature(_))
         ));
+        // Signed by someone else (even with a forged text, the signature
+        // is what is checked).
         let mut tools = FakeMac::good("ABCDE12345");
-        tools.new_team = Some("ZZZZZ99999".to_string());
-        assert_eq!(
-            check_app(&tools, new, running),
-            Err(UpdateError::TeamMismatch)
-        );
-        let mut tools = FakeMac::good("ABCDE12345");
-        tools.new_team = None;
+        tools.new_team = "ZZZZZ99999".to_string();
         assert!(matches!(
             check_app(&tools, new, running),
             Err(UpdateError::Signature(_))
         ));
         let mut tools = FakeMac::good("ABCDE12345");
-        tools.running_team = None;
+        tools.new_identifier = "dev.other.app".to_string();
+        assert!(matches!(
+            check_app(&tools, new, running),
+            Err(UpdateError::Signature(_))
+        ));
+        let mut tools = FakeMac::good("ABCDE12345");
+        tools.running = None;
         assert_eq!(
             check_app(&tools, new, running),
             Err(UpdateError::UnsignedHere)
         );
         let mut tools = FakeMac::good("ABCDE12345");
-        tools.assess_ok = false;
-        assert!(matches!(
+        tools.running = Some(signer("short", "dev.und.app"));
+        assert_eq!(
             check_app(&tools, new, running),
-            Err(UpdateError::Signature(_))
-        ));
+            Err(UpdateError::UnsignedHere)
+        );
     }
 }

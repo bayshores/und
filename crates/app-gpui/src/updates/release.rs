@@ -21,9 +21,7 @@ pub struct Release {
     /// The tag as GitHub has it, like `v0.2.0`.
     pub tag: String,
     /// A version with a semver pre-release part (`0.3.0-rc.1`), or a
-    /// release GitHub marks as a pre-release from 1.0.0 on. und marks every
-    /// 0.x release as a GitHub pre-release, so for those only the version
-    /// itself counts: 0.2.0 is a release, 0.3.0-rc.1 is not.
+    /// release GitHub marks as a pre-release.
     pub prerelease: bool,
     /// The text of the release, as written.
     pub notes: String,
@@ -38,9 +36,12 @@ impl Release {
     }
 }
 
-/// The version a tag names: `v0.2.0` or `0.2.0`.
+/// The version a tag names: `v0.2.0` or `0.2.0`. Build metadata
+/// (`+1`) is left off: `0.2.0+1` is the same version as `0.2.0`.
 pub fn version_of(tag: &str) -> Option<Version> {
-    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
+    let mut version = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+    version.build = semver::BuildMetadata::EMPTY;
+    Some(version)
 }
 
 /// Reads the answer of the releases list. A release that is a draft, whose
@@ -64,7 +65,7 @@ pub fn parse_releases(json: &[u8]) -> Option<Vec<Release>> {
             .get("prerelease")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let prerelease = !version.pre.is_empty() || (flagged && version.major >= 1);
+        let prerelease = !version.pre.is_empty() || flagged;
         let assets = item
             .get("assets")
             .and_then(Value::as_array)
@@ -101,28 +102,47 @@ pub fn parse_releases(json: &[u8]) -> Option<Vec<Release>> {
     Some(releases)
 }
 
+fn without_build(version: &Version) -> Version {
+    Version {
+        build: semver::BuildMetadata::EMPTY,
+        ..version.clone()
+    }
+}
+
 /// The newest release that is newer than `current`, leaving out
 /// pre-releases unless `with_prereleases`.
 pub fn newest(releases: &[Release], current: &Version, with_prereleases: bool) -> Option<Release> {
     releases
         .iter()
-        .filter(|release| release.version > *current)
+        .filter(|release| release.version > without_build(current))
         .filter(|release| with_prereleases || !release.prerelease)
         .max_by(|a, b| a.version.cmp(&b.version))
         .cloned()
 }
 
-/// The first lines of a release's text, for the sentence under the offer:
-/// at most `lines` non-empty lines, headings and list marks taken off.
+/// The longest line of a release's text that the notice shows.
+const LONGEST_LINE: usize = 200;
+
+/// The first lines of a release's text, for the notice: at most `lines`
+/// non-empty lines, headings and list marks taken off, terminal escape
+/// codes and signs that change the direction of text taken out, and each
+/// line cut at `LONGEST_LINE` signs. The text comes from the internet.
 pub fn whats_new(notes: &str, lines: usize) -> Vec<String> {
-    notes
+    und_core::explain::strip_controls(notes)
         .lines()
         .map(|line| {
-            line.trim()
+            let line = line
+                .trim()
                 .trim_start_matches('#')
                 .trim_start_matches(['-', '*'])
                 .trim()
-                .replace("**", "")
+                .replace("**", "");
+            if line.chars().count() > LONGEST_LINE {
+                let kept: String = line.chars().take(LONGEST_LINE - 1).collect();
+                format!("{}…", kept.trim_end())
+            } else {
+                line
+            }
         })
         .filter(|line| !line.is_empty())
         .take(lines)
@@ -159,9 +179,9 @@ mod tests {
     #[test]
     fn the_newest_release_newer_than_this_version_is_offered() {
         let list = parse_releases(&sample_list(&[
-            ("v0.3.0", false, true, "new things"),
-            ("v0.2.0", false, true, ""),
-            ("v0.1.0", false, true, ""),
+            ("v0.3.0", false, false, "new things"),
+            ("v0.2.0", false, false, ""),
+            ("v0.1.0", false, false, ""),
         ]))
         .unwrap();
         let found = newest(&list, &current("0.2.0"), false).unwrap();
@@ -172,8 +192,8 @@ mod tests {
     #[test]
     fn the_same_or_an_older_version_offers_nothing() {
         let list = parse_releases(&sample_list(&[
-            ("v0.2.0", false, true, ""),
-            ("v0.1.0", false, true, ""),
+            ("v0.2.0", false, false, ""),
+            ("v0.1.0", false, false, ""),
         ]))
         .unwrap();
         assert!(newest(&list, &current("0.2.0"), false).is_none());
@@ -183,8 +203,8 @@ mod tests {
     #[test]
     fn versions_are_compared_as_numbers_not_as_text() {
         let list = parse_releases(&sample_list(&[
-            ("v0.10.0", false, true, ""),
-            ("v0.9.0", false, true, ""),
+            ("v0.10.0", false, false, ""),
+            ("v0.9.0", false, false, ""),
         ]))
         .unwrap();
         assert_eq!(
@@ -205,17 +225,27 @@ mod tests {
             newest(&list, &current("0.2.0"), true).unwrap().tag,
             "v0.3.0-rc.1"
         );
-        // From 1.0.0 on GitHub's own flag counts too.
+        // GitHub's own flag counts too, for every version.
         let list = parse_releases(&sample_list(&[("v1.1.0", false, true, "")])).unwrap();
         assert!(newest(&list, &current("1.0.0"), false).is_none());
+        let list = parse_releases(&sample_list(&[("v0.3.0", false, true, "")])).unwrap();
+        assert!(newest(&list, &current("0.2.0"), false).is_none());
+        let list = parse_releases(&sample_list(&[("v0.3.0", false, false, "")])).unwrap();
+        assert!(newest(&list, &current("0.2.0"), false).is_some());
     }
 
     #[test]
-    fn a_zero_point_release_is_a_release_although_github_flags_it() {
-        // und marks every 0.x release as a pre-release on GitHub.
-        let list = parse_releases(&sample_list(&[("v0.3.0", false, true, "")])).unwrap();
-        assert!(!list[0].prerelease);
-        assert!(newest(&list, &current("0.2.0"), false).is_some());
+    fn build_metadata_does_not_make_a_version_newer() {
+        let list = parse_releases(&sample_list(&[("v0.2.0+1", false, false, "")])).unwrap();
+        assert!(newest(&list, &current("0.2.0"), false).is_none());
+        assert!(newest(&list, &current("0.2.0+5"), false).is_none());
+        assert_eq!(
+            list[0].version.to_string(),
+            "0.2.0",
+            "the file names use no build metadata"
+        );
+        let list = parse_releases(&sample_list(&[("v0.2.1+7", false, false, "")])).unwrap();
+        assert!(newest(&list, &current("0.2.0+9"), false).is_some());
     }
 
     #[test]
@@ -235,6 +265,23 @@ mod tests {
         assert!(parse_releases(b"{\"message\":\"rate limit\"}").is_none());
         assert!(parse_releases(b"not json").is_none());
         assert_eq!(parse_releases(b"[]").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_text_of_a_release_is_cleaned_and_cut_before_it_is_shown() {
+        let notes = format!(
+            "## New\u{1b}[31m red\u{1b}[0m\n- a\u{202e}b\u{200b}c\u{7}\n- {}\n",
+            "x".repeat(500)
+        );
+        let lines = whats_new(&notes, 5);
+        assert_eq!(lines[0], "New red");
+        assert_eq!(lines[1], "abc");
+        assert!(
+            lines[2].chars().count() <= 200 && lines[2].ends_with('…'),
+            "{}",
+            lines[2]
+        );
+        assert!(lines.iter().all(|l| !l.chars().any(char::is_control)));
     }
 
     #[test]

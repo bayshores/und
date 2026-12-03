@@ -49,11 +49,18 @@ impl Platform {
             std::env::consts::ARCH,
             &exe,
             std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
         )
     }
 
     /// `detect`, with the facts given.
-    pub fn detect_with(os: &str, arch: &str, exe: &Path, appimage: Option<OsString>) -> Platform {
+    pub fn detect_with(
+        os: &str,
+        arch: &str,
+        exe: &Path,
+        appimage: Option<OsString>,
+        appdir: Option<OsString>,
+    ) -> Platform {
         match os {
             "macos" => match exe
                 .ancestors()
@@ -66,7 +73,7 @@ impl Platform {
             },
             "windows" if arch == "x86_64" => Platform::Windows,
             "linux" if arch == "x86_64" => {
-                let appimage = appimage.map(PathBuf::from).filter(|path| path.is_file());
+                let appimage = own_appimage(exe, appimage, appdir);
                 match appimage {
                     Some(path) => Platform::AppImage { path },
                     None if exe.starts_with("/usr") || exe.starts_with("/opt") => Platform::Deb,
@@ -91,6 +98,15 @@ impl Platform {
         }
     }
 
+    /// Whether und may install an update without asking, when the person
+    /// chose that. Only on a Mac, where the new app's signature is checked
+    /// against Apple's chain. The release's checksum list comes from the
+    /// same place as the file, so on Windows and Linux it shows that the
+    /// download is whole, not who made it: those ask first.
+    pub fn installs_by_itself(&self) -> bool {
+        matches!(self, Platform::Mac { .. })
+    }
+
     pub fn how(&self, version: &str) -> How {
         match self {
             Platform::Mac { .. } | Platform::Windows | Platform::AppImage { .. } => How::Install,
@@ -102,18 +118,83 @@ impl Platform {
     }
 }
 
+/// The AppImage this program runs from, if it really is one of ours.
+///
+/// A program started from inside another AppImage inherits `APPIMAGE`, and
+/// the variable can be set by hand, so it is not trusted alone. The file
+/// is taken only when this program runs from the folder the AppImage
+/// runtime mounted (`APPDIR`, which is `.mount_...` in the temporary
+/// folder), the file is a plain file (no link) that starts like an
+/// AppImage (`AI` and the number 2 at byte 8), and its name starts with
+/// `und`.
+fn own_appimage(
+    exe: &Path,
+    appimage: Option<OsString>,
+    appdir: Option<OsString>,
+) -> Option<PathBuf> {
+    use std::path::Component;
+    let (image, appdir) = (PathBuf::from(appimage?), PathBuf::from(appdir?));
+    let plain = |path: &Path| {
+        path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+    };
+    if !plain(&image) || !plain(&appdir) || !plain(exe) {
+        return None;
+    }
+    // Where the runtime mounts: `/tmp/.mount_XXXXXX`, or in `$TMPDIR`.
+    let mounted = appdir
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".mount_"))
+        && appdir
+            .parent()
+            .is_some_and(|parent| parent == Path::new("/tmp") || parent == std::env::temp_dir());
+    if !mounted || !exe.starts_with(&appdir) {
+        return None;
+    }
+    let named = image
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("und"));
+    let is_file = std::fs::symlink_metadata(&image).is_ok_and(|meta| meta.is_file());
+    if !named || !is_file || !has_appimage_magic(&image) {
+        return None;
+    }
+    Some(image)
+}
+
+/// An ELF file with `AI\x02` at byte 8: the mark of an AppImage.
+fn has_appimage_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 11];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && head[..4] == *b"\x7fELF"
+        && head[8..11] == *b"AI\x02"
+}
+
 /// A program to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
+    /// On Windows: the second argument goes to the program as it is
+    /// written (for `cmd.exe /c`, which has its own way of reading quotes).
+    pub raw: bool,
 }
 
 impl Launch {
     /// Starts it, and does not wait for it.
     pub fn spawn(&self) -> std::io::Result<()> {
-        std::process::Command::new(&self.program)
-            .args(&self.args)
+        let mut command = std::process::Command::new(&self.program);
+        #[cfg(windows)]
+        if self.raw && self.args.len() == 2 {
+            use std::os::windows::process::CommandExt;
+            command.arg(&self.args[0]).raw_arg(&self.args[1]);
+        } else {
+            command.args(&self.args);
+        }
+        #[cfg(not(windows))]
+        command.args(&self.args);
+        command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -127,20 +208,91 @@ pub fn open_mac(bundle: &Path) -> Launch {
     Launch {
         program: "/usr/bin/open".to_string(),
         args: vec!["-n".to_string(), bundle.display().to_string()],
+        raw: false,
     }
 }
 
-/// How to run the downloaded installer on Windows: `msiexec` with the
-/// file, a progress window and no restart of the computer.
-pub fn run_msi(msi: &Path) -> Launch {
-    Launch {
-        program: "msiexec".to_string(),
-        args: vec![
-            "/i".to_string(),
-            msi.display().to_string(),
-            "/passive".to_string(),
-            "/norestart".to_string(),
-        ],
+/// How to run the downloaded installer on Windows: the system's own
+/// `msiexec` (by its full path, never one found on the path), with the
+/// file, a progress window and no restart of the computer. The same
+/// command line then removes the folder the installer came in, once
+/// `msiexec` is done with it (`cmd.exe` runs both).
+pub fn run_msi(system_root: &Path, msi: &Path, staging: &Path) -> Result<Launch, UpdateError> {
+    let plain = |path: &Path| {
+        !path
+            .to_string_lossy()
+            .chars()
+            .any(|c| c.is_control() || "\"%^&!<>|".contains(c))
+    };
+    if !plain(system_root) || !plain(msi) || !plain(staging) {
+        return Err(UpdateError::Unavailable(
+            "the update's place has signs in its name that the installer cannot take".to_string(),
+        ));
+    }
+    let system32 = system_root.join("System32");
+    let line = format!(
+        "\"\"{}\" /i \"{}\" /passive /norestart & rmdir /s /q \"{}\"\"",
+        system32.join("msiexec.exe").display(),
+        msi.display(),
+        staging.display()
+    );
+    Ok(Launch {
+        program: system32.join("cmd.exe").display().to_string(),
+        args: vec!["/c".to_string(), line],
+        raw: true,
+    })
+}
+
+/// The mark a new app leaves, next to where it is, when it has started
+/// and runs well: the app that started it waits for it, and puts the old
+/// app back when it does not come.
+pub fn started_mark(target: &Path) -> PathBuf {
+    target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".und-update-started")
+}
+
+/// The mark the old app leaves before it starts the new one: "an update is
+/// waiting to hear that you started".
+pub fn waiting_mark(target: &Path) -> PathBuf {
+    target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".und-update-waiting")
+}
+
+/// Takes both marks away (an update that was put back).
+pub fn forget_marks(target: &Path) {
+    let _ = std::fs::remove_file(waiting_mark(target));
+    let _ = std::fs::remove_file(started_mark(target));
+}
+
+/// Called by the app when it has started and runs well. When an update
+/// waits to hear (`waiting_mark`), it leaves the mark (`started_mark`) and
+/// takes the waiting one away. Without an update waiting it does nothing,
+/// so an ordinary start writes nothing next to the app.
+pub fn announce_start(target: &Path) -> bool {
+    let waiting = waiting_mark(target);
+    if !waiting.exists() {
+        return false;
+    }
+    let written = std::fs::write(started_mark(target), "").is_ok();
+    let _ = std::fs::remove_file(waiting);
+    written
+}
+
+/// Waits up to `patience` for `mark` to be there. `true` when it is.
+pub fn wait_for_mark(mark: &Path, patience: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        if mark.exists() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -323,7 +475,7 @@ mod tests {
     fn each_kind_of_install_is_told_by_where_it_runs() {
         let exe = Path::new("/Applications/und.app/Contents/MacOS/und-gpui");
         assert_eq!(
-            Platform::detect_with("macos", "aarch64", exe, None),
+            Platform::detect_with("macos", "aarch64", exe, None, None),
             Platform::Mac {
                 bundle: PathBuf::from("/Applications/und.app")
             }
@@ -333,38 +485,139 @@ mod tests {
                 "macos",
                 "aarch64",
                 Path::new("/tmp/target/debug/und-gpui"),
+                None,
                 None
             ),
             Platform::Other(_)
         ));
         assert_eq!(
-            Platform::detect_with("windows", "x86_64", Path::new("C:/und/und.exe"), None),
+            Platform::detect_with("windows", "x86_64", Path::new("C:/und/und.exe"), None, None),
             Platform::Windows
         );
         assert!(matches!(
-            Platform::detect_with("windows", "aarch64", Path::new("C:/und.exe"), None),
+            Platform::detect_with("windows", "aarch64", Path::new("C:/und.exe"), None, None),
             Platform::Other(_)
         ));
-        assert_eq!(
-            Platform::detect_with("linux", "x86_64", Path::new("/usr/bin/und-gpui"), None),
-            Platform::Deb
-        );
-        let dir = temp("detect");
-        let image = dir.join("und.AppImage");
-        std::fs::write(&image, "x").unwrap();
         assert_eq!(
             Platform::detect_with(
                 "linux",
                 "x86_64",
-                Path::new("/tmp/.mount_und123/usr/bin/und-gpui"),
-                Some(image.clone().into_os_string())
+                Path::new("/usr/bin/und-gpui"),
+                None,
+                None
             ),
-            Platform::AppImage { path: image }
+            Platform::Deb
         );
         assert!(matches!(
-            Platform::detect_with("linux", "x86_64", Path::new("/home/x/und-gpui"), None),
+            Platform::detect_with("linux", "x86_64", Path::new("/home/x/und-gpui"), None, None),
             Platform::Other(_)
         ));
+    }
+
+    /// An AppImage file: an ELF file with `AI` and 2 at byte 8.
+    fn write_appimage(path: &Path) {
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        bytes.extend_from_slice(&[0; 32]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn linux(exe: &str, image: &Path, appdir: &str) -> Platform {
+        Platform::detect_with(
+            "linux",
+            "x86_64",
+            Path::new(exe),
+            Some(image.to_path_buf().into_os_string()),
+            Some(appdir.into()),
+        )
+    }
+
+    #[test]
+    fn an_appimage_is_taken_only_when_this_program_runs_from_its_own_mount() {
+        let dir = temp("appimage-detect");
+        let image = dir.join("und-gpui_0.2.0_x86_64.AppImage");
+        write_appimage(&image);
+        let appdir = "/tmp/.mount_undAbC123";
+        let exe = "/tmp/.mount_undAbC123/usr/bin/und-gpui";
+        assert_eq!(
+            linux(exe, &image, appdir),
+            Platform::AppImage {
+                path: image.clone()
+            }
+        );
+
+        // Started from inside another AppImage: this program does not run
+        // from the mount the variables name.
+        assert!(matches!(
+            linux("/tmp/.mount_other99/usr/bin/tool", &image, appdir),
+            Platform::Other(_)
+        ));
+        // From a place that is no mount of the runtime.
+        assert!(matches!(
+            linux("/home/x/mine/usr/bin/und-gpui", &image, "/home/x/mine"),
+            Platform::Other(_)
+        ));
+        assert!(matches!(
+            linux("/tmp/und/usr/bin/und-gpui", &image, "/tmp/und"),
+            Platform::Other(_)
+        ));
+        // A way out of the mount with `..`.
+        assert!(matches!(
+            linux("/tmp/.mount_undAbC123/../evil/und-gpui", &image, appdir),
+            Platform::Other(_)
+        ));
+        // No APPDIR, or no APPIMAGE.
+        assert!(matches!(
+            Platform::detect_with(
+                "linux",
+                "x86_64",
+                Path::new(exe),
+                Some(image.clone().into_os_string()),
+                None
+            ),
+            Platform::Other(_)
+        ));
+        assert!(matches!(
+            Platform::detect_with("linux", "x86_64", Path::new(exe), None, Some(appdir.into())),
+            Platform::Other(_)
+        ));
+        // Not an AppImage: no magic, or a name that is not ours.
+        let plain = dir.join("und-notes.txt");
+        std::fs::write(&plain, "hello hello hello").unwrap();
+        assert!(matches!(linux(exe, &plain, appdir), Platform::Other(_)));
+        let other = dir.join("firefox.AppImage");
+        write_appimage(&other);
+        assert!(matches!(linux(exe, &other, appdir), Platform::Other(_)));
+        // A missing file, and a short file.
+        assert!(matches!(
+            linux(exe, &dir.join("und-gone.AppImage"), appdir),
+            Platform::Other(_)
+        ));
+        let short = dir.join("und-short.AppImage");
+        std::fs::write(&short, "AI").unwrap();
+        assert!(matches!(linux(exe, &short, appdir), Platform::Other(_)));
+        // A relative path.
+        assert!(matches!(
+            linux(exe, Path::new("und.AppImage"), appdir),
+            Platform::Other(_)
+        ));
+        // A link, even to a real AppImage.
+        #[cfg(unix)]
+        {
+            let link = dir.join("und-link.AppImage");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert!(matches!(linux(exe, &link, appdir), Platform::Other(_)));
+        }
+        // A deb install keeps being a deb, whatever the variables say.
+        assert_eq!(
+            Platform::detect_with(
+                "linux",
+                "x86_64",
+                Path::new("/usr/bin/und-gpui"),
+                Some(image.into_os_string()),
+                Some(appdir.into())
+            ),
+            Platform::Deb
+        );
     }
 
     #[test]
@@ -404,16 +657,69 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_installer_runs_with_a_progress_window_and_no_restart() {
-        let launch = run_msi(Path::new("C:/tmp/und.msi"));
-        assert_eq!(launch.program, "msiexec");
+    fn the_windows_installer_is_the_systems_own_and_its_folder_goes_afterwards() {
+        let launch = run_msi(
+            Path::new("C:/Windows"),
+            Path::new("C:/Temp/.und-update-1/und.msi"),
+            Path::new("C:/Temp/.und-update-1"),
+        )
+        .unwrap();
+        assert_eq!(launch.program, "C:/Windows/System32/cmd.exe");
+        assert!(launch.raw);
+        assert_eq!(launch.args[0], "/c");
         assert_eq!(
-            launch.args,
-            ["/i", "C:/tmp/und.msi", "/passive", "/norestart"]
+            launch.args[1],
+            "\"\"C:/Windows/System32/msiexec.exe\" /i \"C:/Temp/.und-update-1/und.msi\" /passive /norestart & rmdir /s /q \"C:/Temp/.und-update-1\"\""
         );
+        // A name with signs that cmd would read as commands is refused.
+        for bad in [
+            "C:/Temp/a&b",
+            "C:/Temp/%PATH%",
+            "C:/Temp/a\"b",
+            "C:/Temp/a^b",
+        ] {
+            assert!(
+                run_msi(
+                    Path::new("C:/Windows"),
+                    Path::new(bad),
+                    Path::new("C:/Temp")
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
         let open = open_mac(Path::new("/Applications/und.app"));
         assert_eq!(open.program, "/usr/bin/open");
         assert_eq!(open.args, ["-n", "/Applications/und.app"]);
+    }
+
+    #[test]
+    fn the_new_app_has_a_mark_to_leave_and_the_old_one_waits_for_it() {
+        let dir = temp("mark");
+        let app = dir.join("und.app");
+        let mark = started_mark(&app);
+        assert_eq!(mark, dir.join(".und-update-started"));
+        assert!(!wait_for_mark(&mark, std::time::Duration::from_millis(120)));
+        // An ordinary start, with no update waiting, writes nothing.
+        assert!(!announce_start(&app));
+        assert!(!mark.exists());
+        std::fs::write(waiting_mark(&app), "").unwrap();
+        assert!(announce_start(&app));
+        assert!(mark.exists() && !waiting_mark(&app).exists());
+        std::fs::remove_file(&mark).unwrap();
+        let writer = {
+            let mark = mark.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::write(mark, "").unwrap();
+            })
+        };
+        assert!(wait_for_mark(&mark, std::time::Duration::from_secs(5)));
+        writer.join().unwrap();
+        // What the update left, the mark with it, goes with the clean-up.
+        std::fs::create_dir_all(&app).unwrap();
+        clean_up_after(&app);
+        assert!(!mark.exists());
     }
 
     #[test]

@@ -465,6 +465,7 @@ impl ThemesPopover {
             }
         };
         let working = center.working();
+        let by_itself = center.installs_by_itself();
         let sentence: Option<(bool, String)> = match &center.phase {
             Phase::Failed(said) | Phase::InstallFailed(said) => Some((true, said.clone())),
             _ => None,
@@ -476,7 +477,7 @@ impl ThemesPopover {
         let settings = &cx.global::<ThemeStore>().settings;
         let mode = if !settings.auto_check_updates {
             0
-        } else if settings.auto_install_updates {
+        } else if settings.auto_install_updates && by_itself {
             2
         } else {
             1
@@ -509,7 +510,7 @@ impl ThemesPopover {
                 },
             ))
         };
-        let automatic = vec![
+        let mut automatic = vec![
             choose(
                 "updates-auto-off",
                 "Off",
@@ -524,14 +525,18 @@ impl ThemesPopover {
                 [Choice::AutoCheck(true), Choice::AutoInstall(false)],
                 cx,
             ),
-            choose(
+        ];
+        // Only a Mac checks who made the file, so only a Mac installs by
+        // itself; the others ask first.
+        if by_itself {
+            automatic.push(choose(
                 "updates-auto-install",
                 "Install by itself",
                 mode == 2,
                 [Choice::AutoCheck(true), Choice::AutoInstall(true)],
                 cx,
-            ),
-        ];
+            ));
+        }
         let pre = |id: &str, label: &str, selected: bool, on: bool, cx: &mut Context<Self>| {
             Self::pill(id, label, selected, theme).on_click(cx.listener(
                 move |_, _: &ClickEvent, _, cx| {

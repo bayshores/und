@@ -1760,3 +1760,28 @@ fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// No update starts while the app scans: from the moment a scan is asked
+/// for, the updates see that something works (`updates::is_busy`).
+#[gpui::test]
+fn no_update_starts_while_the_app_scans(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("update-busy");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The map is scanned again after a change.
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    assert!(crate::updates::is_busy(), "a scan again of the map counts");
+    wait_for(&window, cx, "the scan ends", |window| !window.map_reloading);
+    // A project opened from the welcome screen.
+    let path = project.path().to_path_buf();
+    let (welcome, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    welcome.update(cx, |window, cx| window.start_scan(path, cx));
+    assert!(crate::updates::is_busy(), "the first scan counts");
+    wait_for(&welcome, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
+}

@@ -51,10 +51,10 @@ pub enum UpdateError {
     BadChecksum(String),
     /// The Apple signature check failed, with what macOS said.
     Signature(String),
-    /// The new app is signed by another team than the running one.
-    TeamMismatch,
     /// The running app has no Team ID to compare with.
     UnsignedHere,
+    /// The new app was started and did not come up; the old one is back.
+    NotStarted,
     /// The checked file would not open (a disk image with no app in it).
     Unpack(String),
     /// The app lives where it cannot be replaced.
@@ -95,12 +95,11 @@ impl UpdateError {
                     .to_string()
             }
             UpdateError::Signature(_) => {
-                "macOS says the new app is not properly signed, so it was deleted and not installed."
+                "the new app is not signed by the same developer as this one, so it was deleted and not installed."
                     .to_string()
             }
-            UpdateError::TeamMismatch => {
-                "the new app is signed by someone other than the one who signed this app, so it was not installed."
-                    .to_string()
+            UpdateError::NotStarted => {
+                "the new version did not start, so the old one was put back.".to_string()
             }
             UpdateError::UnsignedHere => {
                 "this copy of und is not signed, so und cannot tell if the update is the real one."
@@ -209,6 +208,11 @@ pub struct World<'a> {
     pub busy: &'a dyn Fn() -> bool,
     /// Starts a program (`Launch::spawn`).
     pub launch: &'a dyn Fn(&Launch) -> std::io::Result<()>,
+    /// Waits for the mark of a new app that started (`install::started_mark`):
+    /// `true` when it came, `false` when the patience ran out.
+    pub wait_for_start: &'a dyn Fn(&Path) -> bool,
+    /// The folder of Windows itself (`%SystemRoot%`).
+    pub system_root: &'a Path,
     /// Where the update is downloaded and checked: beside the app, or
     /// (the tests) in a folder given.
     pub staging: &'a dyn Fn(Option<&Path>) -> Result<PathBuf, UpdateError>,
@@ -315,27 +319,43 @@ fn install_in(world: &World, release: &Release, staging: &Path) -> Result<Done, 
                 return Err(UpdateError::Unpack("und.app is not a folder".to_string()));
             }
             verify::check_app(world.mac, &app, bundle)?;
+            let mark = install::started_mark(bundle);
+            let _ = std::fs::remove_file(&mark);
+            std::fs::write(install::waiting_mark(bundle), "")
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
             let replaced = install::replace_bundle(bundle, &app)?;
-            if spawn(&install::open_mac(bundle)).is_err() {
+            let started =
+                spawn(&install::open_mac(bundle)).is_ok() && (world.wait_for_start)(&mark);
+            if !started {
+                // The new app did not come up: the old one is put back.
                 let _ = replaced.roll_back();
-                return Err(UpdateError::Io("the new app would not start".to_string()));
+                install::forget_marks(bundle);
+                return Err(UpdateError::NotStarted);
             }
             Ok(Done::Restart)
         }
         Platform::AppImage { path } => {
+            let mark = install::started_mark(path);
+            let _ = std::fs::remove_file(&mark);
+            std::fs::write(install::waiting_mark(path), "")
+                .map_err(|error| UpdateError::Io(error.to_string()))?;
             let replaced = install::replace_appimage(&file, path)?;
             let launch = Launch {
                 program: path.display().to_string(),
                 args: Vec::new(),
+                raw: false,
             };
-            if spawn(&launch).is_err() {
+            if !(spawn(&launch).is_ok() && (world.wait_for_start)(&mark)) {
                 let _ = replaced.roll_back();
-                return Err(UpdateError::Io("the new app would not start".to_string()));
+                install::forget_marks(path);
+                return Err(UpdateError::NotStarted);
             }
             Ok(Done::Restart)
         }
         Platform::Windows => {
-            spawn(&install::run_msi(&file)).map_err(|error| UpdateError::Io(error.to_string()))?;
+            // The installer removes its own folder when it is done.
+            let launch = install::run_msi(world.system_root, &file, staging)?;
+            spawn(&launch).map_err(|error| UpdateError::Io(error.to_string()))?;
             Ok(Done::Restart)
         }
         Platform::Deb | Platform::Other(_) => Err(UpdateError::NoFile),

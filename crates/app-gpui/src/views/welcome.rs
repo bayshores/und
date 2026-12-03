@@ -577,11 +577,20 @@ impl ShellWindow {
             return None;
         }
         let (sentence, news, buttons) = match &center.phase {
-            Phase::Available(release) => (
-                format!("und {} is ready to install.", release.version),
-                crate::updates::release::whats_new(&release.notes, 4),
-                true,
-            ),
+            Phase::Available(release) => {
+                let mut news = crate::updates::release::whats_new(&release.notes, 4);
+                if !center.installs_by_itself() {
+                    news.push(
+                        "und checks the file against the release's list of checksums before it installs it."
+                            .to_string(),
+                    );
+                }
+                (
+                    format!("und {} is ready to install.", release.version),
+                    news,
+                    true,
+                )
+            }
             Phase::Installing(version) => (
                 format!("und is downloading and checking {version}."),
                 Vec::new(),
@@ -1044,7 +1053,10 @@ impl ShellWindow {
         self.map_reloading = true;
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
+        // No update starts while the map is scanned again.
+        let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
+            let _working = working;
             let read = || -> anyhow::Result<MapReload> {
                 let db_path = if scan_first {
                     scan(&ScanOptions {

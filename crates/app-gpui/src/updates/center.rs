@@ -48,8 +48,6 @@ pub struct UpdateCenter {
     downloader: Downloader,
     mac: Arc<dyn MacTools>,
     launch: Spawner,
-    /// The folder an update goes in (the tests give their own).
-    staging_here: bool,
 }
 
 impl Global for UpdateCenter {}
@@ -79,8 +77,13 @@ impl UpdateCenter {
             downloader: Downloader::new(transport),
             mac,
             launch,
-            staging_here: true,
         }
+    }
+
+    /// Whether the person may choose to install without being asked: only
+    /// where the new app's signature is checked against Apple's chain.
+    pub fn installs_by_itself(&self) -> bool {
+        self.platform.installs_by_itself()
     }
 
     /// What the person gets to do about the version found.
@@ -118,14 +121,14 @@ pub fn start(cx: &mut App) {
         })
         .detach();
     }
-    clean_up_after_an_update(cx);
+    after_an_update(cx);
 }
 
-/// The app that runs after an update removes what the update left beside
-/// it, a while after it started.
-fn clean_up_after_an_update(cx: &mut App) {
-    let platform = Platform::detect();
-    let target = match platform {
+/// The app that runs after an update tells the app that started it, two
+/// seconds after it started and was well (`install::announce_start`), and
+/// removes what the update left beside it a while later.
+fn after_an_update(cx: &mut App) {
+    let target = match Platform::detect() {
         Platform::Mac { bundle } => Some(bundle),
         Platform::AppImage { path } => Some(path),
         _ => None,
@@ -133,7 +136,16 @@ fn clean_up_after_an_update(cx: &mut App) {
     if let Some(target) = target {
         cx.spawn(async move |cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(15))
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let announced = target.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    install::announce_start(&announced);
+                })
+                .await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(13))
                 .await;
             cx.background_executor()
                 .spawn(async move { install::clean_up_after(&target) })
@@ -189,8 +201,11 @@ pub fn check(cx: &mut App, by_hand: bool) {
 /// A newer version was found: install it by itself if the person chose
 /// that, and nothing works; otherwise it waits for a yes.
 fn found(cx: &mut App, release: Release, by_hand: bool) {
-    let auto = cx.global::<ThemeStore>().settings.auto_install_updates;
-    let how = cx.global::<UpdateCenter>().how(&release);
+    let center = cx.global::<UpdateCenter>();
+    // Only where the signature is checked: elsewhere it asks first.
+    let auto =
+        cx.global::<ThemeStore>().settings.auto_install_updates && center.installs_by_itself();
+    let how = center.how(&release);
     let installs_itself = matches!(how, How::Install);
     set_phase(cx, Phase::Available(release));
     if auto && !by_hand && installs_itself && !super::is_busy() {
@@ -210,7 +225,9 @@ pub fn install_now(cx: &mut App) {
         center.mac.clone(),
         center.launch.clone(),
     );
-    let use_staging_here = center.staging_here;
+    let system_root = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+    );
     let version = release.version.to_string();
     if let How::Command(command) = platform.how(&version) {
         set_phase(cx, Phase::Command(version, command));
@@ -225,9 +242,9 @@ pub fn install_now(cx: &mut App) {
         let result = cx
             .background_executor()
             .spawn(async move {
-                let staging = |target: Option<&std::path::Path>| {
-                    let _ = use_staging_here;
-                    install::make_staging(target)
+                let staging = |target: Option<&std::path::Path>| install::make_staging(target);
+                let wait = |mark: &std::path::Path| {
+                    install::wait_for_mark(mark, std::time::Duration::from_secs(20))
                 };
                 let launch_it = |launch_this: &Launch| launch(launch_this);
                 super::install(
@@ -237,6 +254,8 @@ pub fn install_now(cx: &mut App) {
                         mac: mac.as_ref(),
                         busy: &super::is_busy,
                         launch: &launch_it,
+                        wait_for_start: &wait,
+                        system_root: &system_root,
                         staging: &staging,
                     },
                     &release,
@@ -289,7 +308,7 @@ mod tests {
 
     fn list(tag: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!([
-            {"tag_name": tag, "draft": false, "prerelease": true, "body": "new things", "assets": []}
+            {"tag_name": tag, "draft": false, "prerelease": false, "body": "new things", "assets": []}
         ]))
         .unwrap()
     }

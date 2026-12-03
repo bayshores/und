@@ -67,9 +67,9 @@ fn shop_with(files: &[(&str, &[u8])], sums_for: &[(&str, &[u8])], tag: &str) -> 
         .push(json!({"name": "SHA256SUMS", "browser_download_url": sums_url, "size": sums.len()}));
     replies.push((sums_url, Reply::Body(sums.into_bytes())));
     let list = json!([
-        {"tag_name": tag, "draft": false, "prerelease": true, "body": "## What is new\n- Updates from settings",
+        {"tag_name": tag, "draft": false, "prerelease": tag.contains('-'), "body": "## What is new\n- Updates from settings",
          "html_url": format!("https://github.com/bayshores/und/releases/tag/{tag}"), "assets": assets},
-        {"tag_name": "v0.2.0", "draft": false, "prerelease": true, "body": "", "assets": []},
+        {"tag_name": "v0.2.0", "draft": false, "prerelease": false, "body": "", "assets": []},
     ]);
     replies.push((
         RELEASES_URL.to_string(),
@@ -226,6 +226,8 @@ struct Lab {
     launched: RefCell<Vec<Launch>>,
     /// An agent or a scan is going on, for this lab only.
     working: std::cell::Cell<bool>,
+    /// The new app starts but does not come up (it crashes at start).
+    crashes: std::cell::Cell<bool>,
 }
 
 /// A "running app" in a temporary folder whose path says it is running.
@@ -239,6 +241,7 @@ fn lab(name: &str) -> Lab {
         bundle,
         launched: RefCell::new(Vec::new()),
         working: std::cell::Cell::new(false),
+        crashes: std::cell::Cell::new(false),
     }
 }
 
@@ -265,12 +268,17 @@ fn run(
     let downloader = Downloader::new(shop.transport.clone());
     let launch = |launch: &Launch| {
         lab.launched.borrow_mut().push(launch.clone());
-        if launch_works {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("no"))
+        if !launch_works {
+            return Err(std::io::Error::other("no"));
         }
+        // The new app, once it runs well, tells the old one
+        // (`announce_start`), unless it crashes at start.
+        if !lab.crashes.get() {
+            install::announce_start(&lab.bundle);
+        }
+        Ok(())
     };
+    let wait = |mark: &Path| install::wait_for_mark(mark, std::time::Duration::from_millis(300));
     let staging = |target: Option<&Path>| install::make_staging(target);
     install(
         &World {
@@ -279,6 +287,8 @@ fn run(
             mac,
             busy: &|| lab.working.get(),
             launch: &launch,
+            wait_for_start: &wait,
+            system_root: Path::new("C:/Windows"),
             staging: &staging,
         },
         &shop.release,
@@ -316,10 +326,11 @@ fn a_mac_update_replaces_the_app_in_place_and_starts_it() {
     );
     install::clean_up_after(&lab.bundle);
     assert_eq!(entries(lab.bundle.parent().unwrap()), ["und.app"]);
-    // The checks ran, in order: signature, team, Gatekeeper.
+    // The checks ran, in order: who signed the app that runs, then the
+    // new app against that signer, all before it was put in place.
     let calls = mac.calls.lock().unwrap().join(" | ");
     assert!(
-        calls.find("extract") < calls.find("verify") && calls.find("verify") < calls.find("assess"),
+        calls.find("extract") < calls.find("signer") && calls.find("signer") < calls.find("verify"),
         "{calls}"
     );
 }
@@ -352,38 +363,28 @@ fn a_tampered_file_is_deleted_and_never_opened() {
 }
 
 #[test]
-fn a_bad_signature_or_another_team_leaves_the_old_app_alone() {
+fn a_bad_signature_another_developer_or_another_name_leaves_the_old_app_alone() {
     let _turn = turn();
     for case in 0..3 {
         let lab = lab(&format!("mac-sign-{case}"));
         let shop = shop(&[(DMG, b"disk image")]);
         let mut mac = FakeMac::good("TEAM123456");
-        let expected = match case {
-            0 => {
-                mac.signature_ok = false;
-                "signature"
-            }
-            1 => {
-                mac.new_team = Some("OTHER99999".to_string());
-                "team"
-            }
-            _ => {
-                mac.assess_ok = false;
-                "gatekeeper"
-            }
-        };
-        let error = run(&shop, &mac_platform(&lab), &mac, &lab, true).unwrap_err();
         match case {
-            1 => assert_eq!(error, UpdateError::TeamMismatch, "{expected}"),
-            _ => assert!(matches!(error, UpdateError::Signature(_)), "{expected}"),
+            0 => mac.signature_ok = false,
+            1 => mac.new_team = "OTHER99999".to_string(),
+            _ => mac.new_identifier = "dev.other.app".to_string(),
         }
-        assert_eq!(marker(&lab.bundle), "old", "{expected}");
-        assert!(lab.launched.borrow().is_empty(), "{expected}");
-        assert_eq!(
-            entries(lab.bundle.parent().unwrap()),
-            ["und.app"],
-            "{expected}"
+        let error = run(&shop, &mac_platform(&lab), &mac, &lab, true).unwrap_err();
+        assert!(
+            matches!(error, UpdateError::Signature(_)),
+            "{case}: {error:?}"
         );
+        assert!(error
+            .sentence()
+            .contains("not signed by the same developer"));
+        assert_eq!(marker(&lab.bundle), "old", "{case}");
+        assert!(lab.launched.borrow().is_empty(), "{case}");
+        assert_eq!(entries(lab.bundle.parent().unwrap()), ["und.app"], "{case}");
     }
 }
 
@@ -406,7 +407,7 @@ fn a_copy_that_is_not_signed_cannot_vouch_for_an_update() {
     let lab = lab("mac-unsigned");
     let shop = shop(&[(DMG, b"disk image")]);
     let mut mac = FakeMac::good("TEAM123456");
-    mac.running_team = None;
+    mac.running = None;
     assert_eq!(
         run(&shop, &mac_platform(&lab), &mac, &lab, true),
         Err(UpdateError::UnsignedHere)
@@ -421,9 +422,50 @@ fn a_new_app_that_does_not_start_is_rolled_back() {
     let shop = shop(&[(DMG, b"disk image")]);
     let mac = FakeMac::good("TEAM123456");
     let error = run(&shop, &mac_platform(&lab), &mac, &lab, false).unwrap_err();
-    assert!(matches!(error, UpdateError::Io(_)));
+    assert_eq!(error, UpdateError::NotStarted);
     assert_eq!(marker(&lab.bundle), "old", "the old app is back");
     assert_eq!(entries(lab.bundle.parent().unwrap()), ["und.app"]);
+}
+
+#[test]
+fn a_new_app_that_crashes_at_start_is_rolled_back_when_it_never_reports() {
+    let _turn = turn();
+    let lab = lab("mac-crash");
+    let shop = shop(&[(DMG, b"disk image")]);
+    let mac = FakeMac::good("TEAM123456");
+    lab.crashes.set(true);
+    let error = run(&shop, &mac_platform(&lab), &mac, &lab, true).unwrap_err();
+    assert_eq!(error, UpdateError::NotStarted);
+    assert!(error.sentence().contains("old one was put back"));
+    assert_eq!(marker(&lab.bundle), "old", "the old app is back");
+    assert_eq!(
+        lab.launched.borrow().len(),
+        1,
+        "the new app was started once"
+    );
+    assert!(
+        entries(lab.bundle.parent().unwrap())
+            .iter()
+            .all(|name| !name.starts_with("und.app.old-")),
+        "{:?}",
+        entries(lab.bundle.parent().unwrap())
+    );
+}
+
+#[test]
+fn the_old_app_waits_for_the_new_one_to_say_it_runs() {
+    let _turn = turn();
+    let lab = lab("mac-waits");
+    let shop = shop(&[(DMG, b"disk image")]);
+    let mac = FakeMac::good("TEAM123456");
+    // A mark left by an earlier start does not count.
+    std::fs::write(install::started_mark(&lab.bundle), "").unwrap();
+    lab.crashes.set(true);
+    assert_eq!(
+        run(&shop, &mac_platform(&lab), &mac, &lab, true),
+        Err(UpdateError::NotStarted)
+    );
+    assert!(!install::started_mark(&lab.bundle).exists());
 }
 
 #[test]
@@ -610,9 +652,26 @@ fn windows_runs_the_checked_installer() {
         Ok(Done::Restart)
     );
     let launched = lab.launched.borrow();
-    assert_eq!(launched[0].program, "msiexec");
-    assert!(launched[0].args[1].ends_with(name));
-    assert_eq!(std::fs::read(&launched[0].args[1]).unwrap(), b"msi");
+    assert_eq!(launched[0].program, "C:/Windows/System32/cmd.exe");
+    assert!(launched[0].raw);
+    let line = &launched[0].args[1];
+    assert!(
+        line.contains("C:/Windows/System32/msiexec.exe\" /i \""),
+        "{line}"
+    );
+    assert!(
+        line.contains(name) && line.contains("/passive /norestart & rmdir /s /q"),
+        "{line}"
+    );
+    // The checked installer is where the line says, until it has run.
+    let msi = line
+        .split("/i \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(std::fs::read(msi).unwrap(), b"msi");
     // A tampered installer is never run.
     let lab = self::lab("windows-bad");
     let shop = shop_with(&[(name, b"evil")], &[(name, b"msi")], "v0.3.0");
@@ -633,6 +692,7 @@ fn an_appimage_replaces_itself_and_starts() {
         bundle: image.clone(),
         launched: RefCell::new(Vec::new()),
         working: std::cell::Cell::new(false),
+        crashes: std::cell::Cell::new(false),
     };
     let name = "und-gpui_0.3.0_x86_64.AppImage";
     let shop = shop(&[(name, b"new image")]);
@@ -653,9 +713,41 @@ fn an_appimage_replaces_itself_and_starts() {
         bundle: image.clone(),
         launched: RefCell::new(Vec::new()),
         working: std::cell::Cell::new(false),
+        crashes: std::cell::Cell::new(false),
     };
     assert!(run(&shop, &platform, &mac, &lab2, false).is_err());
     assert_eq!(std::fs::read(&image).unwrap(), b"old");
+    // And so does a new one that starts and crashes.
+    let lab3 = Lab {
+        root: lab.root.clone(),
+        bundle: image.clone(),
+        launched: RefCell::new(Vec::new()),
+        working: std::cell::Cell::new(false),
+        crashes: std::cell::Cell::new(true),
+    };
+    assert_eq!(
+        run(&shop, &platform, &mac, &lab3, true),
+        Err(UpdateError::NotStarted)
+    );
+    assert_eq!(std::fs::read(&image).unwrap(), b"old");
+}
+
+#[test]
+fn only_a_mac_may_install_by_itself() {
+    let mac = Platform::Mac {
+        bundle: PathBuf::from("/Applications/und.app"),
+    };
+    assert!(mac.installs_by_itself());
+    for other in [
+        Platform::Windows,
+        Platform::AppImage {
+            path: PathBuf::from("/x/und.AppImage"),
+        },
+        Platform::Deb,
+        Platform::Other("why".into()),
+    ] {
+        assert!(!other.installs_by_itself(), "{other:?}");
+    }
 }
 
 #[test]
@@ -676,8 +768,8 @@ fn the_error_sentences_are_plain_sentences() {
         UpdateError::NoChecksum("x".into()),
         UpdateError::BadChecksum("x".into()),
         UpdateError::Signature("x".into()),
-        UpdateError::TeamMismatch,
         UpdateError::UnsignedHere,
+        UpdateError::NotStarted,
         UpdateError::Unpack("x".into()),
         UpdateError::ReadOnly,
         UpdateError::NoFile,
