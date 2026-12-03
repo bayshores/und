@@ -3094,6 +3094,46 @@ pub(crate) fn edit_sound(
 mod tests {
     use super::*;
 
+    /// A note to copy names the agent that explained the project, as stored
+    /// with its run, not always Claude Code (issue #466). Here a fake
+    /// agent named "Fake Agent" explained it, and the settings chose Codex.
+    #[test]
+    fn a_note_names_the_agent_that_explained_the_project() {
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("und-note-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the fixture scans");
+        let mut store = Store::open(&report.db_path).unwrap();
+        let answer =
+            std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                .unwrap();
+        und_core::explain::apply_features(&mut store, &answer, "Fake Agent")
+            .expect("the answer is stored");
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
+            .expect("the fixture fits");
+        drop(store);
+        let explained_by = picture
+            .features
+            .as_ref()
+            .map(|features| features.said.explained.agent.clone());
+        let settings = crate::theme::AppSettings {
+            agent: crate::theme::AgentChoice::Known("codex".into()),
+            ..crate::theme::AppSettings::default()
+        };
+        assert_eq!(
+            crate::theme::note_agent(explained_by.as_deref(), &settings),
+            "Fake Agent"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_sample_has_a_picture_with_four_bridges_and_a_warning() {
         let (_, picture) = sample::picture("state");
