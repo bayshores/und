@@ -889,3 +889,110 @@ fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
 fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
     use_the_three_ways_in(true, cx);
 }
+
+/// Runs the window a little, so that a key's delayed action is done,
+/// and gives the sounds asked for since the last look.
+fn heard_after(
+    keys: &str,
+    heard: &crate::sound::Heard,
+    cx: &mut VisualTestContext,
+) -> Vec<crate::sound::Moment> {
+    cx.simulate_keystrokes(keys);
+    for _ in 0..4 {
+        step(cx);
+    }
+    heard.take()
+}
+
+/// Each thing a person does on the building asks for its sound once,
+/// and nothing plays while they do nothing.
+#[gpui::test]
+fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
+    use crate::sound::{Heard, Moment::*};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::with_a_change("sounds-building");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    assert_eq!(heard.take(), [Ready], "the building is there at once");
+    for _ in 0..10 {
+        step(cx);
+    }
+    assert!(
+        heard.take().is_empty(),
+        "nothing plays while nothing happens"
+    );
+
+    // The question, and "just show me the map".
+    assert!(asks(&window, cx));
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    assert!(!asks(&window, cx));
+    // Choosing a file, and another view of the building.
+    assert_eq!(heard_after("right", &heard, cx), [Select]);
+    assert_eq!(heard_after("f", &heard, cx), [View]);
+    assert_eq!(heard_after("f", &heard, cx), [View]);
+    assert_eq!(heard_after("r", &heard, cx), [View]);
+    // Enter opens the file in the editor: an action.
+    assert_eq!(heard_after("enter", &heard, cx), [Press]);
+    // Another tab.
+    assert_eq!(heard_after("secondary-2", &heard, cx), [View]);
+    // The Story: a step, back, and back again from the first stop.
+    assert_eq!(heard_after("right", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("left", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("left", &heard, cx), [Cannot]);
+    // A tab that is already shown changes nothing.
+    assert_eq!(heard_after("secondary-2", &heard, cx), []);
+    assert_eq!(heard_after("secondary-1", &heard, cx), [View]);
+    drop(window);
+}
+
+/// Each thing a person does on the picture asks for its sound once: the
+/// picture builds itself with taps and "ready", a block is chosen, an
+/// action pressed, a request walked to its end.
+#[gpui::test]
+fn each_key_on_the_picture_asks_for_its_sound_once(cx: &mut TestAppContext) {
+    use crate::sound::{Heard, Moment::*, Request};
+    let _switch = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("sounds-picture");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    step(cx);
+    // The build: taps while the blocks land, "ready" with the last one,
+    // asked for once, when the picture first shows.
+    let builds: Vec<Vec<_>> = heard
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Later(due) => Some(due.into_iter().map(|due| due.moment).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert_eq!(builds[0].last(), Some(&Ready));
+    assert!(builds[0].iter().filter(|m| **m == BuildTap).count() >= 2);
+
+    // A block, and its code opened with Enter (one sound, as the key
+    // goes down, not again when the action runs).
+    assert_eq!(heard_after("right", &heard, cx), [Select]);
+    assert_eq!(heard_after("enter", &heard, cx), [Press]);
+    assert_eq!(heard_after("escape", &heard, cx), [Select]);
+    // Enter follows the first request; the arrow keys walk it.
+    assert_eq!(heard_after("enter", &heard, cx), [View]);
+    wait_for(&window, cx, "following", |window| {
+        window.parts.reading().is_some()
+    });
+    for _ in 0..3 {
+        assert_eq!(heard_after("right", &heard, cx), [WalkStep]);
+    }
+    assert_eq!(heard_after("left", &heard, cx), [WalkStep]);
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    drop(window);
+}

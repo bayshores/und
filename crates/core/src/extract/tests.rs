@@ -1010,9 +1010,47 @@ fn count() -> usize {
 /// The commands of a file as `name line handler`, where the handler is
 /// `def:<name>` or `call:<qualifier>::<name>`.
 fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
-    let facts = extract(grammar, source).unwrap();
-    let listed = facts
-        .commands
+    let path = if grammar == Grammar::Go {
+        "cmd/x.go"
+    } else {
+        "x"
+    };
+    let (mut listed, left_out) = package_commands(grammar, &[(path, source)]);
+    let listed = listed.remove(path).unwrap_or_default();
+    (listed, left_out)
+}
+
+/// The commands of several files of one project, as `name line handler`
+/// for each path, and how many were left out in all.
+fn package_commands(
+    grammar: Grammar,
+    sources: &[(&str, &str)],
+) -> (std::collections::BTreeMap<String, Vec<String>>, u32) {
+    let facts: Vec<(String, FileFacts)> = sources
+        .iter()
+        .map(|(path, source)| (path.to_string(), extract(grammar, source).unwrap()))
+        .collect();
+    let joined = crate::commands::by_file(&facts);
+    let reversed: Vec<(String, FileFacts)> = facts.iter().rev().cloned().collect();
+    assert_eq!(
+        joined,
+        crate::commands::by_file(&reversed),
+        "the same whatever order the files are read in"
+    );
+    let mut listed = std::collections::BTreeMap::new();
+    let mut left_out = 0;
+    for (path, found) in joined {
+        let facts = &facts.iter().find(|(p, _)| *p == path).unwrap().1;
+        left_out += found.left_out;
+        if !found.commands.is_empty() {
+            listed.insert(path, describe(facts, &found.commands));
+        }
+    }
+    (listed, left_out)
+}
+
+fn describe(facts: &FileFacts, commands: &[crate::model::CliCommand]) -> Vec<String> {
+    commands
         .iter()
         .map(|command| {
             let handler = match &command.handler {
@@ -1034,8 +1072,7 @@ fn commands(grammar: Grammar, source: &str) -> (Vec<String>, u32) {
             };
             format!("{} {} {handler}", command.name, command.line)
         })
-        .collect();
-    (listed, facts.commands_left_out)
+        .collect()
 }
 
 #[test]
@@ -1307,7 +1344,7 @@ yargs(process.argv.slice(2))
 }
 
 #[test]
-fn cobra_commands_nest_and_need_their_parent_in_the_file() {
+fn cobra_commands_nest_and_need_their_parent_in_the_package() {
     let source = r#"
 package cmd
 
@@ -1330,12 +1367,12 @@ func Execute() error {
 "#;
     let (listed, left_out) = commands(Grammar::Go, source);
     assert_eq!(listed, ["remote add 11 call:remote::Add"]);
-    // Added to a command of another file.
+    // Added to a command that no file of the package defines.
     assert_eq!(left_out, 1);
 }
 
 #[test]
-fn a_cobra_command_added_from_another_file_is_counted() {
+fn a_cobra_command_added_nowhere_is_counted() {
     let source = r#"
 package cmd
 
@@ -1348,4 +1385,197 @@ func runScan(cmd *cobra.Command, args []string) error { return nil }
     let (listed, left_out) = commands(Grammar::Go, source);
     assert!(listed.is_empty(), "{listed:?}");
     assert_eq!(left_out, 1);
+}
+
+#[test]
+fn cobra_commands_spread_over_the_files_of_a_package_are_joined() {
+    // The layout `cobra-cli` makes: the program's command in `root.go`,
+    // one file for each command, added to its parent in `init`.
+    let root = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+"#;
+    let remote = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var remoteCmd = &cobra.Command{Use: "remote"}
+
+func init() {
+	rootCmd.AddCommand(remoteCmd)
+}
+"#;
+    let remote_add = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var remoteAddCmd = &cobra.Command{
+	Use:  "add <url>",
+	RunE: addRemote,
+}
+
+func init() {
+	remoteCmd.AddCommand(remoteAddCmd)
+}
+
+func addRemote(cmd *cobra.Command, args []string) error { return nil }
+"#;
+    let version = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{Use: "version", Run: printVersion}
+}
+
+func init() {
+	rootCmd.AddCommand(newVersionCmd())
+}
+"#;
+    // Another package in the same folder: its names are its own.
+    let other = r#"
+package tools
+
+import "github.com/spf13/cobra"
+
+var lostCmd = &cobra.Command{Use: "lost", Run: lost}
+
+func init() {
+	rootCmd.AddCommand(lostCmd)
+}
+"#;
+    // A test makes a program of its own; Go never builds it into the tool.
+    let test = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func TestRoot(t *testing.T) {
+	root := &cobra.Command{Use: "test"}
+	root.AddCommand(&cobra.Command{Use: "one", Run: one})
+}
+"#;
+    // Two functions that both call their command `cmd`; one makes two
+    // commands and gives back the one it adds the other to.
+    let config = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+func newConfigCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "config"}
+	show := &cobra.Command{Use: "show", RunE: showConfig}
+	cmd.AddCommand(show)
+	return cmd
+}
+
+func newResetCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "reset", RunE: resetConfig}
+	return cmd
+}
+
+func init() {
+	rootCmd.AddCommand(newConfigCmd(), newResetCmd())
+}
+"#;
+    // Never added, in a package with a program command: counted.
+    let stray = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var strayCmd = &cobra.Command{Use: "stray", Run: stray}
+"#;
+    let (listed, left_out) = package_commands(
+        Grammar::Go,
+        &[
+            ("cmd/root.go", root),
+            ("cmd/remote.go", remote),
+            ("cmd/remote_add.go", remote_add),
+            ("cmd/version.go", version),
+            ("cmd/tools.go", other),
+            ("cmd/root_test.go", test),
+            ("cmd/config.go", config),
+            ("cmd/stray.go", stray),
+        ],
+    );
+    let listed: Vec<String> = listed
+        .into_iter()
+        .flat_map(|(path, found)| found.into_iter().map(move |c| format!("{path}: {c}")))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "cmd/config.go: config show 8 call:showConfig",
+            "cmd/config.go: reset 14 call:resetConfig",
+            "cmd/remote_add.go: remote add 6 def:addRemote",
+            "cmd/version.go: version 7 call:printVersion",
+        ]
+    );
+    // `lostCmd`: no `rootCmd` in its package. `strayCmd`: added nowhere.
+    assert_eq!(left_out, 2);
+}
+
+#[test]
+fn a_cobra_name_two_files_define_is_not_followed() {
+    // One file for Linux, one for Windows, both with `var shellCmd`.
+    let root = r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var rootCmd = &cobra.Command{Use: "tool"}
+
+var listCmd = &cobra.Command{Use: "list", Run: list}
+
+func init() {
+	rootCmd.AddCommand(listCmd, shellCmd)
+}
+
+func Execute() error {
+	return rootCmd.Execute()
+}
+
+func list(cmd *cobra.Command, args []string) {}
+"#;
+    let shell = |word: &str| {
+        format!(
+            r#"
+package cmd
+
+import "github.com/spf13/cobra"
+
+var shellCmd = &cobra.Command{{Use: "{word}", Run: shell}}
+
+func shell(cmd *cobra.Command, args []string) {{}}
+"#
+        )
+    };
+    let (linux, windows) = (shell("sh"), shell("cmd"));
+    let (listed, left_out) = package_commands(
+        Grammar::Go,
+        &[
+            ("cmd/root.go", root),
+            ("cmd/shell_linux.go", &linux),
+            ("cmd/shell_windows.go", &windows),
+        ],
+    );
+    assert_eq!(
+        listed.into_iter().collect::<Vec<_>>(),
+        [(
+            "cmd/root.go".to_string(),
+            vec!["list 8 def:list".to_string()]
+        )]
+    );
+    assert_eq!(left_out, 2);
 }

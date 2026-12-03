@@ -39,7 +39,7 @@ struct Project {
 impl Project {
     fn new(test: &str) -> Project {
         let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
-        let work = std::env::temp_dir().join(format!("und-choices-{test}-{}", std::process::id()));
+        let work = crate::own_file::own_path(&format!("choices-{test}"));
         let _ = fs::remove_dir_all(&work);
         let root = work.join("project");
         copy_folder(&from, &root);

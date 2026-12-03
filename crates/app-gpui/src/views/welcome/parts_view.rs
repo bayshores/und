@@ -11,6 +11,7 @@ use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{
     render_parts_canvas, render_parts_panel, PartsActions, PartsCanvasProps,
 };
+use crate::sound::{self, Moment};
 use und_core::layout_parts::BlockRef;
 
 impl ShellWindow {
@@ -35,7 +36,15 @@ impl ShellWindow {
         }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
+        let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
+        if begins {
+            // The picture builds itself from this frame on: a soft tap as
+            // its blocks land, and "ready" with the last one.
+            let (scene, _) = self.parts.mode_now().scene(&picture);
+            let blocks = crate::canvas::parts_frame::rising_count(scene);
+            sound::picture_builds(Instant::now(), blocks, reduce_motion);
+        }
         // Ask for the next frame only while something moves; the idle
         // motion stops while the window is not the active one.
         if self
@@ -123,6 +132,7 @@ impl ShellWindow {
             return;
         };
         if self.parts.click_feature(target) {
+            sound::play(Moment::Select);
             cx.notify();
             return;
         }
@@ -130,6 +140,7 @@ impl ShellWindow {
             Some(Target::Block(block)) if self.parts.found.is_some() => {
                 // On the found places, a click on a numbered one chooses it.
                 if self.parts.choose_found_on(StopOn::Block(block)) {
+                    sound::play(Moment::Select);
                     self.sync_found_pin();
                     cx.notify();
                 }
@@ -140,6 +151,7 @@ impl ShellWindow {
             }
             Some(Target::Bridge(bridge)) => {
                 if self.parts.start_following(bridge) {
+                    sound::play(Moment::View);
                     cx.notify();
                 }
             }
@@ -171,15 +183,25 @@ impl ShellWindow {
             return false;
         }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
+            sound::play(Moment::View);
             cx.notify();
             return true;
         }
-        // Out of a typed name, else out of the selected feature.
-        if self.parts.edit_key(EditKey::Esc) != Answer::Pass {
-            cx.notify();
-            return true;
+        // Out of a typed name or a carry, else out of the selected
+        // block, else out of the selected feature.
+        match self.parts.edit_key(EditKey::Esc) {
+            Answer::Pass => {}
+            Answer::Took => {
+                cx.notify();
+                return true;
+            }
+            Answer::Change(change) => {
+                self.edit_change(change, cx);
+                return true;
+            }
         }
         if self.parts.selected.take().is_some() {
+            sound::play(Moment::Select);
             cx.notify();
             return true;
         }
@@ -199,6 +221,7 @@ impl ShellWindow {
             // On the building, B goes back to the picture.
             if key == "b" {
                 self.parts.switch(&root);
+                sound::play(Moment::View);
                 cx.notify();
                 return true;
             }
@@ -213,14 +236,29 @@ impl ShellWindow {
             "enter" => Some(EditKey::Enter),
             "r" => Some(EditKey::Char('r')),
             "h" => Some(EditKey::Char('h')),
+            "space" => Some(EditKey::Space),
+            "up" => Some(EditKey::Up),
+            "down" => Some(EditKey::Down),
+            "left" => Some(EditKey::Left),
+            "right" => Some(EditKey::Right),
             _ => None,
         };
         if let Some(edit_key) = edit_key {
             match self.parts.edit_key(edit_key) {
                 Answer::Pass => {}
                 Answer::Took => {
-                    if matches!(edit_key, EditKey::Char('r')) {
-                        self.parts.key_down(ActionKey::Rename);
+                    match edit_key {
+                        EditKey::Char('r') => {
+                            self.parts.key_down(ActionKey::Rename);
+                        }
+                        EditKey::Space if self.parts.edit.carrying() => {
+                            self.parts.key_down(ActionKey::Move);
+                            self.prepare_carry();
+                        }
+                        EditKey::Enter => {
+                            self.parts.key_down(ActionKey::PutHere);
+                        }
+                        _ => {}
                     }
                     cx.notify();
                     return true;
@@ -238,6 +276,7 @@ impl ShellWindow {
                 FeatureKey::Press(action) => self.press_action(action, cx),
                 FeatureKey::Walk(feature) => {
                     if self.parts.start_walk(feature) {
+                        sound::play(Moment::View);
                         cx.notify();
                     }
                 }
@@ -248,6 +287,7 @@ impl ShellWindow {
         if key == "r" {
             // A quarter turn, as on the building.
             self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
+            sound::play(Moment::View);
             cx.notify();
             return true;
         }
@@ -272,8 +312,11 @@ impl ShellWindow {
                         1
                     };
                     if self.parts.choose_found(by) {
+                        sound::play(Moment::Select);
                         self.sync_found_pin();
                         cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
                     }
                 }
                 "q" | "b" | "o" | "f" => {}
@@ -289,8 +332,9 @@ impl ShellWindow {
         {
             match key {
                 "enter" if at_last => {
+                    let next = self.parts.way().map(|way| way.next_key());
                     let enter = if self.parts.next_request().is_some() {
-                        ActionKey::NextRequest
+                        next.unwrap_or(ActionKey::NextRequest)
                     } else {
                         ActionKey::Done
                     };
@@ -333,12 +377,18 @@ impl ShellWindow {
                     _ => (0, 1),
                 };
                 if self.parts.select_step(dx, dy) {
+                    sound::play(Moment::Select);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             "tab" => {
                 if self.parts.select_bridge(back) {
+                    sound::play(Moment::Select);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             // The building's outline and folder keys have nothing to do
@@ -390,21 +440,28 @@ impl ShellWindow {
             EditChange::Walk(key) => {
                 self.parts.key_down(ActionKey::WalkThis);
                 if let Some(feature) = self.parts.feature_place(&key) {
-                    self.parts.start_walk(feature);
+                    if self.parts.start_walk(feature) {
+                        sound::play(Moment::View);
+                    }
                 }
             }
             EditChange::Rename { key, name } => {
                 self.parts.key_down(ActionKey::KeepName);
                 match self.write_feature(|store| store.rename_feature(&key, name.as_deref())) {
                     Ok(()) => {
+                        sound::play(Moment::Press);
                         self.parts.edit.renamed();
                         self.show_features_again(false);
                     }
-                    Err(sentence) => self.parts.edit.refuse(&sentence),
+                    Err(sentence) => {
+                        sound::play(Moment::Error);
+                        self.parts.edit.refuse(&sentence);
+                    }
                 }
             }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
+                sound::play(Moment::Press);
                 if rm {
                     if self
                         .write_feature(|store| store.hide_feature(&key, true))
@@ -430,8 +487,77 @@ impl ShellWindow {
                     .detach();
                 }
             }
+            EditChange::Carry { function, to } => {
+                if let Some(picture) = self.carry_preview(&function, &to) {
+                    self.parts.carry_shows(picture, !rm);
+                }
+            }
+            EditChange::PutBack => {
+                self.parts.key_down(ActionKey::PutBack);
+                sound::play(Moment::Land);
+                self.parts.put_back(!rm);
+            }
+            EditChange::Move { function, to } => {
+                self.parts.key_down(ActionKey::PutHere);
+                match self.write_feature(|store| store.move_function(&function, &to)) {
+                    Ok(()) => {
+                        sound::play(Moment::Land);
+                        let picture = self.features_from_store();
+                        if let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) {
+                            self.parts.moved(&root, picture);
+                        }
+                    }
+                    Err(sentence) => {
+                        sound::play(Moment::Error);
+                        self.parts.put_back(!rm);
+                        self.parts.edit.refuse(&sentence);
+                    }
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// The picture with the carried block over feature `to`, made when
+    /// the block was lifted (`prepare_carry`).
+    fn carry_preview(&mut self, _id: &str, to: &str) -> Option<std::rc::Rc<PartsPicture>> {
+        self.prepare_carry();
+        self.parts.carry_picture(to)
+    }
+
+    /// Once a block is lifted: the picture before it was lifted, with its
+    /// function moved to each feature it can hover over. The view is
+    /// fitted to all of them at once, so it holds still during the carry.
+    fn prepare_carry(&mut self) {
+        if self.parts.has_carry_pictures() {
+            return;
+        }
+        let keys = self.parts.carry_keys();
+        let (Some(proj), Some(base), Some(id), Some(from)) = (
+            self.project.as_ref(),
+            self.parts.carry_base(),
+            self.parts.edit.block.clone(),
+            self.parts.edit.selected.clone(),
+        ) else {
+            return;
+        };
+        let Some(features) = base.features.as_ref() else {
+            return;
+        };
+        let name = folder_display_name(&proj.root);
+        let pictures = keys
+            .into_iter()
+            .filter_map(|key| {
+                if key == from {
+                    return Some((key, base.clone()));
+                }
+                let explained =
+                    crate::canvas::parts_edit::moved(&features.said.explained, &id, &key);
+                let picture = base.with_features(&proj.index, &explained, &name, &proj.root)?;
+                Some((key, std::rc::Rc::new(picture)))
+            })
+            .collect();
+        self.parts.set_carry_pictures(pictures);
     }
 
     /// Writes a change of the person to the open project's map. The
@@ -448,20 +574,26 @@ impl ShellWindow {
 
     /// The picture by feature as the map now says, at once.
     fn show_features_again(&mut self, closes: bool) {
-        let Some(proj) = self.project.as_ref() else {
+        let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return;
         };
-        let root = proj.root.clone();
-        let picture = und_core::store::Store::open(&und_core::store::Store::default_path(&root))
-            .ok()
-            .and_then(|store| {
-                PartsPicture::from_store(&proj.index, &store, &folder_display_name(&root), &root)
-            });
+        let picture = self.features_from_store();
         self.parts.features_changed(&root, picture, closes);
+    }
+
+    /// The picture of the open project as its map says now.
+    fn features_from_store(&self) -> Option<PartsPicture> {
+        let proj = self.project.as_ref()?;
+        let root = &proj.root;
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(root)).ok()?;
+        PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
     /// A key of the action row goes down: its cap goes down at once, and
     /// its action runs when the cap is down.
+    /// Its sound plays as the cap goes down, not when the action runs a
+    /// moment later.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
         let fresh = self.parts.key_down(key);
         // A step along the way runs at once, also while the key is held:
@@ -473,14 +605,17 @@ impl ShellWindow {
         if !fresh {
             return;
         }
+        sound::play(key.sound());
         cx.notify();
         if platform::reduce_motion_enabled() {
-            self.run_action(key, cx);
+            sound::already_heard(|| self.run_action(key, cx));
             return;
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS_DOWN).await;
-            let _ = this.update(cx, |view, cx| view.run_action(key, cx));
+            let _ = this.update(cx, |view, cx| {
+                sound::already_heard(|| view.run_action(key, cx));
+            });
         })
         .detach();
     }
@@ -494,18 +629,34 @@ impl ShellWindow {
             // update itself (#242).
             ActionKey::Update | ActionKey::Later => {}
             // The keys next to a selected feature's name.
-            ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide | ActionKey::KeepName => {
+            ActionKey::WalkThis
+            | ActionKey::Rename
+            | ActionKey::Hide
+            | ActionKey::KeepName
+            | ActionKey::Move
+            | ActionKey::PutHere
+            | ActionKey::PutBack => {
                 let key = match key {
                     ActionKey::Rename => EditKey::Char('r'),
                     ActionKey::Hide => EditKey::Char('h'),
+                    ActionKey::Move => EditKey::Space,
+                    ActionKey::PutBack => EditKey::Esc,
                     _ => EditKey::Enter,
                 };
                 match self.parts.edit_key(key) {
                     Answer::Change(change) => self.edit_change(change, cx),
-                    _ => cx.notify(),
+                    _ => {
+                        self.prepare_carry();
+                        cx.notify();
+                    }
                 }
             }
-            ActionKey::Main => {
+            ActionKey::OtherCommands => {
+                if self.parts.next_commands(&root) {
+                    cx.notify();
+                }
+            }
+            ActionKey::Main | ActionKey::FollowCommand => {
                 let first = self
                     .parts
                     .picture(&root)
@@ -539,7 +690,10 @@ impl ShellWindow {
             }
             ActionKey::Next | ActionKey::Back => {
                 if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                    sound::play(Moment::WalkStep);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
@@ -547,7 +701,7 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
-            ActionKey::NextRequest => {
+            ActionKey::NextRequest | ActionKey::NextCommand => {
                 if self.parts.go_to_next_request() {
                     cx.notify();
                 }

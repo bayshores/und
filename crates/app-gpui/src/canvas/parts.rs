@@ -20,8 +20,11 @@ use und_core::view::GraphIndex;
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
-use crate::canvas::parts_follow::{glide_width, walks_of, ways_of, Following, StopOn, Way};
+use crate::canvas::parts_follow::{
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way,
+};
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
     frame_moves, ActionKey, FrameView, Hit, NoteOut, PartsMode, PartsWords, Target, FIRST_CAMERA,
@@ -47,6 +50,61 @@ pub struct PartsPicture {
     pub requests: Requests,
     /// The picture by feature, when an agent explained the project.
     pub features: Option<FeaturePicture>,
+    /// A command-line tool's picture: every page of its commands. The
+    /// scene, words and ways above are those of the page shown.
+    pub commands: Option<CommandsPicture>,
+}
+
+/// The pages of a command-line tool's picture (board A3), and the one
+/// shown.
+#[derive(Debug, Clone)]
+pub struct CommandsPicture {
+    pub pages: Vec<CommandPage>,
+    pub page: usize,
+}
+
+/// One page of a command-line tool's commands.
+#[derive(Debug, Clone)]
+pub struct CommandPage {
+    pub scene: PartsScene,
+    pub words: PartsWords,
+    pub said: CommandWords,
+    pub ways: Vec<Option<Way>>,
+}
+
+impl CommandsPicture {
+    /// The pages of the commands of the project in `index`, when the scan
+    /// found at least two commands of a command-line tool. The program's
+    /// name on the signs is the one its manifest gives, else its part's
+    /// folder name, else the project's.
+    pub fn of(index: &GraphIndex, store: &Store, project: &str, root: &Path) -> Option<Self> {
+        let commands = und_core::commands::find_commands(index, store).ok()?;
+        let first = commands.commands.first()?;
+        let part = &index.parts()[first.handler.part];
+        let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
+        let program = part
+            .manifest
+            .as_deref()
+            .and_then(|manifest| program_name(root, manifest))
+            .or_else(|| folder.map(str::to_string))
+            .unwrap_or_else(|| project.to_string());
+        let pages = (0..und_core::layout_commands::pages(&commands))
+            .map(|page| {
+                let scene =
+                    und_core::layout_commands::build_commands_page(index, &commands, page).ok()?;
+                let words = parts_words(index, &scene, project);
+                let said = CommandWords::of(index, &scene, &commands, &program, page);
+                let ways = command_ways(index, &scene, &commands, page, &said.signs, Some(root));
+                Some(CommandPage {
+                    scene,
+                    words,
+                    said,
+                    ways,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { pages, page: 0 })
+    }
 }
 
 /// The picture of a project by what it does (board B3), from the
@@ -145,7 +203,65 @@ impl PartsPicture {
             ways,
             requests: requests.clone(),
             features: None,
+            commands: None,
         })
+    }
+
+    /// The picture of a command-line tool, at its first page.
+    pub fn of_commands(
+        index: &GraphIndex,
+        store: &Store,
+        requests: &Requests,
+        project: &str,
+        root: &Path,
+    ) -> Option<Self> {
+        let commands = CommandsPicture::of(index, store, project, root)?;
+        let page = commands.pages[0].clone();
+        Some(Self {
+            scene: page.scene,
+            words: page.words,
+            ways: page.ways,
+            requests: requests.clone(),
+            features: None,
+            commands: Some(commands),
+        })
+    }
+
+    /// The same picture at page `page` of its commands. `None` when it is
+    /// not a command-line tool's picture or has no such page.
+    pub fn at_commands_page(&self, page: usize) -> Option<Self> {
+        let mut commands = self.commands.clone()?;
+        let shown = commands.pages.get(page)?.clone();
+        commands.page = page;
+        Some(Self {
+            scene: shown.scene,
+            words: shown.words,
+            ways: shown.ways,
+            requests: self.requests.clone(),
+            features: self.features.clone(),
+            commands: Some(commands),
+        })
+    }
+
+    /// This picture with its picture by feature made again from
+    /// `explained`: the picture while a block is carried. `None` when it
+    /// does not fit.
+    pub fn with_features(
+        &self,
+        index: &GraphIndex,
+        explained: &und_core::explain::Explained,
+        project: &str,
+        root: &Path,
+    ) -> Option<Self> {
+        let features = FeaturePicture::of(index, &self.requests, explained, project, Some(root))?;
+        let mut picture = self.clone();
+        if !picture.has_exact() {
+            // A picture with no exact one is the picture by feature.
+            picture.scene = features.scene.clone();
+            picture.words = features.words.clone();
+        }
+        picture.features = Some(features);
+        Some(picture)
     }
 
     /// The picture of a scanned project, from the requests its store
@@ -157,7 +273,9 @@ impl PartsPicture {
         root: &Path,
     ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
-        let mut picture = Self::of(index, &requests, project, Some(root))?;
+        // A project with no web app and server may be a command-line tool.
+        let mut picture = Self::of(index, &requests, project, Some(root))
+            .or_else(|| Self::of_commands(index, store, &requests, project, root))?;
         if let Ok(Some(explained)) = store.explained() {
             picture.features =
                 FeaturePicture::of(index, &requests, &explained, project, Some(root));
@@ -186,6 +304,7 @@ impl PartsPicture {
             ways: Vec::new(),
             requests,
             features: Some(features),
+            commands: None,
         })
     }
 
@@ -257,6 +376,61 @@ pub struct ModeNow {
     /// After a feature was hidden: the picture before, and how far the
     /// others have come from their old places.
     pub closing: Option<(Rc<PartsPicture>, f32)>,
+    /// Seconds since the carried block was lifted, and since a block was
+    /// put down (`PartsState::lift_times`).
+    pub lift_times: (Option<f32>, Option<f32>),
+    /// While a block is carried and lands: the pictures the view is
+    /// fitted to all at once.
+    pub held: Option<Vec<Rc<PartsPicture>>>,
+    pub carrying: bool,
+}
+
+/// How high a selected block stands, as a share of a lifted one's
+/// height.
+pub const SELECTED_LIFT: f32 = 0.22;
+
+/// How high the selected block stands now: lifted while carried (rising
+/// over `LIFT_LEN`), else at `SELECTED_LIFT`, landing there with a small
+/// overshoot after it was put down. With less motion it jumps.
+pub(crate) fn lift_share(
+    carrying: bool,
+    (lifted, landed): (Option<f32>, Option<f32>),
+    rm: bool,
+) -> f32 {
+    if carrying {
+        return match lifted {
+            Some(s) if !rm => {
+                let share = crate::anim::ease_out_cubic((s / LIFT_LEN.as_secs_f32()).min(1.0));
+                SELECTED_LIFT + (1.0 - SELECTED_LIFT) * share
+            }
+            _ => 1.0,
+        };
+    }
+    match landed {
+        Some(s) if !rm => {
+            let share = crate::anim::motion::ease_out_back((s / LAND_LEN.as_secs_f32()).min(1.0));
+            SELECTED_LIFT + (1.0 - SELECTED_LIFT) * (1.0 - share)
+        }
+        _ => SELECTED_LIFT,
+    }
+}
+
+/// How far the view has glided to the fit it holds while a block is
+/// carried: in as the block rises, out as it lands. With less motion it
+/// is there at once.
+pub(crate) fn held_share(
+    carrying: bool,
+    (lifted, landed): (Option<f32>, Option<f32>),
+    rm: bool,
+) -> f32 {
+    let curve =
+        |s: f32, len: Duration| crate::anim::ease_out_cubic((s / len.as_secs_f32()).min(1.0));
+    match (carrying, rm) {
+        (true, true) => 1.0,
+        (true, false) => lifted.map_or(1.0, |s| curve(s, LIFT_LEN)),
+        (false, true) => 0.0,
+        (false, false) => landed.map_or(0.0, |s| 1.0 - curve(s, LAND_LEN)),
+    }
 }
 
 impl ModeNow {
@@ -316,7 +490,17 @@ impl ModeNow {
                 .zip(self.edit.as_ref())
                 .and_then(|(features, edit)| {
                     let explained = &features.said.explained;
-                    let key = edit.selected.as_deref()?;
+                    // While a block is carried, the feature it hovers over
+                    // is the one lit, and the block stands on its ground.
+                    let key = edit.carry.as_deref().or(edit.selected.as_deref())?;
+                    let block = edit.block.as_deref().and_then(|id| {
+                        crate::canvas::parts_edit::block_of(
+                            &features.scene,
+                            &features.said,
+                            key,
+                            id,
+                        )
+                    });
                     Some(crate::canvas::parts_frame::EditView {
                         ground: crate::canvas::parts_edit::ground_of(
                             &features.scene,
@@ -325,15 +509,31 @@ impl ModeNow {
                         )?,
                         typing: edit.typing.as_deref(),
                         refused: edit.refused.as_deref(),
+                        block,
+                        lift: block.map_or(0.0, |_| {
+                            lift_share(edit.carrying(), self.lift_times, reduce_motion)
+                        }),
+                        carrying: edit.carrying(),
                     })
                 }),
             hiding: self.hiding.filter(|_| features.is_some()),
+            held_fit: features.and(self.held.as_deref()).map(|pictures| {
+                (
+                    pictures,
+                    held_share(self.carrying, self.lift_times, reduce_motion),
+                )
+            }),
             closing: features
                 .and(self.closing.as_ref())
                 .and_then(|(old, share)| {
                     let old = old.features.as_ref()?;
                     Some((&old.scene, &old.said.explained, *share))
                 }),
+            commands: picture
+                .commands
+                .as_ref()
+                .filter(|_| features.is_none())
+                .map(|commands| &commands.pages[commands.page].said),
         }
     }
 
@@ -353,8 +553,8 @@ pub struct FollowState {
     pub way: WayAt,
     pub stop: usize,
     /// When the reader came to `stop`.
-    step_at: Instant,
-    came_from: Option<usize>,
+    pub(crate) step_at: Instant,
+    pub(crate) came_from: Option<usize>,
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
     /// When following began.
@@ -506,7 +706,22 @@ pub struct PartsState {
     /// After a feature was hidden: the picture before, and when the
     /// others began to close up.
     closing: Option<(Rc<PartsPicture>, Instant)>,
+    /// While a block is carried: the picture before it was lifted. The
+    /// picture that shows is the one with the block where it hovers.
+    carry_base: Option<Rc<PartsPicture>>,
+    /// When the carried block was lifted.
+    lifted: Option<Instant>,
+    /// When a block was put down.
+    landed: Option<Instant>,
+    /// While a block is carried and until it has landed: the picture for
+    /// each feature it can hover over, by feature key (the one it came
+    /// from with the picture before it was lifted).
+    carry_pictures: Vec<(String, Rc<PartsPicture>)>,
 }
+
+/// How long a block takes to rise when it is lifted, and to land.
+pub const LIFT_LEN: Duration = Duration::from_millis(220);
+pub const LAND_LEN: Duration = Duration::from_millis(480);
 
 /// How long a hidden feature takes to sink, and the others to close up.
 pub const HIDE_LEN: Duration = Duration::from_millis(450);
@@ -543,6 +758,10 @@ impl PartsState {
             edit: Default::default(),
             hiding: None,
             closing: None,
+            carry_base: None,
+            lifted: None,
+            landed: None,
+            carry_pictures: Vec::new(),
         }
     }
 
@@ -572,6 +791,10 @@ impl PartsState {
         self.edit = Default::default();
         self.hiding = None;
         self.closing = None;
+        self.carry_base = None;
+        self.lifted = None;
+        self.landed = None;
+        self.carry_pictures.clear();
         self.memo.borrow_mut().reset();
     }
 
@@ -617,11 +840,14 @@ impl PartsState {
     }
 
     /// The features on the picture by feature, in the order of `Tab`.
+    /// While a block is carried, as they were before it was lifted.
     fn shown_features(&self) -> Vec<crate::canvas::parts_edit::Shown> {
-        self.features()
-            .map(|features| {
-                crate::canvas::parts_edit::shown(&features.scene, &features.said.explained)
-            })
+        let base = self
+            .carry_base
+            .as_ref()
+            .and_then(|base| base.features.as_ref());
+        base.or(self.features())
+            .map(|features| crate::canvas::parts_edit::shown(&features.scene, &features.said))
             .unwrap_or_default()
     }
 
@@ -636,7 +862,98 @@ impl PartsState {
             return Answer::Pass;
         }
         let shown = self.shown_features();
-        crate::canvas::parts_edit::key(&mut self.edit, &shown, key)
+        let was_carrying = self.edit.carrying();
+        let before = self.edit.clone();
+        let answer = crate::canvas::parts_edit::key(&mut self.edit, &shown, key);
+        match (was_carrying, self.edit.carrying()) {
+            (false, true) => {
+                self.carry_base = self.picture.as_ref().map(|(_, picture)| picture.clone());
+                self.lifted = Some(Instant::now());
+                self.landed = None;
+                self.carry_pictures.clear();
+            }
+            // Put down over the feature it came from: it lands in place.
+            (true, false) if answer == Answer::Took => self.land(),
+            _ => {}
+        }
+        edit_sound(&before, &self.edit, &answer, key);
+        answer
+    }
+
+    /// `true` once the picture began to build itself on screen.
+    pub fn has_begun(&self) -> bool {
+        self.shown_since.get().is_some()
+    }
+
+    fn land(&mut self) {
+        self.carry_base = None;
+        self.lifted = None;
+        self.landed = Some(Instant::now());
+    }
+
+    /// The picture before the carried block was lifted.
+    pub fn carry_base(&self) -> Option<Rc<PartsPicture>> {
+        self.carry_base.clone()
+    }
+
+    /// The keys of the features the carried block can hover over, in
+    /// the order of `Tab`. Empty when no block is carried.
+    pub fn carry_keys(&self) -> Vec<String> {
+        if !self.edit.carrying() {
+            return Vec::new();
+        }
+        self.shown_features().into_iter().map(|s| s.key).collect()
+    }
+
+    /// `true` once the pictures of a carry are made.
+    pub fn has_carry_pictures(&self) -> bool {
+        !self.carry_pictures.is_empty()
+    }
+
+    /// The picture for each feature the carried block can hover over.
+    pub fn set_carry_pictures(&mut self, pictures: Vec<(String, Rc<PartsPicture>)>) {
+        self.carry_pictures = pictures;
+    }
+
+    /// The picture with the carried block over feature `key`.
+    pub fn carry_picture(&self, key: &str) -> Option<Rc<PartsPicture>> {
+        self.carry_pictures
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, picture)| picture.clone())
+    }
+
+    /// The carried block hovers over another feature: `picture` shows it
+    /// where it would stand there. `closes` lets the others move from
+    /// their old places.
+    pub fn carry_shows(&mut self, picture: Rc<PartsPicture>, closes: bool) {
+        let Some((root, old)) = self.picture.take() else {
+            return;
+        };
+        self.closing = closes.then(|| (old, Instant::now()));
+        self.picture = Some((root, picture));
+        self.pointed = None;
+    }
+
+    /// `Esc`: the carried block goes back where it stood.
+    pub fn put_back(&mut self, closes: bool) {
+        if let Some(base) = self.carry_base.take() {
+            self.carry_shows(base, closes);
+        }
+        self.land();
+    }
+
+    /// The store kept a move: the picture as it is now, with the block
+    /// landing where it was put.
+    pub fn moved(&mut self, root: &Path, picture: Option<PartsPicture>) {
+        self.picture = picture
+            .map(|picture| (root.to_path_buf(), Rc::new(picture)))
+            .or(self.picture.take());
+        self.closing = None;
+        self.hiding = None;
+        self.pointed = None;
+        self.land();
+        self.keep_edit();
     }
 
     /// Feature `key` begins to sink; the view hides it in the store once
@@ -665,6 +982,20 @@ impl PartsState {
         })
     }
 
+    /// Seconds since the carried block was lifted, and since a block was
+    /// put down.
+    fn lift_times(&self) -> (Option<f32>, Option<f32>) {
+        let lifted = self
+            .lifted
+            .filter(|_| self.edit.carrying())
+            .map(|at| at.elapsed().as_secs_f32());
+        let landed = self
+            .landed
+            .map(|at| at.elapsed().as_secs_f32())
+            .filter(|&s| s < LAND_LEN.as_secs_f32());
+        (lifted, landed)
+    }
+
     fn close_share(&self) -> Option<(Rc<PartsPicture>, f32)> {
         self.closing.as_ref().and_then(|(old, began)| {
             let share = began.elapsed().as_secs_f32() / CLOSE_LEN.as_secs_f32();
@@ -683,6 +1014,27 @@ impl PartsState {
     /// `true` when the map of `root` shows this picture, not the building.
     pub fn shows(&self, root: &Path) -> bool {
         self.picture(root).is_some() && !self.building.contains(root)
+    }
+
+    /// `→` on a command-line tool's picture: the next page of its
+    /// commands, the first after the last. `false` when there is no other
+    /// page.
+    pub fn next_commands(&mut self, root: &Path) -> bool {
+        let Some(picture) = self.picture(root) else {
+            return false;
+        };
+        let Some(commands) = picture.commands.as_ref().filter(|c| c.pages.len() > 1) else {
+            return false;
+        };
+        let next = (commands.page + 1) % commands.pages.len();
+        let Some(paged) = picture.at_commands_page(next) else {
+            return false;
+        };
+        self.picture = Some((root.to_path_buf(), Rc::new(paged)));
+        self.follow = None;
+        self.selected = None;
+        self.pointed = None;
+        true
     }
 
     /// `B`: from the picture to the building and back. `false` when the
@@ -748,7 +1100,11 @@ impl PartsState {
             || self.glide_running()
             || self.memo.borrow().following
             || (!reduce_motion
-                && (self.edit.typing() || self.hiding.is_some() || self.close_share().is_some()))
+                && (self.edit.typing()
+                    || self.hiding.is_some()
+                    || self.close_share().is_some()
+                    || self.lifted.is_some_and(|at| at.elapsed() < LIFT_LEN)
+                    || self.lift_times().1.is_some()))
     }
 
     /// How far the picture has glided to its new width, while it does.
@@ -944,19 +1300,23 @@ impl PartsState {
         if !self.shows_by_feature() || self.follow.is_some() {
             return false;
         }
-        let ground = match target {
-            Some(Target::Feature(g)) => g,
-            Some(Target::Block(at)) => at.ground,
-            _ => return false,
-        };
+        if self.edit.carrying() {
+            return true;
+        }
         let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
             return false;
         };
         let Some(features) = picture.features.as_ref() else {
             return false;
         };
-        self.edit
-            .select_ground(&features.scene, &features.said.explained, ground)
+        match target {
+            Some(Target::Feature(g)) => {
+                self.edit
+                    .select_ground(&features.scene, &features.said.explained, g)
+            }
+            Some(Target::Block(at)) => self.edit.select_block(&features.scene, &features.said, at),
+            _ => false,
+        }
     }
 
     /// The picture by feature of the open project, when it has one.
@@ -993,10 +1353,14 @@ impl PartsState {
     }
 
     /// The bridge of the request after the followed one, while the
-    /// requests are followed one after the other.
+    /// requests are followed one after the other; on a command-line
+    /// tool's picture, of the command after the followed one.
     pub fn next_request(&self) -> Option<usize> {
-        let follow = self.follow.filter(|_| self.tour)?;
         let (_, picture) = self.picture.as_ref()?;
+        // On a command-line tool's picture, each command leads to the next.
+        let follow = self
+            .follow
+            .filter(|_| self.tour || picture.commands.is_some())?;
         let WayAt::Request(bridge) = follow.way else {
             return None;
         };
@@ -1223,6 +1587,16 @@ impl PartsState {
             edit: Some(self.edit.clone()).filter(|edit| edit.selected.is_some()),
             hiding: self.hide_share(),
             closing: self.close_share(),
+            lift_times: self.lift_times(),
+            held: (self.edit.carrying() || self.lift_times().1.is_some())
+                .then(|| {
+                    self.carry_pictures
+                        .iter()
+                        .map(|(_, picture)| picture.clone())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|pictures| !pictures.is_empty()),
+            carrying: self.edit.carrying(),
         }
     }
 
@@ -1612,6 +1986,17 @@ pub(crate) mod sample {
     /// `areas`, with `change` done to the map once the features are
     /// stored (say, a feature hidden).
     pub fn areas_with(name: &str, change: impl FnOnce(&mut Store)) -> (PathBuf, PartsPicture) {
+        let (root, picture, ()) = areas_made(name, change, |_, _, _| ());
+        (root, picture)
+    }
+
+    /// `areas_with`, and what `with` makes of the project's map, folder
+    /// and picture before the folder is removed.
+    pub fn areas_made<T>(
+        name: &str,
+        change: impl FnOnce(&mut Store),
+        with: impl FnOnce(&GraphIndex, &Path, &PartsPicture) -> T,
+    ) -> (PathBuf, PartsPicture, T) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1679,14 +2064,26 @@ pub(crate) mod sample {
         let picture = PartsPicture::by_feature_from_store(&index, &store, project, &root)
             .expect("the features are stored");
         drop(store);
+        let made = with(&index, &root, &picture);
         let _ = std::fs::remove_dir_all(&root);
-        (root, picture)
+        (root, picture, made)
     }
 
     /// `fixtures/webapp` in a folder of its own, scanned, with the canned
     /// features of `good.json` and the way of "uploading a video" stored;
     /// `change` may then change its files before it is scanned again.
     pub fn explained(name: &str, change: impl FnOnce(&Path)) -> (PathBuf, PartsPicture) {
+        let (root, picture, ()) = explained_with(name, change, |_, _, _| ());
+        (root, picture)
+    }
+
+    /// `explained`, and what `with` makes of the scanned project's map,
+    /// folder and picture before the folder is removed.
+    pub fn explained_with<T>(
+        name: &str,
+        change: impl FnOnce(&Path),
+        with: impl FnOnce(&GraphIndex, &Path, &PartsPicture) -> T,
+    ) -> (PathBuf, PartsPicture, T) {
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1723,8 +2120,42 @@ pub(crate) mod sample {
         let picture = PartsPicture::from_store(&index, &store, "scan-videos", &root)
             .expect("the fixture fits");
         drop(store);
+        let made = with(&index, &root, &picture);
         let _ = std::fs::remove_dir_all(&root);
-        (root, picture)
+        (root, picture, made)
+    }
+}
+
+/// The sound of a key on the picture by feature, from what it changed:
+/// a block lifted, carried, put down in place; a name begun; another
+/// feature or block chosen; or a list that has no more.
+pub(crate) fn edit_sound(
+    before: &crate::canvas::parts_edit::FeatureEdit,
+    after: &crate::canvas::parts_edit::FeatureEdit,
+    answer: &crate::canvas::parts_edit::Answer,
+    key: crate::canvas::parts_edit::EditKey,
+) {
+    use crate::canvas::parts_edit::{Answer, EditKey};
+    use crate::sound::{play, Moment};
+    let moment = match (before.carrying(), after.carrying()) {
+        (false, true) => Some(Moment::Lift),
+        (true, false) if *answer == Answer::Took => Some(Moment::Land),
+        (true, true) if before.carry != after.carry => Some(Moment::Carry),
+        (true, _) => None,
+        (false, false) if !before.typing() && after.typing() => Some(Moment::Press),
+        (false, false) if before.selected != after.selected || before.block != after.block => {
+            Some(Moment::Select)
+        }
+        (false, false) => None,
+    };
+    let moves = matches!(
+        key,
+        EditKey::Up | EditKey::Down | EditKey::Left | EditKey::Right
+    );
+    match moment {
+        Some(moment) => play(moment),
+        None if *answer == Answer::Took && moves && !after.typing() => play(Moment::Cannot),
+        None => {}
     }
 }
 

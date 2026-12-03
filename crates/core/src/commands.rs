@@ -11,11 +11,15 @@
 //! together: the library function most of them reach, and the one command
 //! whose code is in a file not named like it.
 
+mod cobra;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::Result;
 
-use crate::model::{CliCommand, CommandHandler, Confidence, EdgeKind, FileFacts, NodeKind};
+use crate::model::{
+    CliCommand, CobraFacts, CommandHandler, Confidence, EdgeKind, FileFacts, NodeKind,
+};
 use crate::requests::CodePlace;
 use crate::resolve::def_ids;
 use crate::store::Store;
@@ -70,6 +74,57 @@ pub struct Commands {
     pub odd_one: Option<usize>,
 }
 
+/// The commands one source file defines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileCommands {
+    pub commands: Vec<CliCommand>,
+    /// Commands of the file whose name or handler the code does not show
+    /// exactly.
+    pub left_out: u32,
+}
+
+/// The commands each file defines, by path, for the files (path, facts)
+/// of a project. Most come straight from the facts of their file. Those
+/// of a Go tool made with cobra are put together for each package (the
+/// files of one folder with the same `package` line) first, because a
+/// command of one file is often added to a command of another.
+pub fn by_file(facts: &[(String, FileFacts)]) -> BTreeMap<String, FileCommands> {
+    let mut found: BTreeMap<String, FileCommands> = BTreeMap::new();
+    // (folder, package line) -> its files, as (path, cobra facts).
+    let mut packages: BTreeMap<_, Vec<(&str, &CobraFacts)>> = BTreeMap::new();
+    for (path, file_facts) in facts {
+        if !file_facts.commands.is_empty() || file_facts.commands_left_out > 0 {
+            let entry = found.entry(path.clone()).or_default();
+            entry.commands.extend(file_facts.commands.iter().cloned());
+            entry.left_out += file_facts.commands_left_out;
+        }
+        // Go builds `_test.go` files only into its tests, never into the
+        // tool, and their commands are made up for one test.
+        if let Some(cobra) = file_facts
+            .cobra
+            .as_ref()
+            .filter(|_| !path.ends_with("_test.go"))
+        {
+            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let package: (&str, Option<&str>) = (folder, file_facts.package.as_deref());
+            packages.entry(package).or_default().push((path, cobra));
+        }
+    }
+    for files in packages.values_mut() {
+        files.sort_by(|a, b| a.0.cmp(b.0));
+        let joined = cobra::join(&files.iter().map(|(_, cobra)| *cobra).collect::<Vec<_>>());
+        for ((path, _), (commands, left_out)) in files.iter().zip(joined) {
+            if commands.is_empty() && left_out == 0 {
+                continue;
+            }
+            let entry = found.entry(path.to_string()).or_default();
+            entry.commands.extend(commands);
+            entry.left_out += left_out;
+        }
+    }
+    found
+}
+
 /// The commands of the project in `index`, as the scan kept them in
 /// `store`. A file whose facts this version cannot read is left out.
 pub fn find_commands(index: &GraphIndex, store: &Store) -> Result<Commands> {
@@ -87,9 +142,13 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
     let calls = exact_calls(index);
     let mut commands = Vec::new();
     let mut reached: Vec<BTreeMap<usize, usize>> = Vec::new();
+    let defined = by_file(facts);
     let mut files: Vec<&(String, FileFacts)> = facts.iter().collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, file_facts) in files {
+        let Some(defined) = defined.get(path) else {
+            continue;
+        };
         let Some(file) = index.node_index(path) else {
             continue;
         };
@@ -97,7 +156,7 @@ pub fn commands_from_facts(index: &GraphIndex, facts: &[(String, FileFacts)]) ->
             continue;
         };
         let library = library_side(index, part, file);
-        for command in &file_facts.commands {
+        for command in &defined.commands {
             let Some(handler) = handler_place(index, path, file_facts, command, part) else {
                 continue;
             };
@@ -591,7 +650,7 @@ fn module_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use super::*;
@@ -599,7 +658,7 @@ mod tests {
     use crate::lang::{classify, FileClass};
     use crate::resolve::{build_graph, ProjectFile};
 
-    fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
+    pub(crate) fn commands_of(sources: &[(&str, String)]) -> (GraphIndex, Commands) {
         let mut files: Vec<ProjectFile> = sources
             .iter()
             .map(|(path, source)| {
@@ -630,7 +689,7 @@ mod tests {
     /// A click tool in `tool/` and its library in `lib/`. Each command is
     /// (name, library module it calls first, whether it then opens the
     /// map).
-    fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
+    pub(crate) fn tool(commands: &[(&str, &str, bool)]) -> Vec<(&'static str, String)> {
         let mut modules: Vec<&str> = commands.iter().map(|(_, module, _)| *module).collect();
         modules.push("store");
         modules.sort_unstable();

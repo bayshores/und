@@ -2,16 +2,18 @@
 //! `var scanCmd = &cobra.Command{Use: "scan [path]", RunE: runScan}` and
 //! `rootCmd.AddCommand(scanCmd)`.
 //!
-//! Only what one file shows is read. A command added to a command of
-//! another file (`rootCmd` in `root.go`) cannot be named from here, so it
-//! is left out and counted.
+//! A file only records its own part: each command literal, the names
+//! other files can use for it, and who is added to whom. A command of
+//! `add.go` is often added to `rootCmd` of `root.go`, so the commands are
+//! put together for the whole package later, in `commands/cobra.rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tree_sitter::Node;
 
 use super::super::{line_of, text};
-use super::{contains, descendants, Found, RawCommand, RawHandler};
+use super::{contains, descendants, RawHandler};
+use crate::model::{CobraAdd, CobraRef};
 
 /// One `cobra.Command{..}` of the file.
 struct Literal<'a> {
@@ -21,9 +23,24 @@ struct Literal<'a> {
     run: Option<Node<'a>>,
 }
 
-pub(super) fn find(root: Node, bytes: &[u8]) -> Found {
+/// A literal as the file records it, before its handler is tied to a
+/// definition.
+pub(crate) struct RawLiteral {
+    pub names: Vec<String>,
+    pub word: Option<String>,
+    pub line: u32,
+    pub handler: Option<RawHandler>,
+}
+
+pub(crate) struct RawCobra {
+    pub literals: Vec<RawLiteral>,
+    pub adds: Vec<CobraAdd>,
+    pub runs: bool,
+}
+
+pub(crate) fn find(root: Node, bytes: &[u8]) -> Option<RawCobra> {
     if !contains(bytes, "cobra") {
-        return Found::default();
+        return None;
     }
     let all = descendants(root);
     let mut literals: BTreeMap<usize, Literal> = BTreeMap::new();
@@ -54,17 +71,25 @@ pub(super) fn find(root: Node, bytes: &[u8]) -> Found {
             },
         );
     }
-    if literals.is_empty() {
-        return Found::default();
+    let runs = contains(bytes, "Execute(");
+    if literals.is_empty() && !contains(bytes, "AddCommand") && !runs {
+        return None;
     }
+    let number: HashMap<usize, usize> = literals
+        .keys()
+        .enumerate()
+        .map(|(number, &at)| (at, number))
+        .collect();
 
     // Names and functions that stand for a literal: `scanCmd` for
     // `scanCmd := &cobra.Command{..}`, `newScanCmd` for a function that
-    // gives back one.
-    let mut names: HashMap<&str, usize> = HashMap::new();
-    let mut ambiguous: HashSet<&str> = HashSet::new();
-    let mut functions: HashMap<&str, usize> = HashMap::new();
+    // gives back one. A name belongs to the function it is declared in
+    // (`cmd` is often used in each of several functions); those at the
+    // top of the file can be used by the other files of the package too.
+    let mut names: HashMap<(Option<usize>, &str), usize> = HashMap::new();
+    let mut ambiguous: HashSet<(Option<usize>, &str)> = HashSet::new();
     let mut top_functions: HashMap<&str, usize> = HashMap::new();
+    let mut package_names: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for node in &all {
         match node.kind() {
             "var_spec" | "short_var_declaration" | "assignment_statement" => {
@@ -91,48 +116,120 @@ pub(super) fn find(root: Node, bytes: &[u8]) -> Found {
                 };
                 if let Some(at) = literal_of(right, &literals) {
                     let name = text(left, bytes);
-                    if names.insert(name, at).is_some_and(|before| before != at) {
-                        ambiguous.insert(name);
+                    let scope = scope_of(*node);
+                    if names
+                        .insert((scope, name), at)
+                        .is_some_and(|before| before != at)
+                    {
+                        ambiguous.insert((scope, name));
+                    }
+                    if node.kind() == "var_spec" && scope.is_none() {
+                        package_names.entry(at).or_default().push(name.to_string());
                     }
                 }
             }
             "function_declaration" => {
-                let Some(name) = node.child_by_field_name("name") else {
-                    continue;
-                };
-                top_functions.insert(text(name, bytes), name.start_byte());
-                let inside: Vec<usize> = literals
-                    .keys()
-                    .copied()
-                    .filter(|&at| node.start_byte() <= at && at < node.end_byte())
-                    .collect();
-                if let [only] = inside.as_slice() {
-                    functions.insert(text(name, bytes), *only);
+                if let Some(name) = node.child_by_field_name("name") {
+                    top_functions.insert(text(name, bytes), name.start_byte());
                 }
             }
             _ => {}
         }
     }
-    for name in &ambiguous {
-        names.remove(name);
+    for key in &ambiguous {
+        names.remove(key);
     }
-    // What an argument of `AddCommand` is.
-    let literal_for = |node: Node| -> Option<usize> {
+    // The literal a name stands for where `node` uses it: the name of the
+    // innermost function around it first, then of the file.
+    let named = |node: Node| -> Option<Result<usize, ()>> {
+        let name = text(node, bytes);
+        let mut scope = enclosing_scope(node);
+        loop {
+            let key = (scope.map(|s| s.start_byte()), name);
+            if let Some(&at) = names.get(&key) {
+                return Some(Ok(at));
+            }
+            if ambiguous.contains(&key) {
+                return Some(Err(()));
+            }
+            scope = enclosing_scope(scope?);
+        }
+    };
+    // Functions that give back one literal: the only one written in them,
+    // or the one every `return` names.
+    let mut functions: HashMap<&str, usize> = HashMap::new();
+    for node in all.iter().filter(|n| n.kind() == "function_declaration") {
+        let Some(name) = node.child_by_field_name("name") else {
+            continue;
+        };
+        let inside: Vec<usize> = literals
+            .keys()
+            .copied()
+            .filter(|&at| node.start_byte() <= at && at < node.end_byte())
+            .collect();
+        let given = match inside.as_slice() {
+            [] => None,
+            [only] => Some(*only),
+            _ => {
+                let returned: HashSet<Option<usize>> = all
+                    .iter()
+                    .filter(|r| {
+                        r.kind() == "return_statement"
+                            && enclosing_scope(**r).map(|s| s.start_byte())
+                                == Some(node.start_byte())
+                    })
+                    .map(|r| {
+                        let value = r.named_child(0)?;
+                        let value = match value.kind() {
+                            "expression_list" => value.named_child(0)?,
+                            _ => value,
+                        };
+                        match value.kind() {
+                            "identifier" => named(value)?.ok(),
+                            _ => literal_of(value, &literals),
+                        }
+                    })
+                    .collect();
+                match returned.into_iter().collect::<Vec<_>>().as_slice() {
+                    [Some(only)] => Some(*only),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(at) = given {
+            functions.insert(text(name, bytes), at);
+            package_names
+                .entry(at)
+                .or_default()
+                .push(text(name, bytes).to_string());
+        }
+    }
+    // What an argument of `AddCommand`, or the command in front of it, is.
+    let reference = |node: Node| -> Option<CobraRef> {
+        let here = |at: usize| CobraRef::Here(number[&at]);
         match node.kind() {
-            "identifier" => names.get(text(node, bytes)).copied(),
+            "identifier" => Some(match named(node) {
+                Some(Ok(at)) => here(at),
+                Some(Err(())) => CobraRef::Unknown,
+                None => CobraRef::Name(text(node, bytes).to_string()),
+            }),
             "call_expression" => {
                 let function = node.child_by_field_name("function")?;
-                (function.kind() == "identifier")
-                    .then(|| functions.get(text(function, bytes)).copied())
-                    .flatten()
+                if function.kind() != "identifier" {
+                    return None;
+                }
+                let name = text(function, bytes);
+                Some(match functions.get(name) {
+                    Some(&at) => here(at),
+                    None => CobraRef::Name(name.to_string()),
+                })
             }
-            _ => literal_of(node, &literals),
+            _ => literal_of(node, &literals).map(here),
         }
     };
 
     // Who is added to whom: `parent.AddCommand(child, ..)`.
-    let mut parent: HashMap<usize, Option<usize>> = HashMap::new();
-    let mut added_somewhere = HashSet::new();
+    let mut adds = Vec::new();
     for call in all.iter().filter(|node| node.kind() == "call_expression") {
         let Some(function) = call
             .child_by_field_name("function")
@@ -146,75 +243,61 @@ pub(super) fn find(root: Node, bytes: &[u8]) -> Found {
         if text(field, bytes) != "AddCommand" {
             continue;
         }
-        let owner = function
+        let parent = function
             .child_by_field_name("operand")
-            .and_then(&literal_for);
+            .and_then(&reference)
+            .filter(|parent| *parent != CobraRef::Unknown);
         let Some(arguments) = call.child_by_field_name("arguments") else {
             continue;
         };
         let mut cursor = arguments.walk();
         for argument in arguments.named_children(&mut cursor) {
-            if let Some(child) = literal_for(argument) {
-                added_somewhere.insert(child);
-                // A second parent for the same command: unknown.
-                let entry = parent.entry(child).or_insert(owner);
-                if *entry != owner {
-                    *entry = None;
-                }
+            if let Some(child) = reference(argument) {
+                adds.push(CobraAdd {
+                    parent: parent.clone(),
+                    child,
+                });
             }
         }
     }
 
-    // The program: the one command that is added to no other one and has
-    // commands. With none or several, no name can be read.
-    let has_children: HashSet<usize> = parent.values().flatten().copied().collect();
-    let roots: Vec<usize> = literals
-        .keys()
-        .copied()
-        .filter(|at| !added_somewhere.contains(at) && has_children.contains(at))
+    let literals = literals
+        .into_iter()
+        .map(|(at, literal)| RawLiteral {
+            names: package_names.remove(&at).unwrap_or_default(),
+            word: literal.word,
+            line: line_of(literal.node.start_position().row),
+            handler: literal
+                .run
+                .and_then(|run| handler(run, bytes, &top_functions)),
+        })
         .collect();
-    let root = match roots.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    };
+    Some(RawCobra {
+        literals,
+        adds,
+        runs,
+    })
+}
 
-    let typed = |at: usize| -> Option<String> {
-        let mut words = Vec::new();
-        let mut current = at;
-        for _ in 0..8 {
-            if Some(current) == root {
-                words.reverse();
-                return Some(words.join(" "));
-            }
-            words.push(literals.get(&current)?.word.clone()?);
-            current = (*parent.get(&current)?)?;
+/// The innermost function around `node`, if any.
+fn enclosing_scope(node: Node) -> Option<Node> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            return Some(parent);
         }
-        None
-    };
-    let runs = contains(bytes, "Execute(");
-    let mut found = Found::default();
-    for (&at, literal) in &literals {
-        if Some(at) == root || has_children.contains(&at) {
-            continue;
-        }
-        // A command that nothing in this file adds and that this file runs
-        // (`rootCmd.Execute()`) is the program itself, with no commands.
-        if !added_somewhere.contains(&at) && runs {
-            continue;
-        }
-        let handler = literal
-            .run
-            .and_then(|run| handler(run, bytes, &top_functions));
-        match (typed(at), handler) {
-            (Some(name), Some(handler)) => found.commands.push(RawCommand {
-                name,
-                line: line_of(literal.node.start_position().row),
-                handler,
-            }),
-            _ => found.left_out += 1,
-        }
+        current = parent.parent();
     }
-    found
+    None
+}
+
+/// Where a name declared at `node` belongs: the start of the innermost
+/// function around it, or `None` for the top of the file.
+fn scope_of(node: Node) -> Option<usize> {
+    enclosing_scope(node).map(|scope| scope.start_byte())
 }
 
 /// The `Key: value` fields of a literal's body.

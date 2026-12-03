@@ -42,8 +42,7 @@ fn same_as_kept(name: &str, text: &str) {
 }
 
 fn index_of(fixture: &str) -> GraphIndex {
-    let db_path =
-        std::env::temp_dir().join(format!("und-cli-words-{fixture}-{}.db", std::process::id()));
+    let db_path = crate::own_file::own_path(&format!("cli-words-{fixture}.db"));
     let report = scan(&ScanOptions {
         root: fixtures().join(fixture),
         db_path: Some(db_path.clone()),
@@ -93,7 +92,7 @@ fn git(folder: &Path, args: &[&str]) {
 
 #[test]
 fn the_git_errors_read_as_before() {
-    let base = std::env::temp_dir().join(format!("und-cli-words-git-{}", std::process::id()));
+    let base = crate::own_file::own_path("cli-words-git");
     let _ = fs::remove_dir_all(&base);
     let outside = base.join("outside");
     let empty = base.join("empty");

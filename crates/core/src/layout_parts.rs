@@ -349,6 +349,9 @@ pub enum NoFitReason {
     /// It found requests, but no part of the project answers one that
     /// another part sends.
     NoLinkedRequest,
+    /// A command-line tool's picture (`layout_commands`): fewer than two
+    /// commands were found.
+    NoCommands,
 }
 
 /// The answer for a project that does not fit this picture.
