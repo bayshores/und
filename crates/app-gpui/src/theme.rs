@@ -567,18 +567,18 @@ pub struct AppSettings {
     #[serde(default)]
     pub less_motion: bool,
     /// Which coding agent explains the projects, or none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub agent: AgentChoice,
     /// When und may spend that agent's tokens.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub spend: SpendRule,
     /// The id of the agent used last (`"command"` for another command).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub last_agent: Option<String>,
     /// The yeses to "explain this project with this agent?", kept here
     /// and never in the project, so a `.und` folder that came with a
     /// cloned project cannot say the person agreed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub explain_allowed: Vec<ExplainAllowed>,
     /// The app's sounds: on unless the person turned them off. Apart
     /// from "Less motion": that one changes nothing here.
@@ -692,6 +692,17 @@ pub struct UnknownTheme {
     pub read_as: ThemeId,
     /// The value as the file had it.
     pub value: serde_json::Value,
+}
+
+/// Reads a field without failing the whole file: a value this version
+/// cannot read (from a newer und, or edited by hand) means the default.
+fn lenient<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn sounds_on() -> bool {
@@ -1182,6 +1193,19 @@ mod tests {
         assert!(saved.contains(r#""sound_loudness":"loud""#), "{saved}");
         let read: AppSettings = serde_json::from_str(&saved).unwrap();
         assert_eq!((read.sounds, read.sound_loudness), (false, Loudness::Loud));
+    }
+
+    #[test]
+    fn a_hand_edited_agent_value_keeps_the_other_settings() {
+        let raw = r#"{ "light_theme": "coastal_linen", "dark_theme": "static_noir",
+                       "less_motion": true, "agent": { "robot": 3 }, "spend": "sometimes",
+                       "last_agent": 7, "explain_allowed": "all" }"#;
+        let read = AppSettings::from_json(raw).unwrap();
+        assert!(read.less_motion);
+        assert_eq!(read.agent, AgentChoice::Auto);
+        assert_eq!(read.spend, SpendRule::AskOncePerProject);
+        assert_eq!(read.last_agent, None);
+        assert!(read.explain_allowed.is_empty());
     }
 
     #[test]
