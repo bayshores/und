@@ -435,9 +435,9 @@ fn links_in_a_und_folder_are_never_followed() {
         let _ = fs::remove_dir_all(&work);
     }
 
-    // The database, or its `-wal` or `-shm` file, points at a file of the
-    // person.
-    for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
+    // The database, or its `-wal`, `-shm` or `-lock` file, points at a file of
+    // the person.
+    for name in ["graph.db", "graph.db-wal", "graph.db-shm", "graph.db-lock"] {
         let (work, project, own) = link_folders(name);
         let target = own.join("mine.db");
         fs::write(&target, "my data").unwrap();

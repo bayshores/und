@@ -343,7 +343,7 @@ impl Store {
         if let Some(dir) = db_path.parent() {
             make_folder(dir)?;
         }
-        let (conn, made_now) = open_database(db_path)?;
+        let (conn, made_now, _open_lock) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         set_disk_wait(&conn, DiskWait::Full)?;
@@ -575,36 +575,62 @@ impl Store {
         Ok(store)
     }
 
+    /// Reads `map_id`, `map_seal`, and `map_home` in a single query so callers
+    /// always observe one consistent snapshot across concurrent seals/binds.
+    fn seal_meta(conn: &Connection) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM meta WHERE key IN ('map_id', 'map_seal', 'map_home')",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut id = None;
+        let mut seal = None;
+        let mut home = None;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            match key.as_str() {
+                "map_id" => id = Some(value),
+                "map_seal" => seal = Some(value),
+                "map_home" => home = Some(value),
+                _ => {}
+            }
+        }
+        Ok((id, seal, home))
+    }
+
     /// Whether the database is the person's with `key`: its seal fits. A
     /// database made before seals existed is sealed now when it holds
     /// nothing an agent or a person wrote in the explain tables, as every
     /// database of und 0.1.0; one that holds such words is not.
     fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
-        let judge_sealed = |this: &mut Self, id: &str, seal: &str| -> Result<bool> {
-            let Some(text) = this.meta("map_home")? else {
-                // Sealed before maps had a home: the next scan binds it
-                // here when it is this project's code (`settle_home`).
-                let mine = key.seal(id) == seal;
-                this.unbound = mine && root_of(&this.path).is_some();
-                return Ok(mine);
+        let judge_sealed =
+            |this: &mut Self, id: &str, seal: &str, home_text: Option<&str>| -> Result<bool> {
+                let Some(text) = home_text else {
+                    // Sealed before maps had a home: the next scan binds it
+                    // here when it is this project's code (`settle_home`).
+                    let mine = key.seal(id) == seal;
+                    this.unbound = mine && root_of(&this.path).is_some();
+                    return Ok(mine);
+                };
+                if key.seal_home(id, text) != seal {
+                    return Ok(false);
+                }
+                let (Some(home), Some(root)) = (Home::from_text(text), root_of(&this.path)) else {
+                    return Ok(true);
+                };
+                if home.path == path_text(&root) {
+                    return Ok(true);
+                }
+                // The folder moved, or the map was copied: the next scan
+                // tells (`settle_home`); until then nothing of it shows.
+                this.home_from = Some(home.path);
+                Ok(false)
             };
-            if key.seal_home(id, &text) != seal {
-                return Ok(false);
+        match Self::seal_meta(&self.conn)? {
+            (Some(id), Some(seal), home_text) if is_map_id(&id) => {
+                judge_sealed(self, &id, &seal, home_text.as_deref())
             }
-            let (Some(home), Some(root)) = (Home::from_text(&text), root_of(&this.path)) else {
-                return Ok(true);
-            };
-            if home.path == path_text(&root) {
-                return Ok(true);
-            }
-            // The folder moved, or the map was copied: the next scan
-            // tells (`settle_home`); until then nothing of it shows.
-            this.home_from = Some(home.path);
-            Ok(false)
-        };
-        match (self.meta("map_id")?, self.meta("map_seal")?) {
-            (Some(id), Some(seal)) if is_map_id(&id) => judge_sealed(self, &id, &seal),
-            (None, None) => {
+            (None, None, _) => {
                 // Take the write lock and re-read `map_id`/`map_seal` so two
                 // concurrent opens on a brand-new database never race to
                 // write mismatched seals or overwrite each other's id.
@@ -619,20 +645,12 @@ impl Store {
                 let tx = self
                     .conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let meta_in_tx = |k: &str| -> Result<Option<String>> {
-                    let mut stmt = tx.prepare("SELECT value FROM meta WHERE key = ?1")?;
-                    let mut rows = stmt.query(params![k])?;
-                    Ok(match rows.next()? {
-                        Some(row) => Some(row.get(0)?),
-                        None => None,
-                    })
-                };
-                match (meta_in_tx("map_id")?, meta_in_tx("map_seal")?) {
-                    (Some(id), Some(seal)) if is_map_id(&id) => {
+                match Self::seal_meta(&tx)? {
+                    (Some(id), Some(seal), home_text) if is_map_id(&id) => {
                         drop(tx);
-                        return judge_sealed(self, &id, &seal);
+                        return judge_sealed(self, &id, &seal, home_text.as_deref());
                     }
-                    (None, None) => {}
+                    (None, None, _) => {}
                     _ => return Ok(false),
                 }
                 let words: i64 = tx.query_row(
@@ -2841,7 +2859,7 @@ mod tests {
     }
 
     fn remove_db(db: &Path) {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", "-lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
     }

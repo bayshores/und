@@ -168,7 +168,7 @@ impl Trail {
     /// trail is only kept for a project und was used on. No part of it is
     /// followed when it is a link.
     pub(crate) fn open(path: &Path) -> Result<Trail> {
-        let (conn, _) = open_database(path)
+        let (conn, _, _open_lock) = open_database(path)
             .with_context(|| format!("could not open the trail {}", path.display()))?;
         // Several hooks can write at the same moment: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
