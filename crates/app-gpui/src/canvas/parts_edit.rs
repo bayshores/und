@@ -1199,7 +1199,7 @@ mod frames {
         let mut x = now.origin.x + now.size.width;
         for (key, words) in [
             (ActionKey::PutHere, "Put it here"),
-            (ActionKey::PutBack, "Put back"),
+            (ActionKey::PutBack, "Put it back"),
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
@@ -1503,7 +1503,7 @@ mod frames {
                 checked += 1;
                 // The hint by the pointer.
                 let hint = text_of(&frame, Thing::PointerHint);
-                if hint.first().map(|h| h.0.as_str()) != Some("How it works") {
+                if hint.first().map(|h| h.0.as_str()) != Some("click to see how it works") {
                     faults.push(format!("{what}: hint {:?}", hint.first().map(|h| &h.0)));
                 }
                 // Rename and hide beside the name, not "how it works": a
