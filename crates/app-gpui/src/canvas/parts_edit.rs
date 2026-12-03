@@ -2245,6 +2245,34 @@ mod frames {
     }
 
     #[test]
+    fn a_refused_move_says_why_next_to_the_block() {
+        let picture = plain();
+        let f = features(picture);
+        let at = block_of(&f.scene, &f.said, UPLOAD, MOVED).unwrap();
+        let sentence = "the map is not yours, so und does not change it";
+        let lift = crate::canvas::parts::SELECTED_LIFT;
+        let edit = on_block(picture, UPLOAD, MOVED, lift, false).map(|edit| EditView {
+            refused: Some(sentence),
+            ..edit
+        });
+        let frame = frame(&Moment {
+            edit,
+            ..Moment::of(picture)
+        });
+        let block = block_box(&frame, at);
+        let said = text_of(&frame, Thing::Refused);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, sentence);
+        // On the block's right, at its height.
+        assert!(said[0].1.origin.x > block.origin.x + block.size.width);
+        let middle = said[0].1.origin.y + said[0].1.size.height / 2.0;
+        assert!(
+            middle > block.origin.y - 60.0 && middle < block.origin.y + block.size.height + 60.0
+        );
+        assert!(button_of(&frame, ActionKey::Move).is_none());
+    }
+
+    #[test]
     fn right_after_a_feature_was_hidden_a_line_says_so_and_a_button_shows_it_again() {
         let picture = hidden();
         let plain_frame = frame(&Moment::of(picture));

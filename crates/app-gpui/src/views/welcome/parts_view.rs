@@ -520,28 +520,37 @@ impl ShellWindow {
             }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
-                sound::play(Moment::Press);
                 let name = self.parts.shown_name(&key).unwrap_or_else(|| key.clone());
                 if rm {
-                    if self
-                        .write_feature(|store| store.hide_feature(&key, true))
-                        .is_ok()
-                    {
-                        self.parts.hid = Some((key, name));
-                        self.show_features_again(false);
+                    match self.write_feature(|store| store.hide_feature(&key, true)) {
+                        Ok(()) => {
+                            sound::play(Moment::Press);
+                            self.parts.hid = Some((key, name));
+                            self.show_features_again(false);
+                        }
+                        Err(sentence) => {
+                            sound::play(Moment::Error);
+                            self.parts.hide_refused(&key, &sentence);
+                        }
                     }
                 } else {
                     // It sinks first; once it is down the others close up.
+                    sound::play(Moment::Press);
                     self.parts.begin_hiding(&key);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HIDE_LEN).await;
                         let _ = this.update(cx, |view, cx| {
-                            if view
-                                .write_feature(|store| store.hide_feature(&key, true))
-                                .is_ok()
-                            {
-                                view.parts.hid = Some((key, name));
-                                view.show_features_again(true);
+                            match view.write_feature(|store| store.hide_feature(&key, true)) {
+                                Ok(()) => {
+                                    view.parts.hid = Some((key, name));
+                                    view.show_features_again(true);
+                                }
+                                // The store said no: it rises back, and
+                                // says why.
+                                Err(sentence) => {
+                                    sound::play(Moment::Error);
+                                    view.parts.hide_refused(&key, &sentence);
+                                }
                             }
                             cx.notify();
                         });
@@ -572,7 +581,7 @@ impl ShellWindow {
                     Err(sentence) => {
                         sound::play(Moment::Error);
                         self.parts.put_back(!rm);
-                        self.parts.edit.refuse(&sentence);
+                        self.parts.move_refused(&function, &sentence);
                     }
                 }
             }
