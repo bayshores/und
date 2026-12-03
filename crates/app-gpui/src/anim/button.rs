@@ -299,6 +299,38 @@ pub fn white_flash(held: bool, since_press_ms: f32, reduce_motion: bool) -> bool
     held && (reduce_motion || since_press_ms < FLASH_MS)
 }
 
+// Round 6 of issue #311: round buttons that shrink a little when pressed.
+
+/// A pressed round button is this much of its size.
+pub const PRESS_SCALE: f32 = 0.94;
+/// It shrinks in this long, and comes back in `SCALE_OUT_MS`, with no bounce.
+pub const SCALE_IN_MS: f32 = 70.0;
+pub const SCALE_OUT_MS: f32 = 120.0;
+
+/// The size of a round button, 1 at rest and `PRESS_SCALE` while the mouse
+/// button is down; it comes back in `SCALE_OUT_MS` and never gets bigger
+/// than 1. A color-only look keeps its size.
+pub fn press_scale(
+    held: bool,
+    since_press_ms: f32,
+    since_release_ms: Option<f32>,
+    reduce_motion: bool,
+) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    let drop = 1.0 - PRESS_SCALE;
+    if held {
+        return 1.0 - drop * ease_out_cubic(since_press_ms / SCALE_IN_MS);
+    }
+    match since_release_ms {
+        Some(since) if (0.0..SCALE_OUT_MS).contains(&since) => {
+            1.0 - drop * (1.0 - ease_out_cubic(since / SCALE_OUT_MS))
+        }
+        _ => 1.0,
+    }
+}
+
 /// How far the block has shot across the words, 0 to 1 over `SELECT_MS`.
 /// Fast at the start (ease-out), and all of it at once with Motion: Less.
 pub fn select_sweep(since_ms: f32, reduce_motion: bool) -> f32 {
@@ -762,6 +794,19 @@ mod tests {
         assert!(!white_flash(true, FLASH_MS, false));
         assert!(!white_flash(false, 0.0, false));
         assert!(white_flash(true, 500.0, true));
+    }
+
+    #[test]
+    fn a_pressed_round_button_shrinks_six_percent_and_comes_back_without_a_bounce() {
+        assert_eq!(press_scale(false, 0.0, None, false), 1.0);
+        assert!((press_scale(true, SCALE_IN_MS, None, false) - PRESS_SCALE).abs() < 1e-6);
+        assert_eq!(press_scale(false, 0.0, Some(SCALE_OUT_MS), false), 1.0);
+        let back: Vec<f32> = (0..=12)
+            .map(|n| press_scale(false, 0.0, Some(n as f32 * 10.0), false))
+            .collect();
+        assert!(back.iter().all(|s| (PRESS_SCALE..=1.0).contains(s)));
+        assert!(back.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(press_scale(true, 500.0, None, true), 1.0);
     }
 
     #[test]
