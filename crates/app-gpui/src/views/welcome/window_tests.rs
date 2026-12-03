@@ -1845,6 +1845,104 @@ fn another_project_that_cannot_be_read_says_why_over_the_open_one(cx: &mut TestA
     assert!(window.read_with(cx, |window, _| window.project.is_some()));
 }
 
+/// Runs the window until the element `selector` has been drawn.
+fn wait_until_drawn(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    for _ in 0..400 {
+        if let Some(bounds) = cx.debug_bounds(selector) {
+            return bounds;
+        }
+        step(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = window;
+    panic!("never drawn: {selector}");
+}
+
+/// What the Changes tab shows once its reading is done.
+fn changes_kind(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) -> crate::views::changes::ChangesViewKind {
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(window, cx, "the changes are read", |window| {
+        let changes = &window.project.as_ref().unwrap().changes;
+        !changes.loading && (changes.impact.is_some() || changes.error.is_some())
+    });
+    window.read_with(cx, |window, _| {
+        crate::views::changes::classify_changes_state(&window.project.as_ref().unwrap().changes)
+    })
+}
+
+/// The folder of the open project is renamed: the window says so, Enter
+/// on a file does not claim to open it, the Changes tab does not ask for
+/// `git init`, and the button leads back to the projects.
+#[gpui::test]
+fn a_renamed_project_folder_is_said_and_the_button_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("folder-renamed");
+    let moved = project.root.with_extension("moved");
+    let _ = std::fs::remove_dir_all(&moved);
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    // The question away, and a file of the building selected.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("right");
+    assert!(selected(&window, cx).is_some());
+
+    std::fs::rename(&project.root, &moved).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+
+    // Enter on the file: no "opened" for a file that is not there.
+    cx.simulate_keystrokes("enter");
+    let notice = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().notice_message.clone()
+    });
+    let notice = notice.expect("Enter says something");
+    assert!(!notice.starts_with("opened"), "{notice}");
+    assert!(notice.contains("moved or deleted"), "{notice}");
+
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    // A click on "Back to projects".
+    cx.simulate_keystrokes("secondary-1");
+    let button = wait_until_drawn(&window, cx, "folder-gone-back-btn");
+    cx.simulate_click(button.center(), Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+    let _ = std::fs::remove_dir_all(&moved);
+}
+
+/// The folder of the open project is deleted: the window says so, the
+/// Changes tab does not ask for `git init`, and Esc goes back to the
+/// projects.
+#[gpui::test]
+fn a_deleted_project_folder_is_said_and_esc_leads_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("folder-deleted");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+
+    std::fs::remove_dir_all(&project.root).unwrap();
+    wait_until_drawn(&window, cx, "folder-gone-over-project");
+    assert_eq!(
+        changes_kind(&window, cx),
+        crate::views::changes::ChangesViewKind::FolderGone
+    );
+
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.project.is_none()));
+}
+
 /// While a block is carried, a click on "put it back" and on "put it
 /// here" does what `Esc` and `Enter` do.
 #[gpui::test]
