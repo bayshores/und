@@ -6,6 +6,7 @@
 use super::*;
 use crate::canvas::parts_explain::{agent_id, start_for, Ended, ExplainRun, Start, Step};
 use crate::canvas::parts_frame::ActionKey;
+use crate::sound::{self, Moment};
 use crate::theme::SpendRule;
 
 /// How often the view reads the job's news.
@@ -98,6 +99,13 @@ impl ShellWindow {
         let polled = self.parts.poll_explain(&index, &name);
         // The token count moves between the events that store too.
         cx.notify();
+        match polled.ended {
+            Some(Ended::Features) => sound::play(Moment::AgentDone),
+            Some(Ended::Failed) => sound::play(Moment::Error),
+            Some(Ended::Stopped) => {}
+            None if polled.stored => sound::play(Moment::Answer),
+            None => {}
+        }
         if let Some(ended) = polled.ended {
             if ended != Ended::Stopped {
                 cx.global_mut::<ThemeStore>().set_last_agent(&agent);

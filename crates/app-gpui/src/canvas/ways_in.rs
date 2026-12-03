@@ -612,7 +612,7 @@ fn lit_share(input: &WaysInput, column: usize) -> f32 {
 
 /// The commands of a button cut after its glass and shapes (the lens and
 /// the `Button`): those, and the words and key on it.
-fn split_at_button(mut button: Vec<DrawOp>) -> (Vec<DrawOp>, Vec<DrawOp>) {
+pub(crate) fn split_at_button(mut button: Vec<DrawOp>) -> (Vec<DrawOp>, Vec<DrawOp>) {
     let at = button
         .iter()
         .position(|op| matches!(op, DrawOp::Button { .. }))

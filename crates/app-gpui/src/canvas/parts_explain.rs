@@ -763,16 +763,8 @@ mod tests {
         // Board B3 with the lead feature: the agent's own words.
         assert!(state.shows_by_feature());
         let frame = frame_of(&state, &picture(&state, &root));
-        let name = strip_controls(&command(&["sh"]).name());
-        let name = if cfg!(windows) {
-            "fake".to_string()
-        } else {
-            name
-        };
-        assert_eq!(
-            texts(&frame, |what| what == Thing::Mark),
-            format!("{name} wrote this")
-        );
+        // Who wrote the words shows only on hover, by the pointer.
+        assert_eq!(texts(&frame, |what| what == Thing::Mark), "");
         assert!(keys(&frame).contains(&ActionKey::Walk));
         assert_eq!(
             seen,
