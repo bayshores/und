@@ -2219,6 +2219,7 @@ impl ShellWindow {
                 let stop = glass_button(
                     "stop-reading-over-project-btn",
                     "Stop",
+                    "Esc",
                     true,
                     theme,
                     window,
@@ -2251,15 +2252,7 @@ impl ShellWindow {
                                     .text_color(rgb(theme.text_muted))
                                     .child(scan.stage_label.clone()),
                             )
-                            .child(stop)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(FONT_MONO_FAMILY)
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme.text_muted))
-                                    .child("Esc"),
-                            ),
+                            .child(stop),
                     )
                     .child(scan_progress_bar(theme, scan.fraction))
             }
@@ -2276,6 +2269,7 @@ impl ShellWindow {
                 let back = glass_button(
                     "folder-gone-back-btn",
                     FOLDER_GONE_BACK,
+                    "Esc",
                     true,
                     theme,
                     window,
@@ -2299,15 +2293,7 @@ impl ShellWindow {
                             .flex_1()
                             .min_w_0(),
                         )
-                        .child(back)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(FONT_MONO_FAMILY)
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme.text_muted))
-                                .child("Esc"),
-                        ),
+                        .child(back),
                 )
             }
         };
@@ -2370,76 +2356,35 @@ impl ShellWindow {
         } else {
             "Ctrl O"
         };
-        let open_label: SharedString = "Open a folder".into();
         let hint: SharedString = "or drop one here".into();
-        let open_button = div()
-            .id("open-project-folder-btn")
-            .h(px(38.0))
-            .px(px(18.0))
-            .rounded_full()
-            .bg(rgb(theme.primary_cta_bg))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .shadow(vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.28),
-                offset: point(px(0.0), px(6.0)),
-                blur_radius: px(18.0),
-                spread_radius: px(-6.0),
-            }])
-            .hover(|s| s.opacity(0.88))
-            .active(|s| s.opacity(0.76))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+        let open_button = glass_button(
+            "open-project-folder-btn",
+            "Open a folder",
+            shortcut,
+            true,
+            theme,
+            window,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.prompt_open_folder(cx);
-            }))
-            .child(
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme.primary_cta_text))
-                    .child(open_label),
-            )
-            .child(
-                div()
-                    .font_family(FONT_MONO_FAMILY)
-                    .text_size(px(11.5))
-                    .text_color(rgba((theme.primary_cta_text << 8) | 0x80))
-                    .child(shortcut),
-            );
+            }),
+        );
 
         // While a project is read: what is read, how far it is, and the
         // one thing that can be done, "Stop". Nothing else looks
         // pressable.
         let top_line = match &self.scanning {
             Some(scan) => {
-                let stop_button = div()
-                    .id("stop-reading-btn")
-                    .debug_selector(|| "stop-reading-btn".to_string())
-                    .flex_shrink_0()
-                    .h(px(38.0))
-                    .px(px(18.0))
-                    .rounded_full()
-                    .bg(rgba(theme.control_bg))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                    .active(|s| s.bg(rgba(theme.control_active_bg)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let stop_button = glass_button(
+                    "stop-reading-btn",
+                    "Stop",
+                    "Esc",
+                    true,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.stop_scan(cx);
-                    }))
-                    .child(
-                        div()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme.text_primary))
-                            .child("Stop"),
-                    );
+                    }),
+                );
                 div()
                     .flex()
                     .items_center()
