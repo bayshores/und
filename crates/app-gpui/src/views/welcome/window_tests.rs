@@ -3247,3 +3247,192 @@ fn the_welcome_screen_s_open_and_stop_are_glass_buttons(cx: &mut TestAppContext)
     );
     hold.store(false, Ordering::Relaxed);
 }
+
+/// Where the keyboard stands in the settings panel.
+fn panel_cursor(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) -> Option<crate::views::themes_popover::Pick> {
+    window.read_with(cx, |window, cx| {
+        window.themes_popover.read(cx).cursor().cloned()
+    })
+}
+
+/// Presses `key` until the keyboard stands on `goal`. Fails when it
+/// never does.
+fn press_until(
+    key: &str,
+    goal: crate::views::themes_popover::Pick,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    for _ in 0..80 {
+        if panel_cursor(window, cx).as_ref() == Some(&goal) {
+            return;
+        }
+        cx.simulate_keystrokes(key);
+        step(cx);
+    }
+    panic!(
+        "{key} never reached {goal:?}, it stands on {:?}",
+        panel_cursor(window, cx)
+    );
+}
+
+/// Goes down to the row of `goal` with the arrow keys, then sideways to it.
+fn reach(
+    goal: crate::views::themes_popover::Pick,
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+) {
+    for _ in 0..80 {
+        let at = panel_cursor(window, cx);
+        if at.as_ref().map(std::mem::discriminant) == Some(std::mem::discriminant(&goal)) {
+            break;
+        }
+        cx.simulate_keystrokes("down");
+        step(cx);
+    }
+    press_until("right", goal, window, cx);
+}
+
+fn settings_open(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
+    window.read_with(cx, |window, _| window.themes_open && !window.themes_closing)
+}
+
+/// The settings panel can be opened with a key, every choice in it can be
+/// made with keys alone, and Esc closes it.
+#[gpui::test]
+fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    use crate::sound::Loudness;
+    use crate::theme::ThemeId;
+    use crate::views::themes_popover::Pick;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("settings-keys");
+    let (window, cx) = open_window(&project, false, cx);
+    cx.update(|_, cx| cx.set_global(agent_view::FoundAgents(Some(Vec::new()))));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(!settings_open(&window, cx));
+
+    // A key opens the panel, and Esc closes it.
+    cx.simulate_keystrokes("secondary-,");
+    step(cx);
+    assert!(settings_open(&window, cx), "a key opens the settings");
+    assert_eq!(panel_cursor(&window, cx), None);
+    cx.simulate_keystrokes("escape");
+    for _ in 0..6 {
+        step(cx);
+    }
+    assert!(
+        !window.read_with(cx, |window, _| window.themes_open),
+        "Esc closes it"
+    );
+    cx.simulate_keystrokes("secondary-,");
+    step(cx);
+    assert!(settings_open(&window, cx));
+
+    // The ring of the keys shows from the first key, stays while keys are
+    // used, and goes when the mouse moves over the panel.
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some());
+    step(cx);
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "it stays while no mouse moves"
+    );
+    let size = cx.update(|window, _| window.viewport_size());
+    let over_panel = |dx: f32| gpui::point(size.width - gpui::px(200.0 + dx), gpui::px(150.0));
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        panel_cursor(&window, cx),
+        None,
+        "a moving mouse takes the ring away"
+    );
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert!(panel_cursor(&window, cx).is_some(), "a key brings it back");
+    cx.simulate_mouse_move(over_panel(0.0), None, Modifiers::none());
+    assert!(
+        panel_cursor(&window, cx).is_some(),
+        "the same place is no move"
+    );
+    cx.simulate_mouse_move(over_panel(30.0), None, Modifiers::none());
+    assert_eq!(panel_cursor(&window, cx), None);
+
+    // Motion: Less, then Full again, kept in the settings file.
+    reach(Pick::Motion(true), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let saved = |_: &mut VisualTestContext| AppSettings::load();
+    assert!(saved(cx).less_motion, "less motion is kept in the file");
+    assert!(cx.update(|_, cx| cx.global::<ThemeStore>().settings.less_motion));
+    press_until("left", Pick::Motion(false), &window, cx);
+    cx.simulate_keystrokes("space");
+    step(cx);
+    assert!(!saved(cx).less_motion, "full motion is kept in the file");
+
+    // Sounds: off, then loud.
+    reach(Pick::Sound(None), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(!now.sounds, "off is kept in the file");
+    press_until("right", Pick::Sound(Some(Loudness::Loud)), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let now = saved(cx);
+    assert!(now.sounds && now.sound_loudness == Loudness::Loud);
+
+    // A theme, with Tab, and light or dark.
+    press_until("shift-tab", Pick::Mode(Some(ThemeMode::Light)), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).mode_override, Some(ThemeMode::Light));
+    let first_dark = ThemeId::builtin_dark()[0].clone();
+    press_until(
+        "tab",
+        Pick::Theme(first_dark.clone(), ThemeMode::Dark),
+        &window,
+        cx,
+    );
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).dark_theme, first_dark);
+
+    // Tab walks through every choice once, and comes round again.
+    let start = panel_cursor(&window, cx);
+    let mut seen = Vec::new();
+    for _ in 0..80 {
+        cx.simulate_keystrokes("tab");
+        let at = panel_cursor(&window, cx);
+        if at == start {
+            break;
+        }
+        seen.push(at);
+    }
+    assert!(seen.len() > 20, "{} choices", seen.len());
+    assert!(seen.contains(&Some(Pick::Import)) && seen.contains(&Some(Pick::Agent)));
+    assert!(seen.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
+
+    // The last choice opens the screen of the agent.
+    reach(Pick::Agent, &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    // And a key opens that screen without the panel.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(!agent_screen_shows(&window, cx));
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(
+        agent_screen_shows(&window, cx),
+        "a key opens the agent screen"
+    );
+}
