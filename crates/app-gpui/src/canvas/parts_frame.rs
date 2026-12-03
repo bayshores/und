@@ -144,6 +144,8 @@ pub enum Thing {
     KeyWords(ActionKey),
     /// The key shown above a button while it is pointed at.
     KeyHint(ActionKey),
+    /// What the glass of a button shows of the picture under it.
+    KeyLens(ActionKey),
     /// The quiet words after a key's own: the agent and the tokens.
     KeyTail(ActionKey),
     /// The numbered flag on stop number `n` of a followed request.

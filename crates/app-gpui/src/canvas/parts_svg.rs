@@ -191,8 +191,7 @@ fn write_op(svg: &mut String, op: &DrawOp) {
     }
 }
 
-/// A rounded shape with a vertical gradient, as SVG: the edge under a
-/// button, its border, its face.
+/// A rounded shape with a vertical gradient, as SVG: a button's body.
 fn write_round(svg: &mut String, shape: &RoundShape, id: &str) {
     if shape.top.a <= 0.0 && shape.bottom.a <= 0.0 {
         return;
@@ -215,11 +214,15 @@ fn write_round(svg: &mut String, shape: &RoundShape, id: &str) {
 fn write_button(svg: &mut String, drawing: &ButtonDrawing) {
     // One gradient name for each button on the page.
     let n = svg.len();
-    if let Some(under) = &drawing.under {
-        write_round(svg, under, &format!("bu{n}"));
-    }
-    write_round(svg, &drawing.ring, &format!("br{n}"));
     write_round(svg, &drawing.face, &format!("bf{n}"));
+    for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
+        let _ = writeln!(
+            svg,
+            "<polygon points=\"{}\" fill=\"{}\"/>",
+            points(piece),
+            css(*color)
+        );
+    }
     for piece in &drawing.marks {
         let _ = writeln!(
             svg,
@@ -2065,5 +2068,258 @@ mod tests {
             reel.times.len(),
             reel.times.last().copied().unwrap_or(0.0)
         );
+    }
+
+    /// Stills of the buttons for the owner's look at the glass, into
+    /// `UND_BUTTONS_OUT/stills`: the picture by feature with a chosen
+    /// feature (its buttons beside its name, over the picture), and the
+    /// walk's back and next, each at rest and with one button pressed, as
+    /// SVG, with `crops.json` naming the boxes to look at. Also times what
+    /// the lenses cost a frame.
+    #[test]
+    #[ignore]
+    fn buttons_svg_writes_the_glass_stills() {
+        use crate::anim::button::ButtonBeat;
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::{build_frame, ActionKey, FrameInput, Target};
+
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
+            return;
+        };
+        let dir = PathBuf::from(out).join("stills");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let beat = |sink: f32| ButtonBeat {
+            lit: 1.0,
+            sink,
+            cannot_since: None,
+        };
+        let mut crops = Vec::new();
+
+        let write = |name: &str,
+                     state: &PartsState,
+                     root: &Path,
+                     pressed: Option<(ActionKey, f32)>,
+                     crops: &mut Vec<String>,
+                     watch: &[ActionKey]| {
+            let picture = state.picture(root).unwrap();
+            let room = if state.follow.is_some() {
+                narrow
+            } else {
+                window
+            };
+            let mut mode = state.mode_now();
+            mode.buttons = pressed
+                .map(|(key, sink)| vec![(key, beat(sink))])
+                .unwrap_or_default();
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: state.camera_now(),
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, room.0, true),
+            };
+            let frame = build_frame(&input, &measure);
+            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+            if let Some(following) = input.mode.following {
+                let (panel, _) = build_panel(
+                    &PanelInput {
+                        following,
+                        colors: &colors,
+                        size: (PANEL_WIDTH, window.1),
+                        reduce_motion: true,
+                    },
+                    &measure,
+                );
+                svg = with_panel(
+                    svg,
+                    &panel,
+                    room.0 + PANEL_GAP,
+                    window.1,
+                    crate::canvas::parts_frame::color(theme.surface_sheet),
+                );
+            }
+            std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+            let mut boxes = Vec::new();
+            for hit in &frame.hits {
+                if let Target::Key(key) = hit.target {
+                    if watch.contains(&key) {
+                        boxes.push(hit.area);
+                    }
+                }
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for b in &boxes {
+                x0 = x0.min(b.origin.x);
+                y0 = y0.min(b.origin.y);
+                x1 = x1.max(b.origin.x + b.size.width);
+                y1 = y1.max(b.origin.y + b.size.height);
+            }
+            crops.push(format!(
+                "{{\"name\":\"{name}\",\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0}}}",
+                x0 - 40.0,
+                y0 - 50.0,
+                x1 - x0 + 80.0,
+                y1 - y0 + 100.0
+            ));
+            frame
+        };
+
+        // The picture by feature, a feature chosen.
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-glass-features", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let g = 0;
+        assert!(state.click_feature(Some(Target::Feature(g))));
+        let row = [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide];
+        let t = Instant::now();
+        let frame = write("feature-rest", &state, &root, None, &mut crops, &row);
+        eprintln!(
+            "frame {} ms, {} ops",
+            t.elapsed().as_millis(),
+            frame.ops.len()
+        );
+        write(
+            "feature-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Rename, 1.0)),
+            &mut crops,
+            &row,
+        );
+        write(
+            "feature-pressed-main",
+            &state,
+            &root,
+            Some((ActionKey::WalkThis, 1.0)),
+            &mut crops,
+            &row,
+        );
+
+        // The plain picture, a block chosen: its code button beside it,
+        // over the picture.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-glass-block");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        let blocks: Vec<_> = picture
+            .scene
+            .items()
+            .into_iter()
+            .filter_map(|item| match item {
+                und_core::layout_parts::PartsItem::Block(at) => Some(at),
+                _ => None,
+            })
+            .collect();
+        state.selected = Some(Target::Block(blocks[blocks.len() / 2]));
+        write(
+            "block-rest",
+            &state,
+            &root,
+            None,
+            &mut crops,
+            &[ActionKey::Open],
+        );
+        write(
+            "block-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Open, 1.0)),
+            &mut crops,
+            &[ActionKey::Open],
+        );
+
+        // The walk's back and next.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-glass-walk");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        let way = picture.first_way().expect("a way");
+        assert!(state.start_following(way));
+        state.step(1);
+        let walk = [ActionKey::Back, ActionKey::Next];
+        write("walk-rest", &state, &root, None, &mut crops, &walk);
+        write(
+            "walk-pressed",
+            &state,
+            &root,
+            Some((ActionKey::Next, 1.0)),
+            &mut crops,
+            &walk,
+        );
+        std::fs::write(dir.join("crops.json"), format!("[{}]", crops.join(","))).unwrap();
+
+        // What the lenses cost: frames of the picture with its buttons.
+        let colors2 = PartsColors::of(&theme);
+        let (root, picture) = crate::canvas::parts::sample::explained("buttons-glass-cost", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        state.show_by_feature();
+        state.click_feature(Some(Target::Feature(0)));
+        let picture = state.picture(&root).unwrap();
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(&picture);
+        let time = |lens_on: bool| {
+            crate::canvas::draw::lens::OFF.store(!lens_on, std::sync::atomic::Ordering::Relaxed);
+            let runs = 200;
+            let mut best = f64::MAX;
+            for _ in 0..runs {
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors2,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                };
+                let at = Instant::now();
+                let frame = build_frame(&input, &measure);
+                best = best.min(at.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(frame);
+            }
+            crate::canvas::draw::lens::OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+            best
+        };
+        let with = time(true);
+        let without = time(false);
+        let drawn_lens: usize = {
+            let input = FrameInput {
+                scene,
+                words,
+                camera: state.camera_now(),
+                colors: &colors2,
+                size: window,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, window.0, true),
+            };
+            build_frame(&input, &measure)
+                .ops
+                .iter()
+                .filter(|op| matches!(op.what(), crate::canvas::parts_frame::Thing::KeyLens(_)))
+                .count()
+        };
+        eprintln!("lens cost: frame {with:.3} ms with the lenses, {without:.3} ms without, {:.3} ms for {drawn_lens} lens commands", with - without);
     }
 }

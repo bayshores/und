@@ -13,6 +13,7 @@ use crate::anim::button::{sink, ButtonBeat};
 use crate::canvas::draw::button::{
     button_drawing, hit_box, ButtonColors, ButtonSpec, EDGE, HEIGHT, WORDS_PAD, WORDS_SIZE,
 };
+use crate::canvas::draw::lens::lens_ops;
 use crate::canvas::draw::marks::MarkId;
 use crate::canvas::parts::PRESS_DOWN;
 use crate::canvas::parts_frame::{mix, ActionKey, DrawOp, Hit, Measure, Target, Thing};
@@ -169,14 +170,17 @@ pub struct ButtonLook<'a> {
     pub what: Thing,
     pub words_what: Thing,
     pub hint_what: Thing,
+    pub lens_what: Thing,
 }
 
-/// The drawing commands of one button: its shapes, the words on it when it
-/// has no mark, and above it the key that does the same, while it is
-/// pointed at. `left` and `middle` are its place at rest; `opacity` and
+/// The drawing commands of one button: the glass first (the picture in
+/// `under`, else in `ops`, drawn again inside the button's shape), its
+/// shapes, the words on it when it has no mark, and above it the key that
+/// does the same, while it is pointed at. `left` and `middle` are its place at rest; `opacity` and
 /// `drop_px` are for the way it arrives.
 pub fn button_commands(
     ops: &mut Vec<DrawOp>,
+    under: Option<&[DrawOp]>,
     look: &ButtonLook,
     left: f32,
     middle: f32,
@@ -201,6 +205,18 @@ pub fn button_commands(
     let center = drawing.center;
     let ink: Hsla = drawing.ink;
     let top = drawing.ring.bounds.origin.y;
+    // The glass first: the picture under the button, drawn again inside
+    // its shape a little larger and brighter.
+    let lens = lens_ops(
+        under.unwrap_or(ops),
+        &drawing.outline,
+        center,
+        look.colors.canvas,
+        look.colors.light,
+        opacity,
+        look.lens_what,
+    );
+    ops.extend(lens);
     ops.push(DrawOp::Button {
         drawing: Box::new(drawing),
         what: look.what,
@@ -221,7 +237,10 @@ pub fn button_commands(
             what: look.words_what,
         });
     }
-    if look.can && look.beat.lit > 0.02 {
+    // A key that only repeats what the button shows is not shown: the
+    // arrow keys over the arrow marks of next and back.
+    let repeats = matches!(look.mark, Some(MarkId::Next | MarkId::Back));
+    if look.can && look.beat.lit > 0.02 && !repeats {
         let width = measure.width(look.label, HINT_SIZE, FontWeight::NORMAL, true);
         let color = mix(look.colors.ink, look.colors.light, 0.4);
         ops.push(DrawOp::Text {
@@ -267,8 +286,9 @@ pub fn button_ops(
         what: Thing::Key(key),
         words_what: Thing::KeyWords(key),
         hint_what: Thing::KeyHint(key),
+        lens_what: Thing::KeyLens(key),
     };
-    button_commands(ops, &look, left, middle, arrival, measure);
+    button_commands(ops, None, &look, left, middle, arrival, measure);
 }
 
 /// How far some part of a button (its face or its border) stands out from
@@ -286,15 +306,11 @@ pub(crate) fn stands_out(
             .map(|(c, g)| ((c - g) * gpui::Rgba::from(color).a).abs())
             .fold(0.0_f32, f32::max)
     };
-    [
-        drawing.face.top,
-        drawing.face.bottom,
-        drawing.ring.top,
-        drawing.ring.bottom,
-    ]
-    .into_iter()
-    .map(step)
-    .fold(0.0_f32, f32::max)
+    [drawing.face.top, drawing.face.bottom]
+        .into_iter()
+        .chain(drawing.rim.iter().map(|(_, color)| *color))
+        .map(step)
+        .fold(0.0_f32, f32::max)
 }
 
 /// What is wrong with the buttons of a frame, for the tests of every
@@ -337,20 +353,7 @@ pub(crate) fn button_faults(
             ));
         }
         let ring = edges(&drawing.ring.bounds);
-        let shape = match &drawing.under {
-            Some(under) => {
-                let under = edges(&under.bounds);
-                (
-                    ring.0.min(under.0),
-                    ring.1.min(under.1),
-                    ring.2.max(under.2),
-                    ring.3.max(under.3),
-                )
-            }
-            // A button that cannot be done has no edge drawn; its box
-            // still holds the place of the edge, so it does not move.
-            None => (ring.0, ring.1, ring.2, ring.3 + EDGE),
-        };
+        let shape = (ring.0, ring.1, ring.2, ring.3 + EDGE);
         let matching: Vec<&Hit> = hits
             .iter()
             .filter(|hit| hit.target == Target::Key(*key) && hit.group == 0)
@@ -442,6 +445,66 @@ mod tests {
             (ActionKey::Main.words().chars().count() as f32 * WORDS_SIZE * 0.5) + 2.0 * WORDS_PAD
         );
         assert!(follow.width > HEIGHT);
+    }
+
+    #[test]
+    fn a_pointed_button_never_shows_a_key_that_repeats_what_it_shows() {
+        use crate::canvas::draw::button::ButtonColors;
+        use crate::theme::ThemeMode;
+        let colors = ButtonColors::of(
+            gpui::hsla(0.66, 0.2, 0.05, 1.0),
+            gpui::hsla(0.0, 0.0, 0.9, 1.0),
+            gpui::hsla(0.0, 0.0, 0.6, 1.0),
+            ThemeMode::Dark,
+        );
+        let lit = ButtonBeat {
+            lit: 1.0,
+            sink: 0.0,
+            cannot_since: None,
+        };
+        let mut hinted = Vec::new();
+        for key in ActionKey::ALL {
+            let beats = [(key, lit)];
+            let now = ButtonsNow {
+                colors: &colors,
+                beats: &beats,
+                cannot: &[],
+                press: None,
+                reduce_motion: false,
+            };
+            let mut ops = Vec::new();
+            button_ops(
+                &mut ops,
+                &ButtonPlan::plain(key, &Fixed),
+                100.0,
+                300.0,
+                (1.0, 0.0),
+                &now,
+                &Fixed,
+            );
+            let hint = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DrawOp::Text {
+                        what: Thing::KeyHint(_),
+                        ..
+                    }
+                )
+            });
+            if hint {
+                hinted.push(key);
+            }
+            // The arrow keys over the arrow marks of next and back: no
+            // hint at all.
+            if matches!(key, ActionKey::Next | ActionKey::Back) {
+                assert!(!hint, "{key:?} shows an arrow over an arrow");
+            }
+        }
+        // Every other action shows its key (Enter over a word is fine).
+        assert!(hinted.contains(&ActionKey::Main));
+        assert!(hinted.contains(&ActionKey::Rename));
+        assert!(!hinted.contains(&ActionKey::Next) && !hinted.contains(&ActionKey::Back));
+        assert_eq!(hinted.len(), ActionKey::ALL.len() - 2);
     }
 
     #[test]

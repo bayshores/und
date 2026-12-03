@@ -7,8 +7,8 @@
 //!
 //! - Pointed at: the button lights up in `POINT_IN_MS` and its key shows
 //!   above it. When the pointer leaves, the light fades in `POINT_OUT_MS`.
-//! - Pressed: the button sinks onto the edge under it in `SINK_IN_MS`.
-//!   Let go: it comes back up in `SINK_OUT_MS`. No bounce.
+//! - Pressed: the glass squashes in `SINK_IN_MS`. Let go: it springs back
+//!   in `SINK_OUT_MS` and goes a little past its rest before it settles.
 //! - Cannot do: the button dims and shakes sideways by `CANNOT_SHAKE_PX`
 //!   for `CANNOT_MS`.
 //! - With Motion: Less nothing moves. The light and the dimming change
@@ -23,10 +23,10 @@ use crate::anim::ease_out_cubic;
 pub const POINT_IN_MS: f32 = 80.0;
 /// The light fades this long after the pointer left.
 pub const POINT_OUT_MS: f32 = 120.0;
-/// A pressed button sinks onto its edge in this long, and comes back up in
+/// A pressed button squashes in this long, and springs back in
 /// `SINK_OUT_MS` after the mouse button went up.
 pub const SINK_IN_MS: f32 = 70.0;
-pub const SINK_OUT_MS: f32 = 120.0;
+pub const SINK_OUT_MS: f32 = 260.0;
 /// An action that cannot be done dims and shakes this long.
 pub const CANNOT_MS: f32 = 240.0;
 /// How far a button that cannot be pressed shakes sideways, at most.
@@ -48,10 +48,11 @@ pub fn pointed_out(from: f32, since_ms: f32, reduce_motion: bool) -> f32 {
     from * (1.0 - ease_out_cubic(since_ms / POINT_OUT_MS))
 }
 
-/// How far a pressed button has sunk onto its edge, 0 (up) to 1 (down):
+/// How far a pressed button is squashed, 0 (rest) to 1 (down):
 /// `since_press_ms` after the mouse button went down while it is `held`,
-/// else `since_release_ms` after it went up. With Motion: Less it never
-/// moves.
+/// else `since_release_ms` after it went up, when it springs back with a
+/// small overshoot (a little under 0) before it settles. With Motion: Less
+/// it never moves.
 pub fn sink(
     held: bool,
     since_press_ms: f32,
@@ -66,7 +67,9 @@ pub fn sink(
     }
     match since_release_ms {
         Some(since) if (0.0..SINK_OUT_MS).contains(&since) => {
-            1.0 - ease_out_cubic(since / SINK_OUT_MS)
+            // A damped spring: 1 at the start, past 0 once, then 0.
+            let x = since / SINK_OUT_MS;
+            (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x)
         }
         _ => 0.0,
     }
@@ -336,16 +339,19 @@ mod tests {
     }
 
     #[test]
-    fn a_pressed_button_sinks_all_the_way_and_comes_back_without_a_bounce() {
+    fn a_pressed_button_squashes_all_the_way_and_springs_back_with_a_small_overshoot() {
         assert_eq!(sink(false, 0.0, None, false), 0.0);
         assert!((sink(true, SINK_IN_MS, None, false) - 1.0).abs() < 1e-6);
         assert_eq!(sink(false, 0.0, Some(0.0), false), 1.0);
         assert_eq!(sink(false, 0.0, Some(SINK_OUT_MS), false), 0.0);
         let back: Vec<f32> = (0..=12)
-            .map(|n| sink(false, 0.0, Some(n as f32 * 10.0), false))
+            .map(|n| sink(false, 0.0, Some(n as f32 * SINK_OUT_MS / 12.0), false))
             .collect();
-        assert!(back.iter().all(|s| (0.0..=1.0).contains(s)));
-        assert!(back.windows(2).all(|w| w[1] <= w[0]));
+        // It starts at 1, goes a little past rest once, and ends at rest.
+        assert!(back.iter().all(|s| (-0.2..=1.0).contains(s)));
+        let low = back.iter().copied().fold(f32::MAX, f32::min);
+        assert!((-0.2..-0.03).contains(&low), "an overshoot of {low}");
+        assert!(back[..4].windows(2).all(|w| w[1] < w[0]));
         // Motion: Less never moves it.
         assert_eq!(sink(true, 500.0, None, true), 0.0);
     }

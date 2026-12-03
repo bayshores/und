@@ -1,21 +1,21 @@
 //! The buttons of the picture's screens: a round button with one of und's
-//! marks in it, or a capsule of the same height with a short word.
+//! marks in it, or a capsule of the same height with a short word, drawn
+//! as glass in the manner of Apple's Liquid Glass.
 //!
-//! A button has a little physical depth, and nothing else that moves or
-//! glows: a fill with a slight vertical gradient (the top lighter), a 1 px
-//! border brighter along the top than along the bottom, and a thin hard
-//! edge under it that stands it a little off the background. Pressed, it
-//! sinks onto that edge (the edge disappears, the gradient flips) and
-//! comes back up on release. The main action is a solid light shape with a
-//! dark mark or word.
+//! What makes it read as glass: a clear, lightly tinted body (the picture
+//! under it shows through, a little larger and brighter: `lens`), a thin
+//! bright rim that follows the curve and is strongest along the top left
+//! and fades round the sides, a soft highlight just inside the top, and a
+//! faint darker edge inside the bottom. No outer glow and no rings. The
+//! main action has a lighter tint. Pressed, the glass squashes a little
+//! (wider than tall) and brightens, and springs back with a small
+//! overshoot; with Motion: Less only the brightness changes.
 //!
 //! Worked out in plain functions that need no window: `button_drawing`
 //! gives the shapes in painting order, and the painter (and the SVG check)
 //! only hands them on.
 
-use gpui::{
-    fill, linear_color_stop, linear_gradient, point, px, size, Background, Bounds, Hsla, Window,
-};
+use gpui::{fill, point, px, size, Background, Bounds, Hsla, Window};
 
 use super::marks::{mark_polygons, MarkId};
 use super::shape::{fill_polygon, Pt};
@@ -24,52 +24,47 @@ use crate::canvas::parts_frame::mix;
 use crate::theme::ThemeMode;
 
 /// The height of every button, and the diameter of a round one.
-pub const HEIGHT: f32 = 32.0;
-/// How far the edge under a button shows, and how far a pressed button
-/// sinks.
-pub const EDGE: f32 = 2.0;
+pub const HEIGHT: f32 = 40.0;
+/// Glass has no hard edge under it.
+pub const EDGE: f32 = 0.0;
 /// One step of the 8 by 8 grid of a mark, in px.
-pub const MARK_UNIT: f32 = 1.8;
+pub const MARK_UNIT: f32 = 2.25;
 /// The size of a short word on a button.
 pub const WORDS_SIZE: f32 = 15.0;
 /// Room left and right of a short word, inside its capsule.
-pub const WORDS_PAD: f32 = 14.0;
+pub const WORDS_PAD: f32 = 16.0;
 /// The gap between two buttons of a row.
 pub const GAP: f32 = 10.0;
-/// How much the gradient shades the fill at the top and the bottom.
-const GRADIENT: f32 = 0.11;
-/// How bright the border is along the top and along the bottom.
-const RING_TOP: f32 = 0.42;
-const RING_BOTTOM: f32 = 0.10;
+/// The width of the rim, in px.
+const RIM: f32 = 1.3;
+/// How much a pressed button squashes: wider by this share, lower by it.
+pub const SQUASH: f32 = 0.05;
 /// A hit box reaches this far above and below the button.
 pub const HIT_REACH: f32 = 4.0;
+/// Where the light comes from: up and to the left.
+const LIGHT: (f32, f32) = (-0.5, -0.866);
 
 /// The colors of the buttons, from the screen's own.
 #[derive(Clone, Copy, Debug)]
 pub struct ButtonColors {
     pub canvas: Hsla,
-    /// The fill of a plain button, its mark or word, and the hard edge
-    /// under it.
-    pub fill: Hsla,
+    /// The tint of the glass: the color, and how much of it a plain button
+    /// and the main button show at rest (0 to 1).
+    pub tint: Hsla,
+    pub tint_plain: f32,
+    pub tint_main: f32,
+    /// The mark or word on the glass, and on the main button's glass.
     pub ink: Hsla,
-    pub under: Hsla,
-    /// The fill and the ink of the main button.
-    pub main_fill: Hsla,
     pub main_ink: Hsla,
     /// The color of the mark or word of a button that cannot be pressed.
     pub dim: Hsla,
-    /// The border along the top and along the bottom: the color, and how
-    /// much of it shows (0 to 1).
-    pub ring_top: (Hsla, f32),
-    pub ring_bottom: (Hsla, f32),
     /// Highlights go toward `light` (white) and shadows toward `shadow`.
     pub light: Hsla,
     pub shadow: Hsla,
 }
 
 impl ButtonColors {
-    /// From the screen's canvas, its text and its quiet text. Like the
-    /// app's tag pills (the canvas with a white edge), with depth.
+    /// From the screen's canvas, its text and its quiet text.
     pub fn of(canvas: Hsla, text: Hsla, quiet: Hsla, mode: ThemeMode) -> Self {
         let white = Hsla {
             h: 0.0,
@@ -86,27 +81,23 @@ impl ButtonColors {
         match mode {
             ThemeMode::Dark => ButtonColors {
                 canvas,
-                fill: mix(canvas, white, 0.11),
-                ink: mix(text, canvas, 0.08),
-                under: mix(canvas, black, 0.6),
-                main_fill: mix(white, canvas, 0.18),
-                main_ink: canvas,
+                tint: white,
+                tint_plain: 0.15,
+                tint_main: 0.32,
+                ink: mix(text, white, 0.35),
+                main_ink: white,
                 dim: mix(quiet, canvas, 0.5),
-                ring_top: (white, RING_TOP),
-                ring_bottom: (white, RING_BOTTOM),
                 light: white,
                 shadow: black,
             },
             ThemeMode::Light => ButtonColors {
                 canvas,
-                fill: mix(canvas, white, 0.55),
+                tint: white,
+                tint_plain: 0.34,
+                tint_main: 0.62,
                 ink: mix(text, canvas, 0.08),
-                under: mix(canvas, black, 0.22),
-                main_fill: mix(text, canvas, 0.1),
-                main_ink: canvas,
+                main_ink: text,
                 dim: mix(quiet, canvas, 0.4),
-                ring_top: (white, 0.9),
-                ring_bottom: (black, 0.16),
                 light: white,
                 shadow: black,
             },
@@ -144,22 +135,31 @@ pub struct RoundShape {
     pub bottom: Hsla,
 }
 
-/// The button's shapes in painting order: the edge under it, the border
-/// (a shape a pixel larger than the face, brighter on top), the face, and
-/// the mark's pieces.
+/// The button's shapes in painting order: the body (a translucent tint),
+/// the rim in short pieces of their own brightness, the highlight and the
+/// shade inside it, and the mark's pieces. The lens under the body is made
+/// from the picture by `lens::lens_ops`, from `outline`.
 #[derive(Clone, Debug)]
 pub struct ButtonDrawing {
-    pub under: Option<RoundShape>,
+    /// Where the button stands: its box and its roundness. Nothing is
+    /// painted from this shape; the glass is `face`, `rim` and `glints`.
     pub ring: RoundShape,
     pub face: RoundShape,
+    pub rim: Vec<(Vec<Pt>, Hsla)>,
+    /// The soft highlight inside the top and the shade inside the bottom.
+    pub glints: Vec<(Vec<Pt>, Hsla)>,
+    /// The corners of the shape, for cutting the lens to it.
+    pub outline: Vec<Pt>,
     pub marks: Vec<Vec<Pt>>,
-    /// The main button of its row (a light shape with dark ink).
+    /// The main button of its row (a lighter tint).
     pub main: bool,
     /// The mark's or the word's color, and the middle of the face.
     pub ink: Hsla,
     pub center: Pt,
-    /// Where a click counts: the button at rest and the edge under it,
-    /// with `HIT_REACH` above and below.
+    /// How visible the button is while it arrives, 0 to 1.
+    pub opacity: f32,
+    /// Where a click counts: the button at rest, with `HIT_REACH` above
+    /// and below.
     pub hit: Bounds<f32>,
 }
 
@@ -170,16 +170,23 @@ impl RoundShape {
     }
 }
 
+fn shift(points: &mut [Pt], by: Pt) {
+    for p in points {
+        *p = point(p.x + by.x, p.y + by.y);
+    }
+}
+
 impl ButtonDrawing {
     /// The same drawing moved by `by`.
     pub fn moved(mut self, by: Pt) -> Self {
-        self.under = self.under.map(|shape| shape.moved(by));
         self.ring = self.ring.moved(by);
         self.face = self.face.moved(by);
+        for (piece, _) in self.rim.iter_mut().chain(self.glints.iter_mut()) {
+            shift(piece, by);
+        }
+        shift(&mut self.outline, by);
         for piece in &mut self.marks {
-            for p in piece {
-                *p = point(p.x + by.x, p.y + by.y);
-            }
+            shift(piece, by);
         }
         self.center = point(self.center.x + by.x, self.center.y + by.y);
         self.hit.origin = point(self.hit.origin.x + by.x, self.hit.origin.y + by.y);
@@ -194,8 +201,13 @@ fn faded(color: Hsla, opacity: f32) -> Hsla {
     }
 }
 
-fn clear_of(color: Hsla) -> Hsla {
-    Hsla { a: 0.0, ..color }
+fn clear() -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 0.0,
+    }
 }
 
 /// The hit box of a button at `left`, `middle`, `width`: its drawn shape
@@ -205,6 +217,102 @@ pub fn hit_box(left: f32, middle: f32, width: f32) -> Bounds<f32> {
         origin: point(left, middle - HEIGHT / 2.0 - HIT_REACH),
         size: size(width, HEIGHT + EDGE + 2.0 * HIT_REACH),
     }
+}
+
+/// The outline of a capsule (a circle when it is as wide as high) as
+/// corners, each with the angle of its outward normal in radians, going
+/// clockwise on a screen from the bottom left.
+fn outline_of(bounds: Bounds<f32>) -> Vec<(Pt, f32)> {
+    const STEPS: usize = 18;
+    let r = bounds.size.height / 2.0;
+    let (left_c, right_c) = (
+        point(bounds.origin.x + r, bounds.origin.y + r),
+        point(bounds.origin.x + bounds.size.width - r, bounds.origin.y + r),
+    );
+    let mut out = Vec::new();
+    for (center, from) in [(left_c, 90.0_f32), (right_c, 270.0)] {
+        for i in 0..=STEPS {
+            let theta = (from + 180.0 * i as f32 / STEPS as f32).to_radians();
+            out.push((
+                point(center.x + r * theta.cos(), center.y + r * theta.sin()),
+                theta,
+            ));
+        }
+    }
+    out
+}
+
+/// How bright the rim is where the outward normal has angle `theta`: a
+/// strong highlight toward the light (top left), a faint one opposite it
+/// (bottom right), and a little all round.
+fn rim_light(theta: f32) -> f32 {
+    let toward = theta.cos() * LIGHT.0 + theta.sin() * LIGHT.1;
+    0.16 + 0.74 * toward.max(0.0).powf(1.5) + 0.24 * (-toward).max(0.0).powf(2.5)
+}
+
+fn rim_pieces(
+    outline: &[(Pt, f32)],
+    light: Hsla,
+    opacity: f32,
+    strength: f32,
+) -> Vec<(Vec<Pt>, Hsla)> {
+    let n = outline.len();
+    (0..n)
+        .map(|i| {
+            let (a, ta) = outline[i];
+            let (b, tb) = outline[(i + 1) % n];
+            // The closing piece across the straight bottom takes the
+            // angle of the bottom, the one across the top the angle of the top.
+            let theta = if (ta - tb).abs() > 3.0 {
+                if ta.sin() > 0.0 {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }
+            } else {
+                (ta + tb) / 2.0
+            };
+            let inward = |p: Pt, t: f32| point(p.x - t.cos() * RIM, p.y - t.sin() * RIM);
+            let (ia, ib) = if (ta - tb).abs() > 3.0 {
+                (inward(a, theta), inward(b, theta))
+            } else {
+                (inward(a, ta), inward(b, tb))
+            };
+            let alpha = (rim_light(theta) * strength).min(1.0);
+            (
+                vec![a, b, ib, ia],
+                faded(Hsla { a: alpha, ..light }, opacity),
+            )
+        })
+        .collect()
+}
+
+/// The highlight inside the top (`up`) or the shade inside the bottom of
+/// the shape: a thin crescent that tapers to nothing at its ends.
+fn crescent(outline: &[(Pt, f32)], up: bool, inset: f32, depth: f32) -> Vec<Pt> {
+    let chain: Vec<(Pt, f32)> = outline
+        .iter()
+        .copied()
+        .filter(|(_, t)| if up { t.sin() < -0.35 } else { t.sin() > 0.35 })
+        .collect();
+    if chain.len() < 3 {
+        return Vec::new();
+    }
+    // Left to right, whichever side of the loop it came from.
+    let mut chain = chain;
+    chain.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let count = chain.len() as f32 - 1.0;
+    let outer: Vec<Pt> = chain
+        .iter()
+        .map(|(p, t)| point(p.x - t.cos() * inset, p.y - t.sin() * inset))
+        .collect();
+    let toward = if up { 1.0 } else { -1.0 };
+    let mut shape = outer.clone();
+    for (i, p) in outer.iter().enumerate().rev() {
+        let k = (std::f32::consts::PI * i as f32 / count).sin();
+        shape.push(point(p.x, p.y + toward * depth * k));
+    }
+    shape
 }
 
 pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing {
@@ -221,144 +329,135 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         drop_px,
     } = *spec;
     let lit = if can { beat.lit } else { 0.0 };
-    let sunk = if can { beat.sink } else { 0.0 };
+    // How far the glass is squashed: 1 pressed, a little under 0 as it
+    // springs back past its rest.
+    let squash = if can { beat.sink } else { 0.0 };
+    let sunk = squash.max(0.0);
     let dx = beat
         .cannot_since
         .map_or(0.0, |since| cannot_shake_dx(since, reduce_motion));
     let dip = beat.cannot_since.map_or(0.0, cannot_dip);
-    let radius = HEIGHT / 2.0;
     let top_y = middle - HEIGHT / 2.0 - drop_px;
     let x = left + dx;
-    let dy = EDGE * sunk;
-    let face_bounds = Bounds {
-        origin: point(x, top_y + dy),
-        size: size(width, HEIGHT),
+    let center = point(x + width / 2.0, top_y + HEIGHT / 2.0);
+    let (sx, sy) = (1.0 + SQUASH * squash, 1.0 - SQUASH * squash);
+    let (w, h) = (width * sx, HEIGHT * sy);
+    let bounds = Bounds {
+        origin: point(x + (width - w) / 2.0, top_y + (HEIGHT - h) / 2.0),
+        size: size(w, h),
     };
-    let shape = |bounds: Bounds<f32>, radius: f32, top: Hsla, bottom: Hsla| RoundShape {
-        bounds,
-        radius,
-        top: faded(top, opacity),
-        bottom: faded(bottom, opacity),
+    let outline = outline_of(bounds);
+    let squashed = |points: Vec<Pt>| -> Vec<Pt> {
+        points
+            .into_iter()
+            .map(|p| {
+                point(
+                    center.x + (p.x - center.x) * sx,
+                    center.y + (p.y - center.y) * sy,
+                )
+            })
+            .collect()
     };
-    // The shade of the face from the top to the bottom: lighter on top,
-    // and flipped when pressed.
-    let shaded = |fill: Hsla, flip: f32| {
-        let step = |lighter: bool| {
-            let toward = if (flip >= 0.0) == lighter {
-                colors.light
-            } else {
-                colors.shadow
-            };
-            mix(fill, toward, GRADIENT * flip.abs())
-        };
-        (step(true), step(false))
-    };
-    let center = point(x + width / 2.0, top_y + dy + HEIGHT / 2.0);
-    let marks = mark
+    let marks: Vec<Vec<Pt>> = mark
         .map(|mark| mark_polygons(mark, center, MARK_UNIT))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(squashed)
+        .collect();
     let hit = hit_box(left, middle, width);
+    let points: Vec<Pt> = outline.iter().map(|(p, _)| *p).collect();
 
-    if !can {
-        // Flat, dim, and with no edge to sink on.
-        let (ring, share) = (colors.ring_top.0, 0.14);
-        let line = mix(colors.fill, ring, share);
-        let ink = mix(colors.dim, colors.canvas, 0.25 + 0.3 * dip);
-        return ButtonDrawing {
-            under: None,
-            ring: shape(face_bounds, radius, line, line),
-            face: shape(
-                Bounds {
-                    origin: point(x + 1.0, top_y + 1.0),
-                    size: size(width - 2.0, HEIGHT - 2.0),
-                },
-                radius - 1.0,
-                colors.fill,
-                colors.fill,
-            ),
-            marks,
-            main: false,
-            ink: faded(ink, opacity),
-            center,
-            hit,
-        };
-    }
-
-    let flip = 1.0 - 2.0 * sunk;
-    if main {
-        // A solid light shape with a dark ink, no border.
-        let fill = mix(colors.main_fill, colors.light, 0.7 * lit);
-        let (top, bottom) = shaded(fill, flip);
-        let under = (sunk < 1.0 - 1e-3).then(|| {
-            let under = mix(fill, colors.shadow, 0.55);
-            shape(
-                Bounds {
-                    origin: point(x, top_y + EDGE),
-                    size: size(width, HEIGHT),
-                },
-                radius,
-                under,
-                under,
-            )
-        });
-        return ButtonDrawing {
-            under,
-            ring: shape(face_bounds, radius, clear_of(top), clear_of(bottom)),
-            face: shape(face_bounds, radius, top, bottom),
-            marks,
-            main: true,
-            ink: faded(colors.main_ink, opacity),
-            center,
-            hit,
-        };
-    }
-
-    // A plain button: the fill goes a step lighter when pointed at and
-    // pressed, with a border brighter on top, and the edge under it.
-    let fill = mix(colors.fill, colors.light, 0.07 * lit + 0.05 * sunk);
-    let (top, bottom) = shaded(fill, flip);
-    let ring_top = mix(
-        top,
-        colors.ring_top.0,
-        (colors.ring_top.1 + 0.12 * lit).min(1.0),
-    );
-    let ring_bottom = mix(
-        bottom,
-        colors.ring_bottom.0,
-        (colors.ring_bottom.1 + 0.06 * lit).min(1.0),
-    );
-    let under = (sunk < 1.0 - 1e-3).then(|| {
-        shape(
-            Bounds {
-                origin: point(x, top_y + EDGE),
-                size: size(width, HEIGHT),
+    // The tint: lighter when pointed at and pressed.
+    let base = if main {
+        colors.tint_main
+    } else {
+        colors.tint_plain
+    };
+    let alpha = if can {
+        base + 0.10 * lit + 0.12 * sunk
+    } else {
+        0.04
+    };
+    let tint = |share: f32| {
+        faded(
+            Hsla {
+                a: (alpha * share).min(1.0),
+                ..colors.tint
             },
-            radius,
-            colors.under,
-            colors.under,
+            opacity,
         )
-    });
-    ButtonDrawing {
-        under,
-        ring: shape(face_bounds, radius, ring_top, ring_bottom),
-        face: shape(
-            Bounds {
-                origin: point(x + 1.0, top_y + dy + 1.0),
-                size: size(width - 2.0, HEIGHT - 2.0),
-            },
-            radius - 1.0,
-            top,
-            bottom,
+    };
+    let face = RoundShape {
+        bounds,
+        radius: h / 2.0,
+        top: tint(1.25),
+        bottom: tint(0.8),
+    };
+    let strength = if can {
+        1.0 + 0.25 * lit + 0.25 * sunk
+    } else {
+        0.35
+    };
+    let rim = rim_pieces(&outline, colors.light, opacity, strength);
+    let glint_alpha = if can {
+        0.20 + 0.08 * lit + 0.08 * sunk
+    } else {
+        0.05
+    };
+    let glints = vec![
+        (
+            crescent(&outline, true, RIM + 1.4, 3.4),
+            faded(
+                Hsla {
+                    a: glint_alpha,
+                    ..colors.light
+                },
+                opacity,
+            ),
         ),
+        (
+            crescent(&outline, false, RIM + 0.6, 2.2),
+            faded(
+                Hsla {
+                    a: 0.20,
+                    ..colors.shadow
+                },
+                opacity,
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter(|(piece, _)| piece.len() >= 3)
+    .collect();
+    let ink = if !can {
+        mix(colors.dim, colors.canvas, 0.25 + 0.3 * dip)
+    } else if main {
+        mix(colors.main_ink, colors.light, 0.5 * lit.max(sunk))
+    } else {
+        mix(colors.ink, colors.light, 0.6 * lit.max(sunk))
+    };
+    ButtonDrawing {
+        ring: RoundShape {
+            bounds,
+            radius: h / 2.0,
+            top: clear(),
+            bottom: clear(),
+        },
+        face,
+        rim,
+        glints,
+        outline: points,
         marks,
-        main: false,
-        ink: faded(mix(colors.ink, colors.light, lit.max(sunk)), opacity),
+        main: main && can,
+        ink: faded(ink, opacity),
         center,
+        opacity,
         hit,
     }
 }
 
 fn background_of(shape: &RoundShape) -> Background {
+    use gpui::{linear_color_stop, linear_gradient};
     if shape.top == shape.bottom {
         return shape.top.into();
     }
@@ -369,13 +468,12 @@ fn background_of(shape: &RoundShape) -> Background {
     )
 }
 
-/// Paints a button's shapes, moved by `origin`: the edge, the border, the
-/// face and the mark.
+/// Paints a button's shapes, moved by `origin`: the body, the rim, the
+/// highlight and shade, and the mark. The lens under the body is painted
+/// before, from its own drawing commands.
 pub fn paint_button(window: &mut Window, origin: Pt, drawing: &ButtonDrawing) {
-    let quad = |window: &mut Window, shape: &RoundShape| {
-        if shape.top.a <= 0.0 && shape.bottom.a <= 0.0 {
-            return;
-        }
+    let shape = &drawing.face;
+    if shape.top.a > 0.0 || shape.bottom.a > 0.0 {
         let bounds = Bounds {
             origin: point(
                 px(shape.bounds.origin.x + origin.x),
@@ -384,12 +482,14 @@ pub fn paint_button(window: &mut Window, origin: Pt, drawing: &ButtonDrawing) {
             size: size(px(shape.bounds.size.width), px(shape.bounds.size.height)),
         };
         window.paint_quad(fill(bounds, background_of(shape)).corner_radii(px(shape.radius)));
-    };
-    if let Some(under) = &drawing.under {
-        quad(window, under);
     }
-    quad(window, &drawing.ring);
-    quad(window, &drawing.face);
+    for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
+        let moved: Vec<Pt> = piece
+            .iter()
+            .map(|p| point(p.x + origin.x, p.y + origin.y))
+            .collect();
+        fill_polygon(window, &moved, *color);
+    }
     for piece in &drawing.marks {
         let moved: Vec<Pt> = piece
             .iter()
@@ -429,56 +529,117 @@ mod tests {
         }
     }
 
-    fn lightness(color: Hsla) -> f32 {
-        color.l
-    }
-
-    #[test]
-    fn a_resting_button_has_a_lighter_top_a_bright_top_border_and_an_edge_under_it() {
-        let drawing = button_drawing(&spec(Some(MarkId::Next)), &colors());
-        assert!(lightness(drawing.face.top) > lightness(drawing.face.bottom));
-        assert!(lightness(drawing.ring.top) > lightness(drawing.ring.bottom));
-        let under = drawing.under.expect("an edge under it");
-        assert_eq!(
-            under.bounds.origin.y - drawing.face.bounds.origin.y,
-            EDGE - 1.0
-        );
-        assert_eq!(drawing.ring.bounds.size.height, HEIGHT);
-        assert_eq!(drawing.face.bounds.size.height, HEIGHT - 2.0);
-    }
-
-    #[test]
-    fn a_pressed_button_sits_on_its_edge_with_the_gradient_flipped() {
-        let mut pressed = spec(Some(MarkId::Next));
-        pressed.beat = ButtonBeat {
+    fn pressed(sink: f32) -> ButtonBeat {
+        ButtonBeat {
             lit: 1.0,
-            sink: 1.0,
+            sink,
+            cannot_since: None,
+        }
+    }
+
+    fn width_of(drawing: &ButtonDrawing) -> f32 {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for p in &drawing.outline {
+            lo = lo.min(p.x);
+            hi = hi.max(p.x);
+        }
+        hi - lo
+    }
+
+    #[test]
+    fn buttons_are_forty_pixels_high_and_a_mark_button_is_a_circle() {
+        assert_eq!(HEIGHT, 40.0);
+        let circle = button_drawing(&spec(Some(MarkId::Next)), &colors());
+        assert_eq!(circle.ring.bounds.size.width, 40.0);
+        assert_eq!(circle.ring.bounds.size.height, 40.0);
+        let capsule = button_drawing(&spec(None), &colors());
+        assert_eq!(capsule.ring.bounds.size.height, 40.0);
+        assert_eq!(capsule.ring.bounds.size.width, 120.0);
+        assert_eq!(WORDS_SIZE, 15.0);
+    }
+
+    #[test]
+    fn the_glass_has_a_clear_tint_a_rim_brightest_at_the_top_left_and_a_highlight() {
+        let drawing = button_drawing(&spec(Some(MarkId::Next)), &colors());
+        // Clear: the tint lets most of what is under it through.
+        assert!(drawing.face.top.a > 0.05 && drawing.face.top.a < 0.3);
+        // The rim: pieces all round, the brightest of them on the upper
+        // left, a faint one on the lower right, the lowest at the sides.
+        assert!(drawing.rim.len() >= 30);
+        let center = drawing.center;
+        let alpha_at = |dx: f32, dy: f32| {
+            drawing
+                .rim
+                .iter()
+                .min_by(|a, b| {
+                    let d = |piece: &Vec<Pt>| {
+                        let m = piece[0];
+                        (m.x - center.x - dx).powi(2) + (m.y - center.y - dy).powi(2)
+                    };
+                    d(&a.0).total_cmp(&d(&b.0))
+                })
+                .unwrap()
+                .1
+                .a
+        };
+        let upper_left = alpha_at(-14.0, -14.0);
+        let bottom_right = alpha_at(14.0, 14.0);
+        let right = alpha_at(20.0, 0.0);
+        assert!(upper_left > 0.6, "{upper_left}");
+        assert!(
+            upper_left > bottom_right && bottom_right > right,
+            "{upper_left} {bottom_right} {right}"
+        );
+        // A highlight inside the top and a shade inside the bottom.
+        assert_eq!(drawing.glints.len(), 2);
+        assert!(drawing.glints[0].1.l > 0.9 && drawing.glints[1].1.l < 0.1);
+        // No hard edge and no outer glow: nothing is drawn outside the box.
+        let b = drawing.ring.bounds;
+        for (piece, _) in drawing.rim.iter().chain(&drawing.glints) {
+            for p in piece {
+                assert!(p.x >= b.origin.x - 0.01 && p.x <= b.origin.x + b.size.width + 0.01);
+                assert!(p.y >= b.origin.y - 0.01 && p.y <= b.origin.y + b.size.height + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pressed_button_squashes_wider_than_tall_and_brightens() {
+        let mut press = spec(Some(MarkId::Next));
+        let rest = button_drawing(&press, &colors());
+        press.beat = pressed(1.0);
+        let down = button_drawing(&press, &colors());
+        let (rest_w, down_w) = (width_of(&rest), width_of(&down));
+        assert!((down_w / rest_w - 1.05).abs() < 0.005, "{down_w} {rest_w}");
+        assert!((down.ring.bounds.size.height / rest.ring.bounds.size.height - 0.95).abs() < 0.005);
+        assert_eq!(down.center, rest.center, "it squashes in place");
+        assert!(down.face.top.a > rest.face.top.a, "the tint brightens");
+        // Sprung back past rest: a little taller than at rest.
+        press.beat = pressed(-0.12);
+        let over = button_drawing(&press, &colors());
+        assert!(over.ring.bounds.size.height > rest.ring.bounds.size.height);
+        assert!(over.ring.bounds.size.height < rest.ring.bounds.size.height * 1.01);
+        // With Motion: Less nothing squashes (the beat never sinks), the
+        // tint still brightens with the light.
+        press.beat = ButtonBeat {
+            lit: 1.0,
+            sink: 0.0,
             cannot_since: None,
         };
-        let rest = button_drawing(&spec(Some(MarkId::Next)), &colors());
-        let down = button_drawing(&pressed, &colors());
-        assert_eq!(
-            down.ring.bounds.origin.y - rest.ring.bounds.origin.y,
-            EDGE,
-            "it moved down by the edge"
-        );
-        assert!(down.under.is_none(), "the edge is gone");
-        assert!(lightness(down.face.top) < lightness(down.face.bottom));
-        // Half way down it is half way flat.
-        pressed.beat.sink = 0.5;
-        let half = button_drawing(&pressed, &colors());
-        assert!((lightness(half.face.top) - lightness(half.face.bottom)).abs() < 1e-3);
+        let calm = button_drawing(&press, &colors());
+        assert_eq!(calm.ring.bounds, rest.ring.bounds);
+        assert!(calm.face.top.a > rest.face.top.a);
     }
 
     #[test]
-    fn the_main_button_is_a_solid_light_shape_with_a_dark_ink() {
+    fn the_main_button_has_a_lighter_tint_not_a_solid_white() {
         let mut main = spec(None);
         main.main = true;
         let plain = button_drawing(&spec(None), &colors());
         let drawing = button_drawing(&main, &colors());
-        assert!(lightness(drawing.face.top) > lightness(plain.face.top) + 0.4);
-        assert!(lightness(drawing.ink) < 0.2);
-        assert_eq!(drawing.face.bounds.size.width, 120.0, "no border inside it");
+        assert!(drawing.face.top.a > plain.face.top.a * 2.0);
+        assert!(drawing.face.top.a < 0.5, "still clear glass");
+        assert!(drawing.main);
     }
 
     #[test]
@@ -494,25 +655,28 @@ mod tests {
             );
             assert!((mid_x - want_x).abs() <= 0.5, "{mark:?} x {mid_x} {want_x}");
             assert!((mid_y - want_y).abs() <= 0.5, "{mark:?} y {mid_y} {want_y}");
-            // Under half of the circle, so it has air around it.
+            // Under half of the circle, so it has air around it, and
+            // bigger than before the buttons grew to 40 px.
             assert!(right - left <= HEIGHT * 0.5 + 0.01);
             assert!(bottom - top <= HEIGHT * 0.5 + 0.01);
+            assert!(right - left >= 12.0 && bottom - top >= 12.0, "{mark:?}");
         }
     }
 
     #[test]
-    fn a_button_that_cannot_dims_shakes_two_pixels_and_has_no_edge_to_sink_on() {
+    fn a_button_that_cannot_dims_and_shakes_two_pixels() {
         let mut cannot = spec(Some(MarkId::Back));
         cannot.can = false;
         cannot.beat.cannot_since = Some(30.0);
         let drawing = button_drawing(&cannot, &colors());
         let moved = (drawing.ring.bounds.origin.x - 100.0).abs();
         assert!(moved > 0.1 && moved <= 2.0, "{moved}");
+        assert!(drawing.face.top.a < 0.08, "flat and quiet");
         // With Motion: Less it only dims.
         cannot.reduce_motion = true;
         let still = button_drawing(&cannot, &colors());
         assert_eq!(still.ring.bounds.origin.x, 100.0);
-        assert!(lightness(still.ink) < lightness(colors().ink));
+        assert!(still.ink.l < colors().ink.l);
     }
 
     #[test]
@@ -520,8 +684,7 @@ mod tests {
         let drawing = button_drawing(&spec(None), &colors());
         let hit = drawing.hit;
         let shape = drawing.ring.bounds;
-        let under = drawing.under.unwrap().bounds;
-        let (bottom, top) = (under.origin.y + under.size.height, shape.origin.y);
+        let (bottom, top) = (shape.origin.y + shape.size.height, shape.origin.y);
         assert!(hit.origin.y <= top && top - hit.origin.y <= 4.0 + 1e-4);
         let hit_bottom = hit.origin.y + hit.size.height;
         assert!(hit_bottom >= bottom && hit_bottom - bottom <= 4.0 + 1e-4);
@@ -537,8 +700,8 @@ mod tests {
         arriving.opacity = 0.5;
         arriving.drop_px = 6.0;
         let drawing = button_drawing(&arriving, &colors());
-        assert!((drawing.face.top.a - 0.5).abs() < 1e-5);
         let at_rest = button_drawing(&spec(Some(MarkId::Hide)), &colors());
+        assert!((drawing.face.top.a - at_rest.face.top.a * 0.5).abs() < 1e-5);
         assert_eq!(
             at_rest.ring.bounds.origin.y - drawing.ring.bounds.origin.y,
             6.0

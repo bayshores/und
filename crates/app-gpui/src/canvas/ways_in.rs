@@ -607,11 +607,23 @@ fn lit_share(input: &WaysInput, column: usize) -> f32 {
     }
 }
 
+/// The commands of a button cut after its glass and shapes (the lens and
+/// the `Button`): those, and the words and key on it.
+fn split_at_button(mut button: Vec<DrawOp>) -> (Vec<DrawOp>, Vec<DrawOp>) {
+    let at = button
+        .iter()
+        .position(|op| matches!(op, DrawOp::Button { .. }))
+        .map_or(0, |at| at + 1);
+    let words = button.split_off(at);
+    (button, words)
+}
+
 /// The button of a key of this screen: its commands, and its width. A
 /// button as wide as its words, or no wider than `room`.
 #[allow(clippy::too_many_arguments, reason = "what one button needs")]
 fn key_button(
     ops: &mut Vec<DrawOp>,
+    under: &[DrawOp],
     key: WayKey,
     words: &str,
     at: (f32, f32),
@@ -651,8 +663,9 @@ fn key_button(
         what: Thing::TopLine,
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
+        lens_what: Thing::TopLine,
     };
-    button_commands(ops, &look, at.0, at.1, arrival, measure);
+    button_commands(ops, Some(under), &look, at.0, at.1, arrival, measure);
     width
 }
 
@@ -819,6 +832,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         let mut button = Vec::new();
         let width = key_button(
             &mut button,
+            &ops,
             key,
             CHOICES[column],
             (left, layout.key_y),
@@ -827,11 +841,11 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
             key_arrival(column),
             measure,
         );
-        // The shapes first, then the words on them.
-        let mut button = button.into_iter();
-        ops.extend(button.next());
+        // The glass and the shapes first, then the words on them.
+        let (shapes, words) = split_at_button(button);
+        ops.extend(shapes);
         tag(&ops, &mut parts, Part::Key(key));
-        ops.extend(button);
+        ops.extend(words);
         tag(&ops, &mut parts, Part::Words(column));
         let alpha = words_in(column);
         let line = match column {
@@ -890,6 +904,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         let mut button = Vec::new();
         let width = key_button(
             &mut button,
+            &ops,
             key,
             words,
             (x, layout.row_y),
@@ -898,10 +913,10 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
             key_arrival(3 + number),
             measure,
         );
-        let mut button = button.into_iter();
-        ops.extend(button.next());
+        let (shapes, words) = split_at_button(button);
+        ops.extend(shapes);
         tag(&ops, &mut parts, Part::Key(key));
-        ops.extend(button);
+        ops.extend(words);
         tag(&ops, &mut parts, Part::RowWords(key));
         if key_arrival(3 + number).0 > 0.0 {
             hits.push(WayHit {
@@ -1205,7 +1220,7 @@ mod tests {
                 let ring = drawing.ring.bounds;
                 let shape = Bounds {
                     origin: ring.origin,
-                    size: size(ring.size.width, ring.size.height + 2.0),
+                    size: size(ring.size.width, ring.size.height),
                 };
                 let hit = frame
                     .hits
@@ -1341,15 +1356,15 @@ mod tests {
         assert_eq!(key_of(&later, WayKey::Go), key_of(&moved, WayKey::Go));
     }
 
-    /// `true` while the edge under the button shows.
-    fn has_edge(frame: &WaysFrame, key: WayKey) -> bool {
+    /// `true` while the glass of the button is squashed.
+    fn is_squashed(frame: &WaysFrame, key: WayKey) -> bool {
         frame
             .ops
             .iter()
             .zip(&frame.parts)
             .find_map(|(op, part)| match (op, part) {
                 (DrawOp::Button { drawing, .. }, Part::Key(k)) if *k == key => {
-                    Some(drawing.under.is_some())
+                    Some(drawing.ring.bounds.size.height < BUTTON_HEIGHT - 0.5)
                 }
                 _ => None,
             })
@@ -1357,13 +1372,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pressed_button_sinks_onto_its_edge() {
+    fn a_pressed_button_squashes() {
         let setup = setup();
         let mut now = input(&setup, 6.0);
         now.press = Some((WayKey::Choice(2), 0.09));
         let frame = build_ways_in(&now, &measure());
-        assert!(!has_edge(&frame, WayKey::Choice(2)), "all the way down");
-        assert!(has_edge(&frame, WayKey::Choice(0)));
+        assert!(is_squashed(&frame, WayKey::Choice(2)), "all the way down");
+        assert!(!is_squashed(&frame, WayKey::Choice(0)));
     }
 
     #[test]
@@ -1374,9 +1389,22 @@ mod tests {
         now.typed = "zzz";
         now.nothing_found = true;
         let frame = build_ways_in(&now, &measure());
-        assert!(!has_edge(&frame, WayKey::Go), "a dim button has no edge");
+        let tint = |frame: &WaysFrame| {
+            frame
+                .ops
+                .iter()
+                .zip(&frame.parts)
+                .find_map(|(op, part)| match (op, part) {
+                    (DrawOp::Button { drawing, .. }, Part::Key(k)) if *k == WayKey::Go => {
+                        Some(drawing.face.top.a)
+                    }
+                    _ => None,
+                })
+                .expect("the button is drawn")
+        };
+        assert!(tint(&frame) < 0.08, "a dim button is flat and quiet");
         now.nothing_found = false;
-        assert!(has_edge(&build_ways_in(&now, &measure()), WayKey::Go));
+        assert!(tint(&build_ways_in(&now, &measure())) > 0.2);
     }
 
     #[test]
@@ -1707,9 +1735,13 @@ mod tests {
         let DrawOp::Rect { bounds, .. } = &frame.ops[caret] else {
             panic!("the caret is a bar");
         };
-        let button = parts
+        let button = frame
+            .ops
             .iter()
-            .position(|part| *part == Part::Key(WayKey::Choice(2)))
+            .zip(&parts)
+            .position(|(op, part)| {
+                matches!(op, DrawOp::Button { .. }) && *part == Part::Key(WayKey::Choice(2))
+            })
             .unwrap();
         let DrawOp::Button { drawing, .. } = &frame.ops[button] else {
             panic!("the way is a button");

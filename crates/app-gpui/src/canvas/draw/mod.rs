@@ -13,6 +13,7 @@
 use gpui::Hsla;
 
 pub mod button;
+pub mod lens;
 pub mod marks;
 pub mod note;
 pub mod shape;
