@@ -615,6 +615,7 @@ fn run_scan(
     if store.take_dropped_words()? {
         println!("\n{}", und_core::trust::DROPPED_WORDS);
     }
+    screens::sweep_after_scan();
     Ok(())
 }
 

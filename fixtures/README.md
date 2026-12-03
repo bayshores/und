@@ -7,3 +7,5 @@ Tiny sample projects, one per supported language. `cargo test` scans each one an
 `cli-rust/` and `cli-python/` are command-line tools. `crates/core/tests/all/commands.rs` checks that each command is found with the function that runs it, and that a command whose name is made at run time is left out and counted.
 
 `cli-typescript/` and `cli-go/` are the same for commander, yargs and cobra.
+
+`cli-go-files/` is a cobra tool laid out the way `cobra-cli` makes one: each command in its own file of package `cmd`, added in `init` to a command of another file. The same test checks that the commands are put together across the files of the package.

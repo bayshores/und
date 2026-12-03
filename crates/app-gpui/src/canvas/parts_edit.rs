@@ -199,10 +199,19 @@ impl FeatureEdit {
     /// Selects block `at` with its feature (a click on the block). Only
     /// the feature when the block is no function that can move.
     pub fn select_block(&mut self, scene: &PartsScene, said: &FeatureWords, at: BlockRef) -> bool {
+        // A block of another scene is not one of this picture.
+        let Some(node) = scene
+            .grounds
+            .get(at.ground)
+            .and_then(|ground| ground.slabs.get(at.slab))
+            .and_then(|slab| slab.blocks.get(at.block))
+            .map(|block| block.node)
+        else {
+            return false;
+        };
         if !self.select_ground(scene, &said.explained, at.ground) {
             return false;
         }
-        let node = scene.grounds[at.ground].slabs[at.slab].blocks[at.block].node;
         self.block = said.functions.get(&node).cloned();
         true
     }
@@ -909,6 +918,11 @@ mod frames {
         notes_were: [Option<gpui::Point<f32>>; 3],
         t: f32,
         reduce_motion: bool,
+        room: (f32, f32),
+        /// The pointer, and the feature whose name it is on.
+        pointer: Option<gpui::Point<f32>>,
+        hover_feature: Option<usize>,
+        hover_morph: Option<f32>,
     }
 
     impl<'a> Moment<'a> {
@@ -922,6 +936,10 @@ mod frames {
                 notes_were: [None; 3],
                 t: 30.0,
                 reduce_motion: true,
+                room: ROOM,
+                pointer: None,
+                hover_feature: None,
+                hover_morph: None,
             }
         }
     }
@@ -934,10 +952,10 @@ mod frames {
                 words: &f.words,
                 camera: FIRST_CAMERA,
                 colors: colors(),
-                size: ROOM,
+                size: m.room,
                 t: m.t,
                 reduce_motion: m.reduce_motion,
-                pointer: None,
+                pointer: m.pointer,
                 press: None,
                 follow: m.notes_were,
                 mode: PartsMode {
@@ -959,6 +977,8 @@ mod frames {
                         (&old.scene, &old.said.explained, share)
                     }),
                     held_fit: m.held,
+                    hover_feature: m.hover_feature,
+                    hover_morph: m.hover_morph,
                     ..PartsMode::default()
                 },
             },
@@ -1014,14 +1034,27 @@ mod frames {
             .ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::Key {
-                    origin,
+                DrawOp::Button {
+                    drawing,
                     what: Thing::Key(key),
-                    ..
-                } => Some((*key, *origin)),
+                } => Some((*key, drawing.ring.bounds.origin)),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The box of the button of `key`, its edge included.
+    fn button_of(frame: &Frame, key: ActionKey) -> Option<Bounds<f32>> {
+        frame.ops.iter().find_map(|op| match op {
+            DrawOp::Button { drawing, what } if *what == Thing::Key(key) => {
+                let ring = drawing.ring.bounds;
+                Some(Bounds {
+                    origin: ring.origin,
+                    size: gpui::size(ring.size.width, ring.size.height + 2.0),
+                })
+            }
+            _ => None,
+        })
     }
 
     fn has_rim(frame: &Frame, g: usize) -> bool {
@@ -1084,18 +1117,18 @@ mod frames {
         assert!(!feature.ops.iter().any(|op| op.what() == Thing::Shadow));
         // Its feature stays lit by its edge.
         assert!(has_rim(&frame, at.ground));
-        // Next to it, and only there: Space "move it to another feature".
+        // Next to it, and only there: Space "move".
         let said = text_of(&frame, Thing::KeyWords(ActionKey::Move));
         assert_eq!(said.len(), 1);
-        let said = &said[0];
-        assert_eq!(said.0, "move it to another feature");
+        assert_eq!(said[0].0, "Move");
+        let button = button_of(&frame, ActionKey::Move).expect("the button is drawn");
         // Within reach of the block, on its right.
-        let middle = said.1.origin.y + said.1.size.height / 2.0;
+        let middle = button.origin.y + button.size.height / 2.0;
         assert!(middle > now.origin.y - 60.0 && middle < now.origin.y + now.size.height + 60.0);
-        assert!(said.1.origin.x > now.origin.x + now.size.width);
-        assert!(said.1.origin.x + said.1.size.width < ROOM.0);
+        assert!(button.origin.x > now.origin.x + now.size.width);
+        assert!(button.origin.x + button.size.width < ROOM.0);
         for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-            assert!(text_of(&frame, Thing::KeyWords(key)).is_empty(), "{key:?}");
+            assert!(button_of(&frame, key).is_none(), "{key:?}");
         }
         assert_eq!(
             keys(&frame)
@@ -1158,16 +1191,17 @@ mod frames {
             .position(|op| op.what() == Thing::Block(at))
             .unwrap();
         assert!(shadow < first_mine);
-        // Next to it: Enter "put it here", then Esc "put it back".
+        // Next to it: Enter "put it here", then Esc "put back".
         let mut x = now.origin.x + now.size.width;
         for (key, words) in [
-            (ActionKey::PutHere, "put it here"),
-            (ActionKey::PutBack, "put it back"),
+            (ActionKey::PutHere, "Put it here"),
+            (ActionKey::PutBack, "Put back"),
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
-            assert!(said.1.origin.x > x - 400.0, "{words} comes after");
-            x = said.1.origin.x + said.1.size.width;
+            let button = button_of(&frame, key).expect("the button is drawn");
+            assert!(button.origin.x > x - 400.0, "{words} comes after");
+            x = button.origin.x + button.size.width;
         }
         assert!(x < ROOM.0);
         assert!(text_of(&frame, Thing::KeyWords(ActionKey::Move)).is_empty());
@@ -1361,6 +1395,456 @@ mod frames {
     ];
 
     #[test]
+    fn every_button_of_a_selected_feature_block_and_carry_is_where_it_is_drawn() {
+        use crate::canvas::parts_buttons::button_faults;
+        let picture = landed();
+        let mut faults = Vec::new();
+        let mut buttons = 0;
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let moments = [
+                ("feature selected", selected(picture, UPLOAD)),
+                ("block selected", on_block(picture, PAST, MOVED, 0.4, false)),
+                ("block carried", on_block(picture, PAST, MOVED, 1.0, true)),
+                ("name being typed", {
+                    selected(picture, UPLOAD).map(|edit| EditView {
+                        typing: Some("sending a video in"),
+                        ..edit
+                    })
+                }),
+            ];
+            for (name, edit) in moments {
+                let frame = frame(&Moment {
+                    edit,
+                    room,
+                    ..Moment::of(picture)
+                });
+                buttons += keys(&frame).len();
+                // The actions of a selected feature stand beside its name,
+                // those of a block beside the block: never down in the
+                // old row at the bottom.
+                let feature = text_of(&frame, Thing::FeatureName(ground(picture, UPLOAD)));
+                for (key, at) in keys(&frame) {
+                    let ring_y = at.y + 16.0;
+                    match (name, key) {
+                        (
+                            "feature selected",
+                            ActionKey::WalkThis | ActionKey::Rename | ActionKey::Hide,
+                        ) => {
+                            let line = feature[0].1.origin.y + feature[0].1.size.height / 2.0;
+                            if (ring_y - line).abs() > 40.0 {
+                                faults.push(format!(
+                                    "{room:?}: {key:?} is {:.0} px from the name's line",
+                                    ring_y - line
+                                ));
+                            }
+                        }
+                        ("block selected", ActionKey::Move)
+                        | ("block carried", ActionKey::PutHere | ActionKey::PutBack) => {
+                            let moved = on_block(picture, PAST, MOVED, 1.0, true).unwrap();
+                            let at_block = block_box(&frame, moved.block.unwrap());
+                            let gap_y = (at_block.origin.y - ring_y)
+                                .max(ring_y - (at_block.origin.y + at_block.size.height))
+                                .max(0.0);
+                            if gap_y > 160.0 {
+                                faults.push(format!(
+                                    "{name} in {room:?}: {key:?} is {gap_y:.0} px from the block"
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors().canvas,
+                    &format!("{name} at {room:?}"),
+                ));
+            }
+        }
+        assert!(buttons >= 8, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
+    fn pointing_at_a_features_name_lights_it_says_how_it_works_and_shows_rename_and_hide() {
+        use crate::canvas::parts_buttons::button_faults;
+        let picture = landed();
+        let f = features(picture);
+        let mut checked = 0;
+        let mut faults = Vec::new();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            for shown in &f.said.explained.features {
+                let Some(g) = ground_of(&f.scene, &f.said.explained, &shown.key) else {
+                    continue;
+                };
+                let rest = frame(&Moment {
+                    room,
+                    ..Moment::of(picture)
+                });
+                let name = &text_of(&rest, Thing::FeatureName(g));
+                let Some(name) = name.first() else { continue };
+                let at = gpui::point(
+                    name.1.origin.x + name.1.size.width / 2.0,
+                    name.1.origin.y + name.1.size.height / 2.0,
+                );
+                let frame = frame(&Moment {
+                    room,
+                    pointer: Some(at),
+                    hover_feature: Some(g),
+                    ..Moment::of(picture)
+                });
+                let what = format!("{} at {room:?}", shown.key);
+                checked += 1;
+                // The hint by the pointer.
+                let hint = text_of(&frame, Thing::PointerHint);
+                if hint.first().map(|h| h.0.as_str()) != Some("How it works") {
+                    faults.push(format!("{what}: hint {:?}", hint.first().map(|h| &h.0)));
+                }
+                // Rename and hide beside the name, not "how it works": a
+                // click already does that.
+                let buttons: Vec<ActionKey> =
+                    keys(&frame).into_iter().map(|(key, _)| key).collect();
+                if buttons
+                    .iter()
+                    .filter(|key| matches!(key, ActionKey::Rename | ActionKey::Hide))
+                    .count()
+                    != 2
+                    || buttons.contains(&ActionKey::WalkThis)
+                {
+                    faults.push(format!("{what}: buttons {buttons:?}"));
+                }
+                let line = name.1.origin.y + name.1.size.height / 2.0;
+                for (key, place) in keys(&frame) {
+                    if matches!(key, ActionKey::Rename | ActionKey::Hide)
+                        && (place.y + 20.0 - line).abs() > 40.0
+                    {
+                        faults.push(format!("{what}: {key:?} is not on the name's line"));
+                    }
+                }
+                // No hint covers a name.
+                if let Some((_, hint, ..)) = hint.first() {
+                    for op in &frame.ops {
+                        let is_name = matches!(
+                            op.what(),
+                            Thing::FeatureName(_)
+                                | Thing::BlockName(_)
+                                | Thing::GroundName(_)
+                                | Thing::FileName(_)
+                                | Thing::TopLine
+                        );
+                        if is_name && marks_overlap(op, hint) {
+                            faults.push(format!("{what}: the hint covers {:?}", op.what()));
+                        }
+                    }
+                }
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors().canvas,
+                    &what,
+                ));
+            }
+        }
+        assert!(checked >= 4, "{checked} feature names were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    /// Whether the words or shape of `op` overlap `hint`.
+    fn marks_overlap(op: &DrawOp, hint: &Bounds<f32>) -> bool {
+        crate::canvas::parts_frame::marks_of(op, measure())
+            .iter()
+            .any(|mark| mark.near_mark(&crate::canvas::parts_frame::Mark::Box(*hint), 0.0))
+    }
+
+    #[test]
+    fn the_buttons_of_a_hovered_name_grow_out_of_one_drop_split_and_merge_back() {
+        let picture = landed();
+        let g = ground(picture, UPLOAD);
+        let at = |m: f32| {
+            frame(&Moment {
+                hover_feature: Some(g),
+                hover_morph: Some(m),
+                ..Moment::of(picture)
+            })
+        };
+        // The drop (a blob of glass, no button) and the blobs' widths.
+        let blob_width = |frame: &Frame| {
+            frame.ops.iter().find_map(|op| match op {
+                DrawOp::Button {
+                    drawing,
+                    what: Thing::KeyLens(ActionKey::Rename),
+                } => Some((drawing.ring.bounds.size.width, drawing.face.top.a)),
+                _ => None,
+            })
+        };
+        let circles = |frame: &Frame| -> Vec<f32> {
+            frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(ActionKey::Rename | ActionKey::Hide),
+                    } => Some(drawing.ring.bounds.origin.x),
+                    _ => None,
+                })
+                .collect()
+        };
+        let start = at(0.0);
+        // At the very start it is still faint, and no wider than a circle.
+        if let Some((width, _)) = blob_width(&start) {
+            assert!(width <= 40.5, "{width}");
+        }
+        assert!(
+            circles(&start).is_empty(),
+            "at the start there is only the drop"
+        );
+        let growing = at(0.5);
+        let wider = blob_width(&growing).expect("a stretching blob");
+        assert!(wider.0 > 40.0 + 10.0, "the drop stretches: {wider:?}");
+        assert!(circles(&growing).is_empty());
+        // Two circles at the end, apart; the click boxes are there.
+        let full = at(1.0);
+        let xs = circles(&full);
+        assert_eq!(xs.len(), 2);
+        assert!(xs[1] - xs[0] >= 40.0, "split into two: {xs:?}");
+        assert!(blob_width(&full).is_none(), "the drop is gone");
+        assert!(full
+            .hits
+            .iter()
+            .any(|hit| hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::Hide)));
+        // The spring takes the second one a little past its place.
+        let over = circles(&at(1.12));
+        assert!(over[1] > xs[1], "{over:?} {xs:?}");
+        // On the way back it is a blob again, narrowing to the drop.
+        let back = blob_width(&at(0.3)).expect("a blob on the way back");
+        assert!(back.0 < wider.0);
+        // Settled (None) it is the two circles.
+        let settled = frame(&Moment {
+            hover_feature: Some(g),
+            ..Moment::of(picture)
+        });
+        assert_eq!(circles(&settled), xs);
+    }
+
+    #[test]
+    fn the_feature_stays_lit_while_the_pointer_moves_from_its_name_to_its_buttons() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::Target;
+        let (root, picture) = sample::explained("edit-hover-state", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let picture = state.picture(&root).unwrap();
+        let f = features(&picture);
+        let g = ground_of(
+            &f.scene,
+            &f.said.explained,
+            &f.said.explained.features[0].key,
+        )
+        .unwrap();
+        let paint = |state: &PartsState, pointer: Option<gpui::Point<f32>>| {
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: colors(),
+                    size: ROOM,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, ROOM.0, true),
+                },
+                measure(),
+            );
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                gpui::point(0.0, 0.0),
+                true,
+                ROOM,
+                0.0,
+            );
+            frame
+        };
+        let to = |p: gpui::Point<f32>| gpui::point(gpui::px(p.x), gpui::px(p.y));
+        let middle = |b: &Bounds<f32>| {
+            gpui::point(
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            )
+        };
+        let rest = paint(&state, None);
+        let name = text_of(&rest, Thing::FeatureName(g))[0].1;
+        // On the name: it is the feature that is lit.
+        state.pointer_moved(to(middle(&name)), false);
+        assert_eq!(state.mode_now().hover_feature, Some(g));
+        // Its buttons grow out of a drop of glass first (about 260 ms).
+        let early = paint(&state, Some(middle(&name)));
+        assert!(
+            !early
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::Rename)),
+            "the buttons are not there before they grew"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let frame = paint(&state, Some(middle(&name)));
+        let rename = frame
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Key(ActionKey::Rename))
+            .expect("rename shows beside the name");
+        // Moving on to the button keeps it, so the button can be pressed.
+        state.pointer_moved(to(middle(&rename.area)), false);
+        assert_eq!(state.mode_now().hover_feature, Some(g));
+        let frame = paint(&state, Some(middle(&rename.area)));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Hide)));
+        assert!(
+            text_of(&frame, Thing::PointerHint).is_empty(),
+            "none on a button"
+        );
+        // Away from both, it goes.
+        state.pointer_moved(to(gpui::point(5.0, ROOM.1 - 5.0)), false);
+        // Away from both, they stay for a moment (the grace), then merge
+        // back into the drop, which then goes.
+        let grace = state.mode_now();
+        assert_eq!((grace.hover_feature, grace.hover_morph), (Some(g), None));
+        std::thread::sleep(std::time::Duration::from_millis(340));
+        let leaving = state.mode_now();
+        assert_eq!(leaving.hover_feature, Some(g));
+        assert!(leaving.hover_morph.is_some_and(|m| m <= 1.0));
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        let gone = state.mode_now();
+        assert_eq!((gone.hover_feature, gone.hover_morph), (None, None));
+    }
+
+    #[test]
+    fn the_buttons_stay_while_the_pointer_travels_from_the_name_to_each_of_them() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::Target;
+        let _switch = crate::platform::motion_switch_lock();
+        let to = |p: gpui::Point<f32>| gpui::point(gpui::px(p.x), gpui::px(p.y));
+        let middle = |b: &Bounds<f32>| {
+            gpui::point(
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            )
+        };
+        let mut steps_checked = 0;
+        for less_motion in [false, true] {
+            crate::platform::set_less_motion(less_motion);
+            for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let (root, picture) = sample::explained("edit-hover-path", |_| {});
+                let mut state = PartsState::new();
+                state.open(&root, Some(picture));
+                assert!(state.show_by_feature());
+                let picture = state.picture(&root).unwrap();
+                let f = features(&picture);
+                let g = ground_of(
+                    &f.scene,
+                    &f.said.explained,
+                    &f.said.explained.features[0].key,
+                )
+                .unwrap();
+                let paint = |state: &PartsState, pointer: Option<gpui::Point<f32>>| {
+                    let mode = state.mode_now();
+                    let (scene, words) = mode.scene(&picture);
+                    let frame = build_frame(
+                        &FrameInput {
+                            scene,
+                            words,
+                            camera: FIRST_CAMERA,
+                            colors: colors(),
+                            size: room,
+                            t: 30.0,
+                            reduce_motion: less_motion,
+                            pointer,
+                            press: None,
+                            follow: [None; 3],
+                            mode: mode.with(&picture, room.0, less_motion),
+                        },
+                        measure(),
+                    );
+                    {
+                        let mut memo = state.memo.borrow_mut();
+                        memo.hover_hull = frame.hover_hull;
+                        memo.take_dt(
+                            frame.view,
+                            frame.hits.clone(),
+                            frame.notes.clone(),
+                            gpui::point(0.0, 0.0),
+                            less_motion,
+                            room,
+                            0.0,
+                        );
+                    }
+                    frame
+                };
+                let rest = paint(&state, None);
+                let name = text_of(&rest, Thing::FeatureName(g))[0].1;
+                let from = middle(&name);
+                for target in [ActionKey::Rename, ActionKey::Hide] {
+                    // Onto the name, and let its buttons grow.
+                    state.pointer_moved(to(from), false);
+                    for _ in 0..12 {
+                        paint(&state, Some(from));
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                    let frame = paint(&state, Some(from));
+                    let aim = frame
+                        .hits
+                        .iter()
+                        .find(|hit| hit.target == Target::Key(target))
+                        .map(|hit| middle(&hit.area))
+                        .expect("the button beside the name");
+                    for step in 1..=10 {
+                        let k = step as f32 / 10.0;
+                        let at = gpui::point(
+                            from.x + (aim.x - from.x) * k,
+                            from.y + (aim.y - from.y) * k,
+                        );
+                        state.pointer_moved(to(at), false);
+                        let frame = paint(&state, Some(at));
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        let both = [ActionKey::Rename, ActionKey::Hide]
+                            .map(|key| frame.hits.iter().any(|hit| hit.target == Target::Key(key)));
+                        assert_eq!(
+                            both,
+                            [true, true],
+                            "step {step} toward {target:?} at {room:?} (less motion {less_motion})"
+                        );
+                        assert_eq!(state.mode_now().hover_feature, Some(g), "step {step}");
+                        steps_checked += 1;
+                    }
+                    // The button is reached and can be clicked.
+                    let end = paint(&state, Some(aim));
+                    assert_eq!(
+                        state.target_at(to(aim)),
+                        Some(Target::Key(target)),
+                        "{target:?} is under the pointer at the end"
+                    );
+                    assert!(end.hits.iter().any(|hit| hit.target == Target::Key(target)));
+                }
+            }
+        }
+        crate::platform::set_less_motion(false);
+        assert_eq!(steps_checked, 2 * 2 * 2 * 10);
+    }
+
+    #[test]
     fn a_carried_block_and_its_keys_cover_no_name_wherever_it_hovers() {
         let mut carries = sample::explained_with(
             "edit-every-carry",
@@ -1536,38 +2020,34 @@ mod frames {
             beside.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
             [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide]
         );
-        // Their words come in reading order, one after the other, in plain
-        // lowercase words: on the name's line where it has room, else on
-        // the name's side or in the key row (`beside_name_ops`).
-        let mut last: Option<Bounds<f32>> = None;
+        // Their buttons sit on the name's line, right of it, one after the
+        // other: "how it works" in words, rename and hide as marks.
+        let middle = name.1.origin.y + name.1.size.height / 2.0;
+        let mut x = name.1.origin.x + name.1.size.width;
         for (key, words) in [
-            (ActionKey::WalkThis, "walk me through it"),
-            (ActionKey::Rename, "rename it"),
-            (ActionKey::Hide, "hide it"),
+            (ActionKey::WalkThis, Some("How it works")),
+            (ActionKey::Rename, None),
+            (ActionKey::Hide, None),
         ] {
-            let said = &text_of(&frame, Thing::KeyWords(key))[0];
-            assert_eq!(said.0, words);
-            if let Some(last) = last {
-                let same_line = (said.1.origin.y - last.origin.y).abs() < 0.5;
-                assert!(
-                    (same_line && said.1.origin.x > last.origin.x + last.size.width)
-                        || said.1.origin.y > last.origin.y + 0.5,
-                    "{words} comes after"
-                );
-            }
-            last = Some(said.1);
+            let said = text_of(&frame, Thing::KeyWords(key));
+            assert_eq!(said.first().map(|said| said.0.as_str()), words);
+            let button = button_of(&frame, key).expect("the button is drawn");
+            let own = button.origin.y + (button.size.height - 2.0) / 2.0;
+            assert!((own - middle).abs() < 0.5, "{key:?} is on the name's line");
+            assert!(button.origin.x > x, "{key:?} comes after");
+            x = button.origin.x + button.size.width;
         }
         // The walk key left the bottom row; `E` stays.
         let row: Vec<ActionKey> = keys(&frame).into_iter().map(|(key, _)| key).collect();
         assert!(!row.contains(&ActionKey::Walk));
         assert!(row.contains(&ActionKey::Exact));
-        // The keys' words cover no block and stay in the window.
+        // The buttons cover no block and stay in the window.
         let tops = block_tops(&frame);
         for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-            let said = &text_of(&frame, Thing::KeyWords(key))[0].1;
+            let said = button_of(&frame, key).expect("the button is drawn");
             assert!(said.origin.x + said.size.width < ROOM.0);
             for top in &tops {
-                assert!(!overlap(said, top), "{key:?} covers a block");
+                assert!(!overlap(&said, top), "{key:?} covers a block");
             }
         }
     }
@@ -1583,11 +2063,10 @@ mod frames {
             });
             let tops = block_tops(&frame);
             for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-                let said = text_of(&frame, Thing::KeyWords(key));
-                let said = &said.first().expect("the keys are drawn").1;
+                let said = button_of(&frame, key).expect("the keys are drawn");
                 assert!(said.origin.x + said.size.width < ROOM.0, "{}", shown.key);
                 for top in &tops {
-                    assert!(!overlap(said, top), "{} {key:?} covers a block", shown.key);
+                    assert!(!overlap(&said, top), "{} {key:?} covers a block", shown.key);
                 }
             }
         }
@@ -1609,11 +2088,10 @@ mod frames {
                 assert!(has_rim(&frame, g), "{name} {}", feature.key);
                 let tops = block_tops(&frame);
                 for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-                    let said = text_of(&frame, Thing::KeyWords(key));
-                    let said = &said.first().expect("the keys are drawn").1;
+                    let said = button_of(&frame, key).expect("the keys are drawn");
                     assert!(said.origin.x + said.size.width < ROOM.0, "{name}");
                     for top in &tops {
-                        assert!(!overlap(said, top), "{name} {} {key:?}", feature.key);
+                        assert!(!overlap(&said, top), "{name} {} {key:?}", feature.key);
                     }
                 }
                 let typed = frame_typed(&picture, g);
@@ -1679,7 +2157,7 @@ mod frames {
         assert_eq!(beside, [ActionKey::KeepName]);
         assert_eq!(
             text_of(&frame, Thing::KeyWords(ActionKey::KeepName))[0].0,
-            "keep this name"
+            "Keep this name"
         );
     }
 
@@ -1981,6 +2459,43 @@ mod frames {
         let total = enter + 2.0;
         let close_len = CLOSE_LEN.as_secs_f32();
         let pictures = carry_pictures();
+
+        // The sounds: the same keys through the app's edit code, and its
+        // sound for each (`parts::edit_sound`; a move the store kept
+        // lands, as `edit_change` plays it), into a track made by the
+        // app's sound thread code.
+        {
+            use crate::sound::{Heard, Moment as Sound, Request, Track};
+            let heard = Heard::new();
+            let mut track = Track::new();
+            let list = shown(&f.scene, &f.said);
+            let mut edit = FeatureEdit::default();
+            let mut keys = vec![(tab, EditKey::Tab)];
+            keys.extend(arrows.iter().map(|&at| (at, EditKey::Right)));
+            keys.extend([
+                (space, EditKey::Space),
+                (down1, EditKey::Down),
+                (down2, EditKey::Down),
+                (up, EditKey::Up),
+                (enter, EditKey::Enter),
+            ]);
+            for (at, k) in keys {
+                let before = edit.clone();
+                let answer = key(&mut edit, &list, k);
+                crate::canvas::parts::edit_sound(&before, &edit, &answer, k);
+                let mut moments = heard.take();
+                if matches!(answer, Answer::Change(EditChange::Move { .. })) {
+                    moments.push(Sound::Land);
+                }
+                eprintln!("{at:.2}s {k:?}: {moments:?}");
+                for moment in moments {
+                    track.ask(at, Request::Play(moment));
+                }
+            }
+            let played: Vec<Sound> = track.log.iter().map(|(_, m)| *m).collect();
+            assert!(played.contains(&Sound::Lift) && played.contains(&Sound::Land));
+            track.write(&folder.join("sound.wav"), total);
+        }
         // The notes glide to new places as in the app.
         let mut memo = crate::canvas::parts::PartsMemo::default();
         for i in 0..(total * FPS) as usize {
@@ -2208,6 +2723,10 @@ mod frames {
                 notes_were: [None; 3],
                 t: t + 6.0,
                 reduce_motion: false,
+                room: ROOM,
+                pointer: None,
+                hover_feature: None,
+                hover_morph: None,
             };
             write(&folder, &format!("f{i:04}"), &frame(&moment));
         }

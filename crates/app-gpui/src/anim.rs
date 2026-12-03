@@ -13,6 +13,9 @@ use crate::state::ActiveTab;
 #[allow(dead_code)]
 pub mod motion;
 
+// How a button feels: pointing, pressing, letting go, and its events.
+pub mod button;
+
 /// Fixed width of each tab button inside the centered toolbar capsule so
 /// switching active tabs never shifts surrounding chrome by even 1 pixel.
 pub const TOOLBAR_TAB_WIDTH: f32 = 76.0;

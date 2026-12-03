@@ -11,6 +11,7 @@ use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{
     render_parts_canvas, render_parts_panel, PartsActions, PartsCanvasProps,
 };
+use crate::sound::{self, Moment};
 use und_core::layout_parts::BlockRef;
 
 impl ShellWindow {
@@ -35,7 +36,15 @@ impl ShellWindow {
         }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
+        let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
+        if begins {
+            // The picture builds itself from this frame on: a soft tap as
+            // its blocks land, and "ready" with the last one.
+            let (scene, _) = self.parts.mode_now().scene(&picture);
+            let blocks = crate::canvas::parts_frame::rising_count(scene);
+            sound::picture_builds(Instant::now(), blocks, reduce_motion);
+        }
         // Ask for the next frame only while something moves; the idle
         // motion stops while the window is not the active one.
         if self
@@ -63,6 +72,7 @@ impl ShellWindow {
             reduce_motion,
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
+            over_button: self.parts.over_button(),
             mode: self.parts.mode_now(),
             fading: self.parts.fading(),
             memo: self.parts.memo.clone(),
@@ -116,21 +126,32 @@ impl ShellWindow {
         ))
     }
 
-    /// A release of the mouse button over the picture: a click on a block
-    /// opens its code as a click on the building does, a click on a
-    /// bridge or its tag follows its request, a click on a key presses it.
+    /// A release of the mouse button over the picture: a click does the
+    /// main thing of what it is on at once. On a block it opens its code
+    /// as a click on the building does, on a bridge or its tag it shows
+    /// what happens (follows its request), on a feature's name it shows
+    /// how it works, on a button it presses it.
     fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
         if self.parts.click_feature(target) {
-            cx.notify();
+            // A click on a feature's name does the main thing at once:
+            // "how it works", as Enter would on the chosen name. A click
+            // on a block of it chooses the block, and its buttons show.
+            if matches!(target, Some(Target::Feature(_))) {
+                self.press_action(ActionKey::WalkThis, cx);
+            } else {
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             return;
         }
         match target {
             Some(Target::Block(block)) if self.parts.found.is_some() => {
                 // On the found places, a click on a numbered one chooses it.
                 if self.parts.choose_found_on(StopOn::Block(block)) {
+                    sound::play(Moment::Select);
                     self.sync_found_pin();
                     cx.notify();
                 }
@@ -141,6 +162,7 @@ impl ShellWindow {
             }
             Some(Target::Bridge(bridge)) => {
                 if self.parts.start_following(bridge) {
+                    sound::play(Moment::View);
                     cx.notify();
                 }
             }
@@ -172,6 +194,7 @@ impl ShellWindow {
             return false;
         }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
+            sound::play(Moment::View);
             cx.notify();
             return true;
         }
@@ -189,6 +212,7 @@ impl ShellWindow {
             }
         }
         if self.parts.selected.take().is_some() {
+            sound::play(Moment::Select);
             cx.notify();
             return true;
         }
@@ -208,6 +232,7 @@ impl ShellWindow {
             // On the building, B goes back to the picture.
             if key == "b" {
                 self.parts.switch(&root);
+                sound::play(Moment::View);
                 cx.notify();
                 return true;
             }
@@ -262,6 +287,7 @@ impl ShellWindow {
                 FeatureKey::Press(action) => self.press_action(action, cx),
                 FeatureKey::Walk(feature) => {
                     if self.parts.start_walk(feature) {
+                        sound::play(Moment::View);
                         cx.notify();
                     }
                 }
@@ -272,6 +298,7 @@ impl ShellWindow {
         if key == "r" {
             // A quarter turn, as on the building.
             self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
+            sound::play(Moment::View);
             cx.notify();
             return true;
         }
@@ -296,8 +323,11 @@ impl ShellWindow {
                         1
                     };
                     if self.parts.choose_found(by) {
+                        sound::play(Moment::Select);
                         self.sync_found_pin();
                         cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
                     }
                 }
                 "q" | "b" | "o" | "f" => {}
@@ -313,8 +343,9 @@ impl ShellWindow {
         {
             match key {
                 "enter" if at_last => {
+                    let next = self.parts.way().map(|way| way.next_key());
                     let enter = if self.parts.next_request().is_some() {
-                        ActionKey::NextRequest
+                        next.unwrap_or(ActionKey::NextRequest)
                     } else {
                         ActionKey::Done
                     };
@@ -357,12 +388,18 @@ impl ShellWindow {
                     _ => (0, 1),
                 };
                 if self.parts.select_step(dx, dy) {
+                    sound::play(Moment::Select);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             "tab" => {
                 if self.parts.select_bridge(back) {
+                    sound::play(Moment::Select);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             // The building's outline and folder keys have nothing to do
@@ -414,21 +451,28 @@ impl ShellWindow {
             EditChange::Walk(key) => {
                 self.parts.key_down(ActionKey::WalkThis);
                 if let Some(feature) = self.parts.feature_place(&key) {
-                    self.parts.start_walk(feature);
+                    if self.parts.start_walk(feature) {
+                        sound::play(Moment::View);
+                    }
                 }
             }
             EditChange::Rename { key, name } => {
                 self.parts.key_down(ActionKey::KeepName);
                 match self.write_feature(|store| store.rename_feature(&key, name.as_deref())) {
                     Ok(()) => {
+                        sound::play(Moment::Press);
                         self.parts.edit.renamed();
                         self.show_features_again(false);
                     }
-                    Err(sentence) => self.parts.edit.refuse(&sentence),
+                    Err(sentence) => {
+                        sound::play(Moment::Error);
+                        self.parts.edit.refuse(&sentence);
+                    }
                 }
             }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
+                sound::play(Moment::Press);
                 if rm {
                     if self
                         .write_feature(|store| store.hide_feature(&key, true))
@@ -461,18 +505,21 @@ impl ShellWindow {
             }
             EditChange::PutBack => {
                 self.parts.key_down(ActionKey::PutBack);
+                sound::play(Moment::Land);
                 self.parts.put_back(!rm);
             }
             EditChange::Move { function, to } => {
                 self.parts.key_down(ActionKey::PutHere);
                 match self.write_feature(|store| store.move_function(&function, &to)) {
                     Ok(()) => {
+                        sound::play(Moment::Land);
                         let picture = self.features_from_store();
                         if let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) {
                             self.parts.moved(&root, picture);
                         }
                     }
                     Err(sentence) => {
+                        sound::play(Moment::Error);
                         self.parts.put_back(!rm);
                         self.parts.edit.refuse(&sentence);
                     }
@@ -554,9 +601,18 @@ impl ShellWindow {
         PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
-    /// A key of the action row goes down: its cap goes down at once, and
-    /// its action runs when the cap is down.
+    /// A button is pressed, by its key or by a click: it goes down at once,
+    /// and its action runs when it is down. One code path for both, so a
+    /// click does what the key does. Its sound plays as the button goes
+    /// down, not when the action runs a moment later. An action that
+    /// cannot be done shakes its button and plays the "cannot" sound.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        if !self.parts.can_press(key) {
+            self.parts.button_cannot(key);
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
         let fresh = self.parts.key_down(key);
         // A step along the way runs at once, also while the key is held:
         // the step has motion of its own.
@@ -567,14 +623,17 @@ impl ShellWindow {
         if !fresh {
             return;
         }
+        sound::play(key.sound());
         cx.notify();
         if platform::reduce_motion_enabled() {
-            self.run_action(key, cx);
+            sound::already_heard(|| self.run_action(key, cx));
             return;
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS_DOWN).await;
-            let _ = this.update(cx, |view, cx| view.run_action(key, cx));
+            let _ = this.update(cx, |view, cx| {
+                sound::already_heard(|| view.run_action(key, cx));
+            });
         })
         .detach();
     }
@@ -649,7 +708,10 @@ impl ShellWindow {
             }
             ActionKey::Next | ActionKey::Back => {
                 if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                    sound::play(Moment::WalkStep);
                     cx.notify();
+                } else {
+                    sound::play(Moment::Cannot);
                 }
             }
             ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
@@ -657,7 +719,7 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
-            ActionKey::NextRequest => {
+            ActionKey::NextRequest | ActionKey::NextCommand => {
                 if self.parts.go_to_next_request() {
                     cx.notify();
                 }

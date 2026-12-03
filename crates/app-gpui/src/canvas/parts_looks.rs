@@ -447,9 +447,26 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
         .filter_map(|op| {
             let stays = matches!(
                 op,
-                DrawOp::Key { .. }
+                DrawOp::Button { .. }
+                    | DrawOp::Polygon {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Line {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
+                    | DrawOp::Rect {
+                        what: Thing::KeyLens(_),
+                        ..
+                    }
                     | DrawOp::Text {
-                        what: Thing::TopLine | Thing::Mark | Thing::LeftOut | Thing::KeyWords(_),
+                        what: Thing::TopLine
+                            | Thing::Mark
+                            | Thing::LeftOut
+                            | Thing::KeyWords(_)
+                            | Thing::KeyHint(_)
+                            | Thing::PointerHint,
                         ..
                     }
             );
@@ -542,7 +559,7 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     halo: halo.map(|h| h.opacity(k)),
                     what,
                 },
-                key @ DrawOp::Key { .. } => key,
+                button @ DrawOp::Button { .. } => button,
             })
         })
         .collect()
@@ -1106,6 +1123,34 @@ mod tests {
     }
 
     #[test]
+    fn the_buttons_of_every_look_are_where_they_are_drawn_and_none_overlap() {
+        use crate::canvas::parts_buttons::button_faults;
+        let mut buttons = 0;
+        let mut faults = Vec::new();
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                for size in SIZES {
+                    let frame = shown(picture, size);
+                    buttons += frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op, DrawOp::Button { .. }))
+                        .count();
+                    faults.extend(button_faults(
+                        &frame.hits,
+                        &frame.ops,
+                        size,
+                        colors().canvas,
+                        &format!("{project:?} in {look} at {}", size.0),
+                    ));
+                }
+            }
+        }
+        assert!(buttons >= 20, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    #[test]
     fn floor_names_stand_in_one_column_beside_the_building() {
         for (project, picture) in all("building") {
             for size in SIZES {
@@ -1136,7 +1181,10 @@ mod tests {
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        DrawOp::Polygon { points, .. } => {
+                        // (Not the glass of the buttons.)
+                        DrawOp::Polygon { points, what, .. }
+                            if !matches!(what, Thing::KeyLens(_)) =>
+                        {
                             points.iter().map(|p| p.x).reduce(f32::min)
                         }
                         _ => None,
@@ -1606,7 +1654,12 @@ mod tests {
         let later = fading(frame.ops.clone(), LOOK_FADE + 0.1);
         assert!(later.iter().all(|op| matches!(
             op.what(),
-            Thing::TopLine | Thing::Mark | Thing::Key(_) | Thing::KeyWords(_)
+            Thing::TopLine
+                | Thing::Mark
+                | Thing::Key(_)
+                | Thing::KeyWords(_)
+                | Thing::KeyLens(_)
+                | Thing::KeyHint(_)
         )));
         assert!(!later.is_empty());
         assert!(fading(frame.ops, LOOK_CHANGE).is_empty());

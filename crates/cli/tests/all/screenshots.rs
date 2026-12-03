@@ -154,3 +154,54 @@ fn a_wrong_function_name_gets_the_nearest_real_names() {
     assert!(said.contains("`und query def <name>`"), "{said}");
     let _ = fs::remove_dir_all(root.parent().unwrap());
 }
+
+#[test]
+fn a_fresh_scan_marks_the_old_screenshots_and_a_later_scan_removes_them() {
+    let (root, settings) = project("sweep");
+    fs::write(root.join("shot.png"), png()).unwrap();
+    let added = und(
+        &root,
+        &settings,
+        &["screenshot", "add", "shot.png", "--at", "createScan"],
+    );
+    assert!(added.status.success(), "{}", text(&added.stderr));
+    let screens = settings.join("screens");
+    let old: Vec<PathBuf> = fs::read_dir(&screens)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(old.len(), 1);
+
+    let fresh = und(&root, &settings, &["scan", "--fresh"]);
+    assert!(fresh.status.success(), "{}", text(&fresh.stderr));
+    assert!(!text(&fresh.stdout).contains("und removed"));
+    let list = settings.join("screens.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&list).unwrap()).unwrap();
+    let id = old[0].file_name().unwrap().to_str().unwrap().to_string();
+    let folders = json["maps"][&id]["folders"].as_object_mut().unwrap();
+    assert_eq!(folders.len(), 1);
+    let place = folders.values_mut().next().unwrap();
+    assert!(place["retired"].is_i64(), "{json}");
+    // The old screenshots stay for now.
+    assert!(old[0].is_dir());
+
+    // 31 days later, as far as the list knows.
+    let month = 31 * 24 * 60 * 60 * 1000;
+    let retired = place["retired"].as_i64().unwrap() - month;
+    place["retired"] = retired.into();
+    json["last_sweep"] = 0.into();
+    fs::write(&list, json.to_string()).unwrap();
+    let later = und(&root, &settings, &["scan"]);
+    assert!(later.status.success(), "{}", text(&later.stderr));
+    let out = text(&later.stdout);
+    assert!(
+        out.contains("\nund removed 1 stored screenshot of an older map of "),
+        "{out}"
+    );
+    assert!(
+        out.ends_with(", which `und scan --fresh` replaced 31 days ago\n"),
+        "{out}"
+    );
+    assert!(!old[0].exists());
+}

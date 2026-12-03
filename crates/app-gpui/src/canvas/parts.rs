@@ -17,9 +17,11 @@ use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
+use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
@@ -33,8 +35,8 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
-/// A key's action runs when its cap has gone down: the down stroke of
-/// `motion::keycap_press`.
+/// A button's action runs when it has gone down: the down stroke of a
+/// press (`anim::button`).
 pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
 /// The picture of one project: its layout, its words, and the way of
@@ -383,6 +385,14 @@ pub struct ModeNow {
     /// fitted to all at once.
     pub held: Option<Vec<Rc<PartsPicture>>>,
     pub carrying: bool,
+    /// What the pointer is doing to each button it touched lately.
+    pub buttons: Vec<(ActionKey, ButtonBeat)>,
+    /// The feature the pointer is on (`PartsState::hover_feature`).
+    pub hover_feature: Option<usize>,
+    /// How far its buttons have grown out of their drop (`None`: fully).
+    pub hover_morph: Option<f32>,
+    /// The light and the parallax (`PartsState::glass_now`).
+    pub glass: Glass,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -534,6 +544,10 @@ impl ModeNow {
                 .as_ref()
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
+            buttons: &self.buttons,
+            hover_feature: self.hover_feature,
+            hover_morph: self.hover_morph,
+            glass: self.glass,
         }
     }
 
@@ -553,8 +567,8 @@ pub struct FollowState {
     pub way: WayAt,
     pub stop: usize,
     /// When the reader came to `stop`.
-    step_at: Instant,
-    came_from: Option<usize>,
+    pub(crate) step_at: Instant,
+    pub(crate) came_from: Option<usize>,
     /// The camera before following began, to go back to.
     camera_before: StackCamera,
     /// When following began.
@@ -567,6 +581,38 @@ struct Follow {
     x: Spring,
     y: Spring,
 }
+
+/// How the light on the glass and its parallax trail the pointer.
+#[derive(Default)]
+struct GlassSmooth {
+    at: Pt,
+    presence: f32,
+    parallax: Pt,
+    last: Option<Instant>,
+}
+
+/// The two buttons of a hovered feature growing out of one drop of glass,
+/// and merging back into it when the pointer leaves.
+#[derive(Default)]
+struct MorphState {
+    /// The feature whose buttons they are while they show.
+    feature: Option<usize>,
+    /// Whether they grow (the pointer is on the name) or shrink back.
+    entering: bool,
+    /// When that began, in `PartsState::now_ms`, and how far they had
+    /// grown then.
+    since: Ms,
+    from: f32,
+}
+
+/// How long the buttons of a hovered name stay after the pointer left
+/// their corridor.
+const HOVER_GRACE: Duration = Duration::from_millis(300);
+/// How long the buttons take to grow out of the drop and back.
+const MORPH_MS: f32 = 260.0;
+/// How the light trails the pointer, and the parallax (seconds).
+const LIGHT_TRAIL: f32 = 0.12;
+const PARALLAX_TRAIL: f32 = 0.2;
 
 /// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
@@ -582,6 +628,11 @@ pub struct PartsMemo {
     pub following: bool,
     /// The size of the picture in the last frame.
     pub room: Option<(f32, f32)>,
+    /// The actions of the last frame that could not be done: their
+    /// buttons were dim.
+    pub cannot: Vec<ActionKey>,
+    /// The corridor of the feature hovered in the last frame (`Frame::hover_hull`).
+    pub hover_hull: Option<(usize, Bounds<f32>)>,
 }
 
 impl PartsMemo {
@@ -674,12 +725,34 @@ pub struct PartsState {
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
+    /// What the mouse button went down on. A click does what it was
+    /// pressed on, also when the picture moved before it was let go (a
+    /// panel sliding in or a glide).
+    pressed_on: Option<Target>,
     /// The pointer over the picture, in window coordinates.
     pub pointer: Option<Point<Pixels>>,
     /// What the pointer was on at the last move.
     pub pointed: Option<Target>,
+    /// The feature the pointer last pointed at by its name; kept while it
+    /// moves onto the buttons beside the name.
+    pub hover_feature: Option<usize>,
     /// A key that went down, and when.
     pub press: Option<(ActionKey, Instant)>,
+    /// What the pointer does to the buttons: on, down, up, and the ones
+    /// that could not do their action.
+    buttons: ButtonTracker<ActionKey>,
+    /// Where the tracker's clock starts.
+    clock: Instant,
+    /// The light and the parallax as they trail the pointer.
+    glass_state: RefCell<GlassSmooth>,
+    /// How far the buttons of the hovered feature have grown from their
+    /// drop.
+    morph_state: RefCell<MorphState>,
+    /// `true` while either still moves, after the last frame.
+    glass_moves: Cell<bool>,
+    /// Since when the pointer has been outside the corridor of the
+    /// hovered feature (`hover_active`).
+    hover_out: Cell<Option<Instant>>,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
@@ -747,9 +820,17 @@ impl PartsState {
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
+            pressed_on: None,
             pointer: None,
             pointed: None,
+            hover_feature: None,
             press: None,
+            buttons: ButtonTracker::new(),
+            clock: Instant::now(),
+            glass_state: RefCell::new(GlassSmooth::default()),
+            morph_state: RefCell::new(MorphState::default()),
+            glass_moves: Cell::new(false),
+            hover_out: Cell::new(None),
             memo: Rc::new(RefCell::new(PartsMemo::default())),
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
@@ -788,6 +869,7 @@ impl PartsState {
         self.pointer = None;
         self.pointed = None;
         self.press = None;
+        self.buttons = ButtonTracker::new();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -885,6 +967,7 @@ impl PartsState {
         }
         let shown = self.shown_features();
         let was_carrying = self.edit.carrying();
+        let before = self.edit.clone();
         let answer = crate::canvas::parts_edit::key(&mut self.edit, &shown, key);
         match (was_carrying, self.edit.carrying()) {
             (false, true) => {
@@ -897,7 +980,13 @@ impl PartsState {
             (true, false) if answer == Answer::Took => self.land(),
             _ => {}
         }
+        edit_sound(&before, &self.edit, &answer, key);
         answer
+    }
+
+    /// `true` once the picture began to build itself on screen.
+    pub fn has_begun(&self) -> bool {
+        self.shown_since.get().is_some()
     }
 
     fn land(&mut self) {
@@ -1096,7 +1185,7 @@ impl PartsState {
         since.elapsed().as_secs_f32()
     }
 
-    /// The pressed key and seconds since it went down, while its cap
+    /// The pressed key and seconds since it went down, while its button
     /// still moves.
     pub fn press_now(&self) -> Option<(ActionKey, f32)> {
         self.press
@@ -1115,6 +1204,8 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
+        let buttons = self.buttons.moving(self.now_ms());
+        let glass = self.glass_moves.get();
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
                 && follow.came_from.is_some()
@@ -1123,6 +1214,8 @@ impl PartsState {
         build
             || idle
             || press
+            || buttons
+            || glass
             || step
             || self.reframe_share().is_some()
             || self.glide_running()
@@ -1381,10 +1474,14 @@ impl PartsState {
     }
 
     /// The bridge of the request after the followed one, while the
-    /// requests are followed one after the other.
+    /// requests are followed one after the other; on a command-line
+    /// tool's picture, of the command after the followed one.
     pub fn next_request(&self) -> Option<usize> {
-        let follow = self.follow.filter(|_| self.tour)?;
         let (_, picture) = self.picture.as_ref()?;
+        // On a command-line tool's picture, each command leads to the next.
+        let follow = self
+            .follow
+            .filter(|_| self.tour || picture.commands.is_some())?;
         let WayAt::Request(bridge) = follow.way else {
             return None;
         };
@@ -1582,6 +1679,11 @@ impl PartsState {
     /// What is chosen now, for the painter: it holds no borrow, so it can
     /// go into the paint step.
     pub fn mode_now(&self) -> ModeNow {
+        // The light first: it says whether anything still moves.
+        let glass = self.glass_now();
+        // The feature the pointer is on, or travelling to the buttons of.
+        let on = self.hover_active();
+        let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
             selected: self.selected,
             by_feature: self.by_feature,
@@ -1621,7 +1723,201 @@ impl PartsState {
                 })
                 .filter(|pictures| !pictures.is_empty()),
             carrying: self.edit.carrying(),
+            buttons: self
+                .buttons
+                .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            hover_feature,
+            hover_morph,
+            glass,
         }
+    }
+
+    /// The light and the parallax now: the pointer's place trails the
+    /// pointer over about 120 ms and the parallax over 200 ms. With
+    /// Motion: Less the light stays at rest and nothing moves.
+    pub fn glass_now(&self) -> Glass {
+        let reduce = crate::platform::reduce_motion_enabled();
+        let mut st = self.glass_state.borrow_mut();
+        let now = Instant::now();
+        let dt = st
+            .last
+            .map_or(1.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
+        st.last = Some(now);
+        let memo = self.memo.borrow();
+        let origin = memo.origin.unwrap_or(point(0.0, 0.0));
+        let room = memo.room.unwrap_or((1424.0, 838.0));
+        let target = self
+            .pointer
+            .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y));
+        let k = |tau: f32| 1.0 - (-dt / tau).exp();
+        let was = st.presence;
+        let want = if target.is_some() && !reduce {
+            1.0
+        } else {
+            0.0
+        };
+        if let Some(t) = target {
+            // The light is not carried across the picture from the last
+            // place when the pointer comes back: it starts there.
+            st.at = if was < 0.02 {
+                t
+            } else {
+                point(
+                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL),
+                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL),
+                )
+            };
+        }
+        st.presence += (want - st.presence) * k(LIGHT_TRAIL);
+        let aim = match target {
+            Some(t) if !reduce => point(
+                -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
+                -((t.y - room.1 / 2.0) / (room.1 / 2.0)).clamp(-1.0, 1.0),
+            ),
+            _ => point(0.0, 0.0),
+        };
+        st.parallax = point(
+            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL),
+            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL),
+        );
+        let moving = !reduce
+            && ((st.presence - want).abs() > 0.01
+                || (st.parallax.x - aim.x).abs() > 0.002
+                || (st.parallax.y - aim.y).abs() > 0.002
+                || target.is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 0.3));
+        self.glass_moves.set(moving);
+        Glass {
+            at: st.at,
+            presence: if reduce { 0.0 } else { st.presence },
+            parallax: if reduce { point(0.0, 0.0) } else { st.parallax },
+        }
+    }
+
+    /// The feature the pointer is on, on its buttons, or in the corridor
+    /// between them (its name, the gap and the buttons together): it stays
+    /// the hovered one for `HOVER_GRACE` after the pointer left the
+    /// corridor, so the buttons are still there when the pointer reaches
+    /// them.
+    fn hover_active(&self) -> Option<usize> {
+        let g = self.hover_feature?;
+        let inside = matches!(
+            self.pointed,
+            Some(Target::Feature(_) | Target::Key(ActionKey::Rename | ActionKey::Hide))
+        ) || {
+            let memo = self.memo.borrow();
+            match (self.pointer, memo.origin, memo.hover_hull) {
+                (Some(p), Some(origin), Some((hg, hull))) if hg == g => {
+                    let (x, y) = (f32::from(p.x) - origin.x, f32::from(p.y) - origin.y);
+                    x >= hull.origin.x
+                        && x <= hull.origin.x + hull.size.width
+                        && y >= hull.origin.y
+                        && y <= hull.origin.y + hull.size.height
+                }
+                _ => false,
+            }
+        };
+        if inside {
+            self.hover_out.set(None);
+            return Some(g);
+        }
+        let since = self.hover_out.get().unwrap_or_else(|| {
+            let now = Instant::now();
+            self.hover_out.set(Some(now));
+            now
+        });
+        let waiting = since.elapsed() < HOVER_GRACE;
+        if waiting {
+            self.glass_moves.set(true);
+        }
+        waiting.then_some(g)
+    }
+
+    /// The feature whose buttons show beside its name now, and how far
+    /// they have grown out of their drop of glass (`None`: they stand
+    /// there). They grow with a spring when the pointer comes onto the
+    /// name and merge back when it leaves.
+    fn morph_now(&self, on: Option<usize>) -> (Option<usize>, Option<f32>) {
+        if crate::platform::reduce_motion_enabled() {
+            return (on, None);
+        }
+        let now = self.now_ms();
+        let mut st = self.morph_state.borrow_mut();
+        let value = |st: &MorphState| -> f32 {
+            let x = ((now - st.since) as f32 / MORPH_MS).max(0.0);
+            if st.entering {
+                if x >= 1.0 {
+                    1.0
+                } else {
+                    // A spring: it goes a little past 1 once, then settles.
+                    st.from
+                        + (1.0 - st.from)
+                            * (1.0 - (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x))
+                }
+            } else {
+                st.from * (1.0 - ease_out_cubic(x))
+            }
+        };
+        let current = if st.feature.is_some() {
+            value(&st)
+        } else {
+            0.0
+        };
+        match (on, st.feature) {
+            (Some(g), feature) if feature != Some(g) || !st.entering => {
+                st.from = if feature == Some(g) { current } else { 0.0 };
+                st.feature = Some(g);
+                st.entering = true;
+                st.since = now;
+            }
+            (None, Some(_)) if st.entering => {
+                st.from = current;
+                st.entering = false;
+                st.since = now;
+            }
+            _ => {}
+        }
+        let current = if st.feature.is_some() {
+            value(&st)
+        } else {
+            0.0
+        };
+        let settled_in = st.entering && (now - st.since) as f32 >= MORPH_MS;
+        let settled_out = !st.entering && (now - st.since) as f32 >= MORPH_MS;
+        if settled_out {
+            st.feature = None;
+        }
+        let animating = st.feature.is_some() && !settled_in;
+        self.glass_moves.set(self.glass_moves.get() || animating);
+        (st.feature, animating.then_some(current))
+    }
+
+    /// The tracker's clock, in milliseconds.
+    fn now_ms(&self) -> Ms {
+        self.clock.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// The action whose button is at this place of the window.
+    fn button_at(&self, position: Point<Pixels>) -> Option<ActionKey> {
+        match self.target_at(position) {
+            Some(Target::Key(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// `false` for an action whose button was dim in the last frame.
+    pub fn can_press(&self, key: ActionKey) -> bool {
+        !self.memo.borrow().cannot.contains(&key)
+    }
+
+    /// An action could not be done: its button shakes and dims.
+    pub fn button_cannot(&mut self, key: ActionKey) {
+        let now = self.now_ms();
+        self.buttons.cannot_do(key, now);
+    }
+
+    /// `true` while the pointer is on a button.
+    pub fn over_button(&self) -> bool {
+        matches!(self.pointed, Some(Target::Key(_)))
     }
 
     /// How far a glide that began at `began` has come, 0 to 1, before
@@ -1705,7 +2001,12 @@ impl PartsState {
             return Some(hit.target);
         }
         let (_, picture) = self.picture.as_ref()?;
-        match memo.view?.item_at(&picture.scene, at)? {
+        // The scene that is drawn: the picture by feature's while it shows.
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        match memo.view?.item_at(scene, at)? {
             und_core::layout_parts::PartsItem::Block(block) => Some(Target::Block(block)),
             und_core::layout_parts::PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
             _ => None,
@@ -1714,6 +2015,13 @@ impl PartsState {
 
     pub fn press_at(&mut self, position: Point<Pixels>) {
         self.drag = Some((position, position, false));
+        self.pressed_on = self.target_at(position);
+        // A button goes down under the mouse button; one that cannot do
+        // its action does not sink (a click on it shakes it).
+        let (over, now) = (self.button_at(position), self.now_ms());
+        let cannot = self.memo.borrow().cannot.clone();
+        self.buttons
+            .mouse_down(over, now, |key| !cannot.contains(&key));
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -1726,7 +2034,28 @@ impl PartsState {
             let under = self.target_at(position);
             let changed = under != self.pointed;
             self.pointed = under;
-            return changed;
+            // On a name or on its buttons the feature is the hovered one;
+            // anywhere else it stays until the pointer has been out of its
+            // corridor for `HOVER_GRACE` (`hover_active`).
+            if let Some(Target::Feature(g)) = under {
+                self.hover_feature = Some(g);
+            }
+            if matches!(
+                under,
+                Some(Target::Feature(_) | Target::Key(ActionKey::Rename | ActionKey::Hide))
+            ) {
+                self.hover_out.set(None);
+            }
+            let over = match under {
+                Some(Target::Key(key)) => Some(key),
+                _ => None,
+            };
+            let now = self.now_ms();
+            let rm = crate::platform::reduce_motion_enabled();
+            // Pointing at a button, or leaving it, starts its light.
+            let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
+            // The light and the parallax follow the pointer.
+            return changed || lights || self.buttons.moving(now) || !rm;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -1758,13 +2087,21 @@ impl PartsState {
     /// The pointer left the picture.
     pub fn pointer_left(&mut self) -> bool {
         self.pointer = None;
-        self.pointed.take().is_some()
+        let now = self.now_ms();
+        let rm = crate::platform::reduce_motion_enabled();
+        self.buttons.pointer_moved(None, now, rm);
+        self.pointed.take().is_some() || self.buttons.moving(now)
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
+        let (over, now) = (self.button_at(position), self.now_ms());
+        self.buttons.mouse_up(over, now);
         match self.drag.take() {
-            Some((_, _, false)) => PartsClick::Target(self.target_at(position)),
-            _ => PartsClick::Drag,
+            Some((_, _, false)) => PartsClick::Target(self.pressed_on.take()),
+            _ => {
+                self.pressed_on = None;
+                PartsClick::Drag
+            }
         }
     }
 
@@ -2150,6 +2487,39 @@ pub(crate) mod sample {
     }
 }
 
+/// The sound of a key on the picture by feature, from what it changed:
+/// a block lifted, carried, put down in place; a name begun; another
+/// feature or block chosen; or a list that has no more.
+pub(crate) fn edit_sound(
+    before: &crate::canvas::parts_edit::FeatureEdit,
+    after: &crate::canvas::parts_edit::FeatureEdit,
+    answer: &crate::canvas::parts_edit::Answer,
+    key: crate::canvas::parts_edit::EditKey,
+) {
+    use crate::canvas::parts_edit::{Answer, EditKey};
+    use crate::sound::{play, Moment};
+    let moment = match (before.carrying(), after.carrying()) {
+        (false, true) => Some(Moment::Lift),
+        (true, false) if *answer == Answer::Took => Some(Moment::Land),
+        (true, true) if before.carry != after.carry => Some(Moment::Carry),
+        (true, _) => None,
+        (false, false) if !before.typing() && after.typing() => Some(Moment::Press),
+        (false, false) if before.selected != after.selected || before.block != after.block => {
+            Some(Moment::Select)
+        }
+        (false, false) => None,
+    };
+    let moves = matches!(
+        key,
+        EditKey::Up | EditKey::Down | EditKey::Left | EditKey::Right
+    );
+    match moment {
+        Some(moment) => play(moment),
+        None if *answer == Answer::Took && moves && !after.typing() => play(Moment::Cannot),
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2246,6 +2616,41 @@ mod tests {
     }
 
     #[test]
+    fn a_click_does_what_it_was_pressed_on_also_when_the_picture_moved_before_it_was_let_go() {
+        use crate::canvas::parts_frame::Hit;
+        let hit = |target| Hit {
+            target,
+            area: gpui::Bounds {
+                origin: gpui::point(90.0, 90.0),
+                size: gpui::size(60.0, 40.0),
+            },
+            group: 0,
+        };
+        let (first, second) = (Target::Bridge(0), Target::Bridge(1));
+        let mut state = PartsState::new();
+        {
+            let mut memo = state.memo.borrow_mut();
+            memo.origin = Some(gpui::point(0.0, 0.0));
+            memo.hits = vec![hit(first)];
+        }
+        let at = gpui::point(gpui::px(110.0), gpui::px(105.0));
+        state.press_at(at);
+        // A panel slides in, and another thing is under the pointer now.
+        state.memo.borrow_mut().hits = vec![hit(second)];
+        assert_eq!(state.target_at(at), Some(second));
+        assert_eq!(
+            state.release(at),
+            PartsClick::Target(Some(first)),
+            "the click is on what the mouse button went down on"
+        );
+        // A press on nothing is a click on nothing.
+        state.memo.borrow_mut().hits.clear();
+        state.press_at(at);
+        state.memo.borrow_mut().hits = vec![hit(second)];
+        assert_eq!(state.release(at), PartsClick::Target(None));
+    }
+
+    #[test]
     fn a_tour_follows_the_requests_one_after_the_other() {
         let (root, picture) = sample::picture("tour");
         let ways: Vec<usize> = (0..picture.ways.len())
@@ -2301,7 +2706,7 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::Key {
+                DrawOp::Button {
                     what: Thing::Key(key),
                     ..
                 } => Some(*key),
@@ -2318,13 +2723,13 @@ mod tests {
         assert!(state.start_tour());
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::NextRequest, ActionKey::Back]
+            [ActionKey::Back, ActionKey::NextRequest]
         );
-        assert_eq!(ActionKey::NextRequest.words(), "next request");
+        assert_eq!(ActionKey::NextRequest.words(), "Next request");
         while state.go_to_next_request() {}
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::Done, ActionKey::Back]
+            [ActionKey::Back, ActionKey::Done]
         );
     }
 
@@ -2426,6 +2831,70 @@ mod feature_screens {
         }
     }
 
+    /// Every point of the picture by feature, at both window sizes, finds
+    /// a block of the scene drawn or nothing, and a click there never
+    /// fails.
+    #[test]
+    fn a_point_on_the_picture_by_feature_finds_a_block_of_that_picture() {
+        let (_, picture) = picture();
+        let features = picture.features.as_ref().unwrap();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        for room in [(1280.0_f32, 800.0_f32), (1424.0, 838.0)] {
+            let mut state = state();
+            assert!(state.show_by_feature());
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(picture);
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(picture, room.0, true),
+                },
+                &measure,
+            );
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                point(0.0, 0.0),
+                true,
+                room,
+                0.0,
+            );
+            let mut blocks = 0;
+            for y in (0..room.1 as u32).step_by(4) {
+                for x in (0..room.0 as u32).step_by(4) {
+                    let at = point(gpui::px(x as f32), gpui::px(y as f32));
+                    let target = state.target_at(at);
+                    if let Some(Target::Block(block)) = target {
+                        blocks += 1;
+                        assert!(
+                            features
+                                .scene
+                                .grounds
+                                .get(block.ground)
+                                .and_then(|ground| ground.slabs.get(block.slab))
+                                .and_then(|slab| slab.blocks.get(block.block))
+                                .is_some(),
+                            "{x},{y} in {room:?}: {block:?} is not on the picture by feature"
+                        );
+                    }
+                    state.click_feature(target);
+                }
+            }
+            assert!(blocks > 0, "some points are on blocks");
+        }
+    }
+
     #[test]
     fn way_one_shows_the_project_by_what_it_does() {
         let (_, picture) = picture();
@@ -2448,7 +2917,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "walk me through uploading a video show the exact picture"
+            "How it works Exact picture"
         );
         assert!(frame
             .ops
@@ -2479,10 +2948,7 @@ mod feature_screens {
             .iter()
             .any(|op| matches!(op.what(), Thing::FeatureName(_))));
         let keys = texts(&exact.ops, |what| matches!(what, Thing::KeyWords(_)));
-        assert!(
-            keys.starts_with("follow one request show what it does"),
-            "{keys}"
-        );
+        assert!(keys.starts_with("See what happens What it does"), "{keys}");
         assert!(run(&mut state, "e"));
         assert!(state.shows_by_feature());
         let back = frame(&state, picture);
@@ -2525,9 +2991,25 @@ mod feature_screens {
             .count();
         assert_eq!(flags.len(), standing);
         assert!(standing >= 5, "{standing} stops stand on the picture");
+        // Next and back are marks, so only "got it" has words.
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "next back got it"
+            "Got it"
+        );
+        let buttons: Vec<ActionKey> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Button {
+                    what: Thing::Key(key),
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            buttons,
+            [ActionKey::Back, ActionKey::Next, ActionKey::GotIt]
         );
 
         // The panel at the server's stop: the agent's sentence, the mark,

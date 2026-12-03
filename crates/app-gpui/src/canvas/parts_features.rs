@@ -21,8 +21,8 @@ use und_core::explain::{Explained, NoteKind as SaidKind};
 use und_core::layout_parts::{BlockRef, Box3, GroundSide, PartsScene, BRIDGE_WIDTH};
 use und_core::view::GraphIndex;
 
-use crate::canvas::draw::key::Faces;
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::draw::Faces;
 use crate::canvas::parts_follow::{faces_for, Look, StopOn};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
@@ -1533,7 +1533,7 @@ mod tests {
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["show the exact picture"]
+            ["Exact picture"]
         );
     }
 
@@ -2286,7 +2286,7 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::Update, ActionKey::Later]);
         assert_eq!(
             joined(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "update it later"
+            "Update it Later"
         );
         assert_eq!(
             joined(&frame, |what| what == Thing::KeyTail(ActionKey::Update)),

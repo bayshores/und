@@ -125,11 +125,13 @@ jobs:
       # No debug info: the tests do not need it, and the saved build of
       # GPUI and its libraries is much smaller without it.
       CARGO_PROFILE_DEV_DEBUG: 0
-      # The system libraries GPUI builds against.
+      # The system libraries GPUI builds against, and ALSA for the app's
+      # sounds (rodio's cpal).
       GPUI_PACKAGES: >-
         libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev
         libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
-        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev pkg-config
+        libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+        pkg-config
     steps:
       - uses: actions/checkout@v4
       # Downloading the packages took 8 seconds from a fast mirror and up
@@ -153,9 +155,19 @@ jobs:
           restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
+          installed=no
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
-            sudo dpkg -i ~/gpui-debs/*.deb
-          else
+            # The kept packages can include newer versions of packages the
+            # image already has (apt upgraded them for a library). apt, not
+            # dpkg, installs them in the order their dependencies need.
+            # (Not --no-download: apt counts copying a local file as one.)
+            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
+              installed=yes
+            else
+              echo "::warning::The kept packages did not install; downloading them instead."
+            fi
+          fi
+          if [ "$installed" = no ]; then
             # apt takes a kept package when its version is still the one
             # to install, and downloads the others.
             mkdir -p ~/gpui-debs/partial

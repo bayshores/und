@@ -18,6 +18,8 @@ futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 notify = "9"
 plist = "1"
+# Plays the app's sounds (#312). Only playback: no decoders, no files.
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tree-sitter = "0.27"
