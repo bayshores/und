@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 
 /// The sentence und says about a database that someone else made.
 pub const FOREIGN_MAP: &str =
-    "someone else made the map in this project, so und shows it without their summaries, pins or agent trail";
+    "someone else made the map in this project, so und shows it without their descriptions, pins or agent trail";
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
@@ -60,7 +60,7 @@ impl std::error::Error for NotYours {}
 
 /// The sentence und says when a project's `.und` folder, or a file in it,
 /// is a link to another place.
-pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link to another place, so und did not open the map. delete the .und folder, then run `und scan`";
+pub const LINKED_MAP: &str = "the .und folder of this project, or a file in it, is a link (a shortcut) to another place, so und did not open the map. delete the .und folder, then run `und scan`";
 
 /// The error of opening a map through a link (`LINKED_MAP`). Nothing was
 /// written.
@@ -100,7 +100,7 @@ impl std::fmt::Display for NoKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "und keeps a key in {} to tell your maps from other people's. it could not use that key because {}. und opens no map until that is fixed",
+            "und keeps a key in {} to tell your maps from other people's maps. it could not use that key because {}. und opens no map until that is fixed",
             self.folder.display(),
             self.reason
         )

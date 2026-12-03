@@ -37,8 +37,7 @@ pub enum QueryKind {
     Imports,
     /// Which files import this file?
     Importers,
-    /// Everything known about it in one answer: what it is, its
-    /// description, what it uses and what uses it.
+    /// Everything the map knows about it, in one answer.
     About,
 }
 
@@ -56,7 +55,7 @@ pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
 pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     let nodes = store.find_nodes(name)?;
     if nodes.is_empty() {
-        bail!("nothing in the map is called `{name}`");
+        bail!("nothing on the map is called `{name}`");
     }
     if matches!(what, QueryKind::About) {
         return about_text(store, &nodes);
@@ -65,12 +64,27 @@ pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> 
     for node in &nodes {
         let text = match what {
             QueryKind::Def => format!("{}\n", describe(node)),
-            QueryKind::Callers => edges_text(&store.edges_into(&node.id, "calls")?, node, true),
-            QueryKind::Callees => edges_text(&store.edges_out_of(&node.id, "calls")?, node, false),
-            QueryKind::Imports => {
-                edges_text(&store.edges_out_of(&node.id, "imports")?, node, false)
+            QueryKind::Callers => {
+                edges_text(&store.edges_into(&node.id, "calls")?, node, true, "callers")
             }
-            QueryKind::Importers => edges_text(&store.edges_into(&node.id, "imports")?, node, true),
+            QueryKind::Callees => edges_text(
+                &store.edges_out_of(&node.id, "calls")?,
+                node,
+                false,
+                "calls",
+            ),
+            QueryKind::Imports => edges_text(
+                &store.edges_out_of(&node.id, "imports")?,
+                node,
+                false,
+                "imports",
+            ),
+            QueryKind::Importers => edges_text(
+                &store.edges_into(&node.id, "imports")?,
+                node,
+                true,
+                "importers",
+            ),
             QueryKind::About => String::new(),
         };
         out.push_str(&text);
@@ -114,7 +128,7 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
     if pack.words.is_empty() && pack.files.is_empty() {
         say!(
             out,
-            "This task has no word to look for. Name what the work is about, for example \"fix the login redirect\"."
+            "This task has no words to search for. Name what the work is about, for example \"fix the login redirect\"."
         );
         return out;
     }
@@ -136,7 +150,7 @@ pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
         return out;
     }
     let heading = if pack.words.is_empty() {
-        "This task has no word to look for. The files pinned as starting points, and what they link to:"
+        "This task has no words to search for. The files pinned as starting points, and what they link to:"
             .to_string()
     } else {
         format!("For \"{}\", most relevant first:", pack.task)
@@ -364,19 +378,20 @@ pub fn describe(node: &Node) -> String {
     format!("{kind:<10} {location:<40} {}  {signature}", node.id)
 }
 
-pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool) -> String {
+/// The links of `node`, one per line. `what` names them in the first
+/// line: "callers", "calls", "imports" or "importers".
+pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool, what: &str) -> String {
     let mut out = String::new();
-    say!(
-        out,
-        "{} ({} {}):",
-        node.id,
-        edges.len(),
-        if incoming { "incoming" } else { "outgoing" }
-    );
+    say!(out, "{} ({} {what}):", node.id, edges.len());
     for edge in edges {
         let other = if incoming { &edge.src } else { &edge.dst };
-        let line = edge.line.map(|l| format!(" line {l}")).unwrap_or_default();
-        say!(out, "  {other}  [{}{line}]", edge.confidence);
+        let line = edge.line.map(|l| format!(", line {l}")).unwrap_or_default();
+        // The map stores `inferred`; people read the word `likely`.
+        let confidence = match edge.confidence.as_str() {
+            "inferred" => "likely",
+            word => word,
+        };
+        say!(out, "  {other}  [{confidence}{line}]");
     }
     out
 }

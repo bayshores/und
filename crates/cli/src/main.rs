@@ -30,7 +30,7 @@ use und_server::{ServeOptions, Server};
 #[command(
     name = "und",
     version,
-    about = "Understand a codebase: scan it into an exact map, read from the code itself."
+    about = "Scan a project into an exact map, read from the code. Then ask the map questions, or look at it in your browser."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,7 +44,7 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Keep the map in this file instead of <path>/.und/graph.db.
+        /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
         /// Ignore the cache and read every file again.
@@ -53,12 +53,13 @@ enum Command {
         /// Also print one line per source file.
         #[arg(long)]
         files: bool,
-        /// Also print every reference that was not linked although the
-        /// project defines that name. Useful for finding gaps.
+        /// Also list every name the code uses that und could not connect to
+        /// its definition, although the project defines that name. Useful
+        /// for finding gaps in the map.
         #[arg(long)]
         unlinked: bool,
-        /// Delete the map that came with the project and make your own.
-        /// Use it when someone else made the map.
+        /// Delete the map that someone else made for this project, and make
+        /// your own. Use it when und says someone else made the map.
         #[arg(long)]
         fresh: bool,
     },
@@ -70,7 +71,8 @@ enum Command {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
-        /// The port to listen on. Defaults to 4310, or a free one.
+        /// The port to listen on. Defaults to 4310. If that port is busy,
+        /// und uses a free one.
         #[arg(long)]
         port: Option<u16>,
         /// Do not open the browser.
@@ -94,8 +96,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show which files still have no description, and what it would cost
-    /// an AI to write them. Spends nothing itself.
+    /// Show which files still have no description, and about how many
+    /// tokens an AI would need to write them. This command spends nothing.
     EnrichPlan {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -103,22 +105,24 @@ enum Command {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Spend at most this many tokens. The most used files come first.
+        /// Plan for at most this many tokens. Files that many other files
+        /// use come first.
         #[arg(long)]
         budget: Option<usize>,
-        /// Print one work list: the text to give to an AI. Counted from 1.
+        /// Print work list number N: the text to give to an AI. Numbers
+        /// start at 1.
         #[arg(long)]
         batch: Option<usize>,
         /// Print the work list for naming the groups of files on the map.
-        /// Best after the files have descriptions.
+        /// Do this after the files have descriptions.
         #[arg(long, conflicts_with = "batch")]
         groups: bool,
         /// Print the whole plan as JSON, for other programs to read.
         #[arg(long)]
         json: bool,
     },
-    /// Store descriptions an AI wrote. Reads its JSON answer from the
-    /// keyboard input (a pipe), or from a file with --file.
+    /// Store descriptions that an AI wrote. It reads the AI's JSON answer
+    /// from standard input (a pipe), or from a file with --file.
     EnrichApply {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -130,10 +134,10 @@ enum Command {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Let your own coding agent explain the project: find its features
-    /// and the way through each one. Without a flag, shows what is stored,
-    /// which agent would run and what it would cost. Spends nothing
-    /// without --run.
+    /// Let your own coding agent explain the project: it finds the
+    /// project's features and writes a short walk through the code of each
+    /// one. Without a flag, this shows what is stored, which agent would
+    /// run and what a run would cost. Nothing is spent unless you add --run.
     Explain {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -141,11 +145,12 @@ enum Command {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
-        /// Run the agent. Shows the cost and asks first, unless --yes.
+        /// Run the agent. It shows the cost and asks first, unless you add
+        /// --yes.
         #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents"])]
         run: bool,
         /// Ask the agent again only about the features that are out of
-        /// date. Shows the cost and asks first, unless --yes.
+        /// date. It shows the cost and asks first, unless you add --yes.
         #[arg(long, group = "spend", conflicts_with_all = ["task", "answer", "agents", "json"])]
         update: bool,
         /// The agent to run: `claude` (Claude Code) or `codex` (Codex).
@@ -162,16 +167,16 @@ enum Command {
         /// With --run or --update: do not ask before spending tokens.
         #[arg(long, requires = "spend")]
         yes: bool,
-        /// Print the task for any AI (the copy-and-paste way): the list of
-        /// functions, or with --feature the code of one feature.
+        /// Print the task for any AI, so you can copy and paste it by hand:
+        /// the list of functions, or with --feature the code of one feature.
         #[arg(long, conflicts_with_all = ["answer", "agents"])]
         task: bool,
         /// The feature for --task and --answer, by its key, like
         /// `uploading-a-video`.
         #[arg(long)]
         feature: Option<String>,
-        /// Check and store an AI's answer, from the keyboard input (a
-        /// pipe) or from a file with --file.
+        /// Check and store an AI's answer. Read it from standard input (a
+        /// pipe), or from a file with --file.
         #[arg(long, conflicts_with = "agents")]
         answer: bool,
         /// With --answer: read the answer from this file.
@@ -223,24 +228,25 @@ enum Command {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// What to make.
+        /// The kind of file to make.
         #[arg(long, value_enum)]
         format: ExportFormat,
         /// The file to write. Without it, the file goes into the project
-        /// folder under the format's own name.
+        /// folder and is named after the format, as listed under --format.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Let a coding agent ask the map questions, as an MCP server.
-    /// The agent starts this command and talks to it through standard
-    /// input and output. See the README for how to set it up.
+    /// Let a coding agent ask the map questions. This runs und as an MCP
+    /// server (MCP is the Model Context Protocol, a standard way for agents
+    /// to use tools). The agent starts this command itself; you do not need
+    /// to run it. See the README for how to set it up.
     Mcp {
-        /// The project folder. Defaults to the folder in the environment
-        /// variable CLAUDE_PROJECT_DIR, which Claude Code sets, and else to
-        /// the current folder.
+        /// The project folder. If it is not given, und uses the folder in the
+        /// environment variable CLAUDE_PROJECT_DIR (Claude Code sets it), or
+        /// else the current folder.
         #[arg(long)]
         path: Option<PathBuf>,
         /// Use this map file instead of <path>/.und/graph.db.
@@ -269,8 +275,8 @@ enum Command {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
-        /// About how long the answer may be, in tokens (the pieces of
-        /// text an AI model counts in; one is about 4 letters).
+        /// About how long the answer may be, in tokens. A token is a piece
+        /// of text that an AI model counts in, about 4 letters.
         #[arg(long, default_value_t = mcp::PACK_TOKENS)]
         tokens: usize,
         /// Print the result as JSON, for other programs to read.
@@ -283,9 +289,9 @@ enum Command {
     /// plugin's setting "Add und's file list to each prompt" is on, and
     /// it never fails, so it can never stop the agent.
     PromptPack {
-        /// The project folder. Defaults to the folder in the environment
-        /// variable CLAUDE_PROJECT_DIR, and else to the folder the event
-        /// names.
+        /// The project folder. If it is not given, und uses the folder in the
+        /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
+        /// event names.
         #[arg(long)]
         path: Option<PathBuf>,
         /// Print the list also when the setting is off: for the hook of
@@ -293,31 +299,34 @@ enum Command {
         #[arg(long)]
         always: bool,
     },
-    /// Mark files and folders as starting points: `und pack` lists a
+    /// Pin files and folders as starting points. `und pack` lists a
     /// pinned file first for your agent. A pin is a hint, not a lock.
     /// Pins are kept in <path>/.und/pins.json.
     Pin {
         #[command(subcommand)]
         command: PinCommand,
     },
-    /// The record of what a coding agent read, searched and edited in
-    /// the project. It is kept in <path>/.und/trail.db and never leaves
-    /// your computer.
+    /// Show or delete the record of what a coding agent read, searched and
+    /// edited in the project. The record is kept in <path>/.und/trail.db
+    /// and never leaves your computer.
     Trail {
         #[command(subcommand)]
         command: TrailCommand,
     },
-    /// Screenshots of your app, each showing one function. und takes
-    /// none itself; they are kept in your settings folder.
+    /// Add, list and remove screenshots of your app, each linked to one
+    /// function. und never takes a screenshot itself. They are kept in your
+    /// settings folder.
     Screenshot {
         #[command(subcommand)]
         command: ScreenshotCommand,
     },
-    /// Ask the map a question.
+    /// Ask the map a question, for example who calls a function or which
+    /// files import a file.
     Query {
-        /// What to ask.
+        /// The kind of question.
         what: QueryKind,
-        /// A name (`add`), a file (`src/math.ts`) or a full id (`src/math.ts#add`).
+        /// A name (`add`), a file (`src/math.ts`) or a full id
+        /// (`src/math.ts#add`). A full id is what `und query def` prints.
         name: String,
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
@@ -332,7 +341,8 @@ enum Command {
 enum PinCommand {
     /// Pin one or more files or folders.
     Add {
-        /// Files or folders of the project, for example src/auth/login.ts
+        /// Files or folders of the project to pin, for example
+        /// src/auth/login.ts.
         #[arg(required = true)]
         files: Vec<String>,
         /// The project folder. Defaults to the current folder.
@@ -342,8 +352,9 @@ enum PinCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Take the pin of one or more files or folders away.
+    /// Remove the pin from one or more files or folders.
     Remove {
+        /// Files or folders to unpin, for example src/auth/login.ts.
         #[arg(required = true)]
         files: Vec<String>,
         /// The project folder. Defaults to the current folder.
@@ -382,8 +393,9 @@ enum ScreenshotCommand {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
-    /// Take a screenshot away, by the number `und screenshot list` shows.
+    /// Remove a screenshot, by the number `und screenshot list` shows.
     Remove {
+        /// The number that `und screenshot list` shows.
         id: i64,
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
@@ -409,9 +421,9 @@ enum TrailCommand {
     /// as JSON on standard input; you do not run it yourself. It never
     /// fails, so it can never stop the agent.
     Record {
-        /// The project folder. Defaults to the folder in the environment
-        /// variable CLAUDE_PROJECT_DIR, and else to the folder the event
-        /// names.
+        /// The project folder. If it is not given, und uses the folder in the
+        /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
+        /// event names.
         #[arg(long)]
         path: Option<PathBuf>,
         /// The name of the agent that sends the event.
@@ -428,15 +440,16 @@ enum TrailCommand {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ExportFormat {
-    /// One web page with the whole map inside. Opens in any browser,
-    /// also without internet. Written to und-map.html.
+    /// One web page with the whole map inside. It opens in any browser,
+    /// even without internet. Written to und-map.html.
     Html,
-    /// A picture of the project's parts for a README. Written to und-map.svg.
+    /// A picture of the map for a README. Written to und-map.svg.
     Svg,
     /// The same picture as a Mermaid diagram, which GitHub draws by
-    /// itself inside a README. Printed, ready to paste.
+    /// itself in a README. Printed, ready to paste.
     Mermaid,
-    /// The knowledge-graph.json format of Understand-Anything.
+    /// The map as a knowledge graph for the Understand-Anything tool.
+    /// Written to knowledge-graph.json.
     UaJson,
 }
 
@@ -587,7 +600,7 @@ fn run_scan(
     if list_files {
         for file in &report.files {
             println!(
-                "{:<60} {:>4} named pieces {:>4} import lines{}",
+                "{:<60} {:>4} named pieces of code {:>4} import lines{}",
                 file.path,
                 file.symbols,
                 file.imports,
@@ -692,7 +705,7 @@ fn print_report(report: &ScanReport) {
             with_commas(stats.imports_external)
         );
         println!(
-            "  uses of a name  {} linked ({} exact, {} likely), {} not linked, {} of names the project does not define",
+            "  uses of a name  {} connected to their definition ({} exact, {} likely), {} not connected, {} are names the project does not define",
             with_commas(stats.refs_exact + stats.refs_inferred),
             with_commas(stats.refs_exact),
             with_commas(stats.refs_inferred),
@@ -851,7 +864,7 @@ fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     let file = agents_note::target(path);
     let shown = file.display();
     if agents_note::has_note(&file)? {
-        println!("{shown} already has the note about und's map. Nothing to do.");
+        println!("{shown} already has the note about und's map.");
         return Ok(());
     }
     if !write {
@@ -863,7 +876,9 @@ fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     match agents_note::write(&file)? {
         agents_note::Outcome::Created => println!("Made {shown} with the note about und's map."),
         agents_note::Outcome::Added => println!("Added the note about und's map to {shown}."),
-        agents_note::Outcome::AlreadyThere => println!("{shown} already has the note."),
+        agents_note::Outcome::AlreadyThere => {
+            println!("{shown} already has the note about und's map.")
+        }
     }
     Ok(())
 }
@@ -913,10 +928,11 @@ fn run_enrich_plan(
     }
     if let Some(number) = batch {
         let Some(found) = plan.batches.iter().find(|batch| batch.number == number) else {
-            bail!(
-                "there is no work list {number}. This plan has {}.",
-                plan.batches.len()
-            );
+            let lists = plan.batches.len();
+            if lists == 0 {
+                bail!("there is no work list {number}. This plan has no work lists.");
+            }
+            bail!("there is no work list {number}. This plan has {lists}, so use a number from 1 to {lists}.");
         };
         print!("{}", found.prompt());
         return Ok(());
@@ -930,9 +946,9 @@ fn run_enrich_plan(
 }
 
 fn print_plan(plan: &Plan) {
-    println!("{} source files", plan.source_files);
+    println!("{} source files:", plan.source_files);
     println!(
-        "  {:>5}  described by the comment at their own top (free)",
+        "  {:>5}  described by the comment at the top of the file (free)",
         plan.from_comments
     );
     println!(
@@ -943,7 +959,7 @@ fn print_plan(plan: &Plan) {
         "  {:>5}  need no description (tests, empty files)",
         plan.skipped
     );
-    println!("  {:>5}  pending", plan.pending);
+    println!("  {:>5}  still need a description", plan.pending);
     println!(
         "{} groups of files on the map: {} named by an AI, {} without a name",
         plan.groups,
@@ -951,7 +967,7 @@ fn print_plan(plan: &Plan) {
         plan.group_list.len()
     );
     if plan.pending == 0 {
-        println!("\n0 pending. Every source file that needs a description has one.");
+        println!("\nEvery source file that needs a description has one.");
         print_group_step(plan);
         return;
     }
@@ -959,7 +975,7 @@ fn print_plan(plan: &Plan) {
     let described = plan.pending - plan.left_out;
     let total = plan.input_tokens + plan.output_tokens;
     println!(
-        "\nDescribing {described} of the {} pending files takes {} AI {}, about {total} tokens ({} to read, {} to write).",
+        "\nDescribing {described} of the {} files without a description takes {} AI {}, about {total} tokens ({} to read, {} to write).",
         plan.pending,
         plan.batches.len(),
         if plan.batches.len() == 1 { "call" } else { "calls" },
@@ -1002,7 +1018,7 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
         None => {
             use std::io::{IsTerminal, Read};
             if std::io::stdin().is_terminal() {
-                bail!("nothing to read. Pipe the AI's answer in (`... | und enrich-apply`) or name a file with --file");
+                bail!("there is no answer to read. Pipe the AI's answer in (`... | und enrich-apply`) or name a file with --file.");
             }
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text)?;
@@ -1047,7 +1063,9 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
     }
     match report.tour_steps {
         Some(0) => {
-            println!("Removed the stored tour. The tour worked out from the code is shown again.")
+            println!(
+                "Removed the stored tour. und shows the tour it works out from the code again."
+            )
         }
         Some(stops) => println!("Stored a tour with {stops} stops."),
         None => {}
@@ -1064,11 +1082,11 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
         );
     }
     for (file, reason) in &report.rejected {
-        println!("  refused {file}: {reason}");
+        println!("  Not stored: {file} ({reason})");
     }
 
     let (plan, _) = make_plan(path, db, None)?;
-    println!("{} pending.", plan.pending);
+    println!("{} files still need a description.", plan.pending);
     Ok(())
 }
 
@@ -1143,7 +1161,7 @@ fn run_rehearse(
         return Ok(());
     }
     if questions.is_empty() {
-        bail!("this project has too few linked functions to make questions from");
+        bail!("this project has too few links between its functions and files to make questions from. Try a larger project.");
     }
 
     let letter = |number: usize| (b'a' + number as u8) as char;
@@ -1176,7 +1194,10 @@ fn run_rehearse(
                 (1, Some(byte)) if (byte.wrapping_sub(b'a') as usize) < question.choices.len() => {
                     break (byte - b'a') as usize
                 }
-                _ => println!("Type one letter."),
+                _ => println!(
+                    "Type one letter from a to {}.",
+                    letter(question.choices.len() - 1)
+                ),
             }
         };
         if picked == question.answer {
@@ -1257,7 +1278,7 @@ fn run_export(
                 file.display(),
                 page.len() as f64 / 1_000_000.0
             );
-            println!("It opens in any browser, also without internet, and holds the whole map.");
+            println!("It opens in any browser, even without internet, and holds the whole map.");
             println!("It does not hold your source code: only names, descriptions and links.");
         }
         ExportFormat::Svg => {
@@ -1289,7 +1310,7 @@ fn run_export(
                 Some(file) => {
                     write(&file, &block)?;
                     println!(
-                        "Wrote {}. Paste its content into README.md: GitHub draws the diagram.",
+                        "Wrote {}. Paste its contents into your README.md and GitHub draws the diagram.",
                         file.display()
                     );
                 }

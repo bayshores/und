@@ -596,7 +596,7 @@ fn clean_summary(raw: &str) -> Result<String, String> {
 /// `root` is the project folder, used to count the lines of a file.
 pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport> {
     let Some(json) = json_part(answer) else {
-        bail!("the answer holds no JSON. Expected {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}");
+        bail!("the answer has no JSON in it. It should look like {{\"summaries\":[{{\"path\":\"...\",\"summary\":\"...\"}}]}}");
     };
     let answer: Answer = match serde_json::from_str(json) {
         Ok(answer) => answer,
