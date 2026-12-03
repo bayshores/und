@@ -29,6 +29,8 @@ use crate::views::frame::quiet_pill;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangesViewKind {
     Loading,
+    /// The project's folder was moved or deleted while it was open.
+    FolderGone,
     NotGitRepo,
     NoCommitsYet,
     Error,
@@ -36,12 +38,20 @@ pub enum ChangesViewKind {
     HasChanges,
 }
 
+/// The error of a reading of the changes while the project's folder is
+/// gone. Git would call such a folder "not a git repository", and the
+/// tab would wrongly ask the person to run `git init` in it.
+pub const FOLDER_GONE: &str = "the project's folder was moved or deleted";
+
 /// Classifies the current `ChangesStateSlot` into its exact visual state.
 pub fn classify_changes_state(state: &ChangesStateSlot) -> ChangesViewKind {
     if state.loading && state.impact.is_none() {
         return ChangesViewKind::Loading;
     }
     if let Some(ref err) = state.error {
+        if err == FOLDER_GONE {
+            return ChangesViewKind::FolderGone;
+        }
         let lower = err.to_ascii_lowercase();
         // Core builds these messages from the same words, so the two
         // cannot drift apart. "not a git repository" is git's own words.
@@ -124,6 +134,13 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
         ChangesViewKind::Loading => render_status_card(
             "looking for changes",
             "reading the files you changed and finding them on the map",
+            theme,
+            None,
+            None,
+        ),
+        ChangesViewKind::FolderGone => render_status_card(
+            "this project's folder is gone",
+            "it was moved or deleted while it was open, so there are no changes to show. go back to the projects to open it again",
             theme,
             None,
             None,

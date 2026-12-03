@@ -654,6 +654,43 @@ mod tests {
     }
 
     #[test]
+    fn feature_names_keep_off_the_window_s_edges() {
+        use crate::canvas::parts_frame::op_bounds;
+        let mut faults = Vec::new();
+        for look in LOOKS {
+            let made = made(look);
+            for state in STATES {
+                let view = view_of(made, state);
+                for size in [(1024.0, 700.0), (1280.0, 800.0), WIDE] {
+                    let frame = frame(made, &view, size, LATE, true);
+                    let names: Vec<(String, Bounds)> = frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op.what(), Thing::FeatureName(_)))
+                        .filter_map(|op| match op {
+                            DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                                op_bounds(op, measure()).map(|b| (text.clone(), b))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (text, b) in &names {
+                        if b.origin.x < 23.5 || b.origin.x + b.size.width > size.0 - 23.5 {
+                            faults.push(format!(
+                                "{look} {} {size:?}: {text} near the edge {b:?}",
+                                state.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        faults.sort();
+        faults.dedup();
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
     fn the_paragraph_never_covers_the_picture_and_its_lines_share_a_left_edge() {
         for look in LOOKS {
             let made = made(look);

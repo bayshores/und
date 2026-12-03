@@ -1493,6 +1493,91 @@ mod tests {
     }
 
     #[test]
+    fn a_step_s_flag_covers_no_name_on_any_look() {
+        use crate::canvas::parts_follow::Following;
+        let colors = colors();
+        let mut checked = 0;
+        for look in ["strips", "islands", "building"] {
+            for (project, picture) in all(look) {
+                let features = &picture.features;
+                for way in features.walks.iter().take(3) {
+                    for stop in 0..way.stops.len() {
+                        for size in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+                            let frame = build_frame(
+                                &FrameInput {
+                                    scene: &features.scene,
+                                    words: &features.words,
+                                    camera: FIRST_CAMERA,
+                                    colors: &colors,
+                                    size,
+                                    t: 30.0,
+                                    reduce_motion: true,
+                                    pointer: None,
+                                    press: None,
+                                    follow: [None; 3],
+                                    mode: PartsMode {
+                                        can_follow: picture.can_follow,
+                                        following: Some(Following {
+                                            way,
+                                            stop,
+                                            since: 30.0,
+                                            came_from: None,
+                                        }),
+                                        walk_view: Some((way, stop, 1.0)),
+                                        explained: Some(ExplainedMode {
+                                            agent: "Claude Code",
+                                            words: Some(&features.said),
+                                            progress: Progress::Shown,
+                                        }),
+                                        ..PartsMode::default()
+                                    },
+                                },
+                                measure(),
+                            );
+                            let names: Vec<(String, Bounds<f32>)> = text_boxes(&frame)
+                                .into_iter()
+                                .filter(|(_, what, _)| {
+                                    matches!(
+                                        what,
+                                        Thing::BlockName(_)
+                                            | Thing::FileName(_)
+                                            | Thing::FeatureName(_)
+                                    )
+                                })
+                                .map(|(text, _, b)| (text, b))
+                                .collect();
+                            for op in &frame.ops {
+                                let DrawOp::Ellipse {
+                                    center,
+                                    rx,
+                                    ry,
+                                    what: Thing::Flag(n),
+                                    ..
+                                } = op
+                                else {
+                                    continue;
+                                };
+                                checked += 1;
+                                let disc = Bounds {
+                                    origin: gpui::point(center.x - rx, center.y - ry),
+                                    size: gpui::size(2.0 * rx, 2.0 * ry),
+                                };
+                                for (text, b) in &names {
+                                    assert!(
+                                        !meet(&disc, b),
+                                        "{project:?} {look} {size:?} stop {stop}: flag {n} on {text}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked} flags checked");
+    }
+
+    #[test]
     fn the_keys_of_a_selected_feature_cover_nothing_on_any_look() {
         for look in ["strips", "islands", "building"] {
             for (project, picture) in all(look) {
