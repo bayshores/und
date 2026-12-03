@@ -1,6 +1,6 @@
 {
   "name": "und",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Understand a codebase you did not read: a map of its files and functions, a guided tour, change impact and answers. The map is read from the code itself; AI only adds words when you ask.",
   "author": { "name": "bayshores" },
   "license": "AGPL-3.0-only",

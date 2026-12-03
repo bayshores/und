@@ -221,6 +221,30 @@ jobs:
             "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-x86_64"
           echo "$RUNTIME_SHA256  $runtime" | sha256sum --check
           echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
+      # cargo-packager downloads three more helpers for the AppImage, one of
+      # them (linuxdeploy-plugin-appimage) from a "continuous" release that
+      # changes under the same name: its update of 2026-12-01 broke the
+      # v0.2.0 release. It writes them with mode 0744, and a newer
+      # appimagetool refuses an AppRun that others cannot run. It downloads
+      # a helper only when the file is not there yet, so they are put there
+      # here: fixed versions, checked, with mode 0755.
+      - name: Download the AppImage helpers (Linux)
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        run: |
+          dir="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$dir"
+          while read -r name sha url; do
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 3 \
+              --output "$dir/$name" "$url"
+            echo "$sha  $dir/$name" | sha256sum --check
+            chmod 0755 "$dir/$name"
+          done <<'LIST'
+          AppRun-x86_64 f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          linuxdeploy-x86_64.AppImage e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+          linuxdeploy-plugin-appimage.AppImage 992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3 https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage
+          LIST
+          ls -l "$dir"
+          "$dir/linuxdeploy-plugin-appimage.AppImage" --appimage-extract-and-run --plugin-version || true
       - name: Build universal GPUI binary (macOS)
         if: runner.os == 'macOS'
         run: |
