@@ -5666,9 +5666,19 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut unseen: Vec<ActionKey> = Vec::new();
     for (number, place) in key_places.iter().enumerate() {
         let mut drop = key_drop(t, number, rm);
-        // In the tray, the buttons come with its code.
+        // In the tray, the buttons come with its code; after a walk the
+        // key row waits until the tray has flowed back.
         if following.is_some() {
             drop.opacity *= tray_code;
+        } else if let Some(tray) = tray.as_ref().filter(|tray| tray.leaving) {
+            if matches!(tray.from, TrayFrom::Way(_)) {
+                let gone = if rm {
+                    parts_tray::LESS_FADE
+                } else {
+                    parts_tray::MORPH_OUT
+                };
+                drop.opacity *= ((tray.since - gone) / 0.12).clamp(0.0, 1.0);
+            }
         }
         if drop.opacity <= 0.0 {
             unseen.push(place.plan.key);
