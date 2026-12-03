@@ -89,7 +89,9 @@ pub trait MacTools: Send + Sync {
     fn extract_app(&self, dmg: &Path, into: &Path) -> Result<std::path::PathBuf, String>;
 }
 
-/// The Team ID in the text `codesign -dv --verbose=4` prints.
+/// The Team ID in the text `codesign -dv --verbose=4` prints. Only a Mac
+/// runs `codesign`; the tests read its text on every computer.
+#[cfg(any(target_os = "macos", test))]
 pub fn team_id_from(output: &str) -> Option<String> {
     output
         .lines()
