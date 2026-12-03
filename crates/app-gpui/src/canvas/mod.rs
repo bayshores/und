@@ -3,6 +3,7 @@
 pub mod draw;
 pub mod overview;
 pub mod parts;
+pub mod parts_buttons;
 pub mod parts_commands;
 #[cfg(test)]
 mod parts_commands_follow;

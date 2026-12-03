@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use gpui::canvas;
 
 use super::*;
+use crate::anim::button::{ButtonTracker, Ms};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::PRESS_DOWN;
 use crate::canvas::parts_found::places_of;
@@ -21,6 +22,8 @@ use und_core::find_words::{find, words_to_match, Found};
 #[derive(Default)]
 pub(in crate::views) struct WaysMemo {
     pub(in crate::views) hits: Vec<WayHit>,
+    /// The columns as a whole, for a click on a picture.
+    pub(in crate::views) zones: Vec<WayHit>,
     pub(in crate::views) origin: Option<Pt>,
     room: Option<(f32, f32)>,
 }
@@ -34,6 +37,9 @@ pub(in crate::views) struct WaysIn {
     shown_since: Cell<Option<Instant>>,
     /// A key that went down, and when.
     press: Option<(WayKey, Instant)>,
+    /// What the pointer does to the buttons, and its clock.
+    tracker: ButtonTracker<WayKey>,
+    clock: Instant,
     pub(in crate::views) memo: Rc<RefCell<WaysMemo>>,
     /// What was typed into the line of way 3, and what in the code
     /// matches it, the best first.
@@ -48,6 +54,8 @@ impl WaysIn {
             was: None,
             shown_since: Cell::new(None),
             press: None,
+            tracker: ButtonTracker::new(),
+            clock: Instant::now(),
             memo: Rc::new(RefCell::new(WaysMemo::default())),
             typed: String::new(),
             found: Vec::new(),
@@ -68,6 +76,15 @@ impl WaysIn {
             now
         });
         since.elapsed().as_secs_f32()
+    }
+
+    fn now_ms(&self) -> Ms {
+        self.clock.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Enter on words that match nothing cannot go on.
+    fn can(&self, key: WayKey) -> bool {
+        !(key == WayKey::Go && self.chosen == 2 && self.nothing_found())
     }
 
     fn choose(&mut self, way: usize) {
@@ -155,6 +172,9 @@ impl ShellWindow {
             .map(|(key, at)| (key, at.elapsed().as_secs_f32()))
             .filter(|(_, since)| *since < 1.0);
         let memo = ways.memo.clone();
+        let buttons = ways.tracker.beats(ways.now_ms(), reduce_motion);
+        let over_button = ways.tracker.over().is_some();
+        let buttons_move = ways.tracker.moving(ways.now_ms());
         let (changed, changed_files) = match self.ways_changed() {
             Some((count, files)) => (Some(count), files),
             None => (None, Vec::new()),
@@ -186,7 +206,7 @@ impl ShellWindow {
                 .collect(),
             None => Vec::new(),
         };
-        if !reduce_motion && (window.is_window_active() || t < 3.0) {
+        if buttons_move || (!reduce_motion && (window.is_window_active() || t < 3.0)) {
             let handle = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = handle.update(cx, |_, cx| cx.notify());
@@ -218,6 +238,7 @@ impl ShellWindow {
                     chosen,
                     was,
                     press,
+                    buttons: &buttons,
                     typed: &typed,
                     nothing_found,
                 };
@@ -225,6 +246,7 @@ impl ShellWindow {
                 paint_ops(&frame.ops, origin, window, cx);
                 let mut memo = paint_memo.borrow_mut();
                 memo.hits = frame.hits;
+                memo.zones = frame.zones;
                 memo.origin = Some(origin);
                 memo.room = Some(room);
             },
@@ -240,8 +262,13 @@ impl ShellWindow {
             self.small_buildings(theme, chosen, &changed_files, &memo, window, cx)
         };
 
-        let on_release = cx.weak_entity();
-        let click_memo = memo;
+        let (on_down, on_move, on_release, on_leave) = (
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+        );
+        let (down_memo, move_memo, click_memo) = (memo.clone(), memo.clone(), memo);
         Some(
             div()
                 .id("ways-in")
@@ -251,27 +278,55 @@ impl ShellWindow {
                 .h_full()
                 .overflow_hidden()
                 .bg(rgb(theme.canvas_bg))
-                .cursor_pointer()
-                .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
-                    let memo = click_memo.borrow();
-                    let Some(origin) = memo.origin else {
-                        return;
-                    };
-                    let at = (
-                        f32::from(event.position.x) - origin.x,
-                        f32::from(event.position.y) - origin.y,
-                    );
-                    let hit = memo.hits.iter().find(|hit| {
-                        let a = hit.area;
-                        at.0 >= a.origin.x
-                            && at.0 < a.origin.x + a.size.width
-                            && at.1 >= a.origin.y
-                            && at.1 < a.origin.y + a.size.height
+                .when(over_button, |screen| screen.cursor_pointer())
+                .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                    let key = way_key_at(&down_memo, event.position);
+                    let _ = on_down.update(cx, |this, cx| {
+                        if let Some(ways) = this.ways_in.as_mut() {
+                            let now = ways.now_ms();
+                            let can = key.is_none_or(|key| ways.can(key));
+                            ways.tracker.mouse_down(key, now, |_| can);
+                            cx.notify();
+                        }
                     });
-                    if let Some(hit) = hit.copied() {
-                        drop(memo);
-                        let _ = on_release.update(cx, |this, cx| this.press_way_key(hit.key, cx));
+                })
+                .on_mouse_move(move |event, _window, cx| {
+                    let key = way_key_at(&move_memo, event.position);
+                    let _ = on_move.update(cx, |this, cx| {
+                        if let Some(ways) = this.ways_in.as_mut() {
+                            let now = ways.now_ms();
+                            let rm = platform::reduce_motion_enabled();
+                            if !ways.tracker.pointer_moved(key, now, rm).is_empty()
+                                || ways.tracker.moving(now)
+                            {
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .on_hover(move |hovered: &bool, _window, cx| {
+                    if !*hovered {
+                        let _ = on_leave.update(cx, |this, cx| {
+                            if let Some(ways) = this.ways_in.as_mut() {
+                                let now = ways.now_ms();
+                                let rm = platform::reduce_motion_enabled();
+                                ways.tracker.pointer_moved(None, now, rm);
+                                cx.notify();
+                            }
+                        });
                     }
+                })
+                .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
+                    let key = way_key_at(&click_memo, event.position);
+                    let _ = on_release.update(cx, |this, cx| {
+                        if let Some(ways) = this.ways_in.as_mut() {
+                            let now = ways.now_ms();
+                            ways.tracker.mouse_up(key, now);
+                        }
+                        if let Some(key) = key {
+                            this.press_way_key(key, cx);
+                        }
+                    });
                 })
                 .child(screen)
                 .children(buildings)
@@ -426,8 +481,8 @@ impl ShellWindow {
         true
     }
 
-    /// A key of the screen goes down: its cap goes down at once, and the
-    /// way is gone when the cap is down. A number key chooses its way
+    /// A key of the screen goes down: its button goes down at once, and the
+    /// way is gone when the button is down. A number key chooses its way
     /// first.
     fn press_way_key(&mut self, key: WayKey, cx: &mut Context<Self>) {
         let Some(ways) = self.ways_in.as_mut() else {
@@ -444,7 +499,10 @@ impl ShellWindow {
         }
         // Enter on words that match nothing stays: the screen says so.
         if key != WayKey::Map && ways.chosen == 2 && ways.nothing_found() {
+            let now = ways.now_ms();
+            ways.tracker.cannot_do(key, now);
             sound::play(Moment::Cannot);
+            cx.notify();
             return;
         }
         // A key held down repeats; it goes once.
@@ -622,4 +680,27 @@ fn changed_on_picture(
         }
     }
     out
+}
+
+/// The key of the button, or of the column, at `position` of the window.
+/// Buttons come first, so a button wins over the column it stands in.
+fn way_key_at(memo: &Rc<RefCell<WaysMemo>>, position: Point<Pixels>) -> Option<WayKey> {
+    let memo = memo.borrow();
+    let origin = memo.origin?;
+    let at = (
+        f32::from(position.x) - origin.x,
+        f32::from(position.y) - origin.y,
+    );
+    let inside = |hit: &&WayHit| {
+        let a = hit.area;
+        at.0 >= a.origin.x
+            && at.0 < a.origin.x + a.size.width
+            && at.1 >= a.origin.y
+            && at.1 < a.origin.y + a.size.height
+    };
+    memo.hits
+        .iter()
+        .find(inside)
+        .or_else(|| memo.zones.iter().find(inside))
+        .map(|hit| hit.key)
 }

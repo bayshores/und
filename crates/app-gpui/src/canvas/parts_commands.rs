@@ -215,13 +215,13 @@ impl CommandWords {
         Some(vec![Piece::plain(&text, colors.text, size)])
     }
 
-    /// The words of the key `→`: "show the next 3", or "show the first
-    /// 20" on the last page.
+    /// The words of the key `→`: "Next 3 commands", or "First 20 commands"
+    /// on the last page.
     pub fn next_words(&self) -> String {
         if self.page + 1 < self.pages {
-            format!("show the next {}", self.next_count)
+            format!("Next {} commands", self.next_count)
         } else {
-            format!("show the first {}", self.next_count)
+            format!("First {} commands", self.next_count)
         }
     }
 }
@@ -713,6 +713,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_button_of_the_commands_picture_is_where_it_is_drawn_and_none_overlap() {
+        use crate::canvas::parts_buttons::button_faults;
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let mut faults = Vec::new();
+        let mut buttons = 0;
+        for (name, picture) in pictures() {
+            for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+                let frame = frame_of(&picture, room, 12.0, false, &colors, &measure);
+                buttons += frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, DrawOp::Button { .. }))
+                    .count();
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors.canvas,
+                    &format!("{name} at {room:?}"),
+                ));
+            }
+        }
+        assert!(buttons >= 2, "{buttons} buttons were checked");
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
     fn the_picture_says_what_board_a3_says() {
         let colors = PartsColors::of(&ThemeTokens::static_noir());
         let measure = FontMeasure::new(&fonts_folder());
@@ -863,7 +891,7 @@ pub(crate) mod tests {
                 // The grounds' names.
                 assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
                 assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
-                // The main key: Enter, "follow one command".
+                // The main key: Enter, "See what happens".
                 let keys: Vec<Thing> = frame
                     .ops
                     .iter()
@@ -878,7 +906,7 @@ pub(crate) mod tests {
                 assert_eq!(keys, want, "{name}");
                 assert_eq!(
                     said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),
-                    "follow one command"
+                    "See what happens"
                 );
                 assert_eq!(ActionKey::FollowCommand.label(), "Enter");
                 // The notes, each with its place in the mono face.
@@ -1012,7 +1040,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "show the next 3"
+            "Next 3 commands"
         );
         assert_eq!(ActionKey::OtherCommands.label(), "→");
 
@@ -1035,7 +1063,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "show the first 20"
+            "First 20 commands"
         );
         assert!(state.next_commands(&root));
         assert_eq!(
