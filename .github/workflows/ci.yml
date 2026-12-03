@@ -155,14 +155,31 @@ jobs:
           restore-keys: ${{ steps.apt-key.outputs.prefix }}
       - name: Install GPUI system libraries (Linux)
         run: |
+          # A CI runner never reads man pages: no index rebuilt after the
+          # install (it took 3 to 6 s).
+          echo "man-db man-db/auto-update boolean false" | sudo debconf-set-selections
+          sudo rm -f /var/lib/man-db/auto-update
+          # Nor a check of which services to restart after it (about 2 s).
+          export NEEDRESTART_SUSPEND=1
           installed=no
           if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls ~/gpui-debs/*.deb > /dev/null 2>&1; then
             # The kept packages can include newer versions of packages the
             # image already has (apt upgraded them for a library). apt, not
             # dpkg, installs them in the order their dependencies need.
             # (Not --no-download: apt counts copying a local file as one.)
-            if sudo apt-get install -y --no-install-recommends ~/gpui-debs/*.deb; then
+            # apt reads no mirror lists here: it knows only the kept files
+            # and what is installed, so it takes every package from the
+            # kept files and downloads nothing (with the image's lists it
+            # downloaded 5 of 8 MB again, and reading them took up to 7 s).
+            # A package missing from the kept files makes it fail, and the
+            # step then downloads as without a cache.
+            mkdir -p ~/gpui-debs/partial
+            if sudo --preserve-env=NEEDRESTART_SUSPEND apt-get install -y --no-install-recommends \
+              -o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/dev/null \
+              -o Dir::State::Lists=/nonexistent \
+              -o Dir::Cache::archives="$HOME/gpui-debs" ~/gpui-debs/*.deb; then
               installed=yes
+              sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
             else
               echo "::warning::The kept packages did not install; downloading them instead."
             fi
@@ -172,7 +189,7 @@ jobs:
             # to install, and downloads the others.
             mkdir -p ~/gpui-debs/partial
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
+            sudo --preserve-env=NEEDRESTART_SUSPEND apt-get install -y --no-install-recommends \
               -o Dir::Cache::archives="$HOME/gpui-debs" \
               -o APT::Keep-Downloaded-Packages=true $GPUI_PACKAGES
             sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
