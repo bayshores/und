@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use und_core::explain::{apply_features, RecipeEdits, ShownBy, Words};
@@ -398,4 +399,132 @@ fn an_older_map_of_this_project_is_bound_by_its_scan() {
     copy_map(&a, &b);
     scan_at(&b);
     shows_nothing_and_keeps_all(&b, &a);
+}
+
+#[cfg(unix)]
+fn copy_preserving_mtimes(from: &Path, to: &Path) {
+    let done = Command::new("cp")
+        .args(["-Rp"])
+        .arg(from)
+        .arg(to)
+        .output()
+        .expect("cp is needed for this test");
+    assert!(
+        done.status.success(),
+        "cp -Rp failed: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+#[cfg(not(unix))]
+fn copy_preserving_mtimes(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src).unwrap();
+        if meta.is_dir() {
+            copy_preserving_mtimes(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+            let modified = meta.modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&dst)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+    }
+}
+
+fn write_with_mtime(path: &Path, content: &str, modified: SystemTime) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+#[test]
+fn a_copied_map_with_preserved_mtimes_does_a_full_read_and_becomes_the_copys_own() {
+    let work = Work::new("copied-fast-path");
+    let (a, b) = (work.at("a"), work.at("b"));
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(10));
+
+    write_with_mtime(
+        &a.join("src/a.ts"),
+        "export function alpha() { return 1; }\n",
+        old,
+    );
+    write_with_mtime(&a.join("README.md"), "# sample\n", old);
+
+    let first_a = scan(&ScanOptions {
+        root: a.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(first_a.reparsed, 1);
+    assert_eq!(first_a.files.len(), 1);
+    {
+        let s = store(&a);
+        assert!(s.is_mine());
+        s.set_meta("graph_hash", "sentinel-fast-path").unwrap();
+    }
+
+    copy_preserving_mtimes(&a, &b);
+    assert_eq!(
+        fs::metadata(b.join("src/a.ts"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        old
+    );
+    {
+        let s = store(&b);
+        assert!(!s.is_mine());
+        assert!(s.made_for_folder().is_some());
+    }
+
+    let scan_b = scan(&ScanOptions {
+        root: b.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(scan_b.reparsed, first_a.files.len());
+    assert_eq!(scan_b.unchanged, 0);
+    {
+        let s = store(&b);
+        assert_ne!(
+            s.meta("graph_hash").unwrap().as_deref(),
+            Some("sentinel-fast-path")
+        );
+        assert!(s.is_mine());
+        assert_eq!(s.made_for_folder(), None);
+    }
+
+    let rescan_a = scan(&ScanOptions {
+        root: a.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(rescan_a.reparsed, 0);
+    assert_eq!(rescan_a.unchanged, first_a.files.len());
+    assert_eq!(
+        store(&a).meta("graph_hash").unwrap().as_deref(),
+        Some("sentinel-fast-path")
+    );
 }
