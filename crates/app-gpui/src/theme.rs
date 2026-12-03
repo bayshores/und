@@ -758,10 +758,19 @@ impl AppSettings {
     /// Selects a theme by ID, updating the preferred theme for its mode and
     /// switching the active mode immediately.
     pub fn select_theme(&mut self, id: ThemeId, mode: ThemeMode) {
-        match mode {
-            ThemeMode::Light => self.light_theme = id,
-            ThemeMode::Dark => self.dark_theme = id,
-        }
+        let key = match mode {
+            ThemeMode::Light => {
+                self.light_theme = id;
+                "light_theme"
+            }
+            ThemeMode::Dark => {
+                self.dark_theme = id;
+                "dark_theme"
+            }
+        };
+        // A theme picked here is saved, also when it is the one an
+        // unknown name was read as.
+        self.unknown_themes.retain(|unknown| unknown.key != key);
         self.mode_override = Some(mode);
     }
 
@@ -928,6 +937,12 @@ mod tests {
         assert_eq!(saved["dark_theme"], serde_json::json!({ "made_later": 2 }));
         let again = AppSettings::from_json(&picked.to_json().unwrap()).unwrap();
         assert_eq!(again.light_theme, ThemeId::AlpineMilk);
+
+        // Picking the very theme the unknown name was read as saves it too.
+        picked.select_theme(ThemeId::StaticNoir, ThemeMode::Dark);
+        let saved: serde_json::Value = serde_json::from_str(&picked.to_json().unwrap()).unwrap();
+        assert_eq!(saved["dark_theme"], serde_json::json!("static_noir"));
+        assert!(picked.unknown_themes.is_empty());
     }
 
     #[test]
