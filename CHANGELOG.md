@@ -2,6 +2,97 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## 0.2.1 (2026-12-03)
+
+This version fixes what we found when we tried 0.2.0 on real projects. The
+desktop app can now also update itself.
+
+**Updates in Settings (new)**
+
+- The settings panel has an updates row. Once a day, the app looks for a
+  newer version of und, or right away when you press "Check now". You can
+  turn the daily look off.
+- A notice says what is new in the newer version, with "Install and restart"
+  and "Not now". After "Not now", the app does not ask again about that
+  version. You can also let the app install updates by itself.
+- und downloads only from GitHub, and checks every file against the release's
+  checksum before it installs it. On a Mac, the old app comes back if the new
+  one does not start. A `.deb` install shows the `apt` command to run instead.
+- The settings panel and the agent screen work with the keyboard. Cmd or
+  Ctrl and comma opens the settings, and Cmd or Ctrl, Shift and A opens the
+  agent screen.
+
+**Opening projects and their maps**
+
+- When you open a project while another one is open, a strip above the open
+  project shows the progress. If the new project cannot be read, the strip
+  says why and the open project stays. A "Stop" button ends the reading.
+- While a project is read on the welcome screen, the app shows what it is
+  reading, and a "Stop" button ends the reading.
+- When the folder of the open project is moved or deleted, the app says so
+  and offers a button back to your projects.
+- When a project's map is broken, the app offers to make a new one with a
+  button, and the command line names `und scan --fresh`. Before, both showed
+  the database's own error.
+- When a map cannot be written because a file or folder is read-only, und
+  says which one, and how to keep the map somewhere else with `--db`.
+- A project that came with a map someone else made now shows its picture.
+  The app says why the other person's words are missing, and a "Start fresh
+  here" button replaces the map with one of your own.
+- A map belongs to its project folder. A `.und` folder copied from one of
+  your projects into another no longer shows the first project's features
+  and notes over the second project's code.
+
+**The picture**
+
+- A feature you hide can be shown again with "Show it again". The last
+  feature on the picture cannot be hidden.
+- When the map refuses to hide or move a feature, the app says why next to
+  the feature's name, and the feature stays in sight.
+- Everything you can click shows the pointing hand and lights up when you
+  point at it. Things that do nothing on a click no longer light up.
+- Keys show only when you point at a button. The welcome screen's buttons
+  are glass buttons too.
+- A block's code in the tray can be scrolled and closed with the keyboard.
+- Saving a file no longer ends a walk when the walk's steps stay the same.
+- After "Not now", the picture keeps a "What it does" button that brings
+  back the offer to have your agent explain the project.
+- The picture stays readable while the agent looks for the first feature.
+- "See what happens" shows only when there is a command to follow.
+- Names, tags and file names no longer cover each other on crowded
+  pictures.
+
+**Wording**
+
+- Buttons in the app use sentence case, and the app's hints and messages
+  are plain sentences.
+- The command line, the MCP tools and their help use plain words. `und query`
+  suggests names when it finds nothing, and a long argument is not repeated
+  back in full.
+- The Changes panel names the agent you use, not always Claude Code.
+
+**Scanning**
+
+- A FastAPI app with a web app is drawn as a web app and a server, with the
+  requests between them. Requests sent through generated API clients are
+  found too.
+- A project like Outline, with the web app and the server in one
+  `package.json`, gets its own server part. Routes in test files are left
+  out.
+- A Go project with several command-line tools (cobra commands spread over
+  packages) shows the right commands, named from the main command.
+- A scan with no changed files is much faster. It reads no file again and
+  does not write the map again.
+- `und scan` says which files it skipped because they are larger than 1 MB,
+  and says so when it finds no code it reads in the folder.
+- Tours pick better start files and project summaries on real projects.
+- `und scan` on a file, instead of a folder, says so in one sentence.
+
+**Install**
+
+- The Mac app itself now carries Apple's notarization ticket, not only the
+  disk image. macOS can check the app without going online.
+
 ## 0.2.0 (2026-12-03)
 
 The Map tab now draws a project as a picture that you can follow step by
