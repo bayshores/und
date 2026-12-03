@@ -27,11 +27,12 @@ from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
 
 # Every character a key label may use: the letters and digits, the
-# lowercase letters of Enter, Esc, Tab and Space, and the two arrows.
+# lowercase letters of Enter, Esc, Tab and Space and of the words on the
+# action slabs (how it works, follow, move, put back), and the two arrows.
 CHARS = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "0123456789"
-    "abcenprst"
+    "abcefhiklmnoprstuvw"
     "←→"
 )
 

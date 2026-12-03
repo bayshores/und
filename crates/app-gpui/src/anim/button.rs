@@ -331,6 +331,19 @@ pub fn press_scale(
     }
 }
 
+/// How far a pressed slab has sunk into its floor, 0 (up) to 1 (flush).
+/// It follows `press_scale` exactly: the same two times, no bounce.
+pub fn slab_sink(
+    held: bool,
+    since_press_ms: f32,
+    since_release_ms: Option<f32>,
+    reduce_motion: bool,
+) -> f32 {
+    ((1.0 - press_scale(held, since_press_ms, since_release_ms, reduce_motion))
+        / (1.0 - PRESS_SCALE))
+        .clamp(0.0, 1.0)
+}
+
 /// How far the block has shot across the words, 0 to 1 over `SELECT_MS`.
 /// Fast at the start (ease-out), and all of it at once with Motion: Less.
 pub fn select_sweep(since_ms: f32, reduce_motion: bool) -> f32 {
@@ -807,6 +820,14 @@ mod tests {
         assert!(back.iter().all(|s| (PRESS_SCALE..=1.0).contains(s)));
         assert!(back.windows(2).all(|w| w[1] >= w[0]));
         assert_eq!(press_scale(true, 500.0, None, true), 1.0);
+    }
+
+    #[test]
+    fn a_pressed_slab_sinks_all_the_way_and_comes_back() {
+        assert_eq!(slab_sink(false, 0.0, None, false), 0.0);
+        assert!((slab_sink(true, SCALE_IN_MS, None, false) - 1.0).abs() < 1e-5);
+        assert_eq!(slab_sink(false, 0.0, Some(SCALE_OUT_MS), false), 0.0);
+        assert_eq!(slab_sink(true, 500.0, None, true), 0.0);
     }
 
     #[test]
