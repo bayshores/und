@@ -48,7 +48,7 @@ const MOST_CHARS: usize = 80;
 const OTHER_LINES: f32 = 0.55;
 /// The tray is never less than this many rows tall, so it does not jump
 /// between a short and a long step.
-const LEAST_ROWS: usize = 3;
+pub const LEAST_ROWS: usize = 3;
 
 /// The colors of code in the tray.
 #[derive(Clone, Copy, Debug)]
@@ -111,9 +111,62 @@ pub struct TrayContent {
     pub height: f32,
     /// Every line shows its number (a block's code), not only the lit one.
     pub numbers: bool,
-    /// The keys of the tray in a plain sentence, at the left of its top
-    /// row (a block's code).
-    pub hint: Option<String>,
+    /// Where the code in view is in all of a block's code, when there is
+    /// more of it than shows: the bar on the right edge and the fade at
+    /// the edge where code is cut.
+    pub scroll: Option<ScrollView>,
+}
+
+/// How much of a block's code the tray shows, and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollView {
+    /// All the rows of code.
+    pub total: usize,
+    /// The rows that show.
+    pub shown: usize,
+    /// The first row that shows (0 is the top).
+    pub at: usize,
+}
+
+/// The width of the scroll bar, and the room it takes at the well's edge.
+const BAR_WIDTH: f32 = 4.0;
+const BAR_ROOM: f32 = 12.0;
+/// How far the fade reaches into the code at a cut edge.
+const FADE_HEIGHT: f32 = 22.0;
+const FADE_STEPS: usize = 6;
+
+/// The track of the scroll bar inside `well`, for `rows` rows of code.
+pub fn bar_track(well: Bounds<f32>, rows: usize) -> Bounds<f32> {
+    Bounds {
+        origin: point(
+            well.origin.x + well.size.width - WELL_PAD / 2.0 - BAR_WIDTH,
+            well.origin.y + WELL_PAD + PLACE_ROW,
+        ),
+        size: size(BAR_WIDTH, rows as f32 * CODE_ROW),
+    }
+}
+
+/// The thumb inside `track`: how long it is, and where it starts.
+pub fn bar_thumb(track: Bounds<f32>, view: ScrollView) -> Bounds<f32> {
+    let share = view.shown as f32 / view.total.max(1) as f32;
+    let length =
+        (track.size.height * share).clamp(20.0_f32.min(track.size.height), track.size.height);
+    let most = view.total.saturating_sub(view.shown).max(1);
+    let top = track.origin.y + (track.size.height - length) * (view.at as f32 / most as f32);
+    Bounds {
+        origin: point(track.origin.x, top),
+        size: size(BAR_WIDTH, length),
+    }
+}
+
+/// The first row that shows when the thumb's top is at `top` (the other
+/// way round from `bar_thumb`).
+pub fn row_at_thumb_top(track: Bounds<f32>, view: ScrollView, top: f32) -> usize {
+    let thumb = bar_thumb(track, view);
+    let room = (track.size.height - thumb.size.height).max(1.0);
+    let share = ((top - track.origin.y) / room).clamp(0.0, 1.0);
+    let most = view.total.saturating_sub(view.shown);
+    (share * most as f32).round() as usize
 }
 
 /// The step's line and at most `AROUND` lines on either side of it, from
@@ -258,7 +311,7 @@ pub fn content(
         lines,
         place,
         numbers: false,
-        hint: None,
+        scroll: None,
     }
 }
 
@@ -365,17 +418,17 @@ pub fn block_content(
         .iter()
         .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
         .fold(0.0, f32::max);
-    let hint = if all.len() > rows {
-        "use up and down to scroll, and esc to close"
-    } else {
-        "use esc to close"
-    };
-    let hint_w = measure.width(hint, PLACE_SIZE, FontWeight::NORMAL, true);
+    let scrolls = all.len() > rows;
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w + 2.0 * WELL_PAD + hint_w)
-        + 8.0;
+        .max(2.0 * WELL_PAD + place_w)
+        + 8.0
+        + if scrolls { BAR_ROOM } else { 0.0 };
     TrayContent {
-        hint: Some(hint.to_string()),
+        scroll: scrolls.then_some(ScrollView {
+            total: all.len(),
+            shown: rows,
+            at: scroll,
+        }),
         lines: all.into_iter().skip(scroll).take(rows).collect(),
         place,
         side: colors.accent,
@@ -478,22 +531,6 @@ pub fn inside_ops(
         halo: None,
         what: Thing::PanelPlace,
     });
-    if let Some(hint) = &content.hint {
-        ops.push(DrawOp::Text {
-            text: hint.clone(),
-            at: point(
-                well.origin.x + WELL_PAD + EDGE_WIDTH,
-                well.origin.y + WELL_PAD - 4.0,
-            ),
-            size: PLACE_SIZE,
-            line_height: PLACE_ROW,
-            color: a(colors.text_quiet),
-            weight: FontWeight::NORMAL,
-            mono: true,
-            halo: None,
-            what: Thing::PanelPlace,
-        });
-    }
     let numbers = number_width(measure);
     let x0 = well.origin.x + WELL_PAD + numbers + 14.0;
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
@@ -568,6 +605,57 @@ pub fn inside_ops(
             });
             x += measure.width(text, CODE_SIZE, weight, true);
         }
+    }
+    if let Some(view) = content.scroll {
+        let rows = content.lines.len().max(LEAST_ROWS);
+        let track = bar_track(well, rows);
+        // Code is cut at the top or the bottom: it fades out there, so it
+        // is clear there is more.
+        let width = (well.size.width - 8.0 - BAR_ROOM).max(0.0);
+        let strip = FADE_HEIGHT / FADE_STEPS as f32;
+        let most = view.total.saturating_sub(view.shown);
+        for (cut, edge_y, from_top) in [
+            (view.at > 0, track.origin.y, true),
+            (view.at < most, track.origin.y + track.size.height, false),
+        ] {
+            if !cut {
+                continue;
+            }
+            for step in 0..FADE_STEPS {
+                // The strength is full at the cut and gone inside.
+                let strength = 1.0 - (step as f32 + 0.5) / FADE_STEPS as f32;
+                let y = if from_top {
+                    edge_y + step as f32 * strip
+                } else {
+                    edge_y - (step as f32 + 1.0) * strip
+                };
+                ops.push(DrawOp::Rect {
+                    bounds: Bounds {
+                        origin: point(well.origin.x + 4.0, y),
+                        size: size(width, strip),
+                    },
+                    radius: 0.0,
+                    fill: a(colors.canvas.opacity(0.62 * strength)),
+                    border: None,
+                    what: Thing::PanelBand,
+                });
+            }
+        }
+        // The track, and the thumb on it.
+        ops.push(DrawOp::Rect {
+            bounds: track,
+            radius: BAR_WIDTH / 2.0,
+            fill: a(colors.text_quiet.opacity(0.14)),
+            border: None,
+            what: Thing::PanelBand,
+        });
+        ops.push(DrawOp::Rect {
+            bounds: bar_thumb(track, view),
+            radius: BAR_WIDTH / 2.0,
+            fill: a(colors.text_quiet.opacity(0.7)),
+            border: None,
+            what: Thing::PanelBand,
+        });
     }
     ops
 }
@@ -1390,16 +1478,12 @@ mod tests {
         let top = block_content(&code, 0, room, &colors, &measure);
         assert_eq!(top.lines.len(), rows);
         assert_eq!(top.lines[0].number, 10);
-        // The keys are said in a plain sentence, and drawn.
-        let said = top.hint.clone().expect("the tray says its keys");
-        assert!(
-            said.contains("up and down") && said.contains("esc"),
-            "{said}"
-        );
+        // A bar shows where the code in view is, only when there is more.
+        let view = top.scroll.expect("long code has a scroll bar");
+        assert_eq!((view.total, view.shown, view.at), (61, rows, 0));
         let short = BlockCode::of(at, "src/short.ts", "let a = 1;\n", None, None);
         let short = block_content(&short, 0, room, &colors, &measure);
-        assert_eq!(short.hint.as_deref(), Some("use esc to close"));
-        assert!(short.hint.as_deref().is_some_and(|h| !h.contains("scroll")));
+        assert_eq!(short.scroll, None);
         assert!(top.height <= room.1 / 3.0 + 0.5);
         let down = block_content(&code, 5, room, &colors, &measure);
         assert_eq!(down.lines[0].number, 15);
@@ -1408,6 +1492,102 @@ mod tests {
         let most = block_scroll_most(&code, room);
         let end = block_content(&code, most + 10, room, &colors, &measure);
         assert_eq!(end.lines.last().unwrap().number, 70);
+    }
+
+    #[test]
+    fn the_scroll_bar_shows_where_the_code_is_and_the_cut_edges_fade() {
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let code_colors = CodeColors::of(&ThemeTokens::static_noir());
+        let at = und_core::layout_parts::BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let text: String = (1..=200).map(|n| format!("let line{n} = {n};\n")).collect();
+        let code = BlockCode::of(at, "src/long.ts", &text, None, None);
+        let room = (1280.0, 800.0);
+        let most = block_scroll_most(&code, room);
+        let bands = |scroll: usize| -> usize {
+            let content = block_content(&code, scroll, room, &colors, &measure);
+            let r = tray_box(content.width, content.height, room);
+            inside_ops(
+                r,
+                NO_BUTTONS,
+                &content,
+                1.0,
+                &colors,
+                &code_colors,
+                &measure,
+            )
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    DrawOp::Rect {
+                        what: Thing::PanelBand,
+                        ..
+                    }
+                )
+            })
+            .count()
+        };
+        // The track and the thumb always; a fade at each edge where code
+        // is cut: the bottom at the start, both in the middle, the top at
+        // the end.
+        let (start, middle, end) = (bands(0), bands(most / 2), bands(most));
+        assert_eq!(start, end);
+        assert_eq!(middle, start + FADE_STEPS);
+        let short = BlockCode::of(at, "src/short.ts", "let a = 1;\n", None, None);
+        let content = block_content(&short, 0, room, &colors, &measure);
+        let r = tray_box(content.width, content.height, room);
+        let ops = inside_ops(
+            r,
+            NO_BUTTONS,
+            &content,
+            1.0,
+            &colors,
+            &code_colors,
+            &measure,
+        );
+        assert!(
+            ops.iter()
+                .filter(|op| matches!(
+                    op,
+                    DrawOp::Rect {
+                        what: Thing::PanelBand,
+                        ..
+                    }
+                ))
+                .count()
+                <= 1,
+            "code that fits has no bar and no fade"
+        );
+    }
+
+    #[test]
+    fn the_thumb_stands_for_the_rows_in_view_and_a_press_maps_back_to_a_row() {
+        let track = Bounds {
+            origin: point(100.0, 50.0),
+            size: size(BAR_WIDTH, 200.0),
+        };
+        let view = |at| ScrollView {
+            total: 100,
+            shown: 10,
+            at,
+        };
+        let top = bar_thumb(track, view(0));
+        assert_eq!((top.origin.y, top.size.height), (50.0, 20.0));
+        let bottom = bar_thumb(track, view(90));
+        assert_eq!(bottom.origin.y + bottom.size.height, 250.0);
+        let half = bar_thumb(track, view(45));
+        assert!((half.origin.y - 140.0).abs() < 0.5);
+        for at in [0, 1, 17, 45, 89, 90] {
+            let thumb = bar_thumb(track, view(at));
+            assert_eq!(row_at_thumb_top(track, view(at), thumb.origin.y), at);
+        }
+        assert_eq!(row_at_thumb_top(track, view(0), -500.0), 0);
+        assert_eq!(row_at_thumb_top(track, view(0), 5000.0), 90);
     }
 
     #[test]

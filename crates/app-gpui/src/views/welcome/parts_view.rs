@@ -301,12 +301,10 @@ impl ShellWindow {
                 _ => None,
             };
             if let Some(moved) = moved {
-                sound::play(if moved {
-                    Moment::Select
-                } else {
-                    Moment::Cannot
-                });
-                cx.notify();
+                // Quietly: the code only moves.
+                if moved {
+                    cx.notify();
+                }
                 return true;
             }
         }

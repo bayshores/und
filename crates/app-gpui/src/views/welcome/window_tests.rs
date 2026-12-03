@@ -1765,6 +1765,52 @@ fn the_keyboard_reads_the_code_in_the_tray(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("up");
     assert_eq!(scrolled(&window, cx), 0, "never before the start");
 
+    // The mouse does the same, and more plainly: the wheel over the tray,
+    // and the bar on its right edge, which is taken and dragged or
+    // pressed on at a place.
+    let (thumb, track_bottom) = window
+        .read_with(cx, |window, _| window.parts.tray_thumb_for_tests())
+        .expect("code longer than the tray has a bar");
+    cx.simulate_mouse_move(thumb, None, Modifiers::none());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: thumb,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(40.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    step(cx);
+    assert_eq!(scrolled(&window, cx), 1, "the wheel scrolls the code");
+    // Drag the thumb down: the code follows, to the end at the end.
+    cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, Modifiers::none());
+    let halfway = gpui::point(thumb.x, thumb.y + gpui::px(40.0));
+    cx.simulate_mouse_move(halfway, Some(gpui::MouseButton::Left), Modifiers::none());
+    let part = scrolled(&window, cx);
+    assert!(part > 1, "dragging the thumb down scrolls down: {part}");
+    let bottom = gpui::point(thumb.x, gpui::px(track_bottom + 60.0));
+    cx.simulate_mouse_move(bottom, Some(gpui::MouseButton::Left), Modifiers::none());
+    let end = scrolled(&window, cx);
+    assert!(end > part && end > 100, "to the end: {end}");
+    let above = gpui::point(thumb.x, thumb.y - gpui::px(20.0));
+    cx.simulate_mouse_move(above, Some(gpui::MouseButton::Left), Modifiers::none());
+    assert_eq!(scrolled(&window, cx), 0, "up to the start");
+    cx.simulate_mouse_up(above, gpui::MouseButton::Left, Modifiers::none());
+    step(cx);
+    let now = chosen(&window, cx);
+    assert_eq!(now.0, before.0, "dragging the bar chose nothing");
+    assert!(now.1.is_some(), "and the tray stayed");
+    // Pressing the track away from the thumb takes the thumb there.
+    let (thumb, track_bottom) = window
+        .read_with(cx, |window, _| window.parts.tray_thumb_for_tests())
+        .unwrap();
+    let near_end = gpui::point(thumb.x, gpui::px(track_bottom - 4.0));
+    cx.simulate_mouse_down(near_end, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(near_end, gpui::MouseButton::Left, Modifiers::none());
+    assert!(
+        scrolled(&window, cx) > 100,
+        "a press far down on the track goes far down"
+    );
+    cx.simulate_keystrokes("home");
+
     // The other keys do not choose another block: what is chosen and the
     // code in the tray stay the same.
     for key in ["left", "right", "tab", "shift-tab", "down", "up"] {
