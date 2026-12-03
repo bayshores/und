@@ -2753,3 +2753,44 @@ fn after_a_failed_run_the_agent_chosen_since_is_the_one_run(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&fails);
     let _ = std::fs::remove_dir_all(&answers);
 }
+
+/// A kept "other command" whose program is in a folder with an
+/// apostrophe: `O` shows it so that `Enter`, with no change, keeps the
+/// same words. (Unix: the program is a shell script.)
+#[cfg(unix)]
+#[gpui::test]
+fn a_command_with_an_apostrophe_is_kept_as_it_was(cx: &mut TestAppContext) {
+    use crate::theme::AgentChoice;
+    let _config = TestConfigFolder::new();
+    let folder = std::env::temp_dir().join(format!(
+        "und-window-test-Bob's tools-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("agent");
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let words = vec![program.to_string_lossy().into_owned(), "--json".to_string()];
+    let (window, cx) = open_agent_screen(Vec::new(), true, cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(words.clone()));
+    });
+    cx.simulate_keystrokes("o");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        window.agent_screen.as_ref().unwrap().line.is_some()
+    }));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    let refused = window.read_with(cx, |window, _| {
+        let line = window.agent_screen.as_ref()?.line.as_ref()?;
+        Some((line.text.clone(), line.refused.clone()))
+    });
+    assert_eq!(refused, None, "the line closes once kept");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Command(words));
+    let _ = std::fs::remove_dir_all(&folder);
+}
