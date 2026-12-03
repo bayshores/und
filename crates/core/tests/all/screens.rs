@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use rusqlite::Connection;
-use und_core::screens::{self, NotAdded, Shelf, Source, STORED_WIDTH};
+use und_core::screens::{self, NotAdded, Shelf, Source, CANDIDATE_LIMIT, FILE_LIMIT, STORED_WIDTH};
 use und_core::store::Store;
 use und_core::trust::NotYours;
+use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions};
 
 const FUNCTION: &str = "src/api.ts#createScan";
@@ -633,4 +634,259 @@ fn a_screens_table_from_before_the_label_gets_one() {
     assert_eq!(screen.label.as_deref(), Some("codex"));
     let listed = screens::list(&project.store(), &project.shelf).unwrap();
     assert_eq!(listed[0].label.as_deref(), Some("codex"));
+}
+
+fn rel_paths(root: &Path, paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap()
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect()
+}
+
+fn write_file(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn candidates_finds_docs_screenshot_and_readme_images_and_skips_ignored_decoys() {
+    let project = Project::new("candidates-basic");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+    let jpg = encoded(&picture(4, 4, BLUE), ImageFormat::Jpeg);
+    let webp = encoded(&picture(4, 4, RED), ImageFormat::WebP);
+
+    write_file(&project.root, ".gitignore", b"ignored_dir/\n*.ignore.png\n");
+    write_file(&project.root, "docs/screenshot.png", &png);
+    write_file(&project.root, "assets/overview.webp", &webp);
+    write_file(&project.root, "assets/home.JPG", &jpg);
+    write_file(&project.root, "assets/ref-demo.jpeg", &jpg);
+    write_file(&project.root, "assets/my app.png", &png);
+    write_file(&project.root, "assets/unlinked-icon.png", &png);
+    write_file(&project.root, "assets/code-block-only.png", &png);
+    write_file(&project.root, "assets/commented-out.png", &png);
+
+    // Decoys in ignored or hidden folders.
+    write_file(&project.root, "node_modules/x/screen.png", &png);
+    write_file(&project.root, "target/screenshot.png", &png);
+    write_file(&project.root, ".hidden/screenshot.png", &png);
+    write_file(&project.root, ".screen.png", &png);
+    write_file(&project.root, "ignored_dir/screenshot.png", &png);
+    write_file(&project.root, "docs/draft-screen.ignore.png", &png);
+
+    write_file(
+        &project.root,
+        "README.md",
+        b"# Demo\n\
+          ![Overview](assets/overview.webp)\n\
+          <img width=\"600\" src=\"./assets/home.JPG?raw=true#gh-dark-mode-only\" />\n\
+          ![Ref demo][demo]\n\
+          ![Spaces](assets/my%20app.png)\n\
+          ![Ignored](node_modules/x/screen.png)\n\
+          ![Gitignored](ignored_dir/screenshot.png)\n\
+          <!-- ![Commented](assets/commented-out.png) -->\n\
+          ```md\n\
+          ![In code](assets/code-block-only.png)\n\
+          ```\n\
+          \n\
+          [demo]: assets/ref-demo.jpeg\n",
+    );
+
+    project.scan();
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert_eq!(
+        rel_paths(&project.root, &found),
+        vec![
+            "assets/home.JPG",
+            "assets/my app.png",
+            "assets/overview.webp",
+            "assets/ref-demo.jpeg",
+            "docs/screenshot.png",
+        ]
+    );
+}
+
+#[test]
+fn candidates_skips_svg_links_and_files_over_20_mb() {
+    let project = Project::new("candidates-limits");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+
+    write_file(&project.root, "docs/ok-screenshot.png", &png);
+    write_file(&project.root, "docs/screenshot.svg", b"<svg/>");
+    write_file(&project.root, "assets/diagram.svg", b"<svg/>");
+    write_file(&project.root, "docs/screen.gif", b"GIF89a");
+
+    // Sparse file exactly at FILE_LIMIT (allowed) and one byte over (skipped).
+    let at_limit = project.root.join("docs/at-limit-screen.png");
+    fs::create_dir_all(at_limit.parent().unwrap()).unwrap();
+    fs::File::create(&at_limit)
+        .unwrap()
+        .set_len(FILE_LIMIT)
+        .unwrap();
+
+    let over_limit = project.root.join("docs/over-limit-screen.png");
+    fs::File::create(&over_limit)
+        .unwrap()
+        .set_len(FILE_LIMIT + 1)
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = project.work.join("images/real.png");
+        fs::write(&outside, &png).unwrap();
+        symlink(&outside, project.root.join("docs/link-screenshot.png")).unwrap();
+
+        let outside_dir = project.work.join("images/linked-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("screenshot.png"), &png).unwrap();
+        symlink(&outside_dir, project.root.join("docs/linked-dir")).unwrap();
+    }
+
+    write_file(
+        &project.root,
+        "README.md",
+        b"![SVG](assets/diagram.svg)\n\
+          ![Link](docs/link-screenshot.png)\n\
+          ![Huge](docs/over-limit-screen.png)\n",
+    );
+
+    project.scan();
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert_eq!(
+        rel_paths(&project.root, &found),
+        vec!["docs/at-limit-screen.png", "docs/ok-screenshot.png"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn candidates_does_not_follow_a_symlinked_readme() {
+    use std::os::unix::fs::symlink;
+
+    let project = Project::new("candidates-link-readme");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+    write_file(&project.root, "assets/hero.png", &png);
+
+    let outside_readme = project.work.join("outside-readme.md");
+    fs::write(&outside_readme, "![Hero](assets/hero.png)\n").unwrap();
+    let readme_path = project.root.join("README.md");
+    let _ = fs::remove_file(&readme_path);
+    symlink(&outside_readme, &readme_path).unwrap();
+
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn candidates_ignores_readme_traversal_and_external_urls() {
+    let project = Project::new("candidates-traversal");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+    fs::write(project.work.join("outside-screen.png"), &png).unwrap();
+    write_file(&project.root, "docs/inside.png", &png);
+
+    write_file(
+        &project.root,
+        "README.md",
+        b"![Up](../outside-screen.png)\n\
+          ![Deep](docs/../../outside-screen.png)\n\
+          ![Encoded](docs/%2e%2e/%2e%2e/outside-screen.png)\n\
+          ![Abs](/etc/passwd.png)\n\
+          ![Web](https://example.com/screen.png)\n\
+          ![Proto](//host/share/screen.png)\n\
+          ![Good](docs/sub/../inside.png)\n",
+    );
+
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert_eq!(rel_paths(&project.root, &found), vec!["docs/inside.png"]);
+}
+
+#[test]
+fn candidates_lists_fake_bytes_without_opening_and_add_refuses_on_confirm() {
+    let project = Project::new("candidates-no-open");
+    write_file(
+        &project.root,
+        "docs/fake-screenshot.png",
+        b"not really a png at all",
+    );
+    write_file(
+        &project.root,
+        "assets/fake-readme.webp",
+        b"also not a real webp",
+    );
+    write_file(
+        &project.root,
+        "README.md",
+        b"![Fake](assets/fake-readme.webp)\n",
+    );
+
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert_eq!(
+        rel_paths(&project.root, &found),
+        vec!["assets/fake-readme.webp", "docs/fake-screenshot.png"]
+    );
+
+    // Refused only when the person confirms it and passes it to `add`.
+    let store = project.store();
+    for candidate in &found {
+        let error = screens::add(
+            &store,
+            &project.shelf,
+            candidate,
+            FUNCTION,
+            Source::Project,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.is::<NotAdded>(), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("is not a PNG, JPEG or WebP image"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn candidates_deduplicates_orders_deterministically_and_caps_at_20() {
+    let project = Project::new("candidates-cap");
+    let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
+
+    for i in 1..=25 {
+        write_file(&project.root, &format!("docs/screen-{i:02}.png"), &png);
+    }
+    write_file(&project.root, "zz/hero.png", &png);
+    // `docs/screen-01.png` matches both README and path; must appear once.
+    write_file(
+        &project.root,
+        "README.md",
+        b"![Hero](zz/hero.png)\n![First](docs/screen-01.png)\n![Dup](zz/hero.png)\n",
+    );
+
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let first = screens::candidates(&project.root, &index);
+    let second = screens::candidates(&project.root, &index);
+    assert_eq!(first, second);
+    assert_eq!(first.len(), CANDIDATE_LIMIT);
+
+    let mut expected = vec!["docs/screen-01.png".to_string(), "zz/hero.png".to_string()];
+    for i in 2..=19 {
+        expected.push(format!("docs/screen-{i:02}.png"));
+    }
+    assert_eq!(rel_paths(&project.root, &first), expected);
 }
