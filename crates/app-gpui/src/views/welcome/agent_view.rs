@@ -77,13 +77,16 @@ pub(crate) fn agent_said(cx: &App) -> String {
 }
 
 /// A command kept as words, written back as one line: a word with a
-/// space or a quote in it goes in single quotes.
+/// space or a quote in it goes in single quotes, and a single quote of
+/// the word is closed, written in double quotes, and opened again
+/// (`it's` is `'it'"'"'s'`), so `agents::split_command` gives the same
+/// word back.
 fn command_line(words: &[String]) -> String {
     words
         .iter()
         .map(|word| {
             if word.is_empty() || word.contains([' ', '\t', '"', '\'', '\\']) {
-                format!("'{}'", word.replace('\'', ""))
+                format!("'{}'", word.replace('\'', "'\"'\"'"))
             } else {
                 word.clone()
             }
@@ -599,5 +602,15 @@ mod tests {
         let line = command_line(&words);
         assert_eq!(line, "'/opt/my agent' --json ''");
         assert_eq!(agents::split_command(&line).unwrap(), words);
+    }
+
+    #[test]
+    fn a_word_with_a_single_quote_is_written_back_whole() {
+        let words: Vec<String> = ["/opt/Bob's tools/agent", "it's", "'", "a\"b"]
+            .iter()
+            .map(|word| word.to_string())
+            .collect();
+        let line = command_line(&words);
+        assert_eq!(agents::split_command(&line).unwrap(), words, "{line}");
     }
 }
