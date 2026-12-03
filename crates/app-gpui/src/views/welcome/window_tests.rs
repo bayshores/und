@@ -1152,99 +1152,6 @@ fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Seals the project's map with another key, as if someone else had made
-/// it (#401).
-fn make_foreign(project: &SampleProject) {
-    let store =
-        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
-    store.set_meta("map_seal", "00").unwrap();
-}
-
-fn map_is_mine(project: &SampleProject) -> bool {
-    und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
-        .unwrap()
-        .is_mine()
-}
-
-/// A project whose map someone else made (#401): the exact picture shows
-/// as for any project, one sentence says why the other person's words are
-/// left out, and its button and F start fresh with a map of one's own.
-#[gpui::test]
-fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppContext) {
-    use crate::canvas::parts_frame::ActionKey;
-    let _config = TestConfigFolder::new();
-    let project = SampleProject::fixture_webapp("someone-elses-map");
-    und_core::scan(&und_core::ScanOptions {
-        root: project.root.clone(),
-        db_path: None,
-        force: false,
-    })
-    .unwrap();
-    make_foreign(&project);
-    assert!(!map_is_mine(&project));
-
-    let (window, cx) = open_window(&project, true, cx);
-    step(cx);
-    assert!(asks(&window, cx));
-    cx.simulate_keystrokes("escape");
-    wait_for(&window, cx, "the exact picture shows", |window| {
-        window.shows_parts() && window.parts.has_begun()
-    });
-    let foreign = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| {
-            let root = window.project.as_ref().unwrap().root.clone();
-            window
-                .parts
-                .picture(&root)
-                .is_some_and(|picture| picture.foreign)
-        })
-    };
-    assert!(foreign(&window, cx), "the picture knows whose map it is");
-
-    // A click on "Start fresh": a map of one's own, and the picture again.
-    let button = button_place(&window, cx, ActionKey::StartFresh);
-    cx.simulate_click(button, Modifiers::none());
-    wait_for(&window, cx, "the map is one's own", |_| {
-        map_is_mine(&project)
-    });
-    wait_for(&window, cx, "the picture is read again", |window| {
-        let root = window.project.as_ref().unwrap().root.clone();
-        window
-            .parts
-            .picture(&root)
-            .is_some_and(|picture| !picture.foreign)
-    });
-    assert!(shows_parts(&window, cx));
-    step(cx);
-    let has_button =
-        |window: &ShellWindow| {
-            window.parts.memo.borrow().hits.iter().any(|hit| {
-                hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::StartFresh)
-            })
-        };
-    wait_for(&window, cx, "the button is gone", |window| {
-        !has_button(window)
-    });
-
-    // Someone else's again; this time F starts fresh.
-    make_foreign(&project);
-    open_again(&project, &window, cx);
-    cx.simulate_keystrokes("escape");
-    wait_for(&window, cx, "the exact picture shows again", |window| {
-        window.shows_parts() && window.parts.has_begun()
-    });
-    assert!(foreign(&window, cx));
-    cx.simulate_keystrokes("f");
-    wait_for(&window, cx, "F starts fresh", |_| map_is_mine(&project));
-    wait_for(&window, cx, "the picture is read again after F", |window| {
-        let root = window.project.as_ref().unwrap().root.clone();
-        window
-            .parts
-            .picture(&root)
-            .is_some_and(|picture| !picture.foreign)
-    });
-}
-
 /// A window that closes stops its own agent (`ShellWindow::stop_explain`,
 /// called by the window's close hook in `open_shell_window`): the
 /// agent's process ends.
@@ -1784,4 +1691,97 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     }
     assert_eq!(clicked, 12);
     drop(window);
+}
+
+/// Seals the project's map with another key, as if someone else had made
+/// it (#401).
+fn make_foreign(project: &SampleProject) {
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    store.set_meta("map_seal", "00").unwrap();
+}
+
+fn map_is_mine(project: &SampleProject) -> bool {
+    und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+        .unwrap()
+        .is_mine()
+}
+
+/// A project whose map someone else made (#401): the exact picture shows
+/// as for any project, one sentence says why the other person's words are
+/// left out, and its button and F start fresh with a map of one's own.
+#[gpui::test]
+fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("someone-elses-map");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    make_foreign(&project);
+    assert!(!map_is_mine(&project));
+
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    let foreign = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            let root = window.project.as_ref().unwrap().root.clone();
+            window
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign)
+        })
+    };
+    assert!(foreign(&window, cx), "the picture knows whose map it is");
+
+    // A click on "Start fresh": a map of one's own, and the picture again.
+    let button = button_place(&window, cx, ActionKey::StartFresh);
+    cx.simulate_click(button, Modifiers::none());
+    wait_for(&window, cx, "the map is one's own", |_| {
+        map_is_mine(&project)
+    });
+    wait_for(&window, cx, "the picture is read again", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
+    assert!(shows_parts(&window, cx));
+    step(cx);
+    let has_button =
+        |window: &ShellWindow| {
+            window.parts.memo.borrow().hits.iter().any(|hit| {
+                hit.target == crate::canvas::parts_frame::Target::Key(ActionKey::StartFresh)
+            })
+        };
+    wait_for(&window, cx, "the button is gone", |window| {
+        !has_button(window)
+    });
+
+    // Someone else's again; this time F starts fresh.
+    make_foreign(&project);
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the exact picture shows again", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    assert!(foreign(&window, cx));
+    cx.simulate_keystrokes("f");
+    wait_for(&window, cx, "F starts fresh", |_| map_is_mine(&project));
+    wait_for(&window, cx, "the picture is read again after F", |window| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        window
+            .parts
+            .picture(&root)
+            .is_some_and(|picture| !picture.foreign)
+    });
 }
