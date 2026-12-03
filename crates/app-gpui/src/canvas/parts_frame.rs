@@ -312,6 +312,9 @@ pub enum ActionKey {
     Rename,
     /// Next to a selected feature's name, H: hides the feature.
     Hide,
+    /// On the picture by feature right after a feature was hidden, U:
+    /// shows it again.
+    ShowAgain,
     /// Next to a typed name, Enter: keeps it.
     KeepName,
     /// With the lights on, Enter: walks the next feature to light.
@@ -345,7 +348,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 36] = [
+    pub const ALL: [ActionKey; 37] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -374,6 +377,7 @@ impl ActionKey {
         ActionKey::WalkThis,
         ActionKey::Rename,
         ActionKey::Hide,
+        ActionKey::ShowAgain,
         ActionKey::KeepName,
         ActionKey::LightUp,
         ActionKey::CopySaid,
@@ -438,6 +442,7 @@ impl ActionKey {
             ActionKey::PutBack => "Esc",
             ActionKey::Rename => "R",
             ActionKey::Hide => "H",
+            ActionKey::ShowAgain => "U",
             ActionKey::Exact | ActionKey::ByFeature => "E",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
@@ -474,6 +479,7 @@ impl ActionKey {
             ActionKey::WalkThis => "How it works",
             ActionKey::Rename => "Rename it",
             ActionKey::Hide => "Hide it",
+            ActionKey::ShowAgain => "Show it again",
             ActionKey::KeepName => "Keep this name",
             ActionKey::Move => "Move",
             ActionKey::PutHere => "Put it here",
@@ -1250,6 +1256,9 @@ pub struct PartsMode<'a> {
     /// A feature being hidden: its ground, and how far it has sunk (0 to
     /// 1). It sinks and fades out.
     pub hiding: Option<(usize, f32)>,
+    /// The name of the feature the person just hid: a line says so, and
+    /// a button shows it again.
+    pub hid: Option<&'a str>,
     /// After a feature was hidden: the picture before, and how far the
     /// other features have come from their old places (0 to 1).
     pub closing: Option<(&'a PartsScene, &'a und_core::explain::Explained, f32)>,
@@ -3750,10 +3759,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // the picture keeps its place and its notes their room.
         line_h += 4.0 + MARK_HEIGHT;
     }
-    // Under it, what the picture by feature leaves out, in a sentence.
+    // Under it, the feature the person just hid, and what the picture by
+    // feature leaves out, in sentences.
+    let hid = mode
+        .hid
+        .map(|name| Piece::plain(&format!("you hid {name}."), colors.text_quiet, NOTE_SIZE));
     let left_out = explained
         .filter(|_| following.is_none() && !bare)
-        .and_then(|_| looks::left_out_pieces(scene, colors, NOTE_SIZE))
+        .and_then(|_| {
+            let more = looks::left_out_pieces(scene, colors, NOTE_SIZE).unwrap_or_default();
+            let after_hid = hid.is_some();
+            let pieces: Vec<Piece> = hid
+                .into_iter()
+                .chain(more.into_iter().enumerate().map(|(n, piece)| {
+                    if n == 0 && after_hid {
+                        piece.on_new_row()
+                    } else {
+                        piece
+                    }
+                }))
+                .collect();
+            (!pieces.is_empty()).then_some(pieces)
+        })
         .map(|pieces| {
             let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
             let origin = point(LEFT, line_origin.y + line_h + 4.0);
@@ -3814,6 +3841,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (None, _) if explained.is_some() => {
             if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
+            }
+            // Right after a feature was hidden: a way to show it again.
+            if mode.hid.is_some() {
+                keys.push(ActionKey::ShowAgain);
             }
             // A project laid out as areas has no exact picture to show.
             if looks::shows_exact_key(scene, mode.can_follow) {
@@ -7342,20 +7373,22 @@ fn beside_name_ops(
             });
         }
         x += 5.0;
-        if let Some(refused) = edit.refused {
-            ops.push(DrawOp::Text {
-                text: refused.to_string(),
-                at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
-                size: KEY_WORDS_SIZE,
-                line_height: KEY_WORDS_HEIGHT,
-                color: colors.text,
-                weight: FontWeight::NORMAL,
-                mono: false,
-                halo: None,
-                what: Thing::Refused,
-            });
-            return Vec::new();
-        }
+    }
+    // A refused name, hide or move says why, in place of the keys until
+    // the next key.
+    if let Some(refused) = edit.refused {
+        ops.push(DrawOp::Text {
+            text: refused.to_string(),
+            at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
+            size: KEY_WORDS_SIZE,
+            line_height: KEY_WORDS_HEIGHT,
+            color: colors.text,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::Refused,
+        });
+        return Vec::new();
     }
     x += BESIDE_GAP;
     // Each button, as one piece on the line.
@@ -8446,6 +8479,7 @@ mod tests {
                 run: None,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 held_fit: None,
                 commands: None,

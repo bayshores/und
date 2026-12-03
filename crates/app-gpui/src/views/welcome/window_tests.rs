@@ -105,6 +105,27 @@ impl SampleProject {
         Self { root }
     }
 
+    /// `fixture_webapp`, scanned, with the canned features of `good.json`
+    /// stored as if an agent explained it: way 1 shows the picture by
+    /// feature with its three features at once.
+    fn explained_webapp(name: &str) -> Self {
+        let project = Self::fixture_webapp(name);
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .expect("the fixture scans");
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let answer =
+            std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                .unwrap();
+        und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+            .expect("the answer is stored");
+        project
+    }
+
     /// A web app with its own server, as on board A1
     /// (`canvas::parts::sample`).
     fn web_app_and_server(name: &str) -> Self {
@@ -1843,6 +1864,132 @@ fn clicks_on_one_block_after_another_each_show_their_own_file(cx: &mut TestAppCo
     }
     assert_eq!(clicked, 12);
     drop(window);
+}
+
+/// Opens the explained `project` on the picture by feature (way 1).
+fn open_by_feature<'a>(
+    project: &SampleProject,
+    less_motion: bool,
+    cx: &'a mut TestAppContext,
+) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+    let (window, cx) = open_window(project, less_motion, cx);
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the picture by feature shows", |window| {
+        window.ways_in.is_none() && window.parts.shows_by_feature()
+    });
+    (window, cx)
+}
+
+/// The keys of the features on the picture by feature, in `Tab` order.
+fn shown_features(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> Vec<String> {
+    window.read_with(cx, |window, _| {
+        window.parts.features().map_or_else(Vec::new, |features| {
+            crate::canvas::parts_edit::shown(&features.scene, &features.said)
+                .into_iter()
+                .map(|shown| shown.key)
+                .collect()
+        })
+    })
+}
+
+/// Right after `H` hides a feature, a line says so and `U` or its button
+/// shows it again; the last feature on the picture cannot be hidden, so
+/// the picture is never empty (#426).
+fn hide_and_show_again(less_motion: bool, cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::KEYS;
+    use crate::canvas::parts_frame::ActionKey;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::explained_webapp(if less_motion {
+        "show-again-less"
+    } else {
+        "show-again"
+    });
+    let (window, cx) = open_by_feature(&project, less_motion, cx);
+    assert_eq!(shown_features(&window, cx), KEYS);
+    let hid = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.parts.mode_now().hid)
+    };
+    assert_eq!(hid(&window, cx), None);
+
+    // H hides the first feature; the line names it.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the feature is hidden", |window| {
+        window.parts.hid.is_some()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS[1..]);
+    assert_eq!(hid(&window, cx).as_deref(), Some("uploading a video"));
+    // U shows it again, selected.
+    button_place(&window, cx, ActionKey::ShowAgain);
+    cx.simulate_keystrokes("u");
+    wait_for(&window, cx, "U shows it again", |window| {
+        window.parts.hid.is_none()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.edit.selected.clone()),
+        Some(KEYS[0].to_string())
+    );
+    assert_eq!(hid(&window, cx), None);
+
+    // Its button does the same.
+    cx.simulate_keystrokes("h");
+    wait_for(&window, cx, "the feature is hidden again", |window| {
+        window.parts.hid.is_some()
+    });
+    for _ in 0..10 {
+        step(cx);
+    }
+    let show = button_place(&window, cx, ActionKey::ShowAgain);
+    cx.simulate_click(show, Modifiers::none());
+    wait_for(&window, cx, "the button shows it again", |window| {
+        window.parts.hid.is_none()
+    });
+    assert_eq!(shown_features(&window, cx), KEYS);
+
+    // Hiding them all: the last one stays, and says why.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("tab");
+    for left in [2, 1] {
+        cx.simulate_keystrokes("h");
+        wait_for(&window, cx, "one feature less", |window| {
+            window.parts.features().is_some_and(|features| {
+                crate::canvas::parts_edit::shown(&features.scene, &features.said).len() == left
+            })
+        });
+        for _ in 0..4 {
+            step(cx);
+        }
+    }
+    let last = shown_features(&window, cx);
+    assert_eq!(last.len(), 1);
+    heard.take();
+    cx.simulate_keystrokes("h");
+    for _ in 0..20 {
+        step(cx);
+    }
+    assert_eq!(shown_features(&window, cx), last, "the last feature stays");
+    assert!(heard.take().contains(&Moment::Error));
+    window.read_with(cx, |window, _| {
+        assert_eq!(window.parts.edit.selected.as_ref(), last.first());
+        assert_eq!(
+            window.parts.edit.refused.as_deref(),
+            Some(crate::canvas::parts_edit::LAST_FEATURE)
+        );
+    });
+}
+
+#[gpui::test]
+fn a_hidden_feature_shows_again_and_the_last_one_stays(cx: &mut TestAppContext) {
+    hide_and_show_again(false, cx);
+}
+
+#[gpui::test]
+fn a_hidden_feature_shows_again_with_less_motion(cx: &mut TestAppContext) {
+    hide_and_show_again(true, cx);
 }
 
 /// A map that cannot be read as a map (a file that is not a database, and
