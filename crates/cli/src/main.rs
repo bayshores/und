@@ -609,7 +609,7 @@ fn run_scan(
         for file in &report.files {
             println!(
                 "{:<60} {:>4} named pieces {:>4} import lines{}",
-                file.path,
+                terminal::name(&file.path),
                 file.symbols,
                 file.imports,
                 if file.reparsed { "" } else { "  (unchanged)" }
@@ -624,7 +624,12 @@ fn run_scan(
             } else {
                 "no proof"
             };
-            println!("{}:{}  {}  ({why})", r.path, r.line, r.text);
+            println!(
+                "{}:{}  {}  ({why})",
+                terminal::name(&r.path),
+                r.line,
+                terminal::name(&r.text)
+            );
         }
         println!();
     }
@@ -725,7 +730,7 @@ fn print_report(report: &ScanReport) {
     if !report.problems.is_empty() {
         println!("\n{} files could not be read:", report.problems.len());
         for (path, reason) in &report.problems {
-            println!("  {path}: {reason}");
+            println!("  {}: {reason}", terminal::name(path));
         }
     }
 
@@ -787,7 +792,10 @@ fn run_pack(
     let root = mcp::project_root(path)?;
     let pack = answers::pack_of(&root, task, db.as_deref())?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&pack)?);
+        println!(
+            "{}",
+            terminal::json_text(&serde_json::to_string_pretty(&pack)?)
+        );
     } else {
         print!("{}", answers::pack_text(&pack, tokens));
     }
@@ -838,7 +846,10 @@ fn run_trail(command: TrailCommand) -> Result<()> {
             };
             let Some(wanted) = session else {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                    println!(
+                        "{}",
+                        terminal::json_text(&serde_json::to_string_pretty(&sessions)?)
+                    );
                 } else {
                     print!("{}", trail::sessions_text(&sessions));
                 }
@@ -850,7 +861,10 @@ fn run_trail(command: TrailCommand) -> Result<()> {
                 None => Vec::new(),
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&events)?);
+                println!(
+                    "{}",
+                    terminal::json_text(&serde_json::to_string_pretty(&events)?)
+                );
             } else {
                 print!("{}", trail::events_text(session, &events));
             }
@@ -895,7 +909,10 @@ fn run_diff(path: PathBuf, since: &str, db: Option<PathBuf>, as_json: bool) -> R
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
     let impact = impact_of(&root, since, db.as_deref())?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&impact)?);
+        println!(
+            "{}",
+            terminal::json_text(&serde_json::to_string_pretty(&impact)?)
+        );
     } else {
         print!("{}", impact_text(&impact));
     }
@@ -943,7 +960,10 @@ fn run_enrich_plan(
         return Ok(());
     }
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
+        println!(
+            "{}",
+            terminal::json_text(&serde_json::to_string_pretty(&plan)?)
+        );
         return Ok(());
     }
     print_plan(&plan);
@@ -1103,7 +1123,10 @@ fn run_tour(path: PathBuf, db: Option<PathBuf>, as_json: bool) -> Result<()> {
     let index = GraphIndex::new(store.load_graph()?);
     let tour = index.tour(store.meta("tour")?.as_deref());
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&tour)?);
+        println!(
+            "{}",
+            terminal::json_text(&serde_json::to_string_pretty(&tour)?)
+        );
         return Ok(());
     }
     for (number, step) in tour.steps.iter().enumerate() {
@@ -1160,7 +1183,10 @@ fn run_rehearse(
     let questions = index.rehearse(count, seed, &read);
 
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&questions)?);
+        println!(
+            "{}",
+            terminal::json_text(&serde_json::to_string_pretty(&questions)?)
+        );
         return Ok(());
     }
     if questions.is_empty() {
