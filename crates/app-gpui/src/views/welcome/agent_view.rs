@@ -77,13 +77,16 @@ pub(crate) fn agent_said(cx: &App) -> String {
 }
 
 /// A command kept as words, written back as one line: a word with a
-/// space or a quote in it goes in single quotes.
+/// space or a quote in it goes in single quotes, and a single quote of
+/// the word is closed, written in double quotes, and opened again
+/// (`it's` is `'it'"'"'s'`), so `agents::split_command` gives the same
+/// word back.
 fn command_line(words: &[String]) -> String {
     words
         .iter()
         .map(|word| {
             if word.is_empty() || word.contains([' ', '\t', '"', '\'', '\\']) {
-                format!("'{}'", word.replace('\'', ""))
+                format!("'{}'", word.replace('\'', "'\"'\"'"))
             } else {
                 word.clone()
             }
@@ -147,7 +150,7 @@ impl AgentScreen {
             shown_since: Cell::new(None),
             press: None,
             tracker: ButtonTracker::new(),
-            clock: Instant::now(),
+            clock: crate::clock::now(),
             line: None,
             memo: Rc::new(RefCell::new(AgentMemo::default())),
             cost: None,
@@ -157,15 +160,15 @@ impl AgentScreen {
     /// Seconds since the screen first showed.
     fn seconds(&self) -> f32 {
         let since = self.shown_since.get().unwrap_or_else(|| {
-            let now = Instant::now();
+            let now = crate::clock::now();
             self.shown_since.set(Some(now));
             now
         });
-        since.elapsed().as_secs_f32()
+        crate::clock::since(since).as_secs_f32()
     }
 
     fn now_ms(&self) -> Ms {
-        self.clock.elapsed().as_secs_f64() * 1000.0
+        crate::clock::since(self.clock).as_secs_f64() * 1000.0
     }
 }
 
@@ -221,13 +224,13 @@ impl ShellWindow {
         let t = screen.seconds();
         let press = screen
             .press
-            .map(|(key, at)| (key, at.elapsed().as_secs_f32()))
+            .map(|(key, at)| (key, crate::clock::since(at).as_secs_f32()))
             .filter(|(_, since)| *since < 1.0);
         let line = screen.line.as_ref().map(|line| {
             (
                 line.text.clone(),
                 line.refused.clone(),
-                line.since.elapsed().as_secs_f32(),
+                crate::clock::since(line.since).as_secs_f32(),
             )
         });
         let memo = screen.memo.clone();
@@ -481,7 +484,7 @@ impl ShellWindow {
         let Some(screen) = self.agent_screen.as_mut() else {
             return;
         };
-        screen.press = Some((key, Instant::now()));
+        screen.press = Some((key, crate::clock::now()));
         crate::sound::play(match key {
             AgentKey::Agent(n) if found.as_ref().is_none_or(|found| n >= found.len()) => {
                 crate::sound::Moment::Cannot
@@ -509,7 +512,7 @@ impl ShellWindow {
                 screen.line = Some(OpenLine {
                     text,
                     refused: None,
-                    since: Instant::now(),
+                    since: crate::clock::now(),
                 });
             }
             AgentKey::Off => {
@@ -599,5 +602,15 @@ mod tests {
         let line = command_line(&words);
         assert_eq!(line, "'/opt/my agent' --json ''");
         assert_eq!(agents::split_command(&line).unwrap(), words);
+    }
+
+    #[test]
+    fn a_word_with_a_single_quote_is_written_back_whole() {
+        let words: Vec<String> = ["/opt/Bob's tools/agent", "it's", "'", "a\"b"]
+            .iter()
+            .map(|word| word.to_string())
+            .collect();
+        let line = command_line(&words);
+        assert_eq!(agents::split_command(&line).unwrap(), words, "{line}");
     }
 }

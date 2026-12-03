@@ -52,6 +52,8 @@ pub struct DiffSheetProps<'a> {
     pub impact: &'a Impact,
     pub selected: &'a ChangedFile,
     pub copied_notice: Option<&'a str>,
+    /// The agent the note is for, by name (`theme::note_agent`).
+    pub agent: &'a str,
     pub theme: &'a ThemeTokens,
 }
 
@@ -94,12 +96,13 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
             .collect();
         let body = if linked_callers.len() == 1 {
             format!(
-                "paste this note into Claude Code so it checks {} against your edit",
-                caller_names[0]
+                "paste this note into {} so it checks {} against your edit",
+                props.agent, caller_names[0]
             )
         } else {
             format!(
-                "paste this note into Claude Code so it checks {} and the other files that use this one",
+                "paste this note into {} so it checks {} and the other files that use this one",
+                props.agent,
                 caller_names.join(", ")
             )
         };
@@ -170,7 +173,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .text_color(rgb(theme.text_muted))
                         .hover(|s| s.text_color(rgb(theme.text_primary)))
                         .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
-                        .child("all changes")
+                        .child("All changes")
                 })
                 // 1. Header with icon, role, path, and +N -M counts
                 .child(
@@ -307,7 +310,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .child(
                             main_pill(
                                 "diff-copy-claude-note-btn",
-                                "copy a note for Claude Code",
+                                format!("Copy a note for {}", props.agent),
                                 theme,
                             )
                             .on_click(
@@ -317,13 +320,13 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                             ),
                         )
                         .child(
-                            quiet_pill("diff-show-on-map-btn", "show it on the map", theme)
+                            quiet_pill("diff-show-on-map-btn", "Show it on the map", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_map(map_path.clone(), window, cx);
                                 }),
                         )
                         .child(
-                            quiet_pill("diff-open-in-editor-btn", "open in editor", theme)
+                            quiet_pill("diff-open-in-editor-btn", "Open in editor", theme)
                                 .on_click(move |_: &ClickEvent, window, cx| {
                                     on_open(editor_path.clone(), first_line, window, cx);
                                 }),
@@ -656,7 +659,7 @@ fn diff_line_gloss(line: &DiffLine, gloss_map: &BTreeMap<u32, String>) -> Option
             }
             let trimmed = line.text.trim();
             if trimmed.starts_with("import ") || trimmed.starts_with("use ") {
-                Some(("loads a new file".to_string(), false))
+                Some(("uses code from another file".to_string(), false))
             } else if trimmed.starts_with("return ") {
                 Some(("returns something new".to_string(), false))
             } else if trimmed.starts_with("pub fn ")
@@ -664,7 +667,7 @@ fn diff_line_gloss(line: &DiffLine, gloss_map: &BTreeMap<u32, String>) -> Option
                 || trimmed.starts_with("export function ")
                 || trimmed.starts_with("function ")
             {
-                Some(("new function".to_string(), false))
+                Some(("adds a new function".to_string(), false))
             } else {
                 None
             }
@@ -672,9 +675,9 @@ fn diff_line_gloss(line: &DiffLine, gloss_map: &BTreeMap<u32, String>) -> Option
         DiffLineKind::Deleted => {
             let trimmed = line.text.trim();
             if trimmed.starts_with("return ") {
-                Some(("return removed".to_string(), true))
+                Some(("no longer returns this".to_string(), true))
             } else if trimmed.starts_with("import ") || trimmed.starts_with("use ") {
-                Some(("stops loading a file".to_string(), true))
+                Some(("stops using code from another file".to_string(), true))
             } else {
                 None
             }

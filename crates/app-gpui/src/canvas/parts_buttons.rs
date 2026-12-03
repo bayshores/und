@@ -687,6 +687,7 @@ mod tests {
         for words in [
             crate::canvas::ways_in::GO_WORDS,
             crate::canvas::ways_in::MAP_WORDS,
+            crate::views::welcome::FOLDER_GONE_BACK,
         ] {
             assert!(starts_properly(words), "{words:?}");
         }

@@ -19,7 +19,7 @@ summary: It holds code in src/.
     },
     {
       "title": "Where it starts",
-      "text": "The src/ starts in `src/app.ts`. A start is a good first file to read: the rest of the program is reached from there.",
+      "text": "Code in src/ starts in `src/app.ts`. A start is a good first file to read: the rest of the program is reached from there.",
       "node": null,
       "view": "root",
       "page": "starts"
@@ -38,7 +38,7 @@ summary: It holds code in src/.
       "view": "layer:test"
     }
   ],
-  "explain": "A tiny TypeScript project. It holds code in src/. The src/ starts in src/app.ts. Much of the code relies on math.ts and shapes.ts. 1 test file checks it."
+  "explain": "A tiny TypeScript project. It holds code in src/. Code in src/ starts in src/app.ts. Much of the code relies on math.ts and shapes.ts. 1 test file checks it."
 }
 
 [

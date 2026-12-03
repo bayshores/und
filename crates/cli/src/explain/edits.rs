@@ -19,7 +19,7 @@ use super::shown;
 #[derive(Args, Debug, Default)]
 pub struct Edits {
     /// Give a feature your own name: --rename <key> "<name>". An empty
-    /// name gives back the agent's name.
+    /// name brings back the name the agent gave.
     #[arg(
         long,
         num_args = 2,
@@ -60,8 +60,9 @@ pub struct Edits {
         conflicts_with_all = ["run", "update", "task", "answer", "agents", "json"]
     )]
     pub look: Option<String>,
-    /// Choose the words the agent writes in next time: plain, or
-    /// programmer. Features already stored keep their words.
+    /// Choose how the agent writes the next time you run it: plain
+    /// (everyday words) or programmer (technical words). Features already
+    /// stored keep their words.
     #[arg(
         long,
         value_name = "WORDS",
@@ -113,7 +114,10 @@ pub fn apply(db_path: &Path, edits: &Edits) -> Result<()> {
         store.rename_feature(key, Some(name)).map_err(refused)?;
         let now = shown(&name_of(&store, key)?);
         if name.trim().is_empty() {
-            println!("{} has the agent's name again: {now}.", shown(key));
+            println!(
+                "{} has the name the agent gave it again: {now}.",
+                shown(key)
+            );
         } else {
             println!("You renamed {} to {now}.", shown(key));
         }
@@ -145,7 +149,7 @@ pub fn apply(db_path: &Path, edits: &Edits) -> Result<()> {
     if let Some(look) = &edits.look {
         let Some(look) = LOOKS.into_iter().find(|known| known.as_str() == look) else {
             bail!(
-                "und knows no look called \"{}\". The looks are strips, islands and building",
+                "\"{}\" is not a look. Use strips, islands or building.",
                 shown(look)
             );
         };
@@ -157,7 +161,7 @@ pub fn apply(db_path: &Path, edits: &Edits) -> Result<()> {
     if let Some(words) = &edits.words {
         let Some(words) = Words::from_name(words) else {
             bail!(
-                "und knows no words called \"{}\". The words are plain and programmer",
+                "\"{}\" is not a kind of words. Use plain or programmer.",
                 shown(words)
             );
         };
