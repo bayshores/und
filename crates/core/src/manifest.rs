@@ -401,6 +401,7 @@ pub fn first_paragraph(text: &str) -> Option<String> {
     let mut paragraph: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut in_front_matter = false;
+    let mut in_other_section = false;
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
         if number == 0 && line == "---" {
@@ -412,9 +413,32 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             continue;
         }
         if line.starts_with("```") || line.starts_with("~~~") {
+            if !in_code && is_prose(&paragraph) {
+                break;
+            }
+            if !in_code && in_other_section {
+                break;
+            }
             in_code = !in_code;
+            paragraph.clear();
             continue;
         }
+        if !in_code && line.starts_with("##") {
+            if is_prose(&paragraph) {
+                break;
+            }
+            paragraph.clear();
+            if is_intro_heading(line) {
+                in_other_section = false;
+            } else if in_other_section {
+                break;
+            } else {
+                in_other_section = true;
+            }
+            continue;
+        }
+        let is_list_or_table =
+            line.starts_with("- ") || line.starts_with("* ") || line.starts_with('|');
         let skip = in_code
             || line.starts_with('#')
             || line.starts_with('<')
@@ -423,9 +447,7 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             || line.starts_with('>')
             || line.starts_with("![")
             || line.starts_with("[![")
-            || line.starts_with('|')
-            || line.starts_with("- ")
-            || line.starts_with("* ")
+            || is_list_or_table
             || line.starts_with("..")
             || line
                 .chars()
@@ -435,6 +457,9 @@ pub fn first_paragraph(text: &str) -> Option<String> {
                 break;
             }
             paragraph.clear();
+            if !in_code && in_other_section && is_list_or_table {
+                break;
+            }
             continue;
         }
         paragraph.push(line.to_string());
@@ -444,6 +469,14 @@ pub fn first_paragraph(text: &str) -> Option<String> {
     }
     let text = plain(&paragraph.join(" "));
     Some(shorten(&text, 600))
+}
+
+fn is_intro_heading(line: &str) -> bool {
+    let heading = line.trim_start_matches('#').trim().to_ascii_lowercase();
+    matches!(
+        heading.as_str(),
+        "about" | "overview" | "introduction" | "description" | "summary"
+    ) || heading.starts_with("what is ")
 }
 
 /// Enough words to say something: a line of a title page does not count.
@@ -532,6 +565,14 @@ mod tests {
         assert_eq!(
             first_paragraph("# T\n\n> **Unofficial.** Not affiliated with anyone at all.\n\nA terminal coding agent, written in Rust.\n").as_deref(),
             Some("A terminal coding agent, written in Rust.")
+        );
+        assert_eq!(
+            first_paragraph("# App\n\n## Getting started\n\nThis tool helps developers manage local environments quickly and reliably.\n\n## Usage\n").as_deref(),
+            Some("This tool helps developers manage local environments quickly and reliably.")
+        );
+        assert_eq!(
+            first_paragraph("# Stack\n\n## What's in the stack\n\n- SQLite database\n- Auth\n\nNot a fan of bits of the stack? Fork it and make it your own.\n"),
+            None
         );
     }
 

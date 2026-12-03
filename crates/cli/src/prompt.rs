@@ -55,7 +55,7 @@ pub fn from_stdin(path: Option<PathBuf>) -> Result<Option<String>> {
 /// else the folder Claude Code names in CLAUDE_PROJECT_DIR, else the
 /// folder the event itself names.
 pub fn for_hook(path: Option<PathBuf>, text: &str) -> Result<Option<String>> {
-    let hook: Value = serde_json::from_str(text).context("the event is not JSON")?;
+    let hook: Value = serde_json::from_str(text).context("the event is not valid JSON. The agent's hook should send one JSON object on standard input.")?;
     let Some(prompt) = hook.get("prompt").and_then(Value::as_str) else {
         return Ok(None);
     };
