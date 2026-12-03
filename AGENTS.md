@@ -50,7 +50,20 @@ these issues, not only into a local file that nobody else can read.
 
 **While you work**
 
-- Start the branch name with the issue number: `42-overview-page`.
+- Start the branch name with the issue number: `42-overview-page`. A
+  scratch or design branch gets one too.
+- Give each issue its own folder (a git worktree), made from the newest
+  `main`. Never switch branches in a folder that another agent may use:
+  ```sh
+  git fetch origin
+  git worktree add ../und-wt/42-overview-page -b 42-overview-page origin/main
+  ```
+- Push after the first commit and open a draft pull request, with
+  `Closes #42` in its description (`gh pr create --draft`). Work that
+  exists on one computer only is invisible to the others and can be lost.
+- Take in `main` at the start of each work session:
+  `git fetch origin && git merge origin/main`. A branch that waits
+  collects conflicts.
 - Mention the issue in each commit message, on its own line at the end:
   `Part of #42`.
 - Comment on the issue when a step is done, when the plan changes, or
@@ -60,10 +73,13 @@ these issues, not only into a local file that nobody else can read.
 
 **When you finish**
 
-- Open a pull request into `main`. Its description says `Closes #42`, so
+- Mark the pull request ready (`gh pr ready`). It goes into `main`, and
   merging it closes the issue.
 - One pull request per issue where you can. A pull request for a parent
   issue's step closes that step's sub-issue.
+- After the merge, remove the folder and its build folder:
+  `git worktree remove <folder>`. GitHub deletes the merged branch on
+  its side. Nobody can force-push to `main` or delete it.
 
 **Writing an issue**
 
@@ -84,6 +100,11 @@ these issues, not only into a local file that nobody else can read.
   that touch your task before you plan anything.
 - Keep the issue up to date as you go. The person you work for, and the
   other people on the project, read the issue, not your chat.
+- Before a session ends or its context runs out, write in the issue what
+  is done, what is next and the branch name. Another agent must be able
+  to continue from the issue alone.
+- A helper agent you start knows only what you tell it. Give it the
+  issue number and its folder in its first prompt.
 
 ## Keep CI and release builds fast
 

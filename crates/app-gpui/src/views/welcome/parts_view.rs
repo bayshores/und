@@ -8,9 +8,7 @@ use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS
 use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
-use crate::canvas::parts_paint::{
-    render_parts_canvas, render_parts_panel, PartsActions, PartsCanvasProps,
-};
+use crate::canvas::parts_paint::{render_parts_canvas, PartsActions, PartsCanvasProps};
 use crate::sound::{self, Moment};
 use und_core::layout_parts::BlockRef;
 
@@ -111,20 +109,6 @@ impl ShellWindow {
                 }),
             },
         }))
-    }
-
-    /// The reading panel, while a request is followed on the picture.
-    pub(super) fn parts_panel_element(&self, theme: &ThemeTokens) -> Option<AnyElement> {
-        if !self.shows_parts() || self.parts.follow.is_none() {
-            return None;
-        }
-        let picture = self.parts.picture(&self.project.as_ref()?.root)?;
-        Some(render_parts_panel(
-            picture,
-            self.parts.mode_now(),
-            PartsColors::of(theme),
-            platform::reduce_motion_enabled(),
-        ))
     }
 
     /// A release of the mouse button over the picture: a click does the

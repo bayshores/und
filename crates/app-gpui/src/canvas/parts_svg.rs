@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::canvas::parts::PartsPicture;
     use crate::canvas::parts_buttons::Glass;
-    use crate::canvas::parts_follow::{build_panel, Following, PanelInput};
+    use crate::canvas::parts_follow::Following;
     use crate::canvas::parts_frame::{
         build_frame, ActionKey, FrameInput, Names, PartsColors, PartsMode, Target, FIRST_CAMERA,
     };
@@ -613,27 +613,6 @@ mod tests {
         follow: Option<(usize, Option<usize>, f32)>,
     }
 
-    /// The width of the picture beside the reading panel, and where the
-    /// panel starts (`views::frame`: the panel is 440 wide, 6 from the
-    /// picture).
-    const PANEL_WIDTH: f32 = 440.0;
-    const PANEL_GAP: f32 = 6.0;
-
-    /// `svg` with the reading panel's commands drawn on its panel at `x`.
-    fn with_panel(svg: String, ops: &[DrawOp], x: f32, height: f32, background: Hsla) -> String {
-        let mut group = String::new();
-        let _ = writeln!(
-            group,
-            "<rect x=\"{x}\" y=\"0\" width=\"{PANEL_WIDTH}\" height=\"{height}\" rx=\"12\" fill=\"{}\"/>\n<g transform=\"translate({x} 0)\">",
-            css(background)
-        );
-        for op in ops {
-            write_op(&mut group, op);
-        }
-        group.push_str("</g>\n");
-        svg.replace("</svg>\n", &format!("{group}</svg>\n"))
-    }
-
     /// The folder `UND_PARTS_OUT` names, and the picture of the project
     /// `UND_PARTS_PROJECT` names (else of the sample of the tests), with
     /// the project's folder. `None` when no folder is named.
@@ -701,7 +680,7 @@ mod tests {
             })
         };
         let room_of = |moment: &Moment| match moment.follow {
-            Some(_) => (window.0 - PANEL_WIDTH - PANEL_GAP, window.1),
+            Some(_) => window,
             None => window,
         };
         let input = |moment: &Moment| FrameInput {
@@ -741,6 +720,7 @@ mod tests {
                 now_ms: 0,
                 hover_morph: None,
                 glass: Glass::default(),
+                tray: Default::default(),
             },
         };
         let at_rest = |name, t| Moment {
@@ -800,26 +780,8 @@ mod tests {
                 frame.ops.len(),
                 started.elapsed().as_secs_f64() * 1000.0
             );
-            let room = room_of(moment);
-            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = following(moment) {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: false,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
+
+            let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
             std::fs::write(out.join(format!("{}.svg", moment.name)), svg).unwrap();
         }
     }
@@ -1068,11 +1030,7 @@ mod tests {
         assert!(state.show_by_feature());
         let write = |name: &str, state: &PartsState, window: (f32, f32)| {
             let mode = state.mode_now();
-            let room = if state.follow.is_some() {
-                (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
-            } else {
-                window
-            };
+            let room = window;
             let (scene, words) = mode.scene(&picture);
             let input = FrameInput {
                 scene,
@@ -1088,25 +1046,7 @@ mod tests {
                 mode: mode.with(&picture, room.0, true),
             };
             let frame = build_frame(&input, &measure);
-            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = input.mode.following {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: true,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
+            let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
             std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
         };
         write("b3", &state, window);
@@ -1151,11 +1091,7 @@ mod tests {
             assert!(state.show_by_feature());
             let write = |name: &str, state: &PartsState, window: (f32, f32)| {
                 let mode = state.mode_now();
-                let room = if state.follow.is_some() {
-                    (window.0 - PANEL_WIDTH - PANEL_GAP, window.1)
-                } else {
-                    window
-                };
+                let room = window;
                 let (scene, words) = mode.scene(&picture);
                 let input = FrameInput {
                     scene,
@@ -1171,25 +1107,7 @@ mod tests {
                     mode: mode.with(&picture, room.0, true),
                 };
                 let frame = build_frame(&input, &measure);
-                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-                if let Some(following) = input.mode.following {
-                    let (panel, _) = build_panel(
-                        &PanelInput {
-                            following,
-                            colors: &colors,
-                            size: (PANEL_WIDTH, window.1),
-                            reduce_motion: true,
-                        },
-                        &measure,
-                    );
-                    svg = with_panel(
-                        svg,
-                        &panel,
-                        room.0 + PANEL_GAP,
-                        window.1,
-                        crate::canvas::parts_frame::color(theme.surface_sheet),
-                    );
-                }
+                let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
                 std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
             };
             let name = |screen: &str| format!("{project}-{screen}");
@@ -1235,7 +1153,7 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
-        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let narrow = window;
         let (root, picture) = sample::explained("svg-clip", |_| {});
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
@@ -1367,6 +1285,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                tray: (None, None),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1400,24 +1319,6 @@ mod tests {
                 dt,
             );
             let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = input.mode.following {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: false,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
             if let Some(p) = state.pointer {
                 let (x, y) = (f32::from(p.x), f32::from(p.y));
                 let arrow = format!(
@@ -1454,7 +1355,7 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
-        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let narrow = window;
         let (root, picture) = sample::areas("typescript");
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
@@ -1543,6 +1444,7 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                tray: (None, None),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1575,25 +1477,7 @@ mod tests {
                 room,
                 dt,
             );
-            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = input.mode.following {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: false,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
+            let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
             std::fs::write(frames_dir.join(format!("f{i:04}.svg")), svg).unwrap();
         }
     }
@@ -1622,7 +1506,7 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
-        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let narrow = window;
 
         let mut state = PartsState::new();
         state.open(&root, Some(picture.clone()));
@@ -1663,6 +1547,9 @@ mod tests {
         let mut reframe: Option<(f32, f32)> = None;
         let once = |t: f32, at: f32| t >= at && t < at + 0.5 / FPS;
 
+        // When following began and when it ended, for the code tray.
+        let mut began: Option<f32> = None;
+        let mut left: Option<(crate::canvas::parts::WayAt, usize, f32)> = None;
         for i in 0..total {
             let t = i as f32 / FPS;
             // 1. What the hand does in this frame.
@@ -1748,6 +1635,7 @@ mod tests {
             if once(t, follow_at) {
                 let first = picture.first_way().expect("a way");
                 assert!(state.start_following(first));
+                began = Some(t);
                 step = Some((t, None));
                 reframe = Some((window.0, t));
             }
@@ -1764,6 +1652,7 @@ mod tests {
                 }
             }
             if once(t, esc_at) {
+                left = state.follow.map(|follow| (follow.way, follow.stop, t));
                 state.leave(false);
                 track.ask(t, crate::sound::Request::Play(crate::sound::Moment::View));
                 step = None;
@@ -1794,6 +1683,11 @@ mod tests {
                 hover_feature: None,
                 hover_morph: None,
                 glass: Glass::default(),
+                tray: (
+                    began.filter(|_| following).map(|at| t - at),
+                    left.map(|(way, stop, at)| (way, stop, t - at))
+                        .filter(|(_, _, since)| *since < 1.0),
+                ),
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1847,24 +1741,6 @@ mod tests {
             // 4. The SVG: the reading panel beside the picture while
             // following, and the pointer on top.
             let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = input.mode.following {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: false,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
             if let Some(p) = state.pointer {
                 let (x, y) = (f32::from(p.x), f32::from(p.y));
                 let pressed = (5.5..7.3).contains(&t);
@@ -1912,7 +1788,7 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
-        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let narrow = window;
 
         const FPS: f32 = 30.0;
 
@@ -1931,7 +1807,7 @@ mod tests {
         impl Reel<'_> {
             /// The frame of `state` now, at its time on the wall clock.
             fn frame(&mut self, state: &mut PartsState, root: &Path) {
-                let (colors, theme, fonts, measure) = self.reel;
+                let (colors, _theme, fonts, measure) = self.reel;
                 let (window, narrow) = self.windows;
                 let picture = state.picture(root).expect("the picture");
                 // The wall clock sets the pace: a frame every 1/30 s.
@@ -1986,24 +1862,6 @@ mod tests {
                     );
                 }
                 let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, fonts);
-                if let Some(following) = input.mode.following {
-                    let (panel, _) = build_panel(
-                        &PanelInput {
-                            following,
-                            colors,
-                            size: (PANEL_WIDTH, window.1),
-                            reduce_motion: false,
-                        },
-                        measure,
-                    );
-                    svg = with_panel(
-                        svg,
-                        &panel,
-                        room.0 + PANEL_GAP,
-                        window.1,
-                        crate::canvas::parts_frame::color(theme.surface_sheet),
-                    );
-                }
                 if let Some(p) = self.pointer {
                     let hand = state.over_button();
                     let glyph = if hand {
@@ -2530,7 +2388,7 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let window = (1424.0_f32, 838.0_f32);
-        let narrow = (window.0 - PANEL_WIDTH - PANEL_GAP, window.1);
+        let narrow = window;
         let beat = |sink: f32| ButtonBeat {
             lit: 1.0,
             sink,
@@ -2569,25 +2427,7 @@ mod tests {
                 mode: mode.with(&picture, room.0, true),
             };
             let frame = build_frame(&input, &measure);
-            let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
-            if let Some(following) = input.mode.following {
-                let (panel, _) = build_panel(
-                    &PanelInput {
-                        following,
-                        colors: &colors,
-                        size: (PANEL_WIDTH, window.1),
-                        reduce_motion: true,
-                    },
-                    &measure,
-                );
-                svg = with_panel(
-                    svg,
-                    &panel,
-                    room.0 + PANEL_GAP,
-                    window.1,
-                    crate::canvas::parts_frame::color(theme.surface_sheet),
-                );
-            }
+            let svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
             std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
             let mut boxes = Vec::new();
             for hit in &frame.hits {
