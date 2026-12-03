@@ -8,7 +8,6 @@
   <a href="https://github.com/bayshores/und/actions/workflows/ci.yml"><img src="https://github.com/bayshores/und/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-1f2328?labelColor=0a0b0e" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-1f2328?labelColor=0a0b0e&logo=rust" alt="Built with Rust" /></a>
-  <img src="https://img.shields.io/badge/first%20scan-0.07%20s-1f2328?labelColor=0a0b0e" alt="First scan: 0.07 seconds" />
 </p>
 
 <p><b>Early alpha (v0.2).</b> und works, and some things will still change. If something breaks, please <a href="https://github.com/bayshores/und/issues/new">open an issue</a>.</p>
@@ -29,9 +28,9 @@
 
 <br />
 
-<img src="docs/app-map.png" alt="The und desktop app showing this repository as the Stack: four floors of blocks, one block per file, with the file list on the right" width="100%" />
+<img src="docs/app-picture.png" alt="The Map tab of the und desktop app showing und's own code: a row of blue blocks with a white sign for each command, such as und scan and und explain, joined by light beams to brown blocks for the library files they use" width="100%" />
 
-<sub>und's own code, shown as the Stack. Each block is a file. Each floor is the job the files on it do.</sub>
+<sub>und's own code in the desktop app. und is a command-line tool, so each white sign is a command you can type, and each beam leads to the library code that the command uses.</sub>
 
 </div>
 
@@ -41,57 +40,66 @@
 
 You build with AI coding agents. The project works. Then someone asks how it works, and you cannot say.
 
-und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)) and finds every file, function and link. Nothing on the map is made up. AI is optional and only adds words, like file descriptions and group names.
+und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)) and finds every file, function, link between files, request and command. This part of the map is never written by an AI, so nothing in it is made up.
+
+If you ask, your own coding agent adds more on top: the features of the project (the things a person can do with it), their names, and a short walk through the code of each one. You can use any coding agent, and und needs no API key for it. und checks that every function and request in the agent's answer points at real code, and drops what does not. Without an agent you still get the exact picture, read from the code.
 
 ## What it does
 
 <table>
   <tr>
     <td width="40%" valign="top">
-      <h3>🗺️ Map</h3>
-      <p>Your project as a building, the Stack. Each floor holds the files that do one kind of job: start and shell, screens, shared pieces, and data and helpers. Blocks are files. Click a block to see what uses it, what it uses, and the code that proves each link. Search finds any file, function or class.</p>
+      <h3>The picture</h3>
+      <p>The Map tab draws your project by its parts. A project with a web app and its own server is drawn as two grounds, one for each, with a bridge for every request the web app sends to the server, like <code>GET /users</code>. A command-line tool is drawn as a row of white signs, one for each command. Each block is a function or a file. Other projects are drawn as the Stack, a building with one floor for each kind of job.</p>
+      <p>Click a block, or press "Show code", and its code opens in a glass tray at the bottom, with the lines numbered and the file's place in the corner.</p>
     </td>
-    <td width="60%"><img src="docs/app-file.png" alt="The Map tab with rehearse.rs selected: lines on the Stack join it to the files it uses and the files that use it" /></td>
+    <td width="60%"><img src="docs/app-code.png" alt="The picture of the open-source project full-stack-fastapi-template: blue blocks for the web app and brown blocks for the server, joined by bridges labeled with requests such as GET /users. The EditUser block is chosen, and its code fills a tray at the bottom of the window" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
-      <h3>📖 Story</h3>
-      <p>A guided tour in short steps. It shows what the project is, its main pieces, where each piece starts, and what most of the code depends on. It ends with one paragraph you can say out loud.</p>
+      <h3>See what happens</h3>
+      <p>Press "See what happens", or click a bridge or a sign, and the picture follows that request or command one function at a time: from the click in the web app, across the bridge, to the code on the server that answers it. The sentence at the top says what happens at each step, and the tray shows its code. Back and Next, or the arrow keys, move between the steps.</p>
     </td>
-    <td width="60%"><img src="docs/app-story.png" alt="The Story tab on its first stop" /></td>
+    <td width="60%"><img src="docs/app-walk.png" alt="A walk through a small sample web app from und's tests, at its third step. The sentence at the top says: createScan hands the request to postJson, which sends it. Numbered blocks show the steps so far, the POST /scans bridge is lit, and the tray at the bottom shows the code of postJson with Back and Next buttons" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
-      <h3>🎯 Quiz</h3>
-      <p>Questions about your own project, such as "which of these files uses this function?". Every answer is a link the scan found in the code, never a guess.</p>
+      <h3>What it does, in your agent's words</h3>
+      <p>Choose "Tell me what this project does", or press "What it does" on the picture, and und offers to have your coding agent explain the project. Before it starts, it names the agent and about how many tokens the agent will use. The picture can then show the project by its features, as strips, islands or a building. Press "How it works" to walk through one feature.</p>
+      <p>You can make it yours: rename a feature, hide it and show it again, or move a function to another feature. Your changes stay when the agent explains the project again.</p>
     </td>
-    <td width="60%"><img src="docs/app-quiz.png" alt="The Quiz tab with four answers marked on the Stack" /></td>
+    <td width="60%"><img src="docs/app-features.png" alt="The picture by feature of a small sample project from und's tests, drawn from a stored answer. Three strips are named uploading a video, looking at past scans, and keeping scans on the server. A red note says that SCANS only lives in memory, so every scan is gone when the server restarts" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
-      <h3>🔀 Changes</h3>
-      <p>What changed since a commit, what else uses the changed code, and which tests to run.</p>
+      <h3>The first screen of a project</h3>
+      <p>When a project opens, the app asks what you came for: "Tell me what this project does", "What changed while I was away?" or "I want to change something". For the last one, you type what you want in your own words, and und shows the code whose names match. "Just show me the map" skips the question.</p>
     </td>
-    <td width="60%" valign="top">
-      <pre><code>und diff my-project --since HEAD~1</code></pre>
-    </td>
+    <td width="60%"><img src="docs/app-start.png" alt="The first screen of a project, titled what did you come for, with three small pictures of the project and a button under each: Tell me what this project does, What changed while I was away, and I want to change something. Under the middle one it says 1 file changed since your last commit" /></td>
   </tr>
 </table>
 
-## Fast, small, exact
+The app has three more tabs:
+
+- **Story** is a guided tour in six short stops. It shows what the project is, its main pieces and where each piece starts, and it ends with a few lines you can say out loud.
+- **Quiz** asks questions about your own project, such as "which of these files uses this function?". Every answer is a link the scan found in the code, never a guess.
+- **Changes** lists the files changed since a commit, the files that use the changed code, and the tests to run. The same list is on the command line: `und diff my-project --since HEAD~1`.
+
+## Speed and size
 
 und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code itself.
 
-Measured on this repository (103 files) on an Apple Silicon Mac:
+Measured on this repository (383 files, 284 of them code) on an Apple Silicon Mac, with a release build of version 0.2.1:
 
 | | und |
 |---|---|
-| First scan | **0.07 seconds**, 0 AI tokens |
-| Scan after no changes | **0.02 seconds** |
-| Program size | **11.3 MB**, one file, nothing else to install |
-| JavaScript in the browser map | **47 KB** |
+| First scan | **0.3 seconds** |
+| Scan again with no changes | **0.01 seconds** |
+| Program size | **15 MB**, one file, nothing else to install |
+| JavaScript in the browser map | **83 KB** (30 KB compressed) |
 
 **Languages:** TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
+
 
 ## Download it
 
@@ -120,7 +128,13 @@ Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 - **Windows:** open the `.msi` file. It is not signed yet, so Windows shows "Windows protected your PC". Choose "More info", then "Run anyway".
 - **Linux:** install the `.deb` file with `sudo apt install ./und-gpui_0.2.1_amd64.deb`. Or make the `.AppImage` file runnable with `chmod +x und-gpui_0.2.1_x86_64.AppImage` and start it.
 
-**Updates.** The desktop app looks for a newer version once a day, and you can turn that off in the settings. On a Mac it checks Apple's signature before it installs an update, and it can install by itself if you choose. On Windows and Linux it checks the file against the release's own list of checksums and always asks before it installs.
+**Updates.** From version 0.2.1 on, the desktop app can update itself. Version 0.2.0 cannot, so download 0.2.1 once by hand.
+
+- Open the settings with Cmd and comma on a Mac, or Ctrl and comma on Windows and Linux. The "updates" row shows the version you have, and "Check now" looks for a newer one right away.
+- By itself, the app looks once a day. Under "automatic updates" you choose "Off", "Ask first", or, on a Mac only, "Install by itself". Under "pre-releases" you choose whether test versions are offered too.
+- When a newer version is found, a notice says what is new, with "Install and restart" and "Not now". After "Not now", the app does not offer that version again by itself.
+- und downloads only from this project's GitHub releases, and checks every file against the release's list of checksums before it installs it. On a Mac it also checks Apple's signature, and if the new app does not start, the old one comes back.
+- On Windows and with the `.AppImage`, the app installs the update after you say yes. With the `.deb` file, it shows the `sudo apt install` command to run in a terminal instead.
 
 **Command-line program.** One command downloads `und` for your computer, checks it against the release's checksum, and installs it for your user account. It asks for no password.
 
@@ -188,6 +202,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 
 | Command | What happens |
 |---|---|
+| `und scan my-project` | Reads the project and builds the map. When you run it again, it reads only the files that changed |
 | `und serve my-project` | Scans the project and opens the map in your browser |
 | `und rehearse my-project` | Asks 5 questions in the terminal |
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
@@ -197,6 +212,7 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
+| `und query callers loginRedirect --path my-project` | Lists who calls a function. `def`, `callees`, `imports`, `importers` and `about` ask other questions |
 | `und pack "fix the login redirect" --path my-project` | Lists the files and functions that matter for that task, most relevant first, each with the reason |
 | `und pin add src/auth/login.ts --path my-project` | Pins a file or folder as a starting point: `und pack` lists it first |
 | `und trail show last --path my-project` | Lists what a coding agent read, searched and edited in its newest session |
@@ -206,7 +222,7 @@ und saves its data in a folder named `.und` inside your project. You can delete 
 
 ## Desktop app
 
-The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/), a Rust toolkit for app windows. It has four tabs: Map, Story, Quiz and Changes.
+The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/), a Rust toolkit for app windows. It has four tabs: Map, Story, Quiz and Changes. [What it does](#what-it-does) shows them.
 
 1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
@@ -217,7 +233,11 @@ The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/), a 
    cargo run --release -p und-app-gpui -- my-project
    ```
 
-The first build takes several minutes. The program is then at `target/release/und-gpui` (`und-gpui.exe` on Windows). Without a project path, the app opens on a Welcome screen where you pick a folder.
+The first build takes several minutes. The program is then at `target/release/und-gpui` (`und-gpui.exe` on Windows).
+
+Without a project path, the app opens on a start screen with your recent projects and an "Open a folder" button. Cmd or Ctrl and K finds a file by its name.
+
+The settings (Cmd or Ctrl and comma) hold the theme (light, dark or your computer's choice, or a theme imported from Ghostty, Zed or iTerm), the motion ("Full" or "Less"), the sounds, the coding agent that explains your code, the editor that opens code, and updates. The app makes short, quiet sounds for a button press, a step, and the start and end of an agent's run. They start at "quiet", and you can make them louder or turn them off.
 
 ## Use it from a coding agent
 
@@ -239,7 +259,7 @@ und pin list --path my-project
 und pin remove src/auth/login.ts --path my-project
 ```
 
-In the desktop app: select a file on the Map and click "pin for my agent", or press P. A pinned block says "start here".
+In the desktop app, click "Pin for my agent", or press P. The button shows next to a file's code, and next to what "I want to change something" found. A pinned block on the Stack says "start here".
 
 > [!NOTE]
 > A pin is a hint, not a lock. It changes what und hands to the agent. The agent can still read any other file with its own tools. Pins are the file `.und/pins.json` inside your project.
@@ -256,7 +276,7 @@ An agent only uses a tool it knows exists. To tell your agent, run `und agents-n
 
 ### Claude Code plugin
 
-The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 319 tokens, for 2 files.
+The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 367 tokens, for 2 files.
 
 **Add the file list to each prompt (off by default).** An agent often does not call a tool it could call. With the plugin's setting "Add und's file list to each prompt" on, every prompt you send gets the `und pack` list for its words, and the agent sees it together with your prompt.
 
@@ -348,7 +368,7 @@ und trail show --path my-project        # the sessions, newest first
 und trail show last --path my-project   # the newest session, event by event
 ```
 
-**Live, in the desktop app:** open the project in the app while the agent works. On the Map and Changes tabs, the block of a file gets a mark within a second: "the agent read this", "the agent searched here" or "the agent changed this", each with its own shape. The mark goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
+**Live, in the desktop app:** open the project in the app while the agent works. On the Stack (the Changes tab, and the Map tab of a project that is drawn as the Stack), the block of a file gets a mark within a second: "the agent read this", "the agent searched here" or "the agent changed this", each with its own shape. The mark goes away after 10 seconds. Beside the map, a short list says what the agent did last, newest first. When the agent makes a new file, it gets a block.
 
 **It works without setup, too:** the app notices every file that is saved in the project, by you in an editor or by an agent that has no hooks. The block of that file says "someone is changing this now" for 10 seconds, and the Changes tab lists it first, under the same words. The map and the list follow within about a second; there is no need to press Refresh. This works with every editor and every agent, and nothing leaves your computer.
 
