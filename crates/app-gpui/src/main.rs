@@ -174,11 +174,9 @@ fn main() {
             let mut store = ThemeStore::new(settings, initial_mode, glass.uses_translucency());
             if let Some(ref override_id) = args.theme_override {
                 if let Some(tokens) = ThemeTokens::builtin(override_id) {
-                    store.settings.mode_override = Some(tokens.mode);
-                    match tokens.mode {
-                        ThemeMode::Dark => store.settings.dark_theme = override_id.clone(),
-                        ThemeMode::Light => store.settings.light_theme = override_id.clone(),
-                    }
+                    store
+                        .settings
+                        .select_theme(override_id.clone(), tokens.mode);
                     store.active = tokens;
                 }
             }
