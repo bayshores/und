@@ -154,7 +154,7 @@ impl GraphIndex {
     }
 
     /// Every view that can be reached from the top one.
-    fn all_views(&self) -> BTreeMap<String, View> {
+    pub(crate) fn all_views(&self) -> BTreeMap<String, View> {
         let mut views = BTreeMap::new();
         let mut todo = VecDeque::from([ROOT_VIEW.to_string()]);
         while let Some(id) = todo.pop_front() {
