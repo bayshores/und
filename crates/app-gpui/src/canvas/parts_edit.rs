@@ -47,6 +47,9 @@ pub enum EditChange {
     Rename { key: String, name: Option<String> },
     /// Hide the feature from the picture.
     Hide(String),
+    /// Hide the last feature on the picture: refused, as the picture
+    /// would be empty (`LAST_FEATURE`).
+    KeepLast,
     /// The lifted block hovers over feature `to` now: the picture shows
     /// where it would stand there.
     Carry { function: String, to: String },
@@ -55,6 +58,9 @@ pub enum EditChange {
     /// Move the function to feature `to`.
     Move { function: String, to: String },
 }
+
+/// Why the last feature on the picture cannot be hidden.
+pub const LAST_FEATURE: &str = "this is the last feature on the picture, so it can't be hidden.";
 
 /// What a key did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +79,8 @@ pub struct FeatureEdit {
     pub selected: Option<String>,
     /// The new name while it is typed.
     pub typing: Option<String>,
-    /// The store's sentence for a refused name, shown until the next key.
+    /// The store's sentence for a refused name, or why the feature could
+    /// not be hidden, shown until the next key.
     pub refused: Option<String>,
     /// The map id of the selected block's function, in the selected
     /// feature.
@@ -360,6 +367,11 @@ pub fn key(edit: &mut FeatureEdit, shown: &[Shown], key: EditKey) -> Answer {
             edit.typing = Some(shown[at].name.to_lowercase());
             Answer::Took
         }
+        // Hiding the last feature would leave an empty picture.
+        (EditKey::Char('h' | 'H'), Some(_)) if count == 1 => {
+            edit.refused = Some(LAST_FEATURE.to_string());
+            Answer::Change(EditChange::KeepLast)
+        }
         (EditKey::Char('h' | 'H'), Some(at)) => {
             let key = shown[at].key.clone();
             // The selection goes on to the next feature, or the one
@@ -570,11 +582,18 @@ mod tests {
             Answer::Change(EditChange::Hide("delete".to_string()))
         );
         assert_eq!(edit.selected.as_deref(), Some("upload"));
+        // The last feature stays: the picture would be empty.
         let one = &shown[..1];
         let mut edit = FeatureEdit::default();
         key(&mut edit, one, EditKey::Tab);
-        key(&mut edit, one, EditKey::Char('h'));
-        assert_eq!(edit.selected, None);
+        assert_eq!(
+            key(&mut edit, one, EditKey::Char('h')),
+            Answer::Change(EditChange::KeepLast)
+        );
+        assert_eq!(edit.selected.as_deref(), Some("browse"));
+        assert_eq!(edit.refused.as_deref(), Some(LAST_FEATURE));
+        key(&mut edit, one, EditKey::Tab);
+        assert_eq!(edit.refused, None, "it shows until the next key");
     }
 
     /// `browse` selected, with its second block.
@@ -911,6 +930,8 @@ mod frames {
         picture: &'a PartsPicture,
         edit: Option<EditView<'a>>,
         hiding: Option<(usize, f32)>,
+        /// The name of the feature just hidden.
+        hid: Option<&'a str>,
         closing: Option<(&'a PartsPicture, f32)>,
         held: Option<(&'a [std::rc::Rc<PartsPicture>], f32)>,
         /// Where each note's line ended in the last frame, as the app
@@ -933,6 +954,7 @@ mod frames {
                 picture,
                 edit: None,
                 hiding: None,
+                hid: None,
                 closing: None,
                 held: None,
                 notes_were: [None; 3],
@@ -975,6 +997,7 @@ mod frames {
                         .and_then(|f| Some(f.said.explained.features[f.lead()?].name.as_str())),
                     edit: m.edit,
                     hiding: m.hiding,
+                    hid: m.hid,
                     closing: m.closing.map(|(old, share)| {
                         let old = features(old);
                         (&old.scene, &old.said.explained, share)
@@ -2201,6 +2224,81 @@ mod frames {
     }
 
     #[test]
+    fn a_refused_hide_says_why_next_to_the_name_in_place_of_its_keys() {
+        let picture = plain();
+        let g = ground(picture, UPLOAD);
+        let frame = frame(&Moment {
+            edit: Some(EditView {
+                refused: Some(LAST_FEATURE),
+                ..selected(picture, UPLOAD).unwrap()
+            }),
+            ..Moment::of(picture)
+        });
+        let name = &text_of(&frame, Thing::FeatureName(g))[0];
+        let said = text_of(&frame, Thing::Refused);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, LAST_FEATURE);
+        assert!(said[0].1.origin.x > name.1.origin.x + name.1.size.width);
+        assert!(!keys(&frame)
+            .iter()
+            .any(|(key, _)| matches!(key, ActionKey::Hide | ActionKey::Rename)));
+    }
+
+    #[test]
+    fn a_refused_move_says_why_next_to_the_block() {
+        let picture = plain();
+        let f = features(picture);
+        let at = block_of(&f.scene, &f.said, UPLOAD, MOVED).unwrap();
+        let sentence = "the map is not yours, so und does not change it";
+        let lift = crate::canvas::parts::SELECTED_LIFT;
+        let edit = on_block(picture, UPLOAD, MOVED, lift, false).map(|edit| EditView {
+            refused: Some(sentence),
+            ..edit
+        });
+        let frame = frame(&Moment {
+            edit,
+            ..Moment::of(picture)
+        });
+        let block = block_box(&frame, at);
+        let said = text_of(&frame, Thing::Refused);
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, sentence);
+        // On the block's right, at its height.
+        assert!(said[0].1.origin.x > block.origin.x + block.size.width);
+        let middle = said[0].1.origin.y + said[0].1.size.height / 2.0;
+        assert!(
+            middle > block.origin.y - 60.0 && middle < block.origin.y + block.size.height + 60.0
+        );
+        assert!(button_of(&frame, ActionKey::Move).is_none());
+    }
+
+    #[test]
+    fn right_after_a_feature_was_hidden_a_line_says_so_and_a_button_shows_it_again() {
+        let picture = hidden();
+        let plain_frame = frame(&Moment::of(picture));
+        assert!(!keys(&plain_frame)
+            .iter()
+            .any(|(key, _)| *key == ActionKey::ShowAgain));
+        let frame = frame(&Moment {
+            hid: Some("looking at past scans"),
+            ..Moment::of(picture)
+        });
+        assert!(keys(&frame)
+            .iter()
+            .any(|(key, _)| *key == ActionKey::ShowAgain));
+        let line: Vec<String> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let said = line.join(" ");
+        assert!(said.contains("you hid looking at past scans."), "{said}");
+    }
+
+    #[test]
     fn a_name_the_person_gave_is_in_the_accent_color_and_shows_no_agent_hint() {
         let picture = renamed();
         let still = frame(&Moment::of(picture));
@@ -2802,6 +2900,7 @@ mod frames {
                 edit,
                 hiding: (t >= hide && t < hide + hide_len)
                     .then(|| (ground(before, PAST), (t - hide) / hide_len)),
+                hid: None,
                 closing: (t >= hide + hide_len && t < hide + hide_len + close_len)
                     .then(|| (after, (t - hide - hide_len) / close_len)),
                 held: None,

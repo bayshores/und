@@ -12,6 +12,7 @@ use und_core::trail::path_in_project;
 use und_core::view::GraphIndex;
 
 use crate::answers::rescan;
+use crate::terminal::name;
 
 /// What a pin is, said wherever one is made. A pin is a hint: und must
 /// not promise that it keeps the agent anywhere.
@@ -48,7 +49,11 @@ fn as_pin(root: &Path, given: &str) -> Result<String> {
         None => path_in_project(root, given),
     };
     let Some(inside) = inside else {
-        bail!("`{given}` is not inside the project {}", root.display());
+        bail!(
+            "`{}` is not inside the project {}",
+            name(given),
+            name(&root.display().to_string())
+        );
     };
     let is_folder = inside.is_empty()
         || given.ends_with('/')
@@ -77,7 +82,8 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
         let pin = as_pin(root, path)?;
         if !on_the_map(&pin, &files) {
             bail!(
-                "`{pin}` is not on the map of this project. Pin a file or folder that `und scan` finds."
+                "`{}` is not on the map of this project. Pin a file or folder that `und scan` finds.",
+                name(&pin)
             );
         }
         wanted.push(pin);
@@ -86,9 +92,9 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
     let mut out = String::new();
     for pin in wanted {
         if pins.add(&pin) {
-            writeln!(out, "Pinned {pin}")?;
+            writeln!(out, "Pinned {}", name(&pin))?;
         } else {
-            writeln!(out, "{pin} was pinned already")?;
+            writeln!(out, "{} was pinned already", name(&pin))?;
         }
     }
     pins.save(root)?;
@@ -106,11 +112,11 @@ pub fn remove(root: &Path, given: &[String]) -> Result<String> {
         // A folder that was deleted is given without `/` at its end.
         let as_folder = format!("{pin}/");
         if pins.remove(&pin) {
-            writeln!(out, "Unpinned {pin}")?;
+            writeln!(out, "Unpinned {}", name(&pin))?;
         } else if pins.remove(&as_folder) {
-            writeln!(out, "Unpinned {as_folder}")?;
+            writeln!(out, "Unpinned {}", name(&as_folder))?;
         } else {
-            writeln!(out, "{pin} was not pinned")?;
+            writeln!(out, "{} was not pinned", name(&pin))?;
         }
     }
     pins.save(root)?;
@@ -121,6 +127,13 @@ pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
     let pins = Pins::load(root)?;
     let mut out = String::new();
     if pins.is_empty() {
+        // The pins of a map someone else made are not shown: say so,
+        // instead of "nothing is pinned".
+        let db_path = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+        if db_path.exists() && !Store::open(&db_path)?.is_mine() {
+            writeln!(out, "{}", und_core::trust::NotYours)?;
+            return Ok(out);
+        }
         writeln!(
             out,
             "Nothing is pinned. Pin a starting point with: und pin add <file or folder>"
@@ -132,11 +145,12 @@ pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
     writeln!(out, "Pinned as starting points for `und pack`:\n")?;
     for pin in pins.list() {
         if on_the_map(&pin, &files) {
-            writeln!(out, "  {pin}")?;
+            writeln!(out, "  {}", name(&pin))?;
         } else {
             writeln!(
                 out,
-                "  {pin}  (not on the map now; it counts again when it is back)"
+                "  {}  (not on the map now; it counts again when it is back)",
+                name(&pin)
             )?;
         }
     }
