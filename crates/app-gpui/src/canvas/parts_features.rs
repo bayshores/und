@@ -1528,7 +1528,7 @@ mod tests {
         // With no way to walk, only the key for the exact picture.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["exact picture"]
+            ["Exact picture"]
         );
     }
 
@@ -2281,7 +2281,7 @@ mod tests {
         assert_eq!(keys(&frame), [ActionKey::Update, ActionKey::Later]);
         assert_eq!(
             joined(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            "update it later"
+            "Update it Later"
         );
         assert_eq!(
             joined(&frame, |what| what == Thing::KeyTail(ActionKey::Update)),

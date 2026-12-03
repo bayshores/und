@@ -244,7 +244,7 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     assert!(ways.len() > 1, "the sample has more than one command");
     let measure = FontMeasure::new(&fonts_folder());
     let mut state = opened(picture, &root);
-    // Before: Enter "follow".
+    // Before: Enter "see what happens".
     let frame = frame_now(&state, &root, 30.0, true, &measure);
     assert_eq!(keys(&frame)[0], ActionKey::FollowCommand);
     // Enter follows the first command from its first stop.
@@ -267,7 +267,7 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     let frame = frame_now(&state, &root, 30.0, true, &measure);
     assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::NextCommand]);
     assert_eq!(ActionKey::NextCommand.label(), "Enter");
-    assert_eq!(ActionKey::NextCommand.words(), "next command");
+    assert_eq!(ActionKey::NextCommand.words(), "Next command");
     assert!(frame
         .hits
         .iter()

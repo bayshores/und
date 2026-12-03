@@ -36,9 +36,9 @@ use crate::theme::ThemeMode;
 
 /// The words of the three ways in.
 pub const CHOICES: [&str; 3] = [
-    "tell me what this project does",
-    "what changed while i was away?",
-    "i want to change something",
+    "Tell me what this project does",
+    "What changed while I was away?",
+    "I want to change something",
 ];
 pub const QUESTION: &str = "what did you come for?";
 /// Said under the typed words when no name in the code matches them.
@@ -895,9 +895,9 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         });
     }
 
-    // The bottom row: Enter "go", Esc "just show me the map".
+    // The bottom row: Enter "Go", Esc "Just show me the map".
     let mut x = LEFT;
-    for (number, (key, words)) in [(WayKey::Go, "go"), (WayKey::Map, "just show me the map")]
+    for (number, (key, words)) in [(WayKey::Go, "Go"), (WayKey::Map, "Just show me the map")]
         .into_iter()
         .enumerate()
     {
@@ -1127,10 +1127,10 @@ mod tests {
             texts(&frame, Part::Line(2)).is_empty(),
             "way 3 has no line yet"
         );
-        assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "go");
+        assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "Go");
         assert_eq!(
             said(&frame, Part::RowWords(WayKey::Map)),
-            "just show me the map"
+            "Just show me the map"
         );
 
         // Nothing changed: the normal color. More than one: "files".

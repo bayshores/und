@@ -215,13 +215,13 @@ impl CommandWords {
         Some(vec![Piece::plain(&text, colors.text, size)])
     }
 
-    /// The words of the key `→`: "next 3 commands", or "first 20 commands"
+    /// The words of the key `→`: "Next 3 commands", or "First 20 commands"
     /// on the last page.
     pub fn next_words(&self) -> String {
         if self.page + 1 < self.pages {
-            format!("next {} commands", self.next_count)
+            format!("Next {} commands", self.next_count)
         } else {
-            format!("first {} commands", self.next_count)
+            format!("First {} commands", self.next_count)
         }
     }
 }
@@ -891,7 +891,7 @@ pub(crate) mod tests {
                 // The grounds' names.
                 assert_eq!(said(&frame, Thing::GroundName(0)), TOOL_NAME);
                 assert_eq!(said(&frame, Thing::GroundName(1)), LIBRARY_NAME);
-                // The main key: Enter, "follow".
+                // The main key: Enter, "See what happens".
                 let keys: Vec<Thing> = frame
                     .ops
                     .iter()
@@ -906,7 +906,7 @@ pub(crate) mod tests {
                 assert_eq!(keys, want, "{name}");
                 assert_eq!(
                     said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),
-                    "follow"
+                    "See what happens"
                 );
                 assert_eq!(ActionKey::FollowCommand.label(), "Enter");
                 // The notes, each with its place in the mono face.
@@ -1040,7 +1040,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "next 3 commands"
+            "Next 3 commands"
         );
         assert_eq!(ActionKey::OtherCommands.label(), "→");
 
@@ -1063,7 +1063,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             said(&frame, Thing::KeyWords(ActionKey::OtherCommands)),
-            "first 20 commands"
+            "First 20 commands"
         );
         assert!(state.next_commands(&root));
         assert_eq!(

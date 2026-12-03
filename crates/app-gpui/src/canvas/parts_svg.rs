@@ -512,6 +512,7 @@ mod tests {
                 held_fit: None,
                 commands: None,
                 buttons: &[],
+                hover_feature: None,
             },
         };
         let at_rest = |name, t| Moment {
@@ -1134,6 +1135,7 @@ mod tests {
                 held: None,
                 carrying: false,
                 buttons: Vec::new(),
+                hover_feature: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1306,6 +1308,7 @@ mod tests {
                 held: None,
                 carrying: false,
                 buttons: Vec::new(),
+                hover_feature: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1553,6 +1556,7 @@ mod tests {
                 held: None,
                 carrying: false,
                 buttons: Vec::new(),
+                hover_feature: None,
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -2324,5 +2328,145 @@ mod tests {
                 .count()
         };
         eprintln!("lens cost: frame {with:.3} ms with the lenses, {without:.3} ms without, {:.3} ms for {drawn_lens} lens commands", with - without);
+    }
+
+    /// Stills of the hover state for the owner: the pointer on a bridge, on
+    /// a block and on a feature's name, into `UND_BUTTONS_OUT/hover` as SVG
+    /// (a plain arrow or hand drawn at the pointer), with `crops.json`.
+    #[test]
+    #[ignore]
+    fn buttons_svg_writes_the_hover_stills() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::{build_frame, FrameInput, Target};
+        use gpui::point;
+        use und_core::layout_parts::PartsItem;
+
+        let Ok(out) = std::env::var("UND_BUTTONS_OUT") else {
+            eprintln!("UND_BUTTONS_OUT is not set: nothing to write");
+            return;
+        };
+        let dir = PathBuf::from(out).join("hover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let window = (1424.0_f32, 838.0_f32);
+        let mut crops = Vec::new();
+        let hand = "<path d=\"M5 0 C6.2 0 7 .9 7 2 L7 9.2 L7.8 9.2 C8.6 8.7 9.8 9 10 10 L11 10 C11.8 9.7 13 10.1 13.1 11.1 L14 11.1 C14.8 10.8 16 11.2 16 12.2 L16 17 C16 20 14.2 22.6 11.6 22.6 L7.6 22.6 C5.8 22.6 4.6 21.7 3.6 20.3 L.4 14.9 C-.2 13.9 1 12.7 2 13.5 L3.2 14.6 L3.2 2 C3.2 .9 4 0 5 0 Z\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"1.2\" stroke-linejoin=\"round\"/>";
+
+        let mut still =
+            |name: &str, state: &PartsState, root: &Path, at: Pt, hover: Option<usize>| {
+                let picture = state.picture(root).unwrap();
+                let mut mode = state.mode_now();
+                mode.hover_feature = hover;
+                let (scene, words) = mode.scene(&picture);
+                let input = FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: Some(at),
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                };
+                let frame = build_frame(&input, &measure);
+                let mut svg = to_svg(&frame.ops, window.0, window.1, colors.canvas, &fonts);
+                let end = svg.rfind("</svg>").unwrap();
+                svg.insert_str(
+                    end,
+                    &format!(
+                        "<g transform=\"translate({} {})\">{hand}</g>\n",
+                        at.x - 5.0,
+                        at.y
+                    ),
+                );
+                std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+                crops.push(format!(
+                    "{{\"name\":\"{name}\",\"x\":{:.0},\"y\":{:.0},\"w\":560,\"h\":330}}",
+                    (at.x - 200.0).max(0.0),
+                    (at.y - 150.0).max(0.0)
+                ));
+                frame
+            };
+
+        // The plain picture: a bridge, then a block.
+        let (root, picture) = crate::canvas::parts::sample::picture("buttons-hover-plain");
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        let picture = state.picture(&root).unwrap();
+        let base = {
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: state.camera_now(),
+                    colors: &colors,
+                    size: window,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, window.0, true),
+                },
+                &measure,
+            )
+        };
+        let view = base.view.unwrap();
+        let (mut bridge_at, mut block_at) = (None, None);
+        for y in (0..window.1 as i32).step_by(4) {
+            for x in (0..window.0 as i32).step_by(4) {
+                let at = point(x as f32, y as f32);
+                if base.hits.iter().any(|hit| {
+                    at.x >= hit.area.origin.x
+                        && at.x < hit.area.origin.x + hit.area.size.width
+                        && at.y >= hit.area.origin.y
+                        && at.y < hit.area.origin.y + hit.area.size.height
+                }) {
+                    continue;
+                }
+                match view.item_at(&picture.scene, at) {
+                    Some(PartsItem::Bridge(1)) if bridge_at.is_none() && x > 500 => {
+                        bridge_at = Some(at)
+                    }
+                    Some(PartsItem::Block(_)) if block_at.is_none() && x > 500 && y > 250 => {
+                        block_at = Some(at)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        still("bridge", &state, &root, bridge_at.expect("a bridge"), None);
+        still("block", &state, &root, block_at.expect("a block"), None);
+
+        // The picture by feature: the pointer on a feature's name.
+        let (root, picture) =
+            crate::canvas::parts::sample::explained("buttons-hover-feature", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let g = 0;
+        let rest = still("feature-probe", &state, &root, point(5.0, 5.0), None);
+        let name = rest
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Feature(g))
+            .expect("a feature's name")
+            .area;
+        let at = point(
+            name.origin.x + name.size.width / 2.0,
+            name.origin.y + name.size.height / 2.0,
+        );
+        still("feature", &state, &root, at, Some(g));
+        crops.retain(|c| !c.contains("feature-probe"));
+        let _ = std::fs::remove_file(dir.join("feature-probe.svg"));
+        std::fs::write(dir.join("crops.json"), format!("[{}]", crops.join(","))).unwrap();
     }
 }

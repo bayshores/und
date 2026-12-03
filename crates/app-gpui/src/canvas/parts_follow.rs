@@ -682,23 +682,10 @@ pub fn name_color(look: Look, colors: &PartsColors) -> Hsla {
     }
 }
 
-/// `true` when the first stop's name says it answers a click or a form:
-/// `onClick`, `handleSubmit`.
-fn answers_a_click(name: &str) -> bool {
-    let after = |prefix: &str| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.chars().next())
-            .is_some_and(char::is_uppercase)
-    };
-    let lower = name.to_lowercase();
-    after("on") || after("handle") || lower.contains("click") || lower.contains("submit")
-}
-
 const LINE_SIZE: f32 = 26.0;
 
-/// The top line while following: "following POST /scans from the click
-/// to the server", or from the first function when no click is known;
-/// on a command, "what happens when you run und scan".
+/// The top line while following: "what happens when the web app sends
+/// POST /scans"; on a command, "what happens when you run und scan".
 pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Vec<Piece> {
     let way = following.way;
     if let WaySource::Command(_) = way.source {
@@ -722,30 +709,16 @@ pub(crate) fn top_line_pieces(following: &Following, colors: &PartsColors) -> Ve
             None => vec![Piece::plain(&way.title, colors.text, LINE_SIZE).bold()],
         };
     }
-    let first = way.stops.first();
-    let mut pieces = vec![
-        Piece::plain("following", colors.text, LINE_SIZE).bold(),
+    // "what happens when the web app sends POST /scans", the names in
+    // their colors.
+    vec![
+        Piece::plain("what happens when the", colors.text, LINE_SIZE).bold(),
+        Piece::plain("web app", colors.part_color(GroundSide::Sends), LINE_SIZE).bold(),
+        Piece::plain("sends", colors.text, LINE_SIZE).bold(),
         Piece::plain(&way.title, colors.bridge_word, LINE_SIZE)
             .bold()
             .whole(),
-    ];
-    match first {
-        Some(first) if answers_a_click(&first.name) => {
-            pieces.push(Piece::plain("from the click to the", colors.text, LINE_SIZE).bold());
-        }
-        Some(first) => {
-            pieces.push(Piece::plain("from", colors.text, LINE_SIZE).bold());
-            pieces.push(
-                Piece::plain(&first.name, side_color(first.side, colors), LINE_SIZE)
-                    .bold()
-                    .mono(),
-            );
-            pieces.push(Piece::plain("to the", colors.text, LINE_SIZE).bold());
-        }
-        None => pieces.push(Piece::plain("to the", colors.text, LINE_SIZE).bold()),
-    }
-    pieces.push(Piece::plain("server", colors.server, LINE_SIZE).bold());
-    pieces
+    ]
 }
 
 /// How far a flag's disc stands above its roof, and its size.
@@ -1370,14 +1343,5 @@ mod tests {
         ] {
             assert_eq!(doing(name).as_deref(), said, "{name}");
         }
-    }
-
-    #[test]
-    fn a_click_is_named_only_when_the_code_says_so() {
-        assert!(answers_a_click("onClick"));
-        assert!(answers_a_click("handleSubmit"));
-        assert!(answers_a_click("saveOnClick"));
-        assert!(!answers_a_click("start"));
-        assert!(!answers_a_click("once"));
     }
 }

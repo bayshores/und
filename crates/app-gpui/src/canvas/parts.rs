@@ -386,6 +386,8 @@ pub struct ModeNow {
     pub carrying: bool,
     /// What the pointer is doing to each button it touched lately.
     pub buttons: Vec<(ActionKey, ButtonBeat)>,
+    /// The feature the pointer is on (`PartsState::hover_feature`).
+    pub hover_feature: Option<usize>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -538,6 +540,7 @@ impl ModeNow {
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
             buttons: &self.buttons,
+            hover_feature: self.hover_feature,
         }
     }
 
@@ -681,6 +684,9 @@ pub struct PartsState {
     pub pointer: Option<Point<Pixels>>,
     /// What the pointer was on at the last move.
     pub pointed: Option<Target>,
+    /// The feature the pointer last pointed at by its name; kept while it
+    /// moves onto the buttons beside the name.
+    pub hover_feature: Option<usize>,
     /// A key that went down, and when.
     pub press: Option<(ActionKey, Instant)>,
     /// What the pointer does to the buttons: on, down, up, and the ones
@@ -756,6 +762,7 @@ impl PartsState {
             drag: None,
             pointer: None,
             pointed: None,
+            hover_feature: None,
             press: None,
             buttons: ButtonTracker::new(),
             clock: Instant::now(),
@@ -1617,6 +1624,14 @@ impl PartsState {
             buttons: self
                 .buttons
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            // Only while the pointer is still on the name or beside it.
+            hover_feature: self.hover_feature.filter(|_| {
+                matches!(
+                    self.pointed,
+                    Some(Target::Feature(_))
+                        | Some(Target::Key(ActionKey::Rename | ActionKey::Hide))
+                )
+            }),
         }
     }
 
@@ -1762,6 +1777,11 @@ impl PartsState {
             let under = self.target_at(position);
             let changed = under != self.pointed;
             self.pointed = under;
+            self.hover_feature = match under {
+                Some(Target::Feature(g)) => Some(g),
+                Some(Target::Key(ActionKey::Rename | ActionKey::Hide)) => self.hover_feature,
+                _ => None,
+            };
             let over = match under {
                 Some(Target::Key(key)) => Some(key),
                 _ => None,
@@ -2402,7 +2422,7 @@ mod tests {
             keys_at_last_stop(&mut state, &root),
             [ActionKey::Back, ActionKey::NextRequest]
         );
-        assert_eq!(ActionKey::NextRequest.words(), "next request");
+        assert_eq!(ActionKey::NextRequest.words(), "Next request");
         while state.go_to_next_request() {}
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
@@ -2594,7 +2614,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "how it works exact picture"
+            "How it works Exact picture"
         );
         assert!(frame
             .ops
@@ -2625,7 +2645,7 @@ mod feature_screens {
             .iter()
             .any(|op| matches!(op.what(), Thing::FeatureName(_))));
         let keys = texts(&exact.ops, |what| matches!(what, Thing::KeyWords(_)));
-        assert!(keys.starts_with("follow what it does"), "{keys}");
+        assert!(keys.starts_with("See what happens What it does"), "{keys}");
         assert!(run(&mut state, "e"));
         assert!(state.shows_by_feature());
         let back = frame(&state, picture);
@@ -2671,7 +2691,7 @@ mod feature_screens {
         // Next and back are marks, so only "got it" has words.
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "got it"
+            "Got it"
         );
         let buttons: Vec<ActionKey> = frame
             .ops

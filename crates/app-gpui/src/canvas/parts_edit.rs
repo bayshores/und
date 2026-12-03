@@ -919,6 +919,9 @@ mod frames {
         t: f32,
         reduce_motion: bool,
         room: (f32, f32),
+        /// The pointer, and the feature whose name it is on.
+        pointer: Option<gpui::Point<f32>>,
+        hover_feature: Option<usize>,
     }
 
     impl<'a> Moment<'a> {
@@ -933,6 +936,8 @@ mod frames {
                 t: 30.0,
                 reduce_motion: true,
                 room: ROOM,
+                pointer: None,
+                hover_feature: None,
             }
         }
     }
@@ -948,7 +953,7 @@ mod frames {
                 size: m.room,
                 t: m.t,
                 reduce_motion: m.reduce_motion,
-                pointer: None,
+                pointer: m.pointer,
                 press: None,
                 follow: m.notes_were,
                 mode: PartsMode {
@@ -970,6 +975,7 @@ mod frames {
                         (&old.scene, &old.said.explained, share)
                     }),
                     held_fit: m.held,
+                    hover_feature: m.hover_feature,
                     ..PartsMode::default()
                 },
             },
@@ -1111,7 +1117,7 @@ mod frames {
         // Next to it, and only there: Space "move".
         let said = text_of(&frame, Thing::KeyWords(ActionKey::Move));
         assert_eq!(said.len(), 1);
-        assert_eq!(said[0].0, "move");
+        assert_eq!(said[0].0, "Move");
         let button = button_of(&frame, ActionKey::Move).expect("the button is drawn");
         // Within reach of the block, on its right.
         let middle = button.origin.y + button.size.height / 2.0;
@@ -1185,8 +1191,8 @@ mod frames {
         // Next to it: Enter "put it here", then Esc "put back".
         let mut x = now.origin.x + now.size.width;
         for (key, words) in [
-            (ActionKey::PutHere, "put it here"),
-            (ActionKey::PutBack, "put back"),
+            (ActionKey::PutHere, "Put it here"),
+            (ActionKey::PutBack, "Put back"),
         ] {
             let said = &text_of(&frame, Thing::KeyWords(key))[0];
             assert_eq!(said.0, words);
@@ -1459,6 +1465,179 @@ mod frames {
     }
 
     #[test]
+    fn pointing_at_a_features_name_lights_it_says_how_it_works_and_shows_rename_and_hide() {
+        use crate::canvas::parts_buttons::button_faults;
+        let picture = landed();
+        let f = features(picture);
+        let mut checked = 0;
+        let mut faults = Vec::new();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            for shown in &f.said.explained.features {
+                let Some(g) = ground_of(&f.scene, &f.said.explained, &shown.key) else {
+                    continue;
+                };
+                let rest = frame(&Moment {
+                    room,
+                    ..Moment::of(picture)
+                });
+                let name = &text_of(&rest, Thing::FeatureName(g));
+                let Some(name) = name.first() else { continue };
+                let at = gpui::point(
+                    name.1.origin.x + name.1.size.width / 2.0,
+                    name.1.origin.y + name.1.size.height / 2.0,
+                );
+                let frame = frame(&Moment {
+                    room,
+                    pointer: Some(at),
+                    hover_feature: Some(g),
+                    ..Moment::of(picture)
+                });
+                let what = format!("{} at {room:?}", shown.key);
+                checked += 1;
+                // The hint by the pointer.
+                let hint = text_of(&frame, Thing::PointerHint);
+                if hint.first().map(|h| h.0.as_str()) != Some("how it works") {
+                    faults.push(format!("{what}: hint {:?}", hint.first().map(|h| &h.0)));
+                }
+                // Rename and hide beside the name, not "how it works": a
+                // click already does that.
+                let buttons: Vec<ActionKey> =
+                    keys(&frame).into_iter().map(|(key, _)| key).collect();
+                if buttons
+                    .iter()
+                    .filter(|key| matches!(key, ActionKey::Rename | ActionKey::Hide))
+                    .count()
+                    != 2
+                    || buttons.contains(&ActionKey::WalkThis)
+                {
+                    faults.push(format!("{what}: buttons {buttons:?}"));
+                }
+                let line = name.1.origin.y + name.1.size.height / 2.0;
+                for (key, place) in keys(&frame) {
+                    if matches!(key, ActionKey::Rename | ActionKey::Hide)
+                        && (place.y + 20.0 - line).abs() > 40.0
+                    {
+                        faults.push(format!("{what}: {key:?} is not on the name's line"));
+                    }
+                }
+                // No hint covers a name.
+                if let Some((_, hint, ..)) = hint.first() {
+                    for op in &frame.ops {
+                        let is_name = matches!(
+                            op.what(),
+                            Thing::FeatureName(_)
+                                | Thing::BlockName(_)
+                                | Thing::GroundName(_)
+                                | Thing::FileName(_)
+                                | Thing::TopLine
+                        );
+                        if is_name && marks_overlap(op, hint) {
+                            faults.push(format!("{what}: the hint covers {:?}", op.what()));
+                        }
+                    }
+                }
+                faults.extend(button_faults(
+                    &frame.hits,
+                    &frame.ops,
+                    room,
+                    colors().canvas,
+                    &what,
+                ));
+            }
+        }
+        assert!(checked >= 4, "{checked} feature names were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
+    /// Whether the words or shape of `op` overlap `hint`.
+    fn marks_overlap(op: &DrawOp, hint: &Bounds<f32>) -> bool {
+        crate::canvas::parts_frame::marks_of(op, measure())
+            .iter()
+            .any(|mark| mark.near_mark(&crate::canvas::parts_frame::Mark::Box(*hint), 0.0))
+    }
+
+    #[test]
+    fn the_feature_stays_lit_while_the_pointer_moves_from_its_name_to_its_buttons() {
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::Target;
+        let (root, picture) = sample::explained("edit-hover-state", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture));
+        assert!(state.show_by_feature());
+        let picture = state.picture(&root).unwrap();
+        let f = features(&picture);
+        let g = ground_of(
+            &f.scene,
+            &f.said.explained,
+            &f.said.explained.features[0].key,
+        )
+        .unwrap();
+        let paint = |state: &PartsState, pointer: Option<gpui::Point<f32>>| {
+            let mode = state.mode_now();
+            let (scene, words) = mode.scene(&picture);
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: colors(),
+                    size: ROOM,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, ROOM.0, true),
+                },
+                measure(),
+            );
+            state.memo.borrow_mut().take_dt(
+                frame.view,
+                frame.hits.clone(),
+                frame.notes.clone(),
+                gpui::point(0.0, 0.0),
+                true,
+                ROOM,
+                0.0,
+            );
+            frame
+        };
+        let to = |p: gpui::Point<f32>| gpui::point(gpui::px(p.x), gpui::px(p.y));
+        let middle = |b: &Bounds<f32>| {
+            gpui::point(
+                b.origin.x + b.size.width / 2.0,
+                b.origin.y + b.size.height / 2.0,
+            )
+        };
+        let rest = paint(&state, None);
+        let name = text_of(&rest, Thing::FeatureName(g))[0].1;
+        // On the name: it is the feature that is lit.
+        state.pointer_moved(to(middle(&name)), false);
+        assert_eq!(state.mode_now().hover_feature, Some(g));
+        let frame = paint(&state, Some(middle(&name)));
+        let rename = frame
+            .hits
+            .iter()
+            .find(|hit| hit.target == Target::Key(ActionKey::Rename))
+            .expect("rename shows beside the name");
+        // Moving on to the button keeps it, so the button can be pressed.
+        state.pointer_moved(to(middle(&rename.area)), false);
+        assert_eq!(state.mode_now().hover_feature, Some(g));
+        let frame = paint(&state, Some(middle(&rename.area)));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Hide)));
+        assert!(
+            text_of(&frame, Thing::PointerHint).is_empty(),
+            "none on a button"
+        );
+        // Away from both, it goes.
+        state.pointer_moved(to(gpui::point(5.0, ROOM.1 - 5.0)), false);
+        assert_eq!(state.mode_now().hover_feature, None);
+    }
+
+    #[test]
     fn a_carried_block_and_its_keys_cover_no_name_wherever_it_hovers() {
         let mut carries = sample::explained_with(
             "edit-every-carry",
@@ -1639,7 +1818,7 @@ mod frames {
         let middle = name.1.origin.y + name.1.size.height / 2.0;
         let mut x = name.1.origin.x + name.1.size.width;
         for (key, words) in [
-            (ActionKey::WalkThis, Some("how it works")),
+            (ActionKey::WalkThis, Some("How it works")),
             (ActionKey::Rename, None),
             (ActionKey::Hide, None),
         ] {
@@ -1771,7 +1950,7 @@ mod frames {
         assert_eq!(beside, [ActionKey::KeepName]);
         assert_eq!(
             text_of(&frame, Thing::KeyWords(ActionKey::KeepName))[0].0,
-            "keep this name"
+            "Keep this name"
         );
     }
 
@@ -2338,6 +2517,8 @@ mod frames {
                 t: t + 6.0,
                 reduce_motion: false,
                 room: ROOM,
+                pointer: None,
+                hover_feature: None,
             };
             write(&folder, &format!("f{i:04}"), &frame(&moment));
         }

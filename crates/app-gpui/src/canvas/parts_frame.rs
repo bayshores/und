@@ -146,6 +146,8 @@ pub enum Thing {
     KeyHint(ActionKey),
     /// What the glass of a button shows of the picture under it.
     KeyLens(ActionKey),
+    /// What a click on the thing under the pointer does, by the pointer.
+    PointerHint,
     /// The quiet words after a key's own: the agent and the tokens.
     KeyTail(ActionKey),
     /// The numbered flag on stop number `n` of a followed request.
@@ -400,34 +402,34 @@ impl ActionKey {
 
     pub fn words(self) -> &'static str {
         match self {
-            ActionKey::Main => "follow",
-            ActionKey::Open => "show code",
-            ActionKey::FollowThis => "follow",
-            ActionKey::Quiz => "quiz me",
-            ActionKey::Building => "the building",
-            ActionKey::Next => "next",
-            ActionKey::Back => "back",
-            ActionKey::Done => "done",
-            ActionKey::NextRequest => "next request",
-            ActionKey::NextCommand => "next command",
-            ActionKey::OpenFound => "show code",
-            ActionKey::Pin => "pin for agent",
-            ActionKey::Unpin => "unpin",
-            ActionKey::Update => "update it",
-            ActionKey::Later => "later",
-            ActionKey::Walk => "how it works",
-            ActionKey::Exact => "exact picture",
-            ActionKey::ByFeature => "what it does",
-            ActionKey::GotIt => "got it",
-            ActionKey::WalkThis => "how it works",
-            ActionKey::Rename => "rename it",
-            ActionKey::Hide => "hide it",
-            ActionKey::KeepName => "keep this name",
-            ActionKey::Move => "move",
-            ActionKey::PutHere => "put it here",
-            ActionKey::PutBack => "put back",
-            ActionKey::FollowCommand => "follow",
-            ActionKey::OtherCommands => "other commands",
+            ActionKey::Main => "See what happens",
+            ActionKey::Open => "Show code",
+            ActionKey::FollowThis => "See what happens",
+            ActionKey::Quiz => "Quiz me",
+            ActionKey::Building => "The building",
+            ActionKey::Next => "Next",
+            ActionKey::Back => "Back",
+            ActionKey::Done => "Done",
+            ActionKey::NextRequest => "Next request",
+            ActionKey::NextCommand => "Next command",
+            ActionKey::OpenFound => "Show code",
+            ActionKey::Pin => "Pin for agent",
+            ActionKey::Unpin => "Unpin",
+            ActionKey::Update => "Update it",
+            ActionKey::Later => "Later",
+            ActionKey::Walk => "How it works",
+            ActionKey::Exact => "Exact picture",
+            ActionKey::ByFeature => "What it does",
+            ActionKey::GotIt => "Got it",
+            ActionKey::WalkThis => "How it works",
+            ActionKey::Rename => "Rename it",
+            ActionKey::Hide => "Hide it",
+            ActionKey::KeepName => "Keep this name",
+            ActionKey::Move => "Move",
+            ActionKey::PutHere => "Put it here",
+            ActionKey::PutBack => "Put back",
+            ActionKey::FollowCommand => "See what happens",
+            ActionKey::OtherCommands => "Other commands",
         }
     }
 
@@ -1191,6 +1193,10 @@ pub struct PartsMode<'a> {
     /// What the pointer is doing to each button it has touched lately
     /// (`anim::button::ButtonTracker`).
     pub buttons: &'a [(ActionKey, ButtonBeat)],
+    /// The feature whose name the pointer is on, or on the buttons beside
+    /// it: on the picture by feature its name lights and its buttons
+    /// (rename, hide) show, as for a chosen feature.
+    pub hover_feature: Option<usize>,
 }
 
 /// The selected feature as the frame draws it.
@@ -3818,8 +3824,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             _ => None,
         }
     });
+    // The feature under the pointer is lit and shows its buttons beside
+    // its name as a chosen one does, when none is chosen.
+    let hovering = mode.edit.is_none() && explained.is_some() && following.is_none();
+    let hover_edit = mode
+        .hover_feature
+        .filter(|_| hovering)
+        .map(|ground| EditView {
+            ground,
+            typing: None,
+            refused: None,
+            block: None,
+            lift: 0.0,
+            carrying: false,
+        });
+    let hovering = hover_edit.is_some();
     let edit = mode
         .edit
+        .or(hover_edit)
         .filter(|_| explained.is_some() && following.is_none());
     let picked = |g: usize| edit.is_some_and(|edit| edit.ground == g);
     let lit_ground = |g: usize| match pointed {
@@ -4890,6 +4912,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
             (Some(_), false, _) => &[ActionKey::Move],
             (None, _, Some(_)) => &[ActionKey::KeepName],
+            // Under the pointer a click already walks the feature: its
+            // buttons are the other two.
+            (None, _, None) if hovering => &[ActionKey::Rename, ActionKey::Hide],
             (None, _, None) => &[ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide],
         }
     };
@@ -5202,6 +5227,93 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     *op = fade_op(op.clone(), UNDER_KEYS);
                 }
             }
+        }
+    }
+
+    // What a click on the thing under the pointer will do, in a few words
+    // by the pointer: no box, and none while the pointer is on a button.
+    // (The names of features became places to click after `pointed` was
+    // worked out, so the finished hits are asked again.)
+    let under = pointer
+        .and_then(|at| {
+            hits.iter()
+                .find(|hit| contains(&hit.area, at))
+                .map(|hit| hit.target)
+        })
+        .or(pointed);
+    if let (Some(at), Some(target)) = (pointer, under) {
+        let says = match target {
+            Target::Block(_) if following.is_none() && explained.is_none() => Some("show code"),
+            Target::Bridge(_) if following.is_none() && mode.can_follow => Some("see what happens"),
+            Target::Feature(_) if edit.is_some() || hovering => Some("how it works"),
+            _ => None,
+        };
+        if let Some(says) = says {
+            let width = measure.width(says, HINT_SIZE, FontWeight::NORMAL, true);
+            // Right and below the pointer; where that would cover a name or
+            // a button, the other corners, then farther off.
+            let covers: Vec<Bounds<f32>> = ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.what(),
+                        Thing::BlockName(_)
+                            | Thing::FileName(_)
+                            | Thing::GroundName(_)
+                            | Thing::FeatureName(_)
+                            | Thing::Tag(_)
+                            | Thing::TopLine
+                            | Thing::Note(_)
+                            | Thing::Key(_)
+                            | Thing::KeyWords(_)
+                    )
+                })
+                .filter_map(|op| op_bounds(op, measure))
+                .collect();
+            let mut spot = None;
+            'search: for reach in [1.0_f32, 1.6, 2.4, 3.4] {
+                for (sx, sy) in [(1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    let dx = HINT_OFFSET.0 * reach;
+                    let dy = HINT_OFFSET.1 * reach;
+                    let x = if sx > 0.0 {
+                        at.x + dx
+                    } else {
+                        at.x - dx - width
+                    };
+                    let y = if sy > 0.0 {
+                        at.y + dy
+                    } else {
+                        at.y - dy - HINT_LINE
+                    };
+                    let x = x.min(room.0 - width - 8.0).max(8.0);
+                    let y = y.min(room.1 - HINT_LINE - 8.0).max(8.0);
+                    let hint = Bounds {
+                        origin: point(x, y),
+                        size: size(width, HINT_LINE),
+                    };
+                    if !covers.iter().any(|b| overlaps(b, &hint, 2.0)) {
+                        spot = Some(point(x, y));
+                        break 'search;
+                    }
+                }
+            }
+            let at = spot.unwrap_or_else(|| {
+                point(
+                    (at.x + HINT_OFFSET.0).min(room.0 - width - 8.0).max(8.0),
+                    at.y + HINT_OFFSET.1,
+                )
+            });
+            ops.push(DrawOp::Text {
+                text: says.to_string(),
+                at,
+                size: HINT_SIZE,
+                line_height: HINT_LINE,
+                color: colors.text,
+                weight: FontWeight::NORMAL,
+                mono: true,
+                halo: Some(colors.canvas),
+                what: Thing::PointerHint,
+            });
         }
     }
 
@@ -5641,6 +5753,11 @@ const BESIDE_PAD: f32 = 6.0;
 /// What the keys next to a name lie over is drawn at this share of its
 /// opacity.
 const UNDER_KEYS: f32 = 0.22;
+/// The words by the pointer that tell what a click does: their size, their
+/// line, and where they start from the pointer.
+const HINT_SIZE: f32 = 12.0;
+const HINT_LINE: f32 = 16.0;
+const HINT_OFFSET: (f32, f32) = (16.0, 20.0);
 /// The cursor of a typed name, for the name's line.
 const NAME_CARET_SHARE: f32 = 0.8;
 
@@ -6353,7 +6470,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["follow", "quiz me", "the building"]
+            ["See what happens", "Quiz me", "The building"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.
@@ -6694,6 +6811,7 @@ mod tests {
                 held_fit: None,
                 commands: None,
                 buttons: &[],
+                hover_feature: None,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -7160,6 +7278,151 @@ mod tests {
         assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
     }
 
+    /// The frame with the pointer at `at` (no chosen thing).
+    fn frame_pointing(picture: &PartsPicture, at: Pt, room: (f32, f32)) -> Frame {
+        let colors = colors();
+        let input = FrameInput {
+            scene: &picture.scene,
+            words: &picture.words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: Some(at),
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                can_follow: true,
+                ..PartsMode::default()
+            },
+        };
+        build_frame(&input, &CharMeasure)
+    }
+
+    fn hint_of(frame: &Frame) -> Option<(String, Bounds<f32>)> {
+        frame.ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                text,
+                at,
+                size: font,
+                line_height,
+                mono: true,
+                what: Thing::PointerHint,
+                ..
+            } => Some((
+                text.clone(),
+                Bounds {
+                    origin: *at,
+                    size: size(
+                        CharMeasure.width(text, *font, FontWeight::NORMAL, true),
+                        *line_height,
+                    ),
+                },
+            )),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn pointing_at_a_block_or_a_bridge_says_what_a_click_does_and_covers_no_name() {
+        let picture = picture();
+        let mut hints = 0;
+        let mut faults = Vec::new();
+        for room in [(1280.0, 800.0), (1424.0, 838.0)] {
+            let base = frame_pointing(&picture, point(5.0, 5.0), room);
+            let view = base.view.expect("a view");
+            // Every point of the picture that is a block or a bridge.
+            let mut seen: Vec<Target> = Vec::new();
+            for y in (0..room.1 as i32).step_by(5) {
+                for x in (0..room.0 as i32).step_by(5) {
+                    let at = point(x as f32, y as f32);
+                    let target = match view.item_at(&picture.scene, at) {
+                        Some(PartsItem::Block(b)) => Target::Block(b),
+                        Some(PartsItem::Bridge(b)) => Target::Bridge(b),
+                        _ => continue,
+                    };
+                    // A button or a name on top of it takes the pointer.
+                    if base.hits.iter().any(|hit| {
+                        at.x >= hit.area.origin.x
+                            && at.x < hit.area.origin.x + hit.area.size.width
+                            && at.y >= hit.area.origin.y
+                            && at.y < hit.area.origin.y + hit.area.size.height
+                    }) || seen.contains(&target)
+                    {
+                        continue;
+                    }
+                    seen.push(target);
+                    let frame = frame_pointing(&picture, at, room);
+                    if frame.pointed != Some(target) {
+                        faults.push(format!(
+                            "{target:?} at {room:?}: pointed {:?}",
+                            frame.pointed
+                        ));
+                        continue;
+                    }
+                    let want = match target {
+                        Target::Block(_) => "show code",
+                        _ => "see what happens",
+                    };
+                    let Some((said, bounds)) = hint_of(&frame) else {
+                        faults.push(format!("{target:?} at {room:?}: no hint"));
+                        continue;
+                    };
+                    hints += 1;
+                    if said != want {
+                        faults.push(format!("{target:?} says {said}"));
+                    }
+                    // Inside the room, and over no name, tag, line or button.
+                    if bounds.origin.x < 0.0
+                        || bounds.origin.y < 0.0
+                        || bounds.origin.x + bounds.size.width > room.0
+                        || bounds.origin.y + bounds.size.height > room.1
+                    {
+                        faults.push(format!("{target:?} at {room:?}: the hint leaves the room"));
+                    }
+                    for op in &frame.ops {
+                        let covers = matches!(
+                            op.what(),
+                            Thing::BlockName(_)
+                                | Thing::FileName(_)
+                                | Thing::GroundName(_)
+                                | Thing::Tag(_)
+                                | Thing::TopLine
+                                | Thing::Key(_)
+                                | Thing::KeyWords(_)
+                        );
+                        if covers
+                            && op_bounds(op, &CharMeasure)
+                                .is_some_and(|b| overlaps(&b, &bounds, 0.0))
+                        {
+                            faults.push(format!(
+                                "{target:?} at {room:?}: the hint covers {:?}",
+                                op.what()
+                            ));
+                        }
+                    }
+                }
+            }
+            // On a button there is no hint.
+            let key = base
+                .hits
+                .iter()
+                .find(|hit| matches!(hit.target, Target::Key(_)))
+                .expect("a button");
+            let on_key = point(
+                key.area.origin.x + key.area.size.width / 2.0,
+                key.area.origin.y + key.area.size.height / 2.0,
+            );
+            let frame = frame_pointing(&picture, on_key, room);
+            assert!(hint_of(&frame).is_none(), "no hint on a button at {room:?}");
+            // And none on empty canvas.
+            assert!(hint_of(&frame_pointing(&picture, point(3.0, 3.0), room)).is_none());
+        }
+        assert!(hints >= 8, "{hints} hints were checked");
+        assert!(faults.is_empty(), "{} faults: {faults:#?}", faults.len());
+    }
+
     #[test]
     fn no_note_dot_covers_a_name() {
         let picture = picture();
@@ -7295,7 +7558,7 @@ mod tests {
             let frame = following_frame(&picture, at, (1000.0, 838.0));
             assert_eq!(
                 texts(&frame, |what| what == Thing::TopLine).join(" "),
-                "following POST /scans from start to the server"
+                "what happens when the web app sends POST /scans"
             );
             // Next and back are marks; only "done" has words.
             let words = texts(&frame, |what| matches!(what, Thing::KeyWords(_)));
@@ -7314,7 +7577,7 @@ mod tests {
                 assert!(words.is_empty(), "{words:?}");
                 assert_eq!(buttons, [ActionKey::Back, ActionKey::Next]);
             } else {
-                assert_eq!(words, ["done"]);
+                assert_eq!(words, ["Done"]);
                 assert_eq!(buttons, [ActionKey::Back, ActionKey::Done]);
             }
             // There is no stop before the first: back is dim there.

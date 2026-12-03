@@ -125,16 +125,25 @@ impl ShellWindow {
         ))
     }
 
-    /// A release of the mouse button over the picture: a click on a block
-    /// opens its code as a click on the building does, a click on a
-    /// bridge or its tag follows its request, a click on a key presses it.
+    /// A release of the mouse button over the picture: a click does the
+    /// main thing of what it is on at once. On a block it opens its code
+    /// as a click on the building does, on a bridge or its tag it shows
+    /// what happens (follows its request), on a feature's name it shows
+    /// how it works, on a button it presses it.
     fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
         if self.parts.click_feature(target) {
-            sound::play(Moment::Select);
-            cx.notify();
+            // A click on a feature's name does the main thing at once:
+            // "how it works", as Enter would on the chosen name. A click
+            // on a block of it chooses the block, and its buttons show.
+            if matches!(target, Some(Target::Feature(_))) {
+                self.press_action(ActionKey::WalkThis, cx);
+            } else {
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             return;
         }
         match target {
