@@ -1650,6 +1650,13 @@ impl PartsState {
             .map(|(code, _, _, _)| code.path.clone())
     }
 
+    /// How many rows the block's code in the tray is scrolled, for the
+    /// tests.
+    #[cfg(test)]
+    pub fn block_code_scroll(&self) -> Option<usize> {
+        self.block_code.as_ref().map(|(_, scroll, _, _)| *scroll)
+    }
+
     /// No block's code shows, at once, for the tests.
     #[cfg(test)]
     pub fn clear_block_code(&mut self) {

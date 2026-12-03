@@ -93,13 +93,14 @@ impl ShellWindow {
                 on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                     let _ = on_scroll.update(cx, |this, cx| {
                         // Over the tray of a block's code, the wheel
-                        // scrolls its code.
+                        // scrolls its code. As in GPUI's own lists, a
+                        // negative delta goes on toward the end.
                         let over = this
                             .parts
                             .pointer
                             .is_some_and(|at| this.parts.over_tray(at));
                         if over && !zooms && dy.abs() > 0.5 {
-                            if this.parts.scroll_block_code(if dy > 0.0 { 1 } else { -1 }) {
+                            if this.parts.scroll_block_code(if dy < 0.0 { 1 } else { -1 }) {
                                 cx.notify();
                             }
                             return;
