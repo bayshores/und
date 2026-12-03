@@ -144,8 +144,8 @@ jobs:
         id: apt-key
         run: |
           list=$(echo "$GPUI_PACKAGES" | sha256sum | cut -c1-16)
-          echo "prefix=gpui-apt-emptycheck2-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
-          echo "key=gpui-apt-emptycheck2-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
+          echo "prefix=gpui-apt-$ImageOS-$list-" >> "$GITHUB_OUTPUT"
+          echo "key=gpui-apt-$ImageOS-$list-$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Restore the downloaded packages
         id: apt-cache
         uses: actions/cache/restore@v4
