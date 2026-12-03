@@ -2601,3 +2601,64 @@ fn the_wheel_scrolls_a_block_s_code_like_any_other_list(cx: &mut TestAppContext)
     wheel(3.0, cx);
     assert_eq!(scroll(cx), Some(1), "up shows earlier lines");
 }
+
+/// A click on a block's code in the tray leaves it open; a click on empty
+/// canvas outside the tray closes it.
+#[gpui::test]
+fn a_click_on_the_tray_keeps_a_block_s_code_open(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("tray-click");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "the code shows in the tray", |window| {
+        window.parts.block_code_path().as_deref() == Some("src/main.tsx")
+            && window.parts.memo.borrow().tray.is_some()
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    let (on_tray, empty) = window.read_with(cx, |window, _| {
+        let memo = window.parts.memo.borrow();
+        let (origin, tray) = (memo.origin.unwrap(), memo.tray.unwrap());
+        let on_tray = gpui::point(
+            gpui::px(origin.x + tray.origin.x + tray.size.width * 0.3),
+            gpui::px(origin.y + tray.origin.y + tray.size.height * 0.6),
+        );
+        // A place on the canvas with nothing on it, outside the tray.
+        let empty = (0..40)
+            .flat_map(|row| (0..60).map(move |col| (col, row)))
+            .map(|(col, row)| {
+                gpui::point(
+                    gpui::px(origin.x + 10.0 + col as f32 * 20.0),
+                    gpui::px(origin.y + 10.0 + row as f32 * 20.0),
+                )
+            })
+            .find(|&at| window.parts.target_at(at).is_none() && !window.parts.over_tray(at))
+            .expect("some empty canvas");
+        (on_tray, empty)
+    });
+    assert_eq!(
+        window.read_with(cx, |window, _| window.parts.target_at(on_tray)),
+        None,
+        "nothing else is under the tray's code"
+    );
+    cx.simulate_click(on_tray, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        selected(&window, cx).as_deref(),
+        Some("src/main.tsx"),
+        "a click on the code leaves it open"
+    );
+    cx.simulate_click(empty, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        selected(&window, cx),
+        None,
+        "a click on empty canvas closes it"
+    );
+}
