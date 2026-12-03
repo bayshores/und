@@ -116,7 +116,10 @@ coding agent can explain what the project is for. The buttons are new, too.
   the agent note or an export through a link.
 - A screenshot you add is read safely, and the agent trail does not record a
   path whose text names a network place.
-- A running agent is stopped when und stops.
+- A running agent, and everything it started, is stopped when und stops:
+  when you press Ctrl-C on the command line, when the app quits, and when a
+  window closes (that window's agent). Even if und is killed or crashes, the
+  agent is ended too.
 - When two und programs use one map, the second waits for the first (up to 10
   seconds) and then says the map is busy.
 
