@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use und_core::trust::FOREIGN_MAP;
+use und_core::trust::NOT_YOURS;
 
 fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -76,7 +76,7 @@ fn a_map_from_someone_else_is_not_shown_until_started_fresh() {
 
     // To this person, none of it is shown, and nothing can be added.
     let fresh =
-        format!("{FOREIGN_MAP}. run `und scan --fresh` to replace it with a map of your own");
+        "someone else made this map, so und changes nothing in it. run `und scan --fresh` to make your own";
     for args in [
         vec!["explain", path],
         vec!["explain", path, "--task"],
@@ -91,25 +91,25 @@ fn a_map_from_someone_else_is_not_shown_until_started_fresh() {
         let output = und(&me, &args);
         assert!(!output.status.success(), "{args:?}");
         let said = text(&output);
-        assert!(said.contains(&fresh), "{args:?}: {said}");
+        assert!(said.contains(fresh), "{args:?}: {said}");
         assert!(!said.contains("uploading a video"), "{said}");
     }
     // A scan still works: it reads the code again, and says why the words
     // are gone.
     let scanned = und(&me, &["scan", path]);
     assert!(scanned.status.success());
-    assert!(text(&scanned).contains(&fresh), "{}", text(&scanned));
+    assert!(text(&scanned).contains(fresh), "{}", text(&scanned));
 
     // Starting fresh makes the map this person's own, and empty of words.
     let started = und(&me, &["scan", path, "--fresh"]);
     assert!(started.status.success(), "{}", text(&started));
-    assert!(!text(&started).contains(FOREIGN_MAP));
+    assert!(!text(&started).contains(NOT_YOURS));
     let shown = und(&me, &["explain", path]);
     assert!(shown.status.success(), "{}", text(&shown));
     assert!(!text(&shown).contains("uploading a video"));
     // And now it is the other person's map that does not fit.
     let theirs = und(&them, &["explain", path]);
-    assert!(text(&theirs).contains(&fresh), "{}", text(&theirs));
+    assert!(text(&theirs).contains(fresh), "{}", text(&theirs));
 
     let _ = fs::remove_dir_all(&work);
 }
@@ -147,11 +147,86 @@ fn without_a_usable_key_und_stops_and_deletes_nothing() {
             let said = text(&output);
             assert!(said.contains("und keeps a key in "), "{said}");
             assert!(said.contains(person.to_str().unwrap()), "{said}");
-            assert!(!said.contains(FOREIGN_MAP), "{said}");
+            assert!(!said.contains(NOT_YOURS), "{said}");
         }
         assert_eq!(fs::read(&map).unwrap(), before, "the map is untouched");
     }
     assert_eq!(fs::read_to_string(broken.join("person-key")).unwrap(), "");
     assert!(und(&me, &["explain", path]).status.success());
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// A `.und` folder the person copies from one of their own projects into
+/// another (#398): the second shows nothing of the first, says which
+/// folder the map was made for, and starts fresh with the old map kept
+/// aside. The first project, moved, keeps its map.
+#[test]
+fn a_map_copied_from_another_project_of_the_person_shows_nothing() {
+    let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("und-other-folder-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let first = work.join("first");
+    copy_folder(&fixtures.join("webapp"), &first);
+    let me = work.join("me");
+    let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json");
+    let path = first.to_str().unwrap();
+    assert!(und(&me, &["scan", path]).status.success());
+    let stored = und(
+        &me,
+        &[
+            "explain",
+            path,
+            "--answer",
+            "--file",
+            good.to_str().unwrap(),
+        ],
+    );
+    assert!(stored.status.success(), "{}", text(&stored));
+
+    // Its `.und` folder, copied into another project.
+    let second = work.join("second");
+    copy_folder(&fixtures.join("typescript"), &second);
+    let _ = fs::remove_dir_all(second.join(".und"));
+    copy_folder(&first.join(".und"), &second.join(".und"));
+    let there = second.to_str().unwrap();
+    let said = text(&und(&me, &["explain", there]));
+    let first_name = first.canonicalize().unwrap();
+    let sentence = und_core::trust::from_elsewhere(first_name.to_str().unwrap());
+    assert!(said.contains(&sentence), "{said}");
+    assert!(said.contains("und scan --fresh"), "{said}");
+    assert!(!said.contains("uploading a video"), "{said}");
+    assert!(!said.contains(NOT_YOURS), "{said}");
+    let scanned = und(&me, &["scan", there]);
+    assert!(scanned.status.success());
+    assert!(text(&scanned).contains(&sentence), "{}", text(&scanned));
+
+    // Starting fresh keeps the old map aside.
+    let fresh = und(&me, &["scan", there, "--fresh"]);
+    assert!(fresh.status.success(), "{}", text(&fresh));
+    let aside = fs::read_dir(second.join(".und"))
+        .unwrap()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("graph.db.from-someone-")
+        });
+    assert!(aside, "the old map is kept aside");
+    let shown = und(&me, &["explain", there]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    assert!(text(&shown).contains("Nothing is explained yet."));
+
+    // The first project moves: the same code, the same map.
+    let moved = work.join("moved");
+    fs::rename(&first, &moved).unwrap();
+    let shown = und(&me, &["explain", moved.to_str().unwrap()]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    assert!(
+        text(&shown).contains("uploading a video"),
+        "{}",
+        text(&shown)
+    );
     let _ = fs::remove_dir_all(&work);
 }

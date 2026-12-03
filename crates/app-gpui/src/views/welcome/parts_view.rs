@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS_DOWN};
-use crate::canvas::parts_edit::{Answer, EditChange, EditKey};
+use crate::canvas::parts_edit::{Answer, EditChange, EditKey, FeatureEdit};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
 use crate::canvas::parts_paint::{render_parts_canvas, PartsActions, PartsCanvasProps};
@@ -42,7 +42,7 @@ impl ShellWindow {
             // its blocks land, and "ready" with the last one.
             let (scene, _) = self.parts.mode_now().scene(&picture);
             let blocks = crate::canvas::parts_frame::rising_count(scene);
-            sound::picture_builds(Instant::now(), blocks, reduce_motion);
+            sound::picture_builds(Instant::now(), blocks, reduce_motion); // real clock: the sound player plays in real time
         }
         // Ask for the next frame only while something moves; the idle
         // motion stops while the window is not the active one.
@@ -93,13 +93,14 @@ impl ShellWindow {
                 on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                     let _ = on_scroll.update(cx, |this, cx| {
                         // Over the tray of a block's code, the wheel
-                        // scrolls its code.
+                        // scrolls its code. As in GPUI's own lists, a
+                        // negative delta goes on toward the end.
                         let over = this
                             .parts
                             .pointer
                             .is_some_and(|at| this.parts.over_tray(at));
                         if over && !zooms && dy.abs() > 0.5 {
-                            if this.parts.scroll_block_code(if dy > 0.0 { 1 } else { -1 }) {
+                            if this.parts.scroll_block_code(if dy < 0.0 { 1 } else { -1 }) {
                                 cx.notify();
                             }
                             return;
@@ -166,7 +167,8 @@ impl ShellWindow {
             }
             Some(Target::Key(key)) => self.press_action(key, cx),
             // A click on empty canvas: a block's code flows back into it.
-            None if self.parts.close_block_code() => {
+            // A click on the tray itself is on the code being read.
+            None if !self.parts.over_tray(position) && self.parts.close_block_code() => {
                 sound::play(Moment::Select);
                 cx.notify();
             }
@@ -221,6 +223,11 @@ impl ShellWindow {
         // The offer, the run and a failed run have an Esc of their own.
         if let Some(FeatureKey::Press(action)) = self.parts.explain_key("escape") {
             self.press_action(action, cx);
+            return true;
+        }
+        // After "Start fresh", Esc keeps the map.
+        if self.parts.fresh_asked {
+            self.press_action(ActionKey::KeepMap, cx);
             return true;
         }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
@@ -282,6 +289,31 @@ impl ShellWindow {
                 self.press_action(action, cx);
             }
             return true;
+        }
+        // While a block's code shows in the tray, the keys read it: the
+        // chosen block stays the one whose code shows. Esc closes the tray
+        // and gives the arrow keys back to the picture.
+        if self.parts.block_code_at().is_some() {
+            let moved = match key {
+                "down" => Some(self.parts.scroll_block_code(1)),
+                "up" => Some(self.parts.scroll_block_code(-1)),
+                "pagedown" => Some(self.parts.scroll_block_code_by_page(true)),
+                "pageup" => Some(self.parts.scroll_block_code_by_page(false)),
+                // Space is a page down, and with Shift a page up.
+                "space" => Some(self.parts.scroll_block_code_by_page(!back)),
+                "home" => Some(self.parts.scroll_block_code_to_end(false)),
+                "end" => Some(self.parts.scroll_block_code_to_end(true)),
+                // The choice does not leave the block whose code shows.
+                "left" | "right" | "tab" => Some(false),
+                _ => None,
+            };
+            if let Some(moved) = moved {
+                // Quietly: the code only moves.
+                if moved {
+                    cx.notify();
+                }
+                return true;
+            }
         }
         // On the picture by feature, `Tab` selects a feature; its keys
         // stand next to its name.
@@ -416,6 +448,11 @@ impl ShellWindow {
         match key {
             "enter" => {
                 let action = match self.parts.selected {
+                    // Its code shows already: nothing to do.
+                    Some(Target::Block(block)) if self.parts.block_code_at() == Some(block) => {
+                        sound::play(Moment::Cannot);
+                        return true;
+                    }
                     Some(Target::Block(_)) => ActionKey::Open,
                     Some(Target::Bridge(_)) => ActionKey::FollowThis,
                     _ => ActionKey::Main,
@@ -445,6 +482,20 @@ impl ShellWindow {
                 } else {
                     sound::play(Moment::Cannot);
                 }
+            }
+            // On a map someone else made, F starts fresh (its button
+            // stands in the row).
+            "f" if self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign) =>
+            {
+                let action = if self.parts.fresh_asked {
+                    ActionKey::SureFresh
+                } else {
+                    ActionKey::StartFresh
+                };
+                self.press_action(action, cx);
             }
             // The building's outline and folder keys have nothing to do
             // here.
@@ -514,27 +565,43 @@ impl ShellWindow {
                     }
                 }
             }
+            EditChange::KeepLast => {
+                self.parts.key_down(ActionKey::Hide);
+                sound::play(Moment::Error);
+            }
             EditChange::Hide(key) => {
                 self.parts.key_down(ActionKey::Hide);
-                sound::play(Moment::Press);
+                let name = self.parts.shown_name(&key).unwrap_or_else(|| key.clone());
                 if rm {
-                    if self
-                        .write_feature(|store| store.hide_feature(&key, true))
-                        .is_ok()
-                    {
-                        self.show_features_again(false);
+                    match self.write_feature(|store| store.hide_feature(&key, true)) {
+                        Ok(()) => {
+                            sound::play(Moment::Press);
+                            self.parts.hid = Some((key, name));
+                            self.show_features_again(false);
+                        }
+                        Err(sentence) => {
+                            sound::play(Moment::Error);
+                            self.parts.hide_refused(&key, &sentence);
+                        }
                     }
                 } else {
                     // It sinks first; once it is down the others close up.
+                    sound::play(Moment::Press);
                     self.parts.begin_hiding(&key);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HIDE_LEN).await;
                         let _ = this.update(cx, |view, cx| {
-                            if view
-                                .write_feature(|store| store.hide_feature(&key, true))
-                                .is_ok()
-                            {
-                                view.show_features_again(true);
+                            match view.write_feature(|store| store.hide_feature(&key, true)) {
+                                Ok(()) => {
+                                    view.parts.hid = Some((key, name));
+                                    view.show_features_again(true);
+                                }
+                                // The store said no: it rises back, and
+                                // says why.
+                                Err(sentence) => {
+                                    sound::play(Moment::Error);
+                                    view.parts.hide_refused(&key, &sentence);
+                                }
                             }
                             cx.notify();
                         });
@@ -565,7 +632,7 @@ impl ShellWindow {
                     Err(sentence) => {
                         sound::play(Moment::Error);
                         self.parts.put_back(!rm);
-                        self.parts.edit.refuse(&sentence);
+                        self.parts.move_refused(&function, &sentence);
                     }
                 }
             }
@@ -625,6 +692,29 @@ impl ShellWindow {
         let store = und_core::store::Store::open(&und_core::store::Store::default_path(&proj.root))
             .map_err(|error| error.to_string())?;
         write(&store).map_err(|error| error.to_string())
+    }
+
+    /// `U` or its button, right after a feature was hidden: the feature
+    /// shows again, selected.
+    fn show_hidden_again(&mut self, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.parts.hid.clone() else {
+            return;
+        };
+        match self.write_feature(|store| store.hide_feature(&key, false)) {
+            Ok(()) => {
+                self.parts.hid = None;
+                self.parts.edit = FeatureEdit {
+                    selected: Some(key),
+                    ..FeatureEdit::default()
+                };
+                self.show_features_again(false);
+            }
+            Err(sentence) => {
+                sound::play(Moment::Error);
+                self.parts.edit.refuse(&sentence);
+            }
+        }
+        cx.notify();
     }
 
     /// The picture by feature as the map now says, at once.
@@ -715,6 +805,7 @@ impl ShellWindow {
                     }
                 }
             }
+            ActionKey::ShowAgain => self.show_hidden_again(cx),
             ActionKey::OtherCommands => {
                 if self.parts.next_commands(&root) {
                     cx.notify();
@@ -795,7 +886,39 @@ impl ShellWindow {
                 self.parts.switch(&root);
                 cx.notify();
             }
+            // Asks first: only the yes moves the map aside.
+            ActionKey::StartFresh => {
+                self.parts.fresh_asked = true;
+                cx.notify();
+            }
+            ActionKey::KeepMap => {
+                self.parts.fresh_asked = false;
+                cx.notify();
+            }
+            ActionKey::SureFresh => {
+                if std::mem::take(&mut self.parts.fresh_asked) {
+                    self.start_fresh(&root, cx);
+                }
+            }
         }
+    }
+
+    /// Moves the map someone else made aside and scans the project into a new
+    /// one of the person's own (`Store::start_fresh`); the picture is then
+    /// read again from it.
+    fn start_fresh(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let db = und_core::store::Store::default_path(root);
+        match und_core::store::Store::start_fresh(&db) {
+            Ok(store) => {
+                drop(store);
+                // The files are the same, so the map would read as
+                // unchanged: it is read again in any case.
+                self.map_print.clear();
+                self.reload_map(true, cx);
+            }
+            Err(_) => sound::play(Moment::Error),
+        }
+        cx.notify();
     }
 
     /// The zoom keys and "Fit" on the picture. `false` when it does not

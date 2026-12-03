@@ -1521,7 +1521,7 @@ fn render_zoom_capsule(
                     cx.stop_propagation();
                     on_fit(window, cx);
                 })
-                .child("fit"),
+                .child("Fit"),
         )
         .into_any_element()
 }

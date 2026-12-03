@@ -9,6 +9,7 @@
 //! put directly in `tests/` still runs, as a program of its own.
 
 mod agents_note;
+mod broken_map;
 mod closed_pipe;
 mod common;
 mod error_sentences;
@@ -16,5 +17,8 @@ mod explain;
 mod explain_edits;
 mod foreign_map;
 mod foreign_und_files;
+mod read_only_map;
+mod rough_edges;
 mod screenshots;
+mod terminal_safe;
 mod understood_private;

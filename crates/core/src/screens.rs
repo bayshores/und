@@ -36,7 +36,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use crate::explain::strip_controls;
 use crate::screen_sweep;
 use crate::store::Store;
-use crate::trust::{is_map_id, settings_folder, NotYours};
+use crate::trust::{is_map_id, settings_folder};
 use crate::und_folder::{self, is_link, read_plain, write_bytes, NotRead, ReadFailed};
 
 /// The largest image file taken, in bytes.
@@ -198,7 +198,7 @@ impl Shelf {
         match settings_folder()? {
             Some(folder) => Ok(Shelf { folder }),
             None => Err(anyhow!(
-                "und keeps screenshots in your settings folder, and this program named none"
+                "und keeps screenshots in your settings folder, but this program could not find one"
             )),
         }
     }
@@ -246,7 +246,7 @@ impl Shelf {
 /// The id of the map in `store` when it is the person's own.
 fn own_map(store: &Store) -> Result<String> {
     if !store.is_mine() {
-        return Err(NotYours.into());
+        return Err(store.refusal());
     }
     store
         .meta("map_id")?
