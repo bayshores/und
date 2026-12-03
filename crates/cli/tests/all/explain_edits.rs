@@ -178,7 +178,7 @@ fn each_flag_changes_what_the_json_reports_and_prints_one_sentence() {
     );
     assert_eq!(
         ok(&[&path, "--rename", PAST, ""]),
-        format!("{PAST} has the agent's name again: looking at past scans.\n")
+        format!("{PAST} has the name the agent gave it again: looking at past scans.\n")
     );
     assert_eq!(
         ok(&[&path, "--move", GET_JSON, "--to", PAST]),
@@ -288,7 +288,7 @@ fn a_bad_name_an_unknown_key_and_an_unknown_function_print_one_sentence_and_exit
         ),
         (
             &["--move", "src/api.ts#nothing", "--to", UPLOAD],
-            "error: there is no function src/api.ts#nothing in the map\n",
+            "error: there is no function src/api.ts#nothing on the map\n",
         ),
         (
             &["--move", GET_JSON, "--to", "no-such-feature"],
@@ -296,7 +296,7 @@ fn a_bad_name_an_unknown_key_and_an_unknown_function_print_one_sentence_and_exit
         ),
         (
             &["--look", "tower"],
-            "error: und knows no look called \"tower\". The looks are strips, islands and building\n",
+            "error: \"tower\" is not a look. Use strips, islands or building.\n",
         ),
     ];
     for (flags, error) in cases {
@@ -306,7 +306,7 @@ fn a_bad_name_an_unknown_key_and_an_unknown_function_print_one_sentence_and_exit
     }
     assert_eq!(
         refused(&[&path, "--words", "poetic"]),
-        "error: und knows no words called \"poetic\". The words are plain and programmer\n"
+        "error: \"poetic\" is not a kind of words. Use plain or programmer.\n"
     );
     // Nothing was stored by any of them.
     let edits = &stored(&path)["edits"];

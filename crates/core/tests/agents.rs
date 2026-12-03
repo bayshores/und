@@ -248,7 +248,7 @@ fn a_slow_agent_is_stopped_at_the_timeout() {
     assert_eq!(
         error.to_string(),
         format!(
-            "{} took longer than 1 second, und stopped it",
+            "{} took longer than 1 second, so und stopped it",
             if cfg!(windows) { "cmd" } else { "sh" }
         )
     );
@@ -283,22 +283,26 @@ fn what_the_agent_started_is_stopped_too() {
     let work = work_folder("child");
     let pid_file = work.join("child.pid");
     let cancel = AtomicBool::new(false);
-    // The fake prints a line once its child runs and the id is written.
-    // That output, with the id in place, stops the run, so the test waits for an event instead of
-    // a fixed time (PowerShell alone takes seconds to start on Windows).
-    // Timeout and stop kill the tree the same way; the timeout itself is
-    // tested above.
+    // The fake writes its child's id to a file once the child runs. The
+    // run is stopped as soon as that id can be read, so the test waits for
+    // that state instead of a fixed time (PowerShell alone takes seconds to
+    // start on Windows). It looks at every event, not only at the fake's
+    // one line of output: in most runs that line is the only output event,
+    // so one failed look at the file then (on Windows a file just written
+    // can be held open by another program for a moment) left the run
+    // waiting for its whole limit (issue #449). The "running" event
+    // comes once a second, so a later look finds the id. The 30 s limit is
+    // only a safety net. Timeout and stop kill the tree the same way; the
+    // timeout itself is tested above.
     let result = run(
         &fake_agent(Fake::StartsChild(&pid_file)),
         "task",
         Limits::with_timeout(Duration::from_secs(30)),
         &cancel,
-        |event| {
-            // The child's own output may come first; stop once the id is
-            // there.
+        |_event| {
             let written =
                 fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<u32>().is_ok());
-            if matches!(event, RunEvent::Output { .. }) && written {
+            if written {
                 cancel.store(true, Ordering::Relaxed);
             }
         },
@@ -333,7 +337,7 @@ fn an_error_says_the_first_line_of_standard_error() {
     );
     assert!(error
         .to_string()
-        .ends_with("stopped with an error, it said something broke"));
+        .ends_with("stopped with an error and said: something broke"));
     fs::remove_dir_all(&work).unwrap();
 }
 

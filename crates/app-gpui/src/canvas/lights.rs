@@ -321,7 +321,9 @@ mod tests {
         FIRST_CAMERA,
     };
     use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
-    use crate::canvas::ways_lines::{add_lines, lines_input, sample};
+    use crate::canvas::ways_lines::{
+        add_lines, lines_input, move_names_off_lines, sample, segment_meets,
+    };
     use crate::theme::ThemeTokens;
     use und_core::catchup::Understood;
     use und_core::lights::{hashes_of, lights as lights_of, say_out_loud};
@@ -508,6 +510,7 @@ mod tests {
         let mut input = lines_input(picture, &at, &colors, t, rm, None);
         input.lights = Some(&view.lit_features);
         add_lines(&mut frame.ops, &input, measure());
+        move_names_off_lines(&mut frame, &picture.scene, measure());
         frame
     }
 
@@ -572,7 +575,7 @@ mod tests {
             );
             assert_eq!(
                 texts(&frame, |w| w == Thing::TopLine).join(" "),
-                "lit means you explained it in your own words"
+                "a lit feature is one you explained in your own words"
             );
         }
     }
@@ -651,6 +654,43 @@ mod tests {
                 .join(" ")
                 .contains("lit yet"));
         }
+    }
+
+    #[test]
+    fn feature_names_keep_off_the_window_s_edges() {
+        use crate::canvas::parts_frame::op_bounds;
+        let mut faults = Vec::new();
+        for look in LOOKS {
+            let made = made(look);
+            for state in STATES {
+                let view = view_of(made, state);
+                for size in [(1024.0, 700.0), (1280.0, 800.0), WIDE] {
+                    let frame = frame(made, &view, size, LATE, true);
+                    let names: Vec<(String, Bounds)> = frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op.what(), Thing::FeatureName(_)))
+                        .filter_map(|op| match op {
+                            DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                                op_bounds(op, measure()).map(|b| (text.clone(), b))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (text, b) in &names {
+                        if b.origin.x < 23.5 || b.origin.x + b.size.width > size.0 - 23.5 {
+                            faults.push(format!(
+                                "{look} {} {size:?}: {text} near the edge {b:?}",
+                                state.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        faults.sort();
+        faults.dedup();
+        assert!(faults.is_empty(), "{faults:#?}");
     }
 
     #[test]
@@ -796,6 +836,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No way line runs across a feature's name, on any look, in any
+    /// state, at 1024, 1280 and 1424 wide (#420). (A line ends on its
+    /// blocks, so it meets their names by design.)
+    #[test]
+    fn no_way_line_crosses_a_feature_s_name() {
+        let mut faults = Vec::new();
+        for look in LOOKS {
+            let made = made(look);
+            for state in STATES {
+                let view = view_of(made, state);
+                for size in [(1024.0, 700.0), (1280.0, 800.0), WIDE] {
+                    let frame = frame(made, &view, size, LATE, true);
+                    let names: Vec<(String, gpui::Bounds<f32>)> = frame
+                        .ops
+                        .iter()
+                        .filter(|op| matches!(op.what(), Thing::FeatureName(_)))
+                        .filter_map(|op| match op {
+                            DrawOp::Text { text, color, .. }
+                                if !text.trim().is_empty() && color.a > 0.05 =>
+                            {
+                                op_bounds(op, measure()).map(|b| (text.clone(), b))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for op in &frame.ops {
+                        let DrawOp::Polygon {
+                            points,
+                            what: Thing::WayLine(_),
+                            ..
+                        } = op
+                        else {
+                            continue;
+                        };
+                        for (text, b) in &names {
+                            let n = points.len();
+                            if (0..n).any(|i| segment_meets(points[i], points[(i + 1) % n], *b)) {
+                                faults.push(format!(
+                                    "{look} {} {size:?}: a way line crosses {text}",
+                                    state.name()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        faults.sort();
+        faults.dedup();
+        assert!(faults.is_empty(), "{faults:#?}");
     }
 
     /// WCAG contrast of `fg` over `bg`.

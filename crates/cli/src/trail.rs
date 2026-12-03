@@ -51,15 +51,14 @@ pub(crate) fn event_root(
     if let Some(root) = path.or(project_dir) {
         return Ok(Some(root));
     }
-    let cwd = hook
-        .get("cwd")
-        .and_then(Value::as_str)
-        .context("the event does not say which project it is about")?;
+    let cwd = hook.get("cwd").and_then(Value::as_str).context(
+        "the event does not say which project it is about. Give the folder with --path.",
+    )?;
     Ok(und_core::path_text::is_plain(cwd).then(|| PathBuf::from(cwd)))
 }
 
 pub fn record(path: Option<PathBuf>, agent: &str, text: &str) -> Result<bool> {
-    let hook: Value = serde_json::from_str(text).context("the event is not JSON")?;
+    let hook: Value = serde_json::from_str(text).context("the event is not valid JSON. The agent's hook should send one JSON object on standard input.")?;
     let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
     let Some(root) = event_root(path, project_dir, &hook)? else {
         return Ok(false);
@@ -126,7 +125,7 @@ fn sessions_text_at(sessions: &[TrailSession], now_ms: i64) -> String {
         say!(out, "No agent session is recorded for this project yet.");
         say!(
             out,
-            "The Claude Code plugin records what the agent reads, searches and edits. See the README, \"See what your agent did\"."
+            "The Claude Code plugin records what the agent reads, searches and edits. The README section \"See what your agent did\" explains how it works."
         );
         return out;
     }
@@ -153,7 +152,7 @@ fn sessions_text_at(sessions: &[TrailSession], now_ms: i64) -> String {
     }
     say!(
         out,
-        "\nTo see one: und trail show <the start of its name>, or und trail show last."
+        "\nTo see one session, run `und trail show <the start of its name>` or `und trail show last`."
     );
     out
 }
