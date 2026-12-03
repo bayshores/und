@@ -1934,17 +1934,27 @@ pub(crate) fn flag_foot(view: &FrameView, a: &Box3) -> Pt {
 /// Where a file name of `width` goes beside its slab, whose bottom
 /// corners on the screen are `corners`: below the corner farthest left,
 /// else below another corner, else nudged outward from one, wherever no
-/// block or bridge in `outlines` covers it.
-fn file_name_place(corners: &[Pt; 4], width: f32, outlines: &[Vec<Pt>]) -> Pt {
+/// block or bridge in `outlines` covers it, and between the window's sides
+/// `sides` (the left and right x a name keeps within). A name with no
+/// such place inside the window gets none: it is left out rather than cut
+/// by the window's edge (#506).
+fn file_name_place(
+    corners: &[Pt; 4],
+    width: f32,
+    outlines: &[Vec<Pt>],
+    sides: (f32, f32),
+) -> Option<Pt> {
     let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
+    let inside = |at: Pt| at.x >= sides.0 && at.x + width <= sides.1;
     let free = |at: Pt| {
         let r = Bounds {
             origin: point(at.x, at.y + 3.0),
             size: size(width, 12.0),
         };
-        !outlines
-            .iter()
-            .any(|outline| rect_meets_outline(&r, outline))
+        inside(at)
+            && !outlines
+                .iter()
+                .any(|outline| rect_meets_outline(&r, outline))
     };
     let mut order: Vec<Pt> = corners.to_vec();
     // The corner farthest left first, the lower one of two alike.
@@ -1968,12 +1978,12 @@ fn file_name_place(corners: &[Pt; 4], width: f32, outlines: &[Vec<Pt>]) -> Pt {
             for side in [0.0, -1.0, 1.0] {
                 let at = place(point(nudged.x + side * (width / 2.0 + 4.0), nudged.y));
                 if free(at) {
-                    return at;
+                    return Some(at);
                 }
             }
         }
     }
-    place(order[0])
+    Some(place(order[0])).filter(|at| inside(*at))
 }
 
 /// `true` when the rectangle `r` and the convex outline `outline` share
@@ -2323,6 +2333,7 @@ fn busy_shapes(
     view: &FrameView,
     words: &PartsWords,
     measure: &dyn Measure,
+    sides: (f32, f32),
 ) -> Vec<Busy> {
     let mut busy = Vec::new();
     // Each bridge's tag, where it lies.
@@ -2363,10 +2374,12 @@ fn busy_shapes(
                 ];
                 let name = &words.files[g][s];
                 let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-                names.push(Bounds {
-                    origin: file_name_place(&corners, width, &outlines),
-                    size: size(width, 18.0),
-                });
+                if let Some(origin) = file_name_place(&corners, width, &outlines, sides) {
+                    names.push(Bounds {
+                        origin,
+                        size: size(width, 18.0),
+                    });
+                }
             }
         }
         for bounds in names {
@@ -4069,6 +4082,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let fit_width = mode
         .fit_width
         .or(said.as_ref().map(|(_, _, x)| x - SAID_GAP));
+    // A file name keeps `NAME_EDGE` from the window's sides, as the
+    // grounds' names do.
+    let name_sides = (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE);
 
     // A headline of two lines and the mark push the picture down.
     let picture_top = (explained.is_some() || commands.is_some() || following.is_some())
@@ -4405,7 +4421,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .map(|place| place.bounds),
             );
         }
-        let mut busy = busy_shapes(scene, view, words, measure);
+        let mut busy = busy_shapes(scene, view, words, measure, name_sides);
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
             (None, Some(_)) if walking => Vec::new(),
@@ -5172,7 +5188,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ];
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-            let place = file_name_place(&corners, width, &outlines);
+            let Some(place) = file_name_place(&corners, width, &outlines, name_sides) else {
+                continue;
+            };
             let bounds = Bounds {
                 origin: place,
                 size: size(width, 18.0),
@@ -7790,45 +7808,113 @@ mod tests {
     /// A web app of many files and its server, as on a big project.
     fn many_files() -> PartsPicture {
         static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
-        PICTURE
-            .get_or_init(|| {
-                let count = 36;
-                let mut owned: Vec<(String, String)> = Vec::new();
-                for n in 0..count {
-                    let next = if n + 1 < count {
-                        format!("import {{ step{} }} from './Step{}';\n\n", n + 1, n + 1)
-                    } else {
-                        "import { send } from './api';\n\n".to_string()
-                    };
-                    let body = if n + 1 < count {
-                        format!("  return step{}();\n", n + 1)
-                    } else {
-                        "  return send();\n".to_string()
-                    };
-                    owned.push((
-                        format!("src/Step{n}.tsx"),
-                        format!("{next}export function step{n}() {{\n{body}}}\n"),
-                    ));
+        PICTURE.get_or_init(|| many_files_called("Step")).clone()
+    }
+
+    /// A web app of many files whose names begin with `stem`, and its
+    /// server.
+    fn many_files_called(stem: &str) -> PartsPicture {
+        let count = 36;
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for n in 0..count {
+            let next = if n + 1 < count {
+                format!("import {{ step{} }} from './{stem}{}';\n\n", n + 1, n + 1)
+            } else {
+                "import { send } from './api';\n\n".to_string()
+            };
+            let body = if n + 1 < count {
+                format!("  return step{}();\n", n + 1)
+            } else {
+                "  return send();\n".to_string()
+            };
+            owned.push((
+                format!("src/{stem}{n}.tsx"),
+                format!("{next}export function step{n}() {{\n{body}}}\n"),
+            ));
+        }
+        let mut api = String::from(
+            "export async function send() {\n  const answer = await fetch('/api/items', { method: 'POST' });\n  return answer.json();\n}\n\n",
+        );
+        api.push_str("export async function list() {\n  const answer = await fetch('/api/items');\n  return answer.json();\n}\n");
+        let main = format!("import {{ step0 }} from './{stem}0';\nimport {{ list }} from './api';\n\nexport async function start() {{\n  await list();\n  await step0();\n}}\n\nstart();\n");
+        let mut files: Vec<(&str, &str)> = vec![
+            ("package.json", "{ \"name\": \"many-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n"),
+            ("src/main.tsx", main.as_str()),
+            ("src/api.ts", api.as_str()),
+            ("backend/pyproject.toml", "[project]\nname = \"many-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n"),
+            ("backend/app/__init__.py", ""),
+            ("backend/app/main.py", "from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.post(\"/api/items\")\ndef add_item():\n    return {}\n\n@app.get(\"/api/items\")\ndef list_items():\n    return []\n"),
+        ];
+        for (path, text) in &owned {
+            files.push((path.as_str(), text.as_str()));
+        }
+        sample::picture_of("many-files", &[&files]).1
+    }
+
+    #[test]
+    fn every_file_name_stays_inside_the_window() {
+        // A long ground of files with long names, as on a big web app: the
+        // farthest slab's corner lies near the window's left side, and a
+        // name centered under it would be cut by the edge (#506).
+        let long = many_files_called("UserLocationSelectorStep");
+        let mut pictures = three_pictures();
+        pictures.push(many_files());
+        pictures.push(crowded());
+        pictures.push(long);
+        for (k, picture) in pictures.iter().enumerate() {
+            for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+                let mut frames = vec![(
+                    "whole".to_string(),
+                    frame_of(picture, FIRST_CAMERA, room, 30.0, true, None),
+                )];
+                if let Some(bridge) = picture.first_way() {
+                    let count = picture.ways[bridge].as_ref().unwrap().stops.len();
+                    for stop in [0, count / 2, count - 1] {
+                        frames.push((
+                            format!("walk stop {stop}"),
+                            following_frame(picture, stop, room),
+                        ));
+                    }
                 }
-                let mut api = String::from(
-                    "export async function send() {\n  const answer = await fetch('/api/items', { method: 'POST' });\n  return answer.json();\n}\n\n",
-                );
-                api.push_str("export async function list() {\n  const answer = await fetch('/api/items');\n  return answer.json();\n}\n");
-                let main = "import { step0 } from './Step0';\nimport { list } from './api';\n\nexport async function start() {\n  await list();\n  await step0();\n}\n\nstart();\n";
-                let mut files: Vec<(&str, &str)> = vec![
-                    ("package.json", "{ \"name\": \"many-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n"),
-                    ("src/main.tsx", main),
-                    ("src/api.ts", api.as_str()),
-                    ("backend/pyproject.toml", "[project]\nname = \"many-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n"),
-                    ("backend/app/__init__.py", ""),
-                    ("backend/app/main.py", "from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.post(\"/api/items\")\ndef add_item():\n    return {}\n\n@app.get(\"/api/items\")\ndef list_items():\n    return []\n"),
-                ];
-                for (path, text) in &owned {
-                    files.push((path.as_str(), text.as_str()));
+                for (what, frame) in frames {
+                    for op in &frame.ops {
+                        if !matches!(op.what(), Thing::FileName(_)) {
+                            continue;
+                        }
+                        let b = op_bounds(op, &CharMeasure).unwrap();
+                        assert!(
+                            b.origin.x >= NAME_EDGE - 0.5
+                                && b.origin.x + b.size.width <= room.0 - NAME_EDGE + 0.5,
+                            "picture {k}, {room:?}, {what}: {op:?} is cut by the window"
+                        );
+                    }
                 }
-                sample::picture_of("many-files", &[&files]).1
-            })
-            .clone()
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_name_with_no_place_inside_the_window_is_left_out() {
+        // A slab whose corners all lie at the window's left side: no place
+        // below a corner keeps a long name inside, so it gets none.
+        let corners = [
+            point(10.0, 300.0),
+            point(30.0, 290.0),
+            point(50.0, 300.0),
+            point(30.0, 310.0),
+        ];
+        let sides = (NAME_EDGE, 300.0);
+        assert_eq!(file_name_place(&corners, 400.0, &[], sides), None);
+        // A short name finds a place beside the corner, inside.
+        let at = file_name_place(&corners, 60.0, &[], sides).expect("a place");
+        assert!(at.x >= NAME_EDGE && at.x + 60.0 <= sides.1, "{at:?}");
+        // Far from the edges the first place, under the corner farthest
+        // left, stays where it was.
+        let middle = corners.map(|p| point(p.x + 400.0, p.y));
+        assert_eq!(
+            file_name_place(&middle, 60.0, &[], (NAME_EDGE, 1000.0 - NAME_EDGE)),
+            Some(point(410.0 - 30.0, 300.0 + 14.0 - 9.0))
+        );
     }
 
     #[test]
