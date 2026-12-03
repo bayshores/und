@@ -1071,7 +1071,6 @@ fn wait_long(
 fn way_one_offers_the_agent_then_shows_what_the_project_does(cx: &mut TestAppContext) {
     use crate::canvas::parts_explain::{fake, Step};
     use crate::theme::{AgentChoice, SpendRule};
-    let _switch = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
     let project = SampleProject::fixture_webapp("explain");
     let folder = project.root.with_extension("agent");
