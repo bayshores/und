@@ -128,7 +128,7 @@ coding agent can explain what the project is for. The buttons are new, too.
 - A line of the Story that showed a timing, and two flaws of the flat map.
 - The picture keeps your zoom when a name would leave the window, and a click
   on a block of the picture by feature picks the block that is drawn.
-- Reading a map that someone else made says so in plain words.
+- The command line says in plain words when a map was made by someone else.
 
 ## 0.1.0 (2026-12-01)
 
