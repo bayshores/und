@@ -2915,3 +2915,85 @@ fn once_a_block_s_code_shows_its_show_code_button_goes(cx: &mut TestAppContext) 
             && has_button(window, ActionKey::Open)
     });
 }
+
+/// Clicks the middle of the element drawn with `selector`.
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.update(|window, cx| window.draw(cx).clear());
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// While a project is read the welcome screen offers one thing, "Stop":
+/// a recent project's row does nothing and does not look pressable, and
+/// "Stop" or Esc ends the reading and brings the welcome screen back as
+/// it was (#408).
+#[gpui::test]
+fn while_a_project_is_read_only_stop_can_be_pressed(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("stop-reading");
+    let other = SampleProject::new("stop-reading-other");
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        let mut store = ThemeStore::new(AppSettings::default(), ThemeMode::Dark, false);
+        store.settings.recent_projects = vec![RecentProject {
+            path: other.path().to_path_buf(),
+            name: "other".into(),
+            summary: String::new(),
+            file_count: 8,
+            code_file_count: 8,
+            opened_at: None,
+        }];
+        cx.set_global(store);
+        crate::register_menus(cx);
+    });
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+    });
+    step(cx);
+    let reading = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window
+                .scanning
+                .as_ref()
+                .map(|scan| (scan.id, scan.folder_name.clone()))
+        })
+    };
+    let back_as_it_was = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        for _ in 0..20 {
+            step(cx);
+        }
+        window.read_with(cx, |window, _| {
+            assert!(window.scanning.is_none(), "the reading is over");
+            assert!(window.project.is_none(), "no project opened");
+            assert_eq!(window.error_message, None, "a stop is not an error");
+        });
+    };
+
+    // By "Stop". The reading waits while the clicks are made.
+    let hold = window.read_with(cx, |window, _| Arc::clone(&window.hold_scans));
+    hold.store(true, Ordering::Relaxed);
+    let path = project.path().to_path_buf();
+    window.update(cx, |window, cx| window.start_scan(path.clone(), cx));
+    let first = reading(&window, cx).expect("the project is read");
+    // The other project's row does nothing while this one is read.
+    click_on(cx, "recent-project-0");
+    assert_eq!(reading(&window, cx), Some(first.clone()));
+    click_on(cx, "stop-reading-btn");
+    assert_eq!(reading(&window, cx), None, "Stop ends the reading");
+    hold.store(false, Ordering::Relaxed);
+    back_as_it_was(&window, cx);
+
+    // By Esc.
+    window.update(cx, |window, cx| window.start_scan(path.clone(), cx));
+    assert!(reading(&window, cx).is_some());
+    cx.simulate_keystrokes("escape");
+    back_as_it_was(&window, cx);
+
+    // Not stopped, the project opens.
+    window.update(cx, |window, cx| window.start_scan(path, cx));
+    wait_for(&window, cx, "the project opens", |window| {
+        window.project.is_some()
+    });
+}

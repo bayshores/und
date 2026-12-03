@@ -2,7 +2,7 @@
 //! everything into a graph, save it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -108,6 +108,30 @@ pub fn scan_with_progress(
     options: &ScanOptions,
     progress: &(dyn Fn(ScanProgress) + Sync),
 ) -> Result<ScanReport> {
+    scan_until_stopped(options, progress, &AtomicBool::new(false))
+}
+
+/// The error of a scan that was stopped before it saved anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStopped;
+
+impl std::fmt::Display for ScanStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reading was stopped")
+    }
+}
+
+impl std::error::Error for ScanStopped {}
+
+/// `scan_with_progress`, ending early with [`ScanStopped`] once `stop` is
+/// set. A stopped scan leaves the saved map as it was: it stops before
+/// it saves.
+pub fn scan_until_stopped(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
+) -> Result<ScanReport> {
+    let stopped = || stop.load(Ordering::Relaxed);
     let started = Instant::now();
     let root = options
         .root
@@ -147,6 +171,8 @@ pub fn scan_with_progress(
     let processed: Vec<FileOutcome> = found
         .par_iter()
         .map(|file| match file.class {
+            // Once stopped, the files left are not read.
+            _ if stopped() => FileOutcome::Other { loc: None },
             FileClass::Code(_, grammar) => {
                 let outcome = process_file(&root, &file.path, grammar, cached.get(&file.path));
                 let now = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -163,6 +189,9 @@ pub fn scan_with_progress(
             }
         })
         .collect();
+    if stopped() {
+        return Err(ScanStopped.into());
+    }
     progress(ScanProgress::Linking);
 
     let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
@@ -274,6 +303,9 @@ pub fn scan_with_progress(
         .cloned()
         .collect();
 
+    if stopped() {
+        return Err(ScanStopped.into());
+    }
     progress(ScanProgress::Saving);
     store.save_scan(&to_save, &removed, &graph)?;
 
