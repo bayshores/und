@@ -152,19 +152,6 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then export RUST_TEST_THREADS=2; fi
           cargo test
-      - name: Measuring aid, the agent tests 20 times
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          pass=0; fail=0
-          for i in $(seq 1 20); do
-            if RUST_TEST_THREADS=2 cargo test -q -p und-core --test agents > t.txt 2>&1; then
-              pass=$((pass+1)); echo "run $i ok"
-            else
-              fail=$((fail+1)); echo "run $i FAILED"; grep -a "panicked\|Err(" t.txt | head -20
-            fi
-          done
-          echo "PROBE total pass=$pass fail=$fail"
 
   # Checks the cross-platform GPUI desktop app on Linux.
   # macOS and Windows GPUI compilation and packaging run in release.yml
