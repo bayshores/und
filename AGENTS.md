@@ -79,7 +79,11 @@ these issues, not only into a local file that nobody else can read.
   issue's step closes that step's sub-issue.
 - After the merge, remove the folder and its build folder:
   `git worktree remove <folder>`. GitHub deletes the merged branch on
-  its side. Nobody can force-push to `main` or delete it.
+  its side.
+- `main` takes changes only through a pull request whose check
+  "CI result" passed. Do not wait for CI yourself: once the pull request
+  may be merged, `gh pr merge --auto --merge` lets GitHub merge it when
+  the check passes.
 
 **Writing an issue**
 

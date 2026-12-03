@@ -830,7 +830,7 @@ impl PartsMemo {
         reduce_motion: bool,
         room: (f32, f32),
     ) {
-        let now = Instant::now();
+        let now = crate::clock::now();
         let dt = self
             .last_paint
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
@@ -1020,7 +1020,7 @@ impl PartsState {
             hover_feature: None,
             press: None,
             buttons: ButtonTracker::new(),
-            clock: Instant::now(),
+            clock: crate::clock::now(),
             frozen_ms: Cell::new(None),
             glass_state: RefCell::new(GlassSmooth::default()),
             morph_state: RefCell::new(MorphState::default()),
@@ -1059,6 +1059,7 @@ impl PartsState {
     /// building. The picture builds again the next time it shows.
     pub fn open(&mut self, root: &Path, picture: Option<PartsPicture>) {
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
         self.camera = FIRST_CAMERA;
@@ -1120,7 +1121,7 @@ impl PartsState {
                         way,
                         stop,
                         step_at: if changed {
-                            Instant::now()
+                            crate::clock::now()
                         } else {
                             follow.step_at
                         },
@@ -1171,7 +1172,7 @@ impl PartsState {
         let old = self.picture(root);
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         self.hiding = None;
-        self.closing = old.filter(|_| closes).map(|old| (old, Instant::now()));
+        self.closing = old.filter(|_| closes).map(|old| (old, crate::clock::now()));
         self.pointed = None;
         self.keep_edit();
     }
@@ -1211,7 +1212,7 @@ impl PartsState {
         match (was_carrying, self.edit.carrying()) {
             (false, true) => {
                 self.carry_base = self.picture.as_ref().map(|(_, picture)| picture.clone());
-                self.lifted = Some(Instant::now());
+                self.lifted = Some(crate::clock::now());
                 self.landed = None;
                 self.carry_pictures.clear();
             }
@@ -1231,7 +1232,7 @@ impl PartsState {
     fn land(&mut self) {
         self.carry_base = None;
         self.lifted = None;
-        self.landed = Some(Instant::now());
+        self.landed = Some(crate::clock::now());
     }
 
     /// The picture before the carried block was lifted.
@@ -1273,7 +1274,7 @@ impl PartsState {
         let Some((root, old)) = self.picture.take() else {
             return;
         };
-        self.closing = closes.then(|| (old, Instant::now()));
+        self.closing = closes.then(|| (old, crate::clock::now()));
         self.picture = Some((root, picture));
         self.pointed = None;
     }
@@ -1305,7 +1306,7 @@ impl PartsState {
         let ground = self.features().and_then(|features| {
             crate::canvas::parts_edit::ground_of(&features.scene, &features.said.explained, key)
         });
-        self.hiding = ground.map(|g| (g, Instant::now()));
+        self.hiding = ground.map(|g| (g, crate::clock::now()));
     }
 
     /// The place of feature `key` in `Explained::features`.
@@ -1320,7 +1321,7 @@ impl PartsState {
 
     fn hide_share(&self) -> Option<(usize, f32)> {
         self.hiding.map(|(g, began)| {
-            let share = began.elapsed().as_secs_f32() / HIDE_LEN.as_secs_f32();
+            let share = crate::clock::since(began).as_secs_f32() / HIDE_LEN.as_secs_f32();
             (g, share.min(1.0))
         })
     }
@@ -1331,17 +1332,17 @@ impl PartsState {
         let lifted = self
             .lifted
             .filter(|_| self.edit.carrying())
-            .map(|at| at.elapsed().as_secs_f32());
+            .map(|at| crate::clock::since(at).as_secs_f32());
         let landed = self
             .landed
-            .map(|at| at.elapsed().as_secs_f32())
+            .map(|at| crate::clock::since(at).as_secs_f32())
             .filter(|&s| s < LAND_LEN.as_secs_f32());
         (lifted, landed)
     }
 
     fn close_share(&self) -> Option<(Rc<PartsPicture>, f32)> {
         self.closing.as_ref().and_then(|(old, began)| {
-            let share = began.elapsed().as_secs_f32() / CLOSE_LEN.as_secs_f32();
+            let share = crate::clock::since(*began).as_secs_f32() / CLOSE_LEN.as_secs_f32();
             (share < 1.0).then(|| (old.clone(), share))
         })
     }
@@ -1392,6 +1393,8 @@ impl PartsState {
         if self.picture(root).is_none() {
             return false;
         }
+        // Another picture: the tray of a walk that ended is gone at once.
+        self.tray_left = None;
         if !self.building.remove(root) {
             self.building.insert(root.to_path_buf());
         }
@@ -1413,7 +1416,7 @@ impl PartsState {
         let since = self
             .shown_since
             .get()
-            .map_or(0.0, |since| since.elapsed().as_secs_f32());
+            .map_or(0.0, |since| crate::clock::since(since).as_secs_f32());
         let old = self.old_look.clone()?;
         (since < crate::canvas::parts_looks::LOOK_CHANGE && self.by_feature != Some(false))
             .then_some((old, since))
@@ -1423,18 +1426,18 @@ impl PartsState {
     /// call starts the clock, so the build plays when it is first seen.
     pub fn seconds(&self) -> f32 {
         let since = self.shown_since.get().unwrap_or_else(|| {
-            let now = Instant::now();
+            let now = crate::clock::now();
             self.shown_since.set(Some(now));
             now
         });
-        since.elapsed().as_secs_f32()
+        crate::clock::since(since).as_secs_f32()
     }
 
     /// The pressed key and seconds since it went down, while its button
     /// still moves.
     pub fn press_now(&self) -> Option<(ActionKey, f32)> {
         self.press
-            .map(|(key, at)| (key, at.elapsed().as_secs_f32()))
+            .map(|(key, at)| (key, crate::clock::since(at).as_secs_f32()))
             .filter(|(_, since)| *since < 1.0)
     }
 
@@ -1443,7 +1446,7 @@ impl PartsState {
         let t = self
             .shown_since
             .get()
-            .map_or(0.0, |since| since.elapsed().as_secs_f32());
+            .map_or(0.0, |since| crate::clock::since(since).as_secs_f32());
         let build = crate::anim::motion::build_still_moving(t, reduce_motion);
         let idle = window_active && frame_moves(t, reduce_motion, None);
         let press = self
@@ -1454,19 +1457,19 @@ impl PartsState {
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
                 && follow.came_from.is_some()
-                && follow.step_at.elapsed().as_secs_f32() < LIGHT_TRIP + 0.1
+                && crate::clock::since(follow.step_at).as_secs_f32() < LIGHT_TRIP + 0.1
         });
         // The code tray: its drop, its glide and its resizing.
         let tray = self.follow.is_some_and(|follow| {
-            follow.began.elapsed().as_secs_f32() < 1.0
-                || follow.step_at.elapsed().as_secs_f32() < 0.6
+            crate::clock::since(follow.began).as_secs_f32() < 1.0
+                || crate::clock::since(follow.step_at).as_secs_f32() < 0.6
         }) || self
             .tray_left
-            .is_some_and(|(_, _, when)| when.elapsed().as_secs_f32() < 1.0)
+            .is_some_and(|(_, _, when)| crate::clock::since(when).as_secs_f32() < 1.0)
             || self
                 .block_code
                 .as_ref()
-                .is_some_and(|(_, _, when, _)| when.elapsed().as_secs_f32() < 1.0);
+                .is_some_and(|(_, _, when, _)| crate::clock::since(*when).as_secs_f32() < 1.0);
         build
             || idle
             || press
@@ -1481,14 +1484,16 @@ impl PartsState {
                 && (self.edit.typing()
                     || self.hiding.is_some()
                     || self.close_share().is_some()
-                    || self.lifted.is_some_and(|at| at.elapsed() < LIFT_LEN)
+                    || self
+                        .lifted
+                        .is_some_and(|at| crate::clock::since(at) < LIFT_LEN)
                     || self.lift_times().1.is_some()))
     }
 
     /// How far the picture has glided to its new width, while it does.
     fn reframe_share(&self) -> Option<(f32, f32)> {
         let (from, began) = self.reframe?;
-        let share = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        let share = crate::clock::since(began).as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
         (share < 1.0).then_some((from, share))
     }
 
@@ -1496,7 +1501,7 @@ impl PartsState {
     /// it has now.
     fn start_reframe(&mut self) {
         if let Some((width, _)) = self.memo.borrow().room {
-            self.reframe = Some((width, Instant::now()));
+            self.reframe = Some((width, crate::clock::now()));
         }
     }
 
@@ -1533,7 +1538,7 @@ impl PartsState {
         self.follow = Some(FollowState {
             way: at,
             stop: 0,
-            step_at: Instant::now(),
+            step_at: crate::clock::now(),
             came_from: None,
             camera_before,
             began,
@@ -1550,6 +1555,7 @@ impl PartsState {
     /// Shows the picture by feature. `false` when no agent explained the
     /// project.
     pub fn show_by_feature(&mut self) -> bool {
+        self.tray_left = None;
         let explained = self
             .picture
             .as_ref()
@@ -1577,6 +1583,7 @@ impl PartsState {
         let Some(by_feature) = self.by_feature else {
             return false;
         };
+        self.tray_left = None;
         if !self
             .picture
             .as_ref()
@@ -1682,8 +1689,10 @@ impl PartsState {
         if !self.shows_by_feature() || self.follow.is_some() {
             return false;
         }
+        // While a block is carried, a click selects nothing; its buttons
+        // ("put it here", "put it back") still answer as their keys.
         if self.edit.carrying() {
-            return true;
+            return !matches!(target, Some(Target::Key(_)));
         }
         let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
             return false;
@@ -1720,7 +1729,7 @@ impl PartsState {
         }
         follow.came_from = Some(follow.stop);
         follow.stop = next as usize;
-        follow.step_at = Instant::now();
+        follow.step_at = crate::clock::now();
         follow.changed = None;
         true
     }
@@ -1766,7 +1775,7 @@ impl PartsState {
             self.leave(false);
             self.tray_left = None;
         }
-        self.block_code = Some((Rc::new(code), 0, Instant::now(), false));
+        self.block_code = Some((Rc::new(code), 0, crate::clock::now(), false));
     }
 
     /// The block whose code shows in the tray, while it shows.
@@ -1783,7 +1792,7 @@ impl PartsState {
         match &mut self.block_code {
             Some((_, _, when, closing)) if !*closing => {
                 *closing = true;
-                *when = Instant::now();
+                *when = crate::clock::now();
                 true
             }
             _ => false,
@@ -1844,7 +1853,7 @@ impl PartsState {
         self.follow.is_none()
             && self
                 .tray_left
-                .is_some_and(|(_, _, when)| when.elapsed().as_secs_f32() < 0.5)
+                .is_some_and(|(_, _, when)| crate::clock::since(when).as_secs_f32() < 0.5)
     }
 
     /// Stops following: the picture is as it was before.
@@ -1856,7 +1865,7 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
-        self.tray_left = Some((follow.way, follow.stop, Instant::now()));
+        self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
         if matches!(follow.way, WayAt::Feature(_)) {
             // How far the view had come, so that it glides back from there.
             let share = self.walk_share(follow.began);
@@ -1865,7 +1874,7 @@ impl PartsState {
             self.walk_left = Some((
                 follow.way,
                 follow.stop,
-                Instant::now()
+                crate::clock::now()
                     .checked_sub(back)
                     .unwrap_or_else(Instant::now),
             ));
@@ -2126,7 +2135,7 @@ impl PartsState {
                 (
                     follow.way,
                     follow.stop,
-                    follow.step_at.elapsed().as_secs_f32(),
+                    crate::clock::since(follow.step_at).as_secs_f32(),
                     follow.came_from,
                 )
             }),
@@ -2167,10 +2176,10 @@ impl PartsState {
             glass,
             tray: (
                 self.follow
-                    .map(|follow| follow.began.elapsed().as_secs_f32()),
+                    .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
                 self.tray_left
                     .filter(|_| self.follow.is_none())
-                    .map(|(at, stop, when)| (at, stop, when.elapsed().as_secs_f32()))
+                    .map(|(at, stop, when)| (at, stop, crate::clock::since(when).as_secs_f32()))
                     .filter(|(_, _, since)| *since < 1.0),
             ),
             block_code: self
@@ -2180,7 +2189,7 @@ impl PartsState {
                     (
                         code.clone(),
                         *scroll,
-                        when.elapsed().as_secs_f32(),
+                        crate::clock::since(*when).as_secs_f32(),
                         *closing,
                     )
                 })
@@ -2351,7 +2360,7 @@ impl PartsState {
     fn now_ms(&self) -> Ms {
         self.frozen_ms
             .get()
-            .unwrap_or_else(|| self.clock.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or_else(|| crate::clock::since(self.clock).as_secs_f64() * 1000.0)
     }
 
     /// For a test: the state's clock (the buttons' timing, the light, the
@@ -2396,12 +2405,13 @@ impl PartsState {
     /// How far a glide that began at `began` has come, 0 to 1, before
     /// easing.
     fn walk_share(&self, began: Instant) -> f32 {
-        (began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0)
+        (crate::clock::since(began).as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0)
     }
 
     fn glide_running(&self) -> bool {
-        self.glide
-            .is_some_and(|(_, began)| began.elapsed() < Duration::from_millis(CAMERA_GLIDE_MS))
+        self.glide.is_some_and(|(_, began)| {
+            crate::clock::since(began) < Duration::from_millis(CAMERA_GLIDE_MS)
+        })
     }
 
     /// The camera as it is now, during a glide too.
@@ -2410,7 +2420,7 @@ impl PartsState {
         let Some((from, began)) = self.glide.filter(|_| self.glide_running()) else {
             return to;
         };
-        let part = began.elapsed().as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
+        let part = crate::clock::since(began).as_secs_f32() * 1000.0 / CAMERA_GLIDE_MS as f32;
         let t = ease_out_cubic(part.clamp(0.0, 1.0));
         StackCamera {
             turn: lerp(from.turn, to.turn, t),
@@ -2426,7 +2436,7 @@ impl PartsState {
         // Turn the short way round, also after many turns by hand.
         from.turn = target.turn + (from.turn - target.turn + 180.0).rem_euclid(360.0) - 180.0;
         self.camera = target;
-        self.glide = glides.then(|| (from, Instant::now()));
+        self.glide = glides.then(|| (from, crate::clock::now()));
     }
 
     /// The turn key: a quarter turn.
@@ -2584,11 +2594,11 @@ impl PartsState {
         // A key held down repeats; its action runs once per stroke.
         if self
             .press
-            .is_some_and(|(down, at)| down == key && at.elapsed() < PRESS_DOWN)
+            .is_some_and(|(down, at)| down == key && crate::clock::since(at) < PRESS_DOWN)
         {
             return false;
         }
-        self.press = Some((key, Instant::now()));
+        self.press = Some((key, crate::clock::now()));
         true
     }
 }
