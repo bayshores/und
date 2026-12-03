@@ -1311,6 +1311,9 @@ pub struct PartsMode<'a> {
     /// their one drop of glass, 0 (the drop) to 1 (two circles), a little
     /// more while they spring. `None`: they stand there.
     pub hover_morph: Option<f32>,
+    /// The pointer is on a block, bridge or feature's name that a click
+    /// would do nothing to (`PartsState::click_answers`): it stays unlit.
+    pub pointed_inert: bool,
     /// The light and the parallax of the glass.
     pub glass: Glass,
     /// How the tray of a walked step moves (`parts_tray`).
@@ -4683,14 +4686,38 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // What the pointer is on: a key, a word, then a block or a bridge.
     let pointed_hit =
         pointer.and_then(|at| hits.iter().find(|hit| contains(&hit.area, at)).copied());
-    let pointed = pointed_hit.map(|hit| hit.target).or_else(|| {
-        let at = pointer?;
-        match view.as_ref()?.item_at(scene, at)? {
-            PartsItem::Block(block) => Some(Target::Block(block)),
-            PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
-            _ => None,
-        }
-    });
+    let pointed = pointed_hit
+        .map(|hit| hit.target)
+        .or_else(|| {
+            // A bridge's tag, where it rests: its hit comes later, and
+            // pointing at it lights its bridge as pointing at the bridge
+            // does.
+            let at = pointer?;
+            let view = view.as_ref()?;
+            if signed.is_some() {
+                return None;
+            }
+            tag_shares_at_rest(scene, view, words, &[], measure)
+                .iter()
+                .position(|(_, _, tag)| contains(tag, at))
+                .map(Target::Bridge)
+        })
+        .or_else(|| {
+            let at = pointer?;
+            match view.as_ref()?.item_at(scene, at)? {
+                PartsItem::Block(block) => Some(Target::Block(block)),
+                PartsItem::Bridge(bridge) => Some(Target::Bridge(bridge)),
+                _ => None,
+            }
+        })
+        // A thing a click would do nothing to does not light up.
+        .filter(|target| {
+            !(mode.pointed_inert
+                && matches!(
+                    target,
+                    Target::Block(_) | Target::Bridge(_) | Target::Feature(_)
+                ))
+        });
     // The feature under the pointer is lit and shows its buttons beside
     // its name as a chosen one does, when none is chosen.
     let hovering = mode.edit.is_none() && explained.is_some() && following.is_none();
@@ -8635,6 +8662,7 @@ mod tests {
                 hover_feature: None,
                 now_ms: 0,
                 hover_morph: None,
+                pointed_inert: false,
                 glass: Glass::default(),
                 tray: Default::default(),
             },
