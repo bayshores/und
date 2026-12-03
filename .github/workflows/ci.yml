@@ -174,7 +174,10 @@ jobs:
             # it would rather take from the mirror, it finds the file it
             # saved there and downloads nothing.
             mkdir -p ~/gpui-debs/partial
+            echo "PROBE install starts $(date +%T.%N)"
             if sudo NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
+              -o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/dev/null \
+              -o Dir::State::Lists=/nonexistent \
               -o Dir::Cache::archives="$HOME/gpui-debs" ~/gpui-debs/*.deb; then
               installed=yes
               sudo rm -rf ~/gpui-debs/partial ~/gpui-debs/lock
