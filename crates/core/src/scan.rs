@@ -2,14 +2,14 @@
 //! everything into a graph, save it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::body_hash::body_hashes;
-use crate::extract::extract;
+use crate::extract::{extract, EXTRACTOR_VERSION};
 use crate::lang::FileClass;
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
@@ -18,7 +18,7 @@ use crate::store::{
     CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, OtherFileToSave,
     ScanCacheSave, Store,
 };
-use crate::walk::{system_time_ns, walk, FoundFile};
+use crate::walk::{system_time_ns, walk_with_skipped, FoundFile, WalkResult};
 
 pub struct ScanOptions {
     /// The project folder to scan.
@@ -62,6 +62,8 @@ pub struct ScanReport {
     pub files: Vec<FileSummary>,
     /// Files we could not read, with the reason.
     pub problems: Vec<(String, String)>,
+    /// Classified files left out because they exceed 1 MB.
+    pub skipped_large: Vec<String>,
     pub db_path: PathBuf,
     pub elapsed: Duration,
 }
@@ -100,23 +102,22 @@ struct Processed {
     read_from_disk: bool,
 }
 
-/// True when a file's modified timestamp is strictly earlier than the
-/// previous scan started (or at least one whole second earlier when the
-/// timestamp sits on an exact whole-second boundary, guarding coarse
-/// filesystems against racy same-second edits).
+const STAT_SAFETY_MARGIN_NS: i64 = 2_000_000_000;
+
+/// True when a file's modified timestamp is more than 2 seconds earlier
+/// than the previous scan started, guarding coarse filesystems (such as
+/// FAT/exFAT 2-second steps and ms-only timestamps) against racy edits.
 fn stat_safe(mtime_ns: i64, prev_scan_started_ns: Option<i64>) -> bool {
     let Some(prev) = prev_scan_started_ns else {
         return false;
     };
-    if mtime_ns % 1_000_000_000 == 0 {
-        mtime_ns.saturating_add(1_000_000_000) <= prev
-    } else {
-        mtime_ns < prev
-    }
+    mtime_ns.saturating_add(STAT_SAFETY_MARGIN_NS) < prev
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedScanSummary {
+    und_version: String,
+    extractor_version: u32,
     files_total: usize,
     code_files: usize,
     nodes: usize,
@@ -125,12 +126,12 @@ struct CachedScanSummary {
 }
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, false)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), false)
 }
 
 /// Like `scan`, but also computes `ScanReport::unlinked` when nothing changed.
 pub fn scan_with_unlinked(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, true)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), true)
 }
 
 /// `scan`, calling `progress` as it goes: about a hundred times while it
@@ -140,7 +141,30 @@ pub fn scan_with_progress(
     options: &ScanOptions,
     progress: &(dyn Fn(ScanProgress) + Sync),
 ) -> Result<ScanReport> {
-    scan_inner(options, progress, false)
+    scan_until_stopped(options, progress, &AtomicBool::new(false))
+}
+
+/// The error of a scan that was stopped before it saved anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStopped;
+
+impl std::fmt::Display for ScanStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reading was stopped")
+    }
+}
+
+impl std::error::Error for ScanStopped {}
+
+/// `scan_with_progress`, ending early with [`ScanStopped`] once `stop` is
+/// set. A stopped scan leaves the saved map as it was: it stops before
+/// it saves.
+pub fn scan_until_stopped(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
+) -> Result<ScanReport> {
+    scan_inner(options, progress, stop, false)
 }
 
 fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
@@ -178,14 +202,17 @@ fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
         .any(|dir| root.join(dir).join("go.mod").is_file())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_fast_unchanged_scan(
     root: &Path,
     found: &[FoundFile],
+    skipped_large: &[String],
     store: &mut Store,
     scan_started_ns: Option<i64>,
     started: Instant,
     db_path: &Path,
     progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
 ) -> Result<Option<ScanReport>> {
     if !store.has_graph_hash()? {
         return Ok(None);
@@ -202,7 +229,10 @@ fn try_fast_unchanged_scan(
     let Ok(summary) = serde_json::from_str::<CachedScanSummary>(&summary_json) else {
         return Ok(None);
     };
-    if summary.files_total != found.len() {
+    if summary.und_version != env!("CARGO_PKG_VERSION")
+        || summary.extractor_version != EXTRACTOR_VERSION
+        || summary.files_total != found.len()
+    {
         return Ok(None);
     }
 
@@ -262,6 +292,9 @@ fn try_fast_unchanged_scan(
     if has_untracked_go_mod(root, found) {
         return Ok(None);
     }
+    if stop.load(Ordering::Relaxed) {
+        return Err(ScanStopped.into());
+    }
 
     progress(ScanProgress::Reading {
         done: code_count,
@@ -284,6 +317,7 @@ fn try_fast_unchanged_scan(
         unlinked: Vec::new(),
         files: summaries,
         problems: Vec::new(),
+        skipped_large: skipped_large.to_vec(),
         db_path: db_path.to_path_buf(),
         elapsed: started.elapsed(),
     }))
@@ -292,16 +326,27 @@ fn try_fast_unchanged_scan(
 fn scan_inner(
     options: &ScanOptions,
     progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
     need_unlinked: bool,
 ) -> Result<ScanReport> {
+    let stopped = || stop.load(Ordering::Relaxed);
     let started = Instant::now();
     let root = options
         .root
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", options.root.display()))?;
+    if !root.is_dir() {
+        anyhow::bail!(
+            "{} is a file, not a folder. Give the project's folder, like `und scan .`",
+            options.root.display()
+        );
+    }
 
     let scan_started_ns = system_time_ns(std::time::SystemTime::now());
-    let found = walk(&root)?;
+    let WalkResult {
+        files: found,
+        skipped_large,
+    } = walk_with_skipped(&root)?;
     let db_path = options
         .db_path
         .clone()
@@ -311,11 +356,13 @@ fn scan_inner(
         if let Some(report) = try_fast_unchanged_scan(
             &root,
             &found,
+            &skipped_large,
             &mut store,
             scan_started_ns,
             started,
             &db_path,
             progress,
+            stop,
         )? {
             return Ok(report);
         }
@@ -348,6 +395,11 @@ fn scan_inner(
     let processed: Vec<FileOutcome> = found
         .par_iter()
         .map(|file| match file.class {
+            // Once stopped, the files left are not read.
+            _ if stopped() => FileOutcome::Other {
+                loc: None,
+                read_from_disk: false,
+            },
             FileClass::Code(_, grammar) => {
                 let outcome = process_code_file(
                     &root,
@@ -385,6 +437,9 @@ fn scan_inner(
             }
         })
         .collect();
+    if stopped() {
+        return Err(ScanStopped.into());
+    }
     progress(ScanProgress::Linking);
 
     let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
@@ -605,6 +660,8 @@ fn scan_inner(
         .count();
     let scan_summary_json = if problems.is_empty() {
         Some(serde_json::to_string(&CachedScanSummary {
+            und_version: env!("CARGO_PKG_VERSION").to_string(),
+            extractor_version: EXTRACTOR_VERSION,
             files_total: project_files.len(),
             code_files,
             nodes: graph.nodes.len(),
@@ -615,6 +672,9 @@ fn scan_inner(
         None
     };
 
+    if stopped() {
+        return Err(ScanStopped.into());
+    }
     progress(ScanProgress::Saving);
     store.save_scan_cached(
         &ScanCacheSave {
@@ -642,6 +702,7 @@ fn scan_inner(
         unlinked,
         files: summaries,
         problems,
+        skipped_large,
         db_path,
         elapsed: started.elapsed(),
     })
@@ -1093,6 +1154,137 @@ mod tests {
         })
         .unwrap();
         assert_eq!(unchanged.unlinked.len(), first.unlinked.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fast_path_rebuilds_when_und_or_extractor_version_changes() {
+        let root = temp_dir("fast-version");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+
+        let db_path = Store::default_path(&root);
+        // Simulate an older und version with the same EXTRACTOR_VERSION.
+        {
+            let store = Store::open(&db_path).unwrap();
+            let raw = store.meta("scan_summary").unwrap().unwrap();
+            let mut summary: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            summary["und_version"] = serde_json::Value::String("0.0.0-old".to_string());
+            store
+                .set_meta("scan_summary", &summary.to_string())
+                .unwrap();
+            store.set_meta("graph_hash", "stale-hash").unwrap();
+        }
+        let rebuilt = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(rebuilt.reparsed, 0);
+        {
+            let store = Store::open(&db_path).unwrap();
+            assert_ne!(
+                store.meta("graph_hash").unwrap().as_deref(),
+                Some("stale-hash")
+            );
+            let raw = store.meta("scan_summary").unwrap().unwrap();
+            let summary: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                summary["und_version"].as_str(),
+                Some(env!("CARGO_PKG_VERSION"))
+            );
+        }
+
+        // Simulate a stale EXTRACTOR_VERSION in scan_summary.
+        {
+            let store = Store::open(&db_path).unwrap();
+            let raw = store.meta("scan_summary").unwrap().unwrap();
+            let mut summary: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            summary["extractor_version"] = serde_json::json!(EXTRACTOR_VERSION.saturating_sub(1));
+            store
+                .set_meta("scan_summary", &summary.to_string())
+                .unwrap();
+            store.set_meta("graph_hash", "stale-hash-2").unwrap();
+        }
+        scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        {
+            let store = Store::open(&db_path).unwrap();
+            assert_ne!(
+                store.meta("graph_hash").unwrap().as_deref(),
+                Some("stale-hash-2")
+            );
+            let raw = store.meta("scan_summary").unwrap().unwrap();
+            let summary: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                summary["extractor_version"].as_u64(),
+                Some(u64::from(EXTRACTOR_VERSION))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stat_safe_requires_two_second_margin() {
+        let prev = 10_000_000_000_i64;
+        assert!(!stat_safe(prev - 1_500_000_000, Some(prev)));
+        assert!(!stat_safe(prev - 2_000_000_000, Some(prev)));
+        assert!(stat_safe(prev - 2_000_000_001, Some(prev)));
+        assert!(!stat_safe(prev - 5_000_000_000, None));
+    }
+
+    #[test]
+    fn unchanged_fast_path_reports_skipped_large_files() {
+        let root = temp_dir("fast-skipped-large");
+        let old = SystemTime::now() - Duration::from_secs(10);
+        write_with_mtime(
+            &root.join("a.ts"),
+            "export function alpha() { return 1; }\n",
+            old,
+        );
+        let huge_path = root.join("huge.ts");
+        std::fs::write(&huge_path, vec![b'a'; 1_000_001]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&huge_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let first = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(first.skipped_large, vec!["huge.ts"]);
+
+        let second = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(second.reparsed, 0);
+        assert_eq!(second.skipped_large, vec!["huge.ts"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

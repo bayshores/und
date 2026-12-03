@@ -57,10 +57,26 @@ pub(crate) fn system_time_ns(time: std::time::SystemTime) -> Option<i64> {
     }
 }
 
+/// What `walk_with_skipped` found in a project folder.
+#[derive(Debug, Clone, Default)]
+pub struct WalkResult {
+    pub files: Vec<FoundFile>,
+    /// Files belonging to the project's languages/configs that exceeded
+    /// `MAX_FILE_BYTES` and were left out.
+    pub skipped_large: Vec<String>,
+}
+
 /// Walk `root` and return every file that belongs in the graph, sorted by
 /// path. Respects `.gitignore`.
 pub fn walk(root: &Path) -> Result<Vec<FoundFile>> {
+    Ok(walk_with_skipped(root)?.files)
+}
+
+/// Walk `root`, returning both kept files and any classified files left out
+/// because they exceed `MAX_FILE_BYTES`.
+pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
     let mut found = Vec::new();
+    let mut skipped_large = Vec::new();
 
     let walker = WalkBuilder::new(root)
         .hidden(true) // skip dot-files and dot-folders
@@ -90,6 +106,7 @@ pub fn walk(root: &Path) -> Result<Vec<FoundFile>> {
         let (size, mtime_ns) = match entry.metadata() {
             Ok(metadata) => {
                 if metadata.len() > MAX_FILE_BYTES {
+                    skipped_large.push(path);
                     continue;
                 }
                 let mtime_ns = metadata.modified().ok().and_then(system_time_ns);
@@ -106,7 +123,11 @@ pub fn walk(root: &Path) -> Result<Vec<FoundFile>> {
     }
 
     found.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(found)
+    skipped_large.sort();
+    Ok(WalkResult {
+        files: found,
+        skipped_large,
+    })
 }
 
 /// Says whether one path belongs to the project's map, without a walk
@@ -235,6 +256,32 @@ mod tests {
         );
         assert_eq!(belongs.path_of(&root), None);
         assert_eq!(belongs.path_of(Path::new("/somewhere/else.ts")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_with_skipped_records_files_over_max_size() {
+        let root = std::env::temp_dir().join(format!("und-walk-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            root.join("huge.ts"),
+            vec![b'a'; (MAX_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+        // Unclassified binary files are already ignored rather than reported as large code.
+        std::fs::write(
+            root.join("blob.bin"),
+            vec![0_u8; (MAX_FILE_BYTES as usize) + 1],
+        )
+        .unwrap();
+
+        let result = walk_with_skipped(&root).unwrap();
+        let kept: Vec<&str> = result.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(kept, ["src/a.ts"]);
+        assert_eq!(result.skipped_large, ["huge.ts"]);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

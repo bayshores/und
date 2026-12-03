@@ -169,7 +169,15 @@ impl Store {
 
     /// Open the database, creating it (and its folder) if needed.
     pub fn open(db_path: &Path) -> Result<Store> {
-        Store::open_as(db_path, &key_for_store()?)
+        Store::open_as(db_path, &key_for_store()?).map_err(|error| {
+            if crate::trust::is_read_only(&error) {
+                crate::trust::ReadOnlyMap::at(db_path).into()
+            } else if crate::trust::is_broken_map(&error) {
+                crate::trust::BrokenMap.into()
+            } else {
+                error
+            }
+        })
     }
 
     /// Delete the database at `db_path`, someone else's map, and make a
@@ -768,6 +776,7 @@ impl Store {
                 && cache.other_changed.is_empty()
                 && cache.other_removed.is_empty()
                 && cache.scan_started_ns.is_none()
+                && cache.scan_summary_json.is_none()
             {
                 return self.set_meta("scanned_at", &now_millis().to_string());
             }
@@ -997,6 +1006,9 @@ impl Store {
     // Queries
     // -----------------------------------------------------------------------
 
+    /// The longest text `find_nodes` looks for at the end of an id.
+    pub const LOOKUP_LIMIT: usize = 4096;
+
     /// Nodes whose id or name equals `text`. If nothing matches exactly,
     /// nodes whose id ends with `text` (so `shapes.ts` finds `src/shapes.ts`).
     pub fn find_nodes(&self, text: &str) -> Result<Vec<Node>> {
@@ -1004,11 +1016,37 @@ impl Store {
         if !exact.is_empty() {
             return Ok(exact);
         }
+        // No id is this long, and SQLite refuses a longer LIKE pattern
+        // with its own error.
+        if text.len() > Self::LOOKUP_LIMIT {
+            return Ok(Vec::new());
+        }
         let pattern = format!("%{}", escape_like(text));
         self.select_nodes(
             "WHERE id LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT 50",
             &pattern,
         )
+    }
+
+    /// The ids of up to `limit` functions, classes and files whose name
+    /// holds `text`, any case, shortest name first: the names a person who
+    /// typed `text` may have meant.
+    pub fn names_holding(&self, text: &str, limit: usize) -> Result<Vec<String>> {
+        let text = text.trim();
+        // A name this short or this long would not narrow anything down.
+        if text.chars().count() < 3 || text.len() > 200 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(text));
+        let mut statement = self.conn.prepare(
+            "SELECT id FROM nodes WHERE name LIKE ?1 ESCAPE '\\'
+               AND kind IN ('function', 'class', 'file')
+             ORDER BY length(name), id LIMIT ?2",
+        )?;
+        let ids = statement
+            .query_map(params![pattern, limit as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
     }
 
     fn select_nodes(&self, where_clause: &str, argument: &str) -> Result<Vec<Node>> {
@@ -1637,7 +1675,7 @@ impl Store {
             .transpose()?
             .flatten();
         let Some(path) = path else {
-            bail!("there is no function {function} in the map");
+            bail!("there is no function {function} on the map");
         };
         self.stored_feature(to_key)?;
         // The features the agent put the function in.
@@ -2076,7 +2114,7 @@ impl Store {
             params![key, body, about, run, now_ms()],
         )?;
         if changed == 0 {
-            anyhow::bail!("no feature has the key {key}");
+            anyhow::bail!("there is no feature with the key {key}");
         }
         tx.execute("DELETE FROM feature_files WHERE key = ?1", params![key])?;
         {
@@ -2252,6 +2290,24 @@ fn now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text longer than any id finds nothing, instead of SQLite's error
+    /// about a pattern that is too complex.
+    #[test]
+    fn a_text_longer_than_any_id_finds_nothing() {
+        let db = std::env::temp_dir().join(format!("und-long-lookup-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        assert!(store.find_nodes(&"a".repeat(100_000)).unwrap().is_empty());
+        assert!(store
+            .find_nodes(&"a".repeat(Store::LOOKUP_LIMIT))
+            .unwrap()
+            .is_empty());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
 
     /// A map from before `screens.label` that cannot be written (here a
     /// connection that may only read) is read without the column.
