@@ -296,7 +296,10 @@ fn show(root: &Path, db_path: &Path, agent: Option<&AgentCommand>, as_json: bool
                 "leaves_out": ESTIMATE_LEAVES_OUT,
             },
         });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!(
+            "{}",
+            crate::terminal::json_text(&serde_json::to_string_pretty(&value)?)
+        );
         return Ok(());
     }
     print_features(&features);

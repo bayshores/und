@@ -18,4 +18,5 @@ mod foreign_map;
 mod foreign_und_files;
 mod rough_edges;
 mod screenshots;
+mod terminal_safe;
 mod understood_private;
