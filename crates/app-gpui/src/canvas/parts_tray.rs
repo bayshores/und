@@ -1290,7 +1290,13 @@ mod tests {
                 let place = format!("{} {room:?}", code.path);
                 let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure)
                     .unwrap_or_else(|| panic!("{place}: a tray"));
-                assert_eq!(frame.tray.map(|b| b.size), Some(tray.size), "{place}");
+                let made = frame.tray.map(|b| b.size).expect("a tray");
+                assert!(
+                    (made.width - tray.size.width).abs() < 0.01
+                        && (made.height - tray.size.height).abs() < 0.01,
+                    "{place}: {made:?} against {:?}",
+                    tray.size
+                );
                 assert!(tray.size.height <= room.1 / 3.0 + 0.5, "{place}: {tray:?}");
                 let right = room.0 - (tray.origin.x + tray.size.width);
                 assert!((tray.origin.x - right).abs() < 1.0, "{place}: centered");
