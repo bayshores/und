@@ -660,6 +660,53 @@ fn the_parts_picture_works_with_less_motion(cx: &mut TestAppContext) {
     use_the_parts_picture(true, cx);
 }
 
+/// Esc on the picture with nothing left to leave there does nothing: the
+/// building behind it keeps its selected file, and no sound says that
+/// something changed.
+#[gpui::test]
+fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContext) {
+    use crate::sound::Heard;
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::web_app_and_server("esc-building");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts()
+    });
+    // A file selected on the building, then back to the picture.
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    cx.simulate_keystrokes("right");
+    let chosen = selected(&window, cx).expect("an arrow key selects a file");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the picture again", |window| {
+        window.shows_parts()
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    heard.take();
+
+    cx.simulate_keystrokes("escape");
+    for _ in 0..4 {
+        step(cx);
+    }
+    assert_eq!(heard.take(), [], "nothing to leave, nothing heard");
+    cx.simulate_keystrokes("b");
+    wait_for(&window, cx, "B shows the building", |window| {
+        !window.shows_parts()
+    });
+    assert_eq!(
+        selected(&window, cx).as_deref(),
+        Some(chosen.as_str()),
+        "the building keeps its selected file"
+    );
+}
+
 #[gpui::test]
 fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     let _config = TestConfigFolder::new();
