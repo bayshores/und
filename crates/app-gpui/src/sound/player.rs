@@ -24,6 +24,9 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(10);
 /// The most sounds that play at once. A new one beyond it cuts the
 /// oldest.
 pub const MAX_VOICES: usize = 4;
+/// Sounds turned off: the device closes this long after, so the
+/// voices fade out (2 ms) and the device plays what it holds first.
+const CLOSE_WHEN_OFF: Duration = Duration::from_millis(20);
 /// One moment asked for again within this time plays once.
 pub const THIN: Duration = Duration::from_millis(40);
 
@@ -72,6 +75,13 @@ pub struct Voice {
 /// An open sound device.
 pub trait Output {
     fn start(&mut self, voice: Voice);
+
+    /// `true` once the device went away or failed while open (headphones
+    /// pulled out): it is dropped, and the next sound opens the device
+    /// that is the default then.
+    fn lost(&self) -> bool {
+        false
+    }
 }
 
 /// Opens the sound device. `None` when there is none or it fails.
@@ -137,6 +147,8 @@ pub struct Player {
     /// When the last sound ends.
     quiet_from: Option<Instant>,
     close_after: Duration,
+    /// Sounds were turned off: the device closes at this time.
+    close_at: Option<Instant>,
 }
 
 impl Player {
@@ -155,6 +167,7 @@ impl Player {
             turn: [0; MOMENTS.len()],
             quiet_from: None,
             close_after: CLOSE_AFTER,
+            close_at: None,
         }
     }
 
@@ -183,13 +196,19 @@ impl Player {
             Request::Settings { on, loudness } => {
                 self.on = on;
                 self.loudness = loudness.clamp(0.0, 4.0);
-                if !on {
+                if on {
+                    self.close_at = None;
+                } else {
+                    // The voices fade out as a cut does; the device closes
+                    // after the fade, so turning sounds off makes no click.
                     self.waiting.clear();
                     for playing in self.playing.drain(..) {
                         playing.stop.store(true, Ordering::Relaxed);
                     }
-                    self.output = None;
                     self.quiet_from = None;
+                    if self.output.is_some() {
+                        self.close_at = Some(now + CLOSE_WHEN_OFF);
+                    }
                 }
             }
         }
@@ -198,6 +217,10 @@ impl Player {
     /// Starts the waiting sounds whose time has come, and closes the
     /// device after [`CLOSE_AFTER`] of silence.
     pub fn tick(&mut self, now: Instant) {
+        if self.close_at.is_some_and(|at| now >= at) {
+            self.close_at = None;
+            self.output = None;
+        }
         while let Some(due) = self.waiting.first().copied() {
             if due.at > now {
                 break;
@@ -225,7 +248,8 @@ impl Player {
         let close = self
             .quiet_from
             .filter(|_| self.output.is_some())
-            .map(|quiet| quiet + self.close_after);
+            .map(|quiet| quiet + self.close_after)
+            .or(self.close_at);
         match (self.waiting.first().map(|due| due.at), close) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -241,6 +265,11 @@ impl Player {
             && self.last_start[index].is_some_and(|last| now.duration_since(last) < THIN)
         {
             return;
+        }
+        if self.output.as_ref().is_some_and(|output| output.lost()) {
+            self.output = None;
+            self.playing.clear();
+            self.quiet_from = None;
         }
         if self.output.is_none() {
             if self
@@ -330,17 +359,38 @@ impl Opener for DeviceOpener {
         use rodio::DeviceSinkBuilder;
         // A short buffer (about 10 ms), so a sound starts with the frame
         // it answers. The device's own setting when that one fails.
+        // An error while it plays (the device went away) marks it lost,
+        // and prints nothing.
+        let lost = Arc::new(AtomicBool::new(false));
+        let on_error = {
+            let lost = lost.clone();
+            move |_: rodio::cpal::Error| lost.store(true, Ordering::Relaxed)
+        };
         let small = DeviceSinkBuilder::from_default_device().and_then(|builder| {
             builder
                 .with_buffer_size(BufferSize::Fixed(512))
-                .with_error_callback(|_| {})
+                .with_error_callback(on_error.clone())
                 .open_stream()
         });
+        // The device's own settings, then the others it offers.
         let mut sink = small
-            .or_else(|_| DeviceSinkBuilder::open_default_sink())
+            .or_else(|_| {
+                DeviceSinkBuilder::from_default_device()?
+                    .with_error_callback(on_error)
+                    .open_sink_or_fallback()
+            })
             .ok()?;
         sink.log_on_drop(false);
-        Some(Box::new(DeviceOutput(sink)))
+        let (send, incoming) = mpsc::channel();
+        sink.mixer().add(Mix {
+            incoming,
+            voices: Vec::with_capacity(2 * MAX_VOICES),
+        });
+        Some(Box::new(DeviceOutput {
+            _sink: sink,
+            send,
+            lost,
+        }))
     }
 
     /// Tests never open a sound device.
@@ -350,12 +400,17 @@ impl Opener for DeviceOpener {
     }
 }
 
+/// The open device: its voices go to the one [`Mix`] it plays.
 #[cfg_attr(test, allow(dead_code))]
-struct DeviceOutput(rodio::MixerDeviceSink);
+struct DeviceOutput {
+    _sink: rodio::MixerDeviceSink,
+    send: Sender<VoiceSource>,
+    lost: Arc<AtomicBool>,
+}
 
 impl Output for DeviceOutput {
     fn start(&mut self, voice: Voice) {
-        self.0.mixer().add(VoiceSource {
+        let _ = self.send.send(VoiceSource {
             samples: voice.samples,
             at: 0,
             gain: voice.gain,
@@ -363,9 +418,70 @@ impl Output for DeviceOutput {
             fading: None,
         });
     }
+
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
 }
 
-/// The samples of one voice for `rodio`'s mixer. When its switch is set
+/// All the voices summed into one stream, under a soft limit: four loud
+/// sounds at once never pass full scale and never clip hard.
+struct Mix {
+    incoming: Receiver<VoiceSource>,
+    voices: Vec<VoiceSource>,
+}
+
+impl Iterator for Mix {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        while let Ok(voice) = self.incoming.try_recv() {
+            self.voices.push(voice);
+        }
+        let mut sum = 0.0;
+        self.voices.retain_mut(|voice| match voice.next() {
+            Some(sample) => {
+                sum += sample;
+                true
+            }
+            None => false,
+        });
+        Some(soft_limit(sum))
+    }
+}
+
+impl rodio::Source for Mix {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        rodio::ChannelCount::MIN
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        rodio::SampleRate::new(RATE).unwrap_or(rodio::SampleRate::MIN)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Below the knee a sample passes as it is; above, it bends smoothly
+/// toward full scale and never reaches it.
+const KNEE: f32 = 0.6;
+
+fn soft_limit(x: f32) -> f32 {
+    let size = x.abs();
+    if size <= KNEE {
+        return x;
+    }
+    let room = 1.0 - KNEE;
+    (KNEE + room * ((size - KNEE) / room).tanh()).copysign(x)
+}
+
+/// The samples of one voice, for the [`Mix`]. When its switch is set
 /// it fades out over 2 ms and ends, so a cut makes no click.
 struct VoiceSource {
     samples: Arc<[f32]>,
@@ -394,27 +510,7 @@ impl Iterator for VoiceSource {
             }
             None => 1.0,
         };
-        Some((sample * self.gain * fade).clamp(-1.0, 1.0))
-    }
-}
-
-impl rodio::Source for VoiceSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> rodio::ChannelCount {
-        rodio::ChannelCount::MIN
-    }
-
-    fn sample_rate(&self) -> rodio::SampleRate {
-        rodio::SampleRate::new(RATE).unwrap_or(rodio::SampleRate::MIN)
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs_f32(
-            self.samples.len() as f32 / RATE as f32,
-        ))
+        Some(sample * self.gain * fade)
     }
 }
 
@@ -432,6 +528,8 @@ mod tests {
         closed: usize,
         started: Vec<(Moment, f32, Arc<AtomicBool>)>,
         samples: usize,
+        /// The open device went away.
+        lost: bool,
     }
 
     struct FakeOpener {
@@ -445,7 +543,10 @@ mod tests {
 
     impl Opener for FakeOpener {
         fn open(&mut self) -> Option<Box<dyn Output>> {
-            self.log.lock().unwrap().opened += 1;
+            let mut log = self.log.lock().unwrap();
+            log.opened += 1;
+            log.lost = false;
+            drop(log);
             self.works.then(|| {
                 Box::new(FakeOutput {
                     log: self.log.clone(),
@@ -459,6 +560,10 @@ mod tests {
             let mut log = self.log.lock().unwrap();
             log.samples += voice.samples.len();
             log.started.push((voice.moment, voice.gain, voice.stop));
+        }
+
+        fn lost(&self) -> bool {
+            self.log.lock().unwrap().lost
         }
     }
 
@@ -550,9 +655,78 @@ mod tests {
             },
             t0 + ms(10),
         );
-        assert!(!player.is_open(), "off closes the device at once");
-        assert!(stop.load(Ordering::Relaxed), "and cuts what plays");
+        assert!(stop.load(Ordering::Relaxed), "off cuts what plays");
+        player.tick(t0 + ms(11));
+        assert!(player.is_open(), "the device stays while the voices fade");
+        assert_eq!(player.wake_at(), Some(t0 + ms(10) + CLOSE_WHEN_OFF));
+        player.tick(t0 + ms(10) + CLOSE_WHEN_OFF);
+        assert!(!player.is_open(), "then it closes");
         assert_eq!(log.lock().unwrap().closed, 1);
+        assert!(CLOSE_WHEN_OFF >= Duration::from_secs_f32(2.0 * FADE as f32 / RATE as f32));
+    }
+
+    #[test]
+    fn a_device_lost_while_open_is_dropped_and_the_next_sound_opens_one_again() {
+        let (mut player, log) = player(true, true);
+        let t0 = Instant::now();
+        player.ask(Request::Play(Moment::Press), t0);
+        // Long before the 2 s of silence would close it.
+        log.lock().unwrap().lost = true;
+        player.ask(Request::Play(Moment::Select), t0 + ms(300));
+        let log = log.lock().unwrap();
+        assert_eq!((log.opened, log.closed), (2, 1));
+        assert_eq!(
+            log.started.iter().map(|s| s.0).collect::<Vec<_>>(),
+            [Moment::Press, Moment::Select]
+        );
+    }
+
+    #[test]
+    fn four_loud_sounds_at_once_stay_under_full_scale() {
+        let loudest = MOMENTS
+            .iter()
+            .map(|&moment| synth::make(moment, 0.0))
+            .max_by(|a, b| peak(a).total_cmp(&peak(b)))
+            .unwrap();
+        let (send, incoming) = mpsc::channel();
+        let mut mix = Mix {
+            incoming,
+            voices: Vec::new(),
+        };
+        let loud = crate::sound::Loudness::Loud.gain();
+        for _ in 0..MAX_VOICES {
+            send.send(VoiceSource {
+                samples: Arc::from(loudest.clone()),
+                at: 0,
+                gain: loud,
+                stop: Arc::new(AtomicBool::new(false)),
+                fading: None,
+            })
+            .unwrap();
+        }
+        let summed: Vec<f32> = mix.by_ref().take(loudest.len()).collect();
+        assert!(
+            peak(&loudest) * loud * MAX_VOICES as f32 > 1.5,
+            "the sum would clip"
+        );
+        assert!(peak(&summed) < 1.0, "{}", peak(&summed));
+        assert!(peak(&summed) > 0.9, "it is limited, not turned down");
+        // A single quiet sound passes as it is made.
+        send.send(VoiceSource {
+            samples: Arc::from(loudest.clone()),
+            at: 0,
+            gain: 1.0,
+            stop: Arc::new(AtomicBool::new(false)),
+            fading: None,
+        })
+        .unwrap();
+        let alone: Vec<f32> = mix.take(loudest.len()).collect();
+        assert_eq!(alone, loudest);
+        assert!(peak(&loudest) <= KNEE);
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0, |most, s| most.max(s.abs()))
     }
 
     #[test]
