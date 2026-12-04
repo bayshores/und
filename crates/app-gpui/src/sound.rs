@@ -223,10 +223,6 @@ pub fn build_sounds(blocks: usize) -> Vec<(Duration, Moment, f32)> {
 /// When the lights of a picture come on (`canvas::lights`): the first
 /// one starts `start` seconds after the picture shows, each next one
 /// `step` later, each taking `len`.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the lights picture (#319) plays them")
-)]
 #[derive(Clone, Copy, Debug)]
 pub struct LightTimes {
     pub start: f32,
@@ -235,17 +231,9 @@ pub struct LightTimes {
 }
 
 /// The fastest the lights' sounds come.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the lights picture (#319) plays them")
-)]
 const LIGHTS_PER_SECOND: f32 = 8.0;
 /// With less motion every light is on at once: "go dim" follows "light
 /// up" this much later, so the two are heard apart.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the lights picture (#319) plays them")
-)]
 const DIM_AFTER: f32 = 0.15;
 
 /// The sounds of `lit` lights coming on one after the other and of `dim`
@@ -253,10 +241,6 @@ const DIM_AFTER: f32 = 0.15;
 /// faster than `LIGHTS_PER_SECOND`, and one "go dim" once the last light
 /// is on. When each plays after the picture shows, which, and how many
 /// cents up. With less motion, one of each at once.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the lights picture (#319) plays them")
-)]
 pub fn lights_sounds(
     lit: usize,
     dim: usize,
@@ -295,10 +279,6 @@ pub fn lights_sounds(
 
 /// The picture with its lights shows from `begins`: [`lights_sounds`] at
 /// their times. In place of sounds still waiting from before.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the lights picture (#319) plays them")
-)]
 pub fn lights_come_on(
     begins: Instant,
     lit: usize,

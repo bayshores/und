@@ -30,6 +30,7 @@ macro_rules! say {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum QueryKind {
     /// Where is this defined?
+    #[value(alias = "find-definition", alias = "find_definition")]
     Def,
     /// Who calls this?
     Callers,
@@ -564,7 +565,7 @@ pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
     }
     say!(
         out,
-        "A link marked `likely` was matched by name only. Ask `about` a name for everything the map knows about it."
+        "A link marked `likely` was matched by name only. Ask `about` (or `und query about <name>`) for everything the map knows about a name."
     );
     out
 }
@@ -582,7 +583,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
         };
         say!(out, "{}", describe(&detail.node));
         if let Some(layer) = detail.layer {
-            say!(out, "  part: {layer}");
+            say!(out, "  area: {layer}");
         }
         if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
             say!(out, "  description: {}", one_line(text));

@@ -600,6 +600,19 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     what,
                 },
                 button @ DrawOp::Button { .. } => button,
+                DrawOp::Image {
+                    bounds,
+                    radius,
+                    alpha,
+                    image,
+                    what,
+                } => DrawOp::Image {
+                    bounds,
+                    radius,
+                    alpha: alpha * k,
+                    image,
+                    what,
+                },
             })
         })
         .collect()
@@ -1756,24 +1769,33 @@ mod tests {
             .whole
             .expect("an exact picture");
         let root = std::path::Path::new("project");
+        crate::platform::set_less_motion(false);
         let mut state = PartsState::new();
         state.open(root, Some(strips.clone()));
+        assert!(state.show_by_feature());
         let _ = state.seconds();
+        crate::clock::advance(std::time::Duration::from_secs(6));
         assert!(
             state.fading().is_none(),
             "nothing fades when a project opens"
         );
         state.read_again(root, Some(strips));
-        assert!(state.fading().is_none(), "the same look stays");
+        assert!(
+            state.transition_share(false).is_none(),
+            "the same look stays"
+        );
         state.read_again(root, Some(islands));
-        let (old, since) = state.fading().expect("the old look fades");
+        let (old, old_by_feature, share) = state
+            .transition_share(false)
+            .expect("the look glides smoothly");
+        assert!(old_by_feature);
         assert_eq!(old.features.as_ref().unwrap().look, Arrangement::Strips);
-        assert!(since < LOOK_CHANGE);
-        // The new look builds from its start.
-        assert!(state.seconds() < 1.0);
+        assert!(share < 1.0);
+        // No ghost fading layer pops back, and `shown_since` stays settled.
+        assert!(state.fading().is_none());
+        assert!(state.seconds() >= 5.0);
 
-        // Its boxes fade out; the words around the picture stay for the
-        // change, then go.
+        // `fading()` still fades boxes while keeping chrome words for LOOK_CHANGE.
         let frame = shown(picture(Project::Webapp, "strips"), (1424.0, 838.0));
         let at_start = fading(frame.ops.clone(), 0.0);
         assert_eq!(at_start.len(), frame.ops.len());
@@ -1789,6 +1811,149 @@ mod tests {
         )));
         assert!(!later.is_empty());
         assert!(fading(frame.ops, LOOK_CHANGE).is_empty());
+    }
+
+    #[test]
+    fn look_switch_read_again_and_features_changed_glide_without_vanish_or_flash() {
+        use std::time::Duration;
+
+        use crate::canvas::parts::PartsState;
+        use crate::canvas::parts_frame::{build_frame, FrameInput, FIRST_CAMERA};
+
+        let strips = in_look(Project::Webapp, "strips")
+            .whole
+            .expect("an exact picture");
+        let islands = in_look(Project::Webapp, "islands")
+            .whole
+            .expect("an exact picture");
+        let building = in_look(Project::Webapp, "building")
+            .whole
+            .expect("an exact picture");
+        let root = std::path::Path::new("project");
+        let colors = colors();
+
+        crate::platform::set_less_motion(false);
+        let mut state = PartsState::new();
+        state.open(root, Some(strips.clone()));
+        assert!(state.show_by_feature());
+        let _ = state.seconds();
+        crate::clock::advance(Duration::from_secs(6));
+
+        // 1. `read_again` switching strips -> building glides smoothly and stays
+        //    fully drawn both mid-transition (~0.15s) and after VIEW_TRANSITION_SECS (~0.45s).
+        state.read_again(root, Some(building.clone()));
+        assert!(state.fading().is_none());
+        let pic = state.picture(root).expect("building picture");
+
+        crate::clock::advance(Duration::from_millis(150));
+        assert!(
+            state.transition_share(false).is_some(),
+            "mid-transition active at 150ms"
+        );
+        let mode_mid = state.mode_now();
+        let (scene_mid, words_mid) = mode_mid.scene(&pic);
+        let frame_mid = build_frame(
+            &FrameInput {
+                scene: scene_mid,
+                words: words_mid,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: state.seconds(),
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode_mid.with(&pic, 1424.0, false),
+            },
+            measure(),
+        );
+        let blocks_mid = frame_mid
+            .ops
+            .iter()
+            .filter(|op| matches!(op.what(), Thing::Block(_)))
+            .count();
+        let top_mid = frame_mid
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::TopLine)
+            .count();
+        assert!(blocks_mid > 0, "blocks drawn during mid-transition");
+        assert!(top_mid > 0, "top line stays visible during mid-transition");
+
+        // Advance past VIEW_TRANSITION_SECS (0.38s) to ~0.45s: nothing vanishes,
+        // rebuilds from scratch, or flashes `old_look`.
+        crate::clock::advance(Duration::from_millis(300));
+        assert!(state.transition_share(false).is_none());
+        assert!(state.fading().is_none());
+        let mode_after = state.mode_now();
+        let (scene_after, words_after) = mode_after.scene(&pic);
+        let frame_after = build_frame(
+            &FrameInput {
+                scene: scene_after,
+                words: words_after,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: state.seconds(),
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode_after.with(&pic, 1424.0, false),
+            },
+            measure(),
+        );
+        let blocks_after = frame_after
+            .ops
+            .iter()
+            .filter(|op| matches!(op.what(), Thing::Block(_)))
+            .count();
+        let names_after = frame_after
+            .ops
+            .iter()
+            .filter(|op| matches!(op.what(), Thing::FeatureName(_)))
+            .count();
+        assert_eq!(
+            blocks_after, blocks_mid,
+            "blocks do not vanish or rebuild after VIEW_TRANSITION_SECS"
+        );
+        assert!(names_after > 0, "feature names remain visible after switch");
+
+        // 2. Make It Yours path: `features_changed(..., closes = false)` switching
+        //    building -> islands starts a smooth `view_transition` and resets item beats.
+        state.item_cannot(crate::canvas::parts_frame::Target::Feature(0));
+        state.features_changed(root, Some(islands.clone()), false);
+        let (old, old_by_feature, _) = state
+            .transition_share(false)
+            .expect("features_changed starts view_transition on look switch");
+        assert!(old_by_feature);
+        assert_eq!(old.features.as_ref().unwrap().look, Arrangement::Building);
+        assert!(
+            state
+                .item_beat(crate::canvas::parts_frame::Target::Feature(0))
+                .cannot_since
+                .is_none(),
+            "stale item beats cleared on look switch"
+        );
+
+        // Under Motion: Less, `features_changed` snaps immediately.
+        crate::platform::set_less_motion(true);
+        state.features_changed(root, Some(strips.clone()), false);
+        assert!(state.transition_share(true).is_none());
+        assert!(state.transition_share(false).is_none());
+
+        // While viewing the exact picture (`by_feature == Some(false)`), a look
+        // change in the background must not start a feature-look transition.
+        crate::platform::set_less_motion(false);
+        assert!(state.switch_exact());
+        assert_eq!(state.by_feature, Some(false));
+        crate::clock::advance(Duration::from_secs(1));
+        state.read_again(root, Some(islands));
+        assert!(
+            state.transition_share(false).is_none(),
+            "exact picture stays put when background feature look changes"
+        );
     }
 
     /// The frame of `picture` walking `way` at `stop`.

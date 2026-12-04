@@ -188,7 +188,61 @@ fn write_op(svg: &mut String, op: &DrawOp) {
             );
         }
         DrawOp::Button { drawing, .. } => write_button(svg, drawing),
+        DrawOp::Image {
+            bounds,
+            radius,
+            alpha,
+            image,
+            ..
+        } => {
+            if *alpha <= 0.0 {
+                return;
+            }
+            let n = svg.len();
+            let clip_id = format!("img{n}");
+            let b64 = encode_base64(image.png_bytes());
+            let _ = writeln!(
+                svg,
+                "<defs><clipPath id=\"{clip_id}\"><rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.2}\"/></clipPath></defs>\n\
+                 <image x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" href=\"data:image/png;base64,{b64}\" preserveAspectRatio=\"none\" clip-path=\"url(#{clip_id})\" opacity=\"{:.3}\"/>",
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+                radius,
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+                alpha.clamp(0.0, 1.0),
+            );
+        }
     }
+}
+
+/// Standard RFC 4648 base64 encoder for embedding PNGs in SVG check pictures.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// A rounded shape with a vertical gradient, as SVG: a button's body.
@@ -729,6 +783,7 @@ mod tests {
                 pointed_inert: false,
                 glass: Glass::default(),
                 tray: Default::default(),
+                ..Default::default()
             },
         };
         let at_rest = |name, t| Moment {
@@ -1302,6 +1357,7 @@ mod tests {
                 fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1469,6 +1525,7 @@ mod tests {
                 fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1720,6 +1777,7 @@ mod tests {
                         .filter(|(_, _, since)| *since < 1.0),
                 ),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))

@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use gpui::{point, FontWeight, Hsla};
+use gpui::{point, size, Bounds, FontWeight, Hsla};
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene, SlabRef};
 use und_core::request_chain::Leads;
 use und_core::requests::{RequestStatus, Requests};
@@ -977,6 +977,137 @@ fn said_pieces(said: &str, way: &Way, colors: &PartsColors) -> Vec<Piece> {
 /// room it has: `from` toward `to`, `k` of the way.
 pub fn glide_width(from: f32, to: f32, k: f32) -> f32 {
     lerp(from, to, ease_out_cubic(k.clamp(0.0, 1.0)))
+}
+
+// ---------------------------------------------------------------------------
+// The typed line at the last stop of a feature's walk (board B4 -> C2)
+// ---------------------------------------------------------------------------
+
+/// The prompt at the last stop of a feature's walk, asking the person to
+/// say what the feature does in their own words.
+pub const WALK_EXPLAIN_PROMPT: &str = "now say what it does in your own words";
+
+const WALK_EXPLAIN_SIZE: f32 = 18.0;
+const WALK_EXPLAIN_LINE: f32 = 26.0;
+const WALK_EXPLAIN_CARET_HEIGHT: f32 = 18.0;
+const WALK_REFUSED_SIZE: f32 = 16.0;
+const WALK_REFUSED_LINE: f32 = 22.0;
+const WALK_REFUSED_GAP: f32 = 4.0;
+pub(crate) const WALK_EXPLAIN_GAP: f32 = 10.0;
+
+/// What the person is typing at the last stop of a feature's walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkExplainView<'a> {
+    pub typing: &'a str,
+    pub refused: Option<&'a str>,
+}
+
+/// Height reserved under the top line for the inline typed explanation.
+pub(crate) fn walk_explain_height(view: WalkExplainView<'_>) -> f32 {
+    WALK_EXPLAIN_LINE
+        + if view.refused.is_some() {
+            WALK_REFUSED_GAP + WALK_REFUSED_LINE
+        } else {
+            0.0
+        }
+}
+
+/// Draws the inline typed explanation line at `origin` (left, top), with
+/// a blinking caret, subtle underline, and any refusal sentence beneath.
+#[allow(clippy::too_many_arguments, reason = "what the typed line needs")]
+pub(crate) fn walk_explain_ops(
+    ops: &mut Vec<DrawOp>,
+    view: WalkExplainView<'_>,
+    origin: Pt,
+    max_width: f32,
+    colors: &PartsColors,
+    t: f32,
+    rm: bool,
+    measure: &dyn Measure,
+) {
+    let caret_on = rm || (t * 1.1).fract() < 0.6;
+    let (caret_x, line_w) = if view.typing.is_empty() {
+        let prompt_w = measure.width(
+            WALK_EXPLAIN_PROMPT,
+            WALK_EXPLAIN_SIZE,
+            FontWeight::NORMAL,
+            false,
+        );
+        ops.push(DrawOp::Text {
+            text: WALK_EXPLAIN_PROMPT.to_string(),
+            at: point(origin.x + 6.0, origin.y),
+            size: WALK_EXPLAIN_SIZE,
+            line_height: WALK_EXPLAIN_LINE,
+            color: colors.text_quiet,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::WalkExplain,
+        });
+        (origin.x, (prompt_w + 6.0).clamp(180.0, max_width))
+    } else {
+        let mut shown = view.typing;
+        let width = |text: &str| measure.width(text, WALK_EXPLAIN_SIZE, FontWeight::NORMAL, false);
+        while !shown.is_empty() && width(shown) > (max_width - 10.0).max(40.0) {
+            let mut chars = shown.chars();
+            chars.next();
+            shown = chars.as_str();
+        }
+        let text_w = width(shown);
+        ops.push(DrawOp::Text {
+            text: shown.to_string(),
+            at: origin,
+            size: WALK_EXPLAIN_SIZE,
+            line_height: WALK_EXPLAIN_LINE,
+            color: colors.text,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::WalkExplain,
+        });
+        (
+            origin.x + text_w + 3.0,
+            (text_w + 10.0).clamp(180.0, max_width),
+        )
+    };
+
+    if caret_on {
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(
+                    caret_x,
+                    origin.y + (WALK_EXPLAIN_LINE - WALK_EXPLAIN_CARET_HEIGHT) / 2.0,
+                ),
+                size: size(2.0, WALK_EXPLAIN_CARET_HEIGHT),
+            },
+            radius: 0.0,
+            fill: colors.accent,
+            border: None,
+            what: Thing::Caret,
+        });
+    }
+
+    ops.push(DrawOp::Line {
+        from: point(origin.x, origin.y + WALK_EXPLAIN_LINE),
+        to: point(origin.x + line_w, origin.y + WALK_EXPLAIN_LINE),
+        width: 1.0,
+        color: colors.accent.opacity(0.45),
+        what: Thing::WalkExplain,
+    });
+
+    if let Some(refused) = view.refused {
+        ops.push(DrawOp::Text {
+            text: refused.to_string(),
+            at: point(origin.x, origin.y + WALK_EXPLAIN_LINE + WALK_REFUSED_GAP),
+            size: WALK_REFUSED_SIZE,
+            line_height: WALK_REFUSED_LINE,
+            color: colors.text,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::Refused,
+        });
+    }
 }
 
 #[cfg(test)]

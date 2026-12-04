@@ -91,7 +91,8 @@ enum Command {
         fresh: bool,
     },
     /// Show what changed since a commit, and what else uses the changed code.
-    Diff {
+    #[command(alias = "diff")]
+    Changes {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -183,7 +184,8 @@ enum Command {
         #[arg(long, conflicts_with_all = ["answer", "agents"])]
         task: bool,
         /// The feature for --task and --answer, by its key, like
-        /// `uploading-a-video`.
+        /// `uploading-a-video`. Run `und explain --json` to list every
+        /// feature's key.
         #[arg(long)]
         feature: Option<String>,
         /// Check and store an AI's answer. Read it from standard input (a
@@ -202,8 +204,8 @@ enum Command {
         #[arg(long, conflicts_with_all = ["run", "task", "answer", "agents"])]
         json: bool,
     },
-    /// Print the guided tour: a short list of stops that shows the
-    /// project in a sensible order. Uses no AI.
+    /// Print a guided tour of the project: a short list of steps that shows
+    /// the project in a sensible order. Read from the code.
     Tour {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -216,8 +218,9 @@ enum Command {
         json: bool,
     },
     /// Quiz yourself about your own project. Every answer is a fact read
-    /// from the code, never a guess. Uses no AI.
-    Rehearse {
+    /// from the code.
+    #[command(alias = "rehearse")]
+    Quiz {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -274,10 +277,10 @@ enum Command {
         #[arg(long)]
         write: bool,
     },
-    /// List the files and functions that matter for a task, most
+    /// Search the map for the files and functions that matter for a task, most
     /// relevant first, each with the reason it is listed. Made for a
     /// coding agent that starts a task and knows no names yet.
-    #[command(visible_alias = "ask")]
+    #[command(visible_alias = "ask", alias = "find-relevant-files")]
     Pack {
         /// The task or question in plain words, for example "fix the login redirect".
         #[arg(required = true, num_args = 1..)]
@@ -296,11 +299,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the `und pack` list for the prompt a person just sent. An
-    /// agent's hook starts this and gives the prompt as JSON on standard
-    /// input; you do not run it yourself. It prints nothing unless the
-    /// plugin's setting "Add und's file list to each prompt" is on, and
-    /// it never fails, so it can never stop the agent.
+    /// Used by a coding agent's hook, not by you. Prints the `und pack` list
+    /// for the prompt a person just sent (as JSON on standard input). It
+    /// prints nothing unless the plugin setting "Add und's file list to each
+    /// prompt" is on, and it never fails, so it can never stop the agent.
+    #[command(hide = true)]
     PromptPack {
         /// The project folder. If it is not given, und uses the folder in the
         /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
@@ -313,7 +316,7 @@ enum Command {
         always: bool,
     },
     /// Pin files and folders as starting points. `und pack` lists a
-    /// pinned file first for your agent. A pin is a hint, not a lock.
+    /// pinned file first for your agent. A pin is only a hint.
     /// Pins are kept in <path>/.und/pins.json.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Pin {
@@ -375,7 +378,7 @@ enum PinCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Remove the pin from one or more files or folders.
+    /// Remove the pin from one or more files or folders in <path>/.und/pins.json.
     Remove {
         /// Files or folders to unpin, for example src/auth/login.ts.
         #[arg(required = true)]
@@ -398,7 +401,8 @@ enum PinCommand {
 #[derive(Subcommand)]
 enum ScreenshotCommand {
     /// Add a PNG, JPEG or WebP image as a screenshot of one function. und
-    /// keeps a clean copy in your settings folder, never in the project.
+    /// keeps a re-encoded copy (with hidden metadata stripped) in your settings
+    /// folder, never in the project.
     Add {
         /// The image file.
         image: PathBuf,
@@ -440,9 +444,9 @@ enum TrailCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Store one event. An agent's hook starts this and gives the event
-    /// as JSON on standard input; you do not run it yourself. It never
-    /// fails, so it can never stop the agent.
+    /// Used by a coding agent's hook, not by you. Stores one event given as
+    /// JSON on standard input. It never fails, so it can never stop the agent.
+    #[command(hide = true)]
     Record {
         /// The project folder. If it is not given, und uses the folder in the
         /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
@@ -535,7 +539,7 @@ fn command() -> ExitCode {
             mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
         }
         Command::AgentsNote { path, write } => run_agents_note(&path, write),
-        Command::Diff {
+        Command::Changes {
             path,
             since,
             db,
@@ -582,7 +586,7 @@ fn command() -> ExitCode {
             edits,
         }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
-        Command::Rehearse {
+        Command::Quiz {
             path,
             db,
             count,
@@ -1361,7 +1365,7 @@ fn run_rehearse(
     as_json: bool,
 ) -> Result<()> {
     if count == 0 {
-        bail!("ask for at least 1 question, like `und rehearse --count 5`");
+        bail!("ask for at least 1 question, like `und quiz --count 5`");
     }
     use std::io::{BufRead, IsTerminal, Write};
 

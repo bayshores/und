@@ -45,15 +45,10 @@ pub fn ease_out_back(x: f32) -> f32 {
     1.0 + (BACK_OVERSHOOT + 1.0) * u * u * u + BACK_OVERSHOOT * u * u
 }
 
-/// Cubic ease-in-out in `[0, 1]`: slow, fast, slow.
+/// Cubic ease-in-out in `[0, 1]`: slow, fast, slow (shared with `anim`).
 #[inline]
 pub fn ease_in_out_cubic(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    if x < 0.5 {
-        4.0 * x * x * x
-    } else {
-        1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
-    }
+    super::ease_in_out_cubic(x)
 }
 
 /// Sine ease-in-out in `[0, 1]`: a softer slow, fast, slow.
