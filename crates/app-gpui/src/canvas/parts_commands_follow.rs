@@ -1045,3 +1045,373 @@ fn every_stop_of_a_followed_command_has_a_visible_flag() {
     // The case of #508 is still among the projects checked.
     assert!(missing_place > 0, "a stop with no place of its own");
 }
+
+/// Scans `root` and returns both its `PartsPicture` and `GraphIndex`, using a
+/// unique temporary database file cleaned up immediately after loading.
+fn scan_picture_and_index(root: &Path, name: &str) -> (PartsPicture, und_core::view::GraphIndex) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let db =
+        std::env::temp_dir().join(format!("und-cmd-code-{name}-{}-{n}.db", std::process::id()));
+    und_core::scan(&und_core::ScanOptions {
+        root: root.to_path_buf(),
+        db_path: Some(db.clone()),
+        force: true,
+    })
+    .unwrap();
+    let store = und_core::store::Store::open(&db).unwrap();
+    let index = und_core::view::GraphIndex::new(store.load_graph().unwrap());
+    let picture = PartsPicture::from_store(&index, &store, name, root)
+        .unwrap_or_else(|| panic!("{name} has a picture"));
+    drop(store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    (picture, index)
+}
+
+/// Finds the slab of `sign` across all pages of `picture`, returning `(page, BlockRef)`.
+fn command_block(picture: &PartsPicture, sign: &str) -> (usize, und_core::layout_parts::BlockRef) {
+    let commands = picture.commands.as_ref().expect("a command-line tool");
+    for (page_idx, page) in commands.pages.iter().enumerate() {
+        if let Some(slab) = page.said.signs.iter().position(|s| s == sign) {
+            return (
+                page_idx,
+                und_core::layout_parts::BlockRef {
+                    ground: 0,
+                    slab,
+                    block: 0,
+                },
+            );
+        }
+    }
+    let available: Vec<&str> = commands
+        .pages
+        .iter()
+        .flat_map(|page| page.said.signs.iter().map(String::as_str))
+        .collect();
+    panic!("sign {sign:?} not found; available: {available:?}");
+}
+
+/// Opens `sign`'s command block into `state`, renders a settled frame, and
+/// returns `(BlockCode, PanelPlace text, PanelCode text)`.
+fn open_command_frame(
+    picture: &PartsPicture,
+    index: &und_core::view::GraphIndex,
+    root: &Path,
+    sign: &str,
+    measure: &dyn Measure,
+) -> (crate::canvas::parts_tray::BlockCode, String, String) {
+    let (page, block) = command_block(picture, sign);
+    let paged = picture.at_commands_page(page).unwrap();
+    let mut state = opened(paged.clone(), root);
+    let code = state
+        .mode_now()
+        .block_code(&paged, index, root, block)
+        .unwrap_or_else(|| panic!("block code for {sign}"));
+    state.open_block_code(code.clone());
+    let frame = frame_now(&state, root, 30.0, true, measure);
+    let place = said(&frame.ops, Thing::PanelPlace);
+    let rendered_code = said(&frame.ops, Thing::PanelCode);
+    (code, place, rendered_code)
+}
+
+#[test]
+fn clicking_distinct_commands_in_cli_rust_opens_each_commands_own_code() {
+    let root = folder("cli-rust");
+    let (picture, index) = scan_picture_and_index(&root, "cli-rust");
+    let measure = FontMeasure::new(&fonts_folder());
+
+    let (remove_code, remove_place, remove_rendered) =
+        open_command_frame(&picture, &index, &root, "notes tag remove", &measure);
+    let remove_text: String = remove_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(remove_code.path, "src/main.rs");
+    assert!(
+        remove_text.contains("TagCommand::Remove"),
+        "notes tag remove should show its own match arm:\n{remove_text}"
+    );
+    assert!(
+        remove_text.contains("store::save"),
+        "notes tag remove should include its body:\n{remove_text}"
+    );
+    assert!(
+        !remove_text.contains("Command::Add") && !remove_text.contains("fn main()"),
+        "notes tag remove must not open the top of fn main():\n{remove_text}"
+    );
+    assert!(
+        remove_place.starts_with("src/main.rs:46-"),
+        "panel place should reflect the match arm lines, got {remove_place}"
+    );
+    assert!(
+        remove_rendered.contains("TagCommand") && !remove_rendered.contains("Command::Add"),
+        "rendered code tray should show TagCommand::Remove, got {remove_rendered}"
+    );
+
+    let (add_code, _, _) = open_command_frame(&picture, &index, &root, "notes add", &measure);
+    let add_text: String = add_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        add_text.contains("fn add_note") && !add_text.contains("fn main()"),
+        "notes add should show add_note:\n{add_text}"
+    );
+
+    let (list_code, _, _) = open_command_frame(&picture, &index, &root, "notes list", &measure);
+    let list_text: String = list_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        list_text.contains("fn print_notes") && !list_text.contains("fn add_note"),
+        "notes list should show print_notes:\n{list_text}"
+    );
+
+    let (reindex_code, _, _) =
+        open_command_frame(&picture, &index, &root, "notes reindex", &measure);
+    assert_eq!(reindex_code.path, "src/catalog.rs");
+
+    // Library blocks (ground 1) still resolve to their own library file.
+    let state = opened(picture.clone(), &root);
+    let library_block = und_core::layout_parts::BlockRef {
+        ground: 1,
+        slab: 0,
+        block: 0,
+    };
+    let lib_code = state
+        .mode_now()
+        .block_code(&picture, &index, &root, library_block)
+        .expect("library block opens");
+    assert_ne!(lib_code.path, "src/main.rs");
+}
+
+#[test]
+fn clicking_distinct_commands_in_und_opens_each_commands_own_code() {
+    let root = folder("und");
+    let (picture, index) = scan_picture_and_index(&root, "und");
+    let measure = FontMeasure::new(&fonts_folder());
+
+    let (prompt_code, prompt_place, prompt_rendered) =
+        open_command_frame(&picture, &index, &root, "und prompt-pack", &measure);
+    let prompt_text: String = prompt_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(prompt_code.path, "cli/src/main.rs");
+    assert!(
+        prompt_text.contains("Command::PromptPack"),
+        "und prompt-pack should show its own match arm:\n{prompt_text}"
+    );
+    assert!(
+        !prompt_text.contains("Command::Scan") && !prompt_text.contains("fn command()"),
+        "und prompt-pack must not open the top of fn command():\n{prompt_text}"
+    );
+    assert!(
+        prompt_rendered.contains("PromptPack") && !prompt_rendered.contains("Scan"),
+        "rendered tray for und prompt-pack ({prompt_place}) should show PromptPack: {prompt_rendered}"
+    );
+
+    let (mcp_code, _, _) = open_command_frame(&picture, &index, &root, "und mcp", &measure);
+    let mcp_text: String = mcp_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        mcp_text.contains("Command::Mcp")
+            && !mcp_text.contains("Command::Scan")
+            && !mcp_text.contains("Command::PromptPack"),
+        "und mcp should show its own match arm:\n{mcp_text}"
+    );
+
+    let (diff_code, _, _) = open_command_frame(&picture, &index, &root, "und diff", &measure);
+    let diff_text: String = diff_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        diff_text.contains("fn run_diff") && !diff_text.contains("Command::Scan"),
+        "und diff should show run_diff:\n{diff_text}"
+    );
+
+    // Inline arms inside a secondary dispatcher (`run_trail`) on later pages
+    // also open their own arms rather than the first arm (`TrailCommand::Record`).
+    let (show_code, _, _) = open_command_frame(&picture, &index, &root, "und trail show", &measure);
+    let show_text: String = show_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        show_text.contains("TrailCommand::Show") && !show_text.contains("TrailCommand::Record"),
+        "und trail show should show its own match arm:\n{show_text}"
+    );
+
+    let (clear_code, _, _) =
+        open_command_frame(&picture, &index, &root, "und trail clear", &measure);
+    let clear_text: String = clear_code
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        clear_text.contains("TrailCommand::Clear") && !clear_text.contains("TrailCommand::Record"),
+        "und trail clear should show its own match arm:\n{clear_text}"
+    );
+}
+
+#[test]
+fn clicking_inline_commands_in_go_python_and_typescript_opens_their_own_code() {
+    let measure = FontMeasure::new(&fonts_folder());
+
+    // cli-go: inline cobra Run closure inside newListCmd()
+    let go_root = folder("cli-go");
+    let (go_pic, go_idx) = scan_picture_and_index(&go_root, "cli-go");
+    let (go_list, _, _) = open_command_frame(&go_pic, &go_idx, &go_root, "notes list", &measure);
+    let go_list_text: String = go_list
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        go_list_text.contains("store.All()") && !go_list_text.contains("func newListCmd"),
+        "cli-go notes list should show its inline closure:\n{go_list_text}"
+    );
+
+    // cli-go-files: top-level inline cobra RunE in cmd/done.go
+    let go_files_root = folder("cli-go-files");
+    let (go_files_pic, go_files_idx) = scan_picture_and_index(&go_files_root, "cli-go-files");
+    let (go_done, _, _) = open_command_frame(
+        &go_files_pic,
+        &go_files_idx,
+        &go_files_root,
+        "tasks done",
+        &measure,
+    );
+    let go_done_text: String = go_done
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        go_done_text.contains("store.Done") && !go_done_text.contains("package cmd"),
+        "cli-go-files tasks done should show its inline RunE closure:\n{go_done_text}"
+    );
+
+    // cli-python: distinct click and argparse handler functions
+    let py_root = folder("cli-python");
+    let (py_pic, py_idx) = scan_picture_and_index(&py_root, "cli-python");
+    let (py_show, _, _) = open_command_frame(&py_pic, &py_idx, &py_root, "notes show", &measure);
+    assert_eq!(py_show.path, "notes/handlers.py");
+    let (py_import, _, _) =
+        open_command_frame(&py_pic, &py_idx, &py_root, "notes import", &measure);
+    let py_import_text: String = py_import
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        py_import_text.contains("def import_notes") && !py_import_text.contains("def export_all"),
+        "cli-python notes import should show import_notes:\n{py_import_text}"
+    );
+
+    // cli-typescript: top-level inline commander and yargs handlers
+    let ts_root = folder("cli-typescript");
+    let (ts_pic, ts_idx) = scan_picture_and_index(&ts_root, "cli-typescript");
+    let (ts_list, _, _) = open_command_frame(&ts_pic, &ts_idx, &ts_root, "notes list", &measure);
+    let ts_list_text: String = ts_list
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        ts_list_text.contains("allNotes()") && !ts_list_text.contains("new Command()"),
+        "cli-typescript notes list should show its inline action:\n{ts_list_text}"
+    );
+    let (ts_show, _, _) = open_command_frame(&ts_pic, &ts_idx, &ts_root, "notes show", &measure);
+    let ts_show_text: String = ts_show
+        .code
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        ts_show_text.contains("argv.id") && !ts_show_text.contains("function countNotes"),
+        "cli-typescript notes show should show its inline yargs handler:\n{ts_show_text}"
+    );
+}
+
+#[test]
+fn clicking_unresolved_named_handler_in_dispatcher_starts_at_its_own_line() {
+    let root = std::env::temp_dir().join(format!("und-cmd-external-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/main.rs",
+            r#"use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Alpha,
+    Beta,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Alpha => external_lib::alpha(),
+        Command::Beta => external_lib::beta(),
+    }
+}
+"#,
+        ),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let (picture, index) = scan_picture_and_index(&root, "demo");
+    let measure = FontMeasure::new(&fonts_folder());
+    let (beta_code, _, _) = open_command_frame(&picture, &index, &root, "demo beta", &measure);
+    let _ = std::fs::remove_dir_all(&root);
+    let first_line = beta_code
+        .code
+        .first()
+        .map(|(_, line)| line.as_str())
+        .unwrap_or("");
+    assert!(
+        first_line.contains("external_lib::beta"),
+        "demo beta should start at its own arm, not fn main() / alpha: {beta_code:?}"
+    );
+}

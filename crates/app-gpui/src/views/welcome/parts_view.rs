@@ -191,24 +191,9 @@ impl ShellWindow {
         }
         let code = self.project.as_ref().and_then(|proj| {
             let picture = self.parts.picture(&proj.root)?;
-            let (scene, _) = self.parts.mode_now().scene(&picture);
-            let at = scene
-                .grounds
-                .get(block.ground)?
-                .slabs
-                .get(block.slab)?
-                .blocks
-                .get(block.block)?;
-            let node = proj.index.nodes().get(at.node)?;
-            let path = node.path.clone()?;
-            let text = std::fs::read_to_string(proj.root.join(&path)).ok()?;
-            Some(crate::canvas::parts_tray::BlockCode::of(
-                block,
-                &path,
-                &text,
-                node.start_line,
-                node.end_line,
-            ))
+            self.parts
+                .mode_now()
+                .block_code(&picture, &proj.index, &proj.root, block)
         });
         if let Some(code) = code {
             self.parts.open_block_code(code);

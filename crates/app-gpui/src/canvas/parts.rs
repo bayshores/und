@@ -22,7 +22,9 @@ use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
-use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
+use crate::canvas::parts_commands::{
+    command_code_spans, parts_words, program_name, CommandCodeSpan, CommandWords,
+};
 use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
@@ -79,6 +81,9 @@ pub struct CommandPage {
     pub words: PartsWords,
     pub said: CommandWords,
     pub ways: Vec<Option<Way>>,
+    /// By slab of the tool's ground: the file and line range to show in the
+    /// code tray when that command's block or sign is clicked.
+    pub code_spans: Vec<Option<CommandCodeSpan>>,
 }
 
 impl CommandsPicture {
@@ -87,7 +92,13 @@ impl CommandsPicture {
     /// name on the signs is the one its manifest gives, else its part's
     /// folder name, else the project's.
     pub fn of(index: &GraphIndex, store: &Store, project: &str, root: &Path) -> Option<Self> {
-        let commands = und_core::commands::find_commands(index, store).ok()?;
+        let facts: Vec<(String, und_core::model::FileFacts)> = store
+            .cached_files()
+            .ok()?
+            .into_iter()
+            .filter_map(|(path, file)| Some((path, serde_json::from_str(&file.facts_json).ok()?)))
+            .collect();
+        let commands = und_core::commands::commands_from_facts(index, &facts);
         let first = commands.commands.first()?;
         let part = &index.parts()[first.handler.part];
         let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
@@ -112,11 +123,13 @@ impl CommandsPicture {
                 let words = parts_words(index, &scene, project);
                 let said = CommandWords::of(index, &scene, &commands, &program, page);
                 let ways = command_ways(index, &scene, &commands, page, &said.signs, Some(root));
+                let code_spans = command_code_spans(index, &commands, &facts, page);
                 Some(CommandPage {
                     scene,
                     words,
                     said,
                     ways,
+                    code_spans,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -662,6 +675,59 @@ impl ModeNow {
             Some(features) if self.by_feature == Some(true) => (&features.scene, &features.words),
             _ => (&picture.scene, &picture.words),
         }
+    }
+
+    /// The file path and line range to show in the bottom code tray when
+    /// `block` is clicked on the currently displayed scene.
+    ///
+    /// On a command-line tool's picture, each command block resolves to that
+    /// command's own match arm or handler lines rather than the whole
+    /// enclosing dispatcher function or file.
+    pub fn block_code_span(
+        &self,
+        picture: &PartsPicture,
+        index: &GraphIndex,
+        block: BlockRef,
+    ) -> Option<(String, Option<u32>, Option<u32>)> {
+        let showing_features = picture.features.is_some() && self.by_feature == Some(true);
+        if !showing_features && block.ground == 0 && block.block == 0 {
+            if let Some(span) = picture
+                .commands
+                .as_ref()
+                .and_then(|commands| commands.pages.get(commands.page))
+                .and_then(|page| page.code_spans.get(block.slab))
+                .and_then(|span| span.as_ref())
+            {
+                return Some((span.path.clone(), Some(span.start_line), span.end_line));
+            }
+        }
+        let (scene, _) = self.scene(picture);
+        let at = scene
+            .grounds
+            .get(block.ground)?
+            .slabs
+            .get(block.slab)?
+            .blocks
+            .get(block.block)?;
+        let node = index.nodes().get(at.node)?;
+        let path = node.path.clone()?;
+        Some((path, node.start_line, node.end_line))
+    }
+
+    /// Reads the code of `block` on the currently displayed scene for the
+    /// bottom code tray.
+    pub fn block_code(
+        &self,
+        picture: &PartsPicture,
+        index: &GraphIndex,
+        root: &Path,
+        block: BlockRef,
+    ) -> Option<crate::canvas::parts_tray::BlockCode> {
+        let (path, start_line, end_line) = self.block_code_span(picture, index, block)?;
+        let text = std::fs::read_to_string(root.join(&path)).ok()?;
+        Some(crate::canvas::parts_tray::BlockCode::of(
+            block, &path, &text, start_line, end_line,
+        ))
     }
 }
 
