@@ -31,8 +31,11 @@ use crate::anim::{
     POPOVER_TRANSITION_MS, SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
-use crate::canvas::overview::StoryState;
-use crate::canvas::parts::{PartsPicture, PartsState};
+use crate::canvas::overview::{StoryState, StoryStop};
+use crate::canvas::parts::{
+    focus_target_for_file, CatchUpFocus, ChangeAccent, ChangeMark, ChangesFocus, ChoiceVisual,
+    FocusTarget, PartsPicture, PartsState, QuizChoiceMark, QuizFocus, StoryFocus, TabFocus,
+};
 use crate::canvas::parts_explain::{agent_overhead, out_of_date_from_store};
 use crate::canvas::parts_features::OutOfDate;
 use crate::canvas::stack::{
@@ -2570,7 +2573,11 @@ impl ShellWindow {
             }
             // A quarter turn: to the next of the four corner views.
             "r" => {
-                self.stack.turn_by(if back { -90.0 } else { 90.0 }, glides);
+                if self.shows_parts() && !(tab == ActiveTab::Map && self.map_flat) {
+                    self.parts.turn_by(if back { -90.0 } else { 90.0 }, glides);
+                } else {
+                    self.stack.turn_by(if back { -90.0 } else { 90.0 }, glides);
+                }
                 sound::play(Moment::View);
                 cx.notify();
                 return;
@@ -2883,7 +2890,10 @@ impl ShellWindow {
         }
         self.list_keys = false;
         self.stack.cursor = None;
-        self.parts_code_sheet = false;
+        self.parts_code_sheet = self.shows_parts();
+        if self.shows_parts() {
+            self.parts.select_file(id);
+        }
         self.refresh_cached_proof();
         cx.notify();
     }
@@ -3990,41 +4000,39 @@ impl ShellWindow {
                 });
             }),
         );
-        let picture = if let Some(parts) = parts {
+        let picture = if self.map_flat {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .debug_selector(|| "canvas-mode-territory".to_string())
+                .child(render_territory_canvas(
+                    TerritoryCanvasProps {
+                        index: &proj.index,
+                        overview: &proj.overview,
+                        active_view_id: &proj.active_view_id,
+                        selected_file_id: proj.selected_file_id.as_deref(),
+                        hovered_card_id: self.hovered_card_id.as_deref(),
+                        hovered_target_id: proj.hovered_proof_target_id.as_deref(),
+                        label_mode: proj.label_mode,
+                        camera: visual_camera,
+                        theme,
+                        window_width,
+                        painted_at: self.stack.painted_at.clone(),
+                    },
+                    territory_callbacks,
+                ))
+                .into_any_element()
+        } else if let Some(parts) = parts {
             parts
-        } else if self.map_flat {
-            render_territory_canvas(
-                TerritoryCanvasProps {
-                    index: &proj.index,
-                    overview: &proj.overview,
-                    active_view_id: &proj.active_view_id,
-                    selected_file_id: proj.selected_file_id.as_deref(),
-                    hovered_card_id: self.hovered_card_id.as_deref(),
-                    hovered_target_id: proj.hovered_proof_target_id.as_deref(),
-                    label_mode: proj.label_mode,
-                    camera: visual_camera,
-                    theme,
-                    window_width,
-                    painted_at: self.stack.painted_at.clone(),
-                },
-                territory_callbacks,
-            )
         } else {
-            stack_element(
-                &mut self.stack,
-                proj,
-                theme,
-                StackShows::Map,
-                Beside {
-                    agent_did: &self
-                        .agent
-                        .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
-                    pins: Some(&self.pins),
-                    known: &known,
-                },
-                cx.weak_entity(),
-                window,
-            )
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(rgb(theme.canvas_bg))
+                .into_any_element()
         };
         let building_overlay = if building_explain {
             self.building_explain_overlay(theme, window, cx)
@@ -4050,7 +4058,7 @@ impl ShellWindow {
             .min_w_0()
             .h_full()
             .child(picture)
-            .children((!shows_parts && !building_explain).then_some(view_switch))
+            .children(((!shows_parts || self.map_flat) && !building_explain).then_some(view_switch))
             .children(building_overlay);
 
         let code_sheet_el = (!shows_parts || self.parts_code_sheet)
@@ -4237,47 +4245,314 @@ impl ShellWindow {
         workspace(theme, territory_el, panel)
     }
 
-    /// The Map tab while the person is in a catch-up: the building goes
-    /// to the file of the stop, or shows the choices of the question.
+    /// Builds the Story focus overlay for `stop` on the active bespoke 3D scene.
+    fn build_story_focus(&self, stop: &StoryStop, proj: &ProjectState) -> StoryFocus {
+        let mut focus = StoryFocus {
+            step: stop.index,
+            ..StoryFocus::default()
+        };
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return focus;
+        };
+        let (scene, words) = self.parts.active_scene_and_words(&picture);
+        let push_target = |target: FocusTarget, focus: &mut StoryFocus| match target {
+            FocusTarget::Block(b) => {
+                if !focus.blocks.contains(&b) {
+                    focus.blocks.push(b);
+                }
+            }
+            FocusTarget::Slab(s) => {
+                if !focus.slabs.contains(&s) {
+                    focus.slabs.push(s);
+                }
+            }
+            FocusTarget::Ground(g) => {
+                if !focus.grounds.contains(&g) {
+                    focus.grounds.push(g);
+                }
+            }
+        };
+        match stop.index {
+            // Stop 1 ("what this project is") & Stop 6 ("explain it in 30 seconds"):
+            // full bespoke 3D picture cleanly framed.
+            0 | 5 => {}
+            // Stop 2 ("what it's made of"): illuminate every ground's rim cleanly.
+            1 => {
+                focus.highlight_all_grounds = true;
+            }
+            // Stop 3 ("where each part starts"): highlight entry blocks/slabs.
+            2 => {
+                for file in &stop.highlighted_files {
+                    if let Some(target) = focus_target_for_file(scene, words, &proj.index, file) {
+                        push_target(target, &mut focus);
+                    }
+                }
+                for (g, ground) in scene.grounds.iter().enumerate() {
+                    for (s, slab) in ground.slabs.iter().enumerate() {
+                        for (b, block) in slab.blocks.iter().enumerate() {
+                            if block.starts {
+                                push_target(
+                                    FocusTarget::Block(und_core::layout_parts::BlockRef {
+                                        ground: g,
+                                        slab: s,
+                                        block: b,
+                                    }),
+                                    &mut focus,
+                                );
+                            }
+                        }
+                    }
+                }
+                focus.frame_targets = !focus.blocks.is_empty()
+                    || !focus.slabs.is_empty()
+                    || !focus.grounds.is_empty();
+            }
+            // Stop 4 ("how X talks to Y"): light up the connected grounds & bridges.
+            3 => {
+                let files: Vec<&str> = if !stop.highlighted_files.is_empty() {
+                    stop.highlighted_files.iter().map(String::as_str).collect()
+                } else {
+                    stop.key_files.iter().map(|f| f.id.as_str()).collect()
+                };
+                for file in files {
+                    if let Some(target) = focus_target_for_file(scene, words, &proj.index, file) {
+                        push_target(target, &mut focus);
+                    }
+                }
+                let mut touched_grounds: Vec<usize> = focus.grounds.clone();
+                for b in &focus.blocks {
+                    if !touched_grounds.contains(&b.ground) {
+                        touched_grounds.push(b.ground);
+                    }
+                }
+                for s in &focus.slabs {
+                    if !touched_grounds.contains(&s.ground) {
+                        touched_grounds.push(s.ground);
+                    }
+                }
+                for (idx, bridge) in scene.bridges.iter().enumerate() {
+                    let from_g = bridge.from_slab.ground;
+                    let to_g = bridge.to_block.ground;
+                    if touched_grounds.is_empty()
+                        || touched_grounds.contains(&from_g)
+                        || touched_grounds.contains(&to_g)
+                    {
+                        focus.bridges.push(idx);
+                        if !focus.grounds.contains(&from_g) {
+                            focus.grounds.push(from_g);
+                        }
+                        if !focus.grounds.contains(&to_g) {
+                            focus.grounds.push(to_g);
+                        }
+                    }
+                }
+                if focus.bridges.is_empty() && !scene.bridges.is_empty() {
+                    focus.bridges.extend(0..scene.bridges.len());
+                }
+                focus.frame_targets = !focus.bridges.is_empty()
+                    || !focus.blocks.is_empty()
+                    || !focus.grounds.is_empty();
+            }
+            // Stop 5 ("what most of the code uses"): highlight hub files/grounds.
+            _ => {
+                for file in &stop.highlighted_files {
+                    if let Some(target) = focus_target_for_file(scene, words, &proj.index, file) {
+                        push_target(target, &mut focus);
+                    }
+                }
+                focus.frame_targets = !focus.blocks.is_empty()
+                    || !focus.slabs.is_empty()
+                    || !focus.grounds.is_empty();
+            }
+        }
+        focus
+    }
+
+    /// Builds the Quiz focus overlay (subject highlight + clickable A/B/C/D
+    /// choice badges) on the active bespoke 3D scene.
+    fn build_quiz_focus(&self, quiz: &QuizSessionSlot, proj: &ProjectState) -> QuizFocus {
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return QuizFocus {
+                answered: true,
+                ..QuizFocus::default()
+            };
+        };
+        if quiz.finished {
+            return QuizFocus {
+                answered: true,
+                ..QuizFocus::default()
+            };
+        }
+        let Some(question) = quiz.current_question() else {
+            return QuizFocus {
+                answered: true,
+                ..QuizFocus::default()
+            };
+        };
+        let (scene, words) = self.parts.active_scene_and_words(&picture);
+        let subject = quiz
+            .subject_id
+            .as_deref()
+            .and_then(|id| focus_target_for_file(scene, words, &proj.index, id));
+        let mut choices = Vec::with_capacity(question.choices.len());
+        for (index, choice) in question.choices.iter().enumerate() {
+            let target = choice
+                .file
+                .as_deref()
+                .and_then(|file| focus_target_for_file(scene, words, &proj.index, file))
+                .or_else(|| focus_target_for_file(scene, words, &proj.index, &choice.id));
+            let Some(target) = target else {
+                continue;
+            };
+            let matches_id = |wanted: Option<&str>| {
+                wanted.is_some_and(|w| {
+                    w == choice.id || choice.file.as_deref().is_some_and(|f| f == w)
+                })
+            };
+            let visual = if matches_id(quiz.correct_id.as_deref()) {
+                ChoiceVisual::Correct
+            } else if matches_id(quiz.wrong_id.as_deref()) {
+                ChoiceVisual::Wrong
+            } else {
+                ChoiceVisual::Neutral
+            };
+            let letter = char::from(b'A' + index.min(25) as u8);
+            choices.push(QuizChoiceMark {
+                index,
+                letter,
+                target,
+                visual,
+            });
+        }
+        QuizFocus {
+            subject,
+            choices,
+            answered: quiz.answered_id.is_some() || quiz.finished,
+        }
+    }
+
+    /// Builds the Changes focus overlay (edited, added, affected, selected) on
+    /// the active bespoke 3D scene.
+    fn build_changes_focus(&self, proj: &ProjectState) -> ChangesFocus {
+        let (Some(picture), Some(impact)) =
+            (self.parts.picture(&proj.root), proj.changes.impact.as_ref())
+        else {
+            return ChangesFocus::default();
+        };
+        let (scene, words) = self.parts.active_scene_and_words(&picture);
+        let selected = proj.changes.selected_file.as_deref();
+        let mut marks: Vec<ChangeMark> = Vec::new();
+        for file in &impact.changed {
+            let accent = match ChangeKind::of(file.status) {
+                ChangeKind::New => ChangeAccent::Added,
+                ChangeKind::Edited => ChangeAccent::Edited,
+                ChangeKind::Deleted => continue,
+            };
+            let Some(target) = focus_target_for_file(scene, words, &proj.index, &file.path) else {
+                continue;
+            };
+            marks.push(ChangeMark {
+                path: file.path.clone(),
+                accent,
+                selected: selected == Some(file.path.as_str()),
+                target,
+            });
+        }
+        for file in &impact.affected {
+            if und_core::lang::is_test_path(&file.path) || marks.iter().any(|m| m.path == file.path)
+            {
+                continue;
+            }
+            let Some(target) = focus_target_for_file(scene, words, &proj.index, &file.path) else {
+                continue;
+            };
+            marks.push(ChangeMark {
+                path: file.path.clone(),
+                accent: ChangeAccent::Affected,
+                selected: selected == Some(file.path.as_str()),
+                target,
+            });
+        }
+        ChangesFocus { marks }
+    }
+
+    /// The Map tab while the person is in a catch-up: the bespoke 3D picture
+    /// highlights the file of the stop, or shows A/B/C/D badges for the question.
     fn render_catch_up_workspace(
         &mut self,
         theme: &ThemeTokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (Some(proj), Some(run)) = (&self.project, &self.catch_up) else {
+        let Some(proj) = self.project.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(run) = self.catch_up.as_ref() else {
             return div().into_any_element();
         };
         let marks = self.understood.marks(&self.file_hashes);
-        let scene = self.stack.scene_for(&proj.root, &proj.index);
-        let known = catchup::known_blocks(&self.understood, &self.file_hashes, &scene);
-        let (shows, beside) = match run.page() {
-            catchup::Page::Stop(_, stop) => (
-                StackShows::Story {
-                    files: vec![stop.file.clone()],
-                    near: true,
-                },
-                Beside::default(),
+        let (focus_key, focus) = match run.page() {
+            catchup::Page::Stop(idx, stop) => {
+                let target = self.parts.picture(&proj.root).and_then(|picture| {
+                    let (scene, words) = self.parts.active_scene_and_words(&picture);
+                    focus_target_for_file(scene, words, &proj.index, &stop.file)
+                });
+                (40_000 + idx as u64, CatchUpFocus::Stop { target })
+            }
+            catchup::Page::Question(idx) => (
+                41_000 + idx as u64,
+                CatchUpFocus::Question(self.build_quiz_focus(&run.quiz, proj)),
             ),
-            catchup::Page::Question(_) => (StackShows::Quiz(&run.quiz), Beside::default()),
-            // The end shows the whole building with its marks.
-            catchup::Page::End => (
-                StackShows::Map,
-                Beside {
-                    known: &known,
-                    ..Beside::default()
-                },
-            ),
+            catchup::Page::End => {
+                let mut known_blocks = Vec::new();
+                let mut known_slabs = Vec::new();
+                let mut known_grounds = Vec::new();
+                if let Some(picture) = self.parts.picture(&proj.root) {
+                    let (scene, words) = self.parts.active_scene_and_words(&picture);
+                    for (path, knows) in &marks {
+                        if *knows == Knows::Now {
+                            if let Some(target) =
+                                focus_target_for_file(scene, words, &proj.index, path)
+                            {
+                                match target {
+                                    FocusTarget::Block(b) if !known_blocks.contains(&b) => {
+                                        known_blocks.push(b);
+                                    }
+                                    FocusTarget::Slab(s) if !known_slabs.contains(&s) => {
+                                        known_slabs.push(s);
+                                    }
+                                    FocusTarget::Ground(g) if !known_grounds.contains(&g) => {
+                                        known_grounds.push(g);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                (
+                    42_000,
+                    CatchUpFocus::End {
+                        known_blocks,
+                        known_slabs,
+                        known_grounds,
+                    },
+                )
+            }
         };
-        let picture = stack_element(
-            &mut self.stack,
-            proj,
-            theme,
-            shows,
-            beside,
-            cx.weak_entity(),
-            window,
-        );
+        let picture = self
+            .parts_focus_element(theme, focus_key, TabFocus::CatchUp(focus), window, cx)
+            .unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(theme.canvas_bg))
+                    .into_any_element()
+            });
+        let (Some(proj), Some(run)) = (&self.project, &self.catch_up) else {
+            return div().into_any_element();
+        };
         let (weak_next, weak_back, weak_skip, weak_leave, weak_pick) = (
             cx.weak_entity(),
             cx.weak_entity(),
@@ -4323,16 +4598,14 @@ impl ShellWindow {
         workspace(theme, picture, Some(sheet))
     }
 
-    /// A release of the mouse button over the Stack: the end of a drag,
-    /// or a click that selects the file under it.
     /// A pinch on the trackpad. It zooms the picture under the pointer,
     /// as Cmd or Ctrl with scrolling does.
     fn pinched(&mut self, magnification: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let on_parts = self.shows_parts()
-            && self
-                .project
-                .as_ref()
-                .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        let on_flat_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map && self.map_flat);
+        let on_parts = self.shows_parts() && !on_flat_map;
         let painted_at = if on_parts {
             &self.parts.painted_at
         } else {
@@ -4470,25 +4743,21 @@ impl ShellWindow {
         else {
             return div().flex_1().into_any_element();
         };
-        // The files of the stop the Story is at. A stop about whole parts
-        // names no files of its own: then its key files stand for it.
-        let stop = story.read(cx).current_stop();
-        let near = !stop.highlighted_files.is_empty();
-        let files: Vec<String> = if near {
-            stop.highlighted_files.clone()
-        } else {
-            stop.key_files.iter().map(|file| file.id.clone()).collect()
-        };
-        let picture = stack_element(
-            &mut self.stack,
-            proj,
-            theme,
-            StackShows::Story { files, near },
-            Beside::default(),
-            cx.weak_entity(),
-            window,
-        );
-        workspace(theme, picture, Some(sheet.clone().into_any_element()))
+        let stop = story.read(cx).current_stop().clone();
+        let sheet = sheet.clone();
+        let focus = self.build_story_focus(&stop, proj);
+        let focus_key = 10_000 + stop.index as u64;
+        let picture = self
+            .parts_focus_element(theme, focus_key, TabFocus::Story(focus), window, cx)
+            .unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(theme.canvas_bg))
+                    .into_any_element()
+            });
+        workspace(theme, picture, Some(sheet.into_any_element()))
     }
 
     fn render_quiz_workspace(
@@ -4501,16 +4770,21 @@ impl ShellWindow {
         let Some(proj) = &self.project else {
             return div().into_any_element();
         };
-
-        let picture = stack_element(
-            &mut self.stack,
-            proj,
-            theme,
-            StackShows::Quiz(&proj.quiz),
-            Beside::default(),
-            cx.weak_entity(),
-            window,
-        );
+        let focus = self.build_quiz_focus(&proj.quiz, proj);
+        let focus_key = 20_000 + proj.quiz.question_index as u64;
+        let picture = self
+            .parts_focus_element(theme, focus_key, TabFocus::Quiz(focus), window, cx)
+            .unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(theme.canvas_bg))
+                    .into_any_element()
+            });
+        let Some(proj) = &self.project else {
+            return div().into_any_element();
+        };
 
         let weak_pick = cx.weak_entity();
         let weak_try_again = cx.weak_entity();
@@ -4640,20 +4914,20 @@ impl ShellWindow {
             && crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
         let change_run_now = self.change_run.as_ref().map(|run| run.now());
 
-        let picture = stack_element(
-            &mut self.stack,
-            proj,
-            theme,
-            StackShows::Changes,
-            Beside {
-                agent_did: &self
-                    .agent
-                    .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
-                ..Beside::default()
-            },
-            cx.weak_entity(),
-            window,
-        );
+        let changes_focus = self.build_changes_focus(proj);
+        let picture = self
+            .parts_focus_element(theme, 30_000, TabFocus::Changes(changes_focus), window, cx)
+            .unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(theme.canvas_bg))
+                    .into_any_element()
+            });
+        let Some(proj) = &self.project else {
+            return div().into_any_element();
+        };
 
         // The panel: the list of all changes, until one file is opened.
         let changes_list = render_changes_panel(
@@ -5574,6 +5848,7 @@ fn make_new_map_row(theme: &ThemeTokens, cx: &mut Context<ShellWindow>) -> gpui:
 /// The Stack of the Map tab, with the selected file and its connections
 /// marked, and the mouse wired to turn, move, zoom and select.
 /// What the Stack marks on a tab.
+#[allow(dead_code)]
 enum StackShows<'a> {
     /// The selected file and the files it is connected with.
     Map,
@@ -5891,6 +6166,7 @@ struct Beside<'a> {
     known: &'a [(String, Knows)],
 }
 
+#[allow(dead_code)]
 fn stack_element(
     stack: &mut StackState,
     proj: &ProjectState,
@@ -6015,67 +6291,74 @@ fn stack_element(
     marks.reduce_motion = reduce_motion;
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
-    render_stack_canvas(StackCanvasProps {
-        scene,
-        camera: stack.camera_now(reduce_motion),
-        theme,
-        marks,
-        folder: stack.opened_folder().map(str::to_string),
-        frame: stack.frame.clone(),
-        painted_at: stack.painted_at.clone(),
-        log: stack.log.clone(),
-        labels: true,
-        click_hint,
-        look_back,
-        legend_open,
-        actions: StackActions {
-            on_look_back: Rc::new(move |_window, cx| {
-                let _ = on_look_back.update(cx, |this, cx| {
-                    this.stack.look_again(!platform::reduce_motion_enabled());
-                    cx.notify();
-                });
-            }),
-            on_legend: Rc::new(move |_window, cx| {
-                let _ = on_legend.update(cx, |this, cx| {
-                    this.stack.legend = Some(!legend_open);
-                    cx.notify();
-                });
-            }),
-            on_back: Rc::new(move |_window, cx| {
-                let _ = on_back.update(cx, |this, cx| {
-                    this.stack.close_folder();
-                    this.remember_stack_folders();
-                    cx.notify();
-                });
-            }),
-            on_press: Rc::new(move |position, _window, cx| {
-                let _ = on_press.update(cx, |this, cx| {
-                    this.stack.press(position);
-                    cx.notify();
-                });
-            }),
-            on_move: Rc::new(move |position, pressed, _window, cx| {
-                let _ = on_move.update(cx, |this, cx| {
-                    if this.stack.pointer_moved(position, pressed) {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .debug_selector(|| "canvas-mode-stack".to_string())
+        .child(render_stack_canvas(StackCanvasProps {
+            scene,
+            camera: stack.camera_now(reduce_motion),
+            theme,
+            marks,
+            folder: stack.opened_folder().map(str::to_string),
+            frame: stack.frame.clone(),
+            painted_at: stack.painted_at.clone(),
+            log: stack.log.clone(),
+            labels: true,
+            click_hint,
+            look_back,
+            legend_open,
+            actions: StackActions {
+                on_look_back: Rc::new(move |_window, cx| {
+                    let _ = on_look_back.update(cx, |this, cx| {
+                        this.stack.look_again(!platform::reduce_motion_enabled());
                         cx.notify();
-                    }
-                });
-            }),
-            on_release: Rc::new(move |position, _window, cx| {
-                let _ = on_release.update(cx, |this, cx| this.stack_released(position, cx));
-            }),
-            on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
-                let _ = on_scroll.update(cx, |this, cx| {
-                    if zooms {
-                        this.stack.zoom_by((dy * 0.0035).clamp(-0.18, 0.18), false);
-                    } else {
-                        this.stack.pan_by(dx, dy);
-                    }
-                    cx.notify();
-                });
-            }),
-        },
-    })
+                    });
+                }),
+                on_legend: Rc::new(move |_window, cx| {
+                    let _ = on_legend.update(cx, |this, cx| {
+                        this.stack.legend = Some(!legend_open);
+                        cx.notify();
+                    });
+                }),
+                on_back: Rc::new(move |_window, cx| {
+                    let _ = on_back.update(cx, |this, cx| {
+                        this.stack.close_folder();
+                        this.remember_stack_folders();
+                        cx.notify();
+                    });
+                }),
+                on_press: Rc::new(move |position, _window, cx| {
+                    let _ = on_press.update(cx, |this, cx| {
+                        this.stack.press(position);
+                        cx.notify();
+                    });
+                }),
+                on_move: Rc::new(move |position, pressed, _window, cx| {
+                    let _ = on_move.update(cx, |this, cx| {
+                        if this.stack.pointer_moved(position, pressed) {
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_release: Rc::new(move |position, _window, cx| {
+                    let _ = on_release.update(cx, |this, cx| this.stack_released(position, cx));
+                }),
+                on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
+                    let _ = on_scroll.update(cx, |this, cx| {
+                        if zooms {
+                            this.stack.zoom_by((dy * 0.0035).clamp(-0.18, 0.18), false);
+                        } else {
+                            this.stack.pan_by(dx, dy);
+                        }
+                        cx.notify();
+                    });
+                }),
+            },
+        }))
+        .into_any_element()
 }
 
 /// Below this window width the Welcome building hides and the text centers.
@@ -6830,5 +7113,11 @@ mod tests {
             camera.zoom_by(-0.18);
         }
         assert_eq!(camera.zoom, CameraState::MIN_ZOOM);
+    }
+
+    #[test]
+    fn stack_state_place_of_returns_none_before_first_paint() {
+        let stack = StackState::new(crate::canvas::stack::StackSettings::from_env());
+        assert!(stack.place_of("src/main.rs").is_none());
     }
 }

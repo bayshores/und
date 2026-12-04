@@ -258,6 +258,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
     } = actions;
     div()
         .id("parts-picture")
+        .debug_selector(|| "canvas-mode-parts".to_string())
         .relative()
         .flex_1()
         .min_w_0()

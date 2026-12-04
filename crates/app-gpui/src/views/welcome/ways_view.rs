@@ -848,23 +848,17 @@ fn changed_on_picture(
     let scene = &picture.scene;
     let mut out: Vec<Changed> = Vec::new();
     for path in files {
-        let slab = picture
-            .words
-            .file_ids
-            .iter()
-            .enumerate()
-            .find_map(|(ground, ids)| {
-                let slab = ids.iter().position(|id| id == path)?;
-                Some(und_core::layout_parts::SlabRef { ground, slab })
+        let found = crate::canvas::parts::focus_target_for_file(scene, &picture.words, index, path)
+            .map(|target| match target {
+                crate::canvas::parts::FocusTarget::Block(b) => {
+                    Changed::Slab(und_core::layout_parts::SlabRef {
+                        ground: b.ground,
+                        slab: b.slab,
+                    })
+                }
+                crate::canvas::parts::FocusTarget::Slab(s) => Changed::Slab(s),
+                crate::canvas::parts::FocusTarget::Ground(g) => Changed::Ground(g),
             });
-        let found = match slab {
-            Some(slab) => Some(Changed::Slab(slab)),
-            None => index
-                .node_index(path)
-                .and_then(|file| index.part_number_of(file))
-                .and_then(|part| scene.grounds.iter().position(|ground| ground.part == part))
-                .map(Changed::Ground),
-        };
         if let Some(found) = found.filter(|found| !out.contains(found)) {
             out.push(found);
         }
