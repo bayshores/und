@@ -137,13 +137,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Universal macOS .dmg built on Apple Silicon (arm64) runner.
-          # `macos-latest`, like the other Mac jobs here: a runner with a
-          # fixed macOS version is retired by GitHub after a while, and
-          # then the job is cancelled without a build (issue #107).
-          - { os: macos-latest, formats: dmg, target_args: "--target universal-apple-darwin" }
-          - { os: ubuntu-latest, formats: "deb,appimage", target_args: "" }
-          - { os: windows-latest, formats: wix, target_args: "" }
+          - { os: ubuntu-latest, formats: "deb,appimage" }
+          - { os: windows-latest, formats: wix }
     steps:
       - uses: actions/checkout@v4
       - name: Install GPUI system libraries (Linux)
@@ -167,29 +162,23 @@ jobs:
             dpkg-dev \
             file
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       # Dedicated per-OS cache key keeps this job separate from ci.yml's
-      # gpui-ci cache and from the CLI release jobs.
+      # gpui-ci cache and from the CLI and macOS release jobs.
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpui-release-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Pinned prebuilt cargo-packager binary. On macOS (Apple Silicon),
-      # confirm with `file` that the installed tool is native arm64 so it
-      # never runs through Rosetta (see AGENTS.md "Tools on the macOS runner").
+      # Pinned prebuilt cargo-packager binary; only needed when packaging.
       - uses: taiki-e/install-action@v2
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           tool: cargo-packager@0.11.8
       - name: Verify cargo-packager architecture
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           tool_path=$(command -v cargo-packager)
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            info=$(file "$tool_path")
-            echo "$info"
-            echo "$info" | grep -q "arm64" || { echo "Expected arm64 cargo-packager binary on macOS runner"; exit 1; }
-          elif [ "${{ runner.os }}" = "Linux" ]; then
+          if [ "${{ runner.os }}" = "Linux" ]; then
             file "$tool_path"
           else
             cargo packager --version
@@ -234,70 +223,17 @@ jobs:
           LIST
           ls -l "$dir"
           "$dir/linuxdeploy-plugin-appimage.AppImage" --appimage-extract-and-run --plugin-version || true
-      - name: Build universal GPUI binary (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          cargo build --release -p und-app-gpui --target aarch64-apple-darwin
-          cargo build --release -p und-app-gpui --target x86_64-apple-darwin
-          # The joined program goes to target/release: that is the folder
-          # Packager.toml names, and the packaging tool takes the folder
-          # from that file only, never from the command line.
-          mkdir -p target/release
-          lipo -create \
-            target/aarch64-apple-darwin/release/und-gpui \
-            target/x86_64-apple-darwin/release/und-gpui \
-            -output target/release/und-gpui
-          file target/release/und-gpui
       - name: Build GPUI binary (Linux and Windows)
-        if: runner.os != 'macOS'
         run: cargo build --release -p und-app-gpui
-      # The packaging tool signs the app only when the name of the
-      # certificate stands in Packager.toml. It does not read it from an
-      # environment variable (issue #117). The name is a secret, so it is
-      # written into the file here and never printed.
-      - name: Set the signing identity, if the secrets are set (macOS)
-        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/') || inputs.sign)
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
-            echo "No signing secrets are set: the app stays unsigned."
-            exit 0
-          fi
-          python3 - <<'EOF'
-          import os
-          path = "crates/app-gpui/Packager.toml"
-          text = open(path).read()
-          assert text.count("[macos]\n") == 1, "Packager.toml needs one [macos] section"
-          identity = os.environ["APPLE_SIGNING_IDENTITY"].replace("\\", "\\\\").replace('"', '\\"')
-          text = text.replace("[macos]\n", f'[macos]\nsigning-identity = "{identity}"\n')
-          open(path, "w").write(text)
-          EOF
-          echo "SIGN_MAC_APP=1" >> "$GITHUB_ENV"
       # On main, a run only compiles the program and fills the build cache.
-      # A tag makes the installers and signs them. A run started by hand
-      # makes the installers too, unsigned and unpublished: that is how to
-      # test the packaging before a tag.
+      # A tag makes the installers. A run started by hand makes the installers
+      # too, unpublished: that is how to test the packaging before a tag.
       - name: Package GPUI installers
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         working-directory: crates/app-gpui
         # `--config` is needed: without it the tool skips a settings file
         # it cannot read and only says that it found none.
-        #
-        # The certificate and the Apple account are only handed over when
-        # the app is signed. With the account the tool has Apple check the
-        # app and staples the ticket to und.app before it goes into the
-        # disk image, so the app shows as notarized even offline once it
-        # is copied out of the disk image (issue #487). The next step has
-        # Apple check the disk image too, and staples it.
-        env:
-          APPLE_CERTIFICATE: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_TEAM_ID || '' }}
-        run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} ${{ matrix.target_args }} --out-dir ../../target/gpui-bundle
+        run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} --out-dir ../../target/gpui-bundle
       - name: Collect and name the GPUI installers
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
@@ -315,9 +251,6 @@ jobs:
             cp -p "$found" "$dest"
           }
           case "${{ runner.os }}" in
-            macOS)
-              copy_one "*.dmg" "und-mac.dmg"
-              ;;
             Linux)
               copy_one "*.deb" "und-linux-x64.deb"
               copy_one "*.AppImage" "und-linux-x64.AppImage"
@@ -327,33 +260,6 @@ jobs:
               ;;
           esac
           ls -la gpui-installers
-      - name: Notarize the disk image (macOS)
-        if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          dmg="gpui-installers/und-mac.dmg"
-          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-          xcrun stapler staple "$dmg"
-      # Fails the job when macOS would not open the app without a warning.
-      - name: Check the signature as macOS does
-        if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
-        run: |
-          dmg="gpui-installers/und-mac.dmg"
-          xcrun stapler validate "$dmg"
-          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-          mount=$(mktemp -d)
-          # The disk image shows the license and asks for a "Y" before it
-          # opens, so one is typed for it.
-          yes | PAGER=cat hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount" > /dev/null
-          app=$(find "$mount" -maxdepth 1 -name "*.app" | head -n 1)
-          # The app carries its own ticket, not only the disk image.
-          xcrun stapler validate "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          spctl --assess --type execute --verbose=2 "$app"
-          hdiutil detach "$mount"
       # The Linux and Windows installers are installed once, so a package
       # that cannot be installed never reaches a release. The app itself
       # is not opened: these computers have no screen.
@@ -386,18 +292,225 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # macOS ships a universal binary (Apple Silicon + Intel). Compiling both
+  # targets back-to-back in one job took ~9m18s even with a warm cache, over
+  # the 6-minute release budget. Each target compiles in parallel here with
+  # its own cache, then `app-gpui-mac-package` joins them with `lipo` and
+  # packages, signs and notarizes `und-mac.dmg`.
+  app-gpui-mac-build:
+    name: GPUI desktop app (macos-${{ matrix.arch }})
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `macos-latest`, like the other Mac jobs here: a runner with a
+          # fixed macOS version is retired by GitHub after a while, and
+          # then the job is cancelled without a build (issue #107).
+          - { arch: arm64, target: aarch64-apple-darwin }
+          - { arch: x64, target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Dedicated per-target cache key keeps arm64 and x64 separate from
+      # each other, from ci.yml's gpui-ci cache, and from the CLI release
+      # jobs. Tags never save a cache because a tag cache can only be read
+      # by that tag; main pushes and manual branch dry-runs save to warm
+      # subsequent runs.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpui-release-macos-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) }}
+      - name: Build GPUI binary (${{ matrix.target }})
+        run: |
+          cargo build --release -p und-app-gpui --target ${{ matrix.target }}
+          file "target/${{ matrix.target }}/release/und-gpui"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        with:
+          name: gpui-mac-bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/und-gpui
+          if-no-files-found: error
+          retention-days: 1
+
+  app-gpui-mac-package:
+    name: GPUI desktop app (macos-package)
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [app-gpui-mac-build]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned prebuilt cargo-packager binary. On macOS (Apple Silicon),
+      # confirm with `file` that the installed tool is native arm64 so it
+      # never runs through Rosetta (see AGENTS.md "Tools on the macOS runner").
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@0.11.8
+      - name: Verify cargo-packager architecture
+        shell: bash
+        run: |
+          tool_path=$(command -v cargo-packager)
+          info=$(file "$tool_path")
+          echo "$info"
+          echo "$info" | grep -q "arm64" || { echo "Expected arm64 cargo-packager binary on macOS runner"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-mac-bin-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-mac-bin-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Join universal GPUI binary (macOS)
+        run: |
+          chmod +x \
+            target/aarch64-apple-darwin/release/und-gpui \
+            target/x86_64-apple-darwin/release/und-gpui
+          # The joined program goes to target/release: that is the folder
+          # Packager.toml names, and the packaging tool takes the folder
+          # from that file only, never from the command line.
+          mkdir -p target/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/und-gpui \
+            target/x86_64-apple-darwin/release/und-gpui \
+            -output target/release/und-gpui
+          chmod +x target/release/und-gpui
+          file target/release/und-gpui
+          info=$(lipo -info target/release/und-gpui)
+          echo "$info"
+          echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
+            echo "Expected universal binary with arm64 and x86_64" >&2
+            exit 1
+          }
+      # The packaging tool signs the app only when the name of the
+      # certificate stands in Packager.toml. It does not read it from an
+      # environment variable (issue #117). The name is a secret, so it is
+      # written into the file here and never printed.
+      - name: Set the signing identity, if the secrets are set (macOS)
+        if: startsWith(github.ref, 'refs/tags/') || inputs.sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "No signing secrets are set: the app stays unsigned."
+            exit 0
+          fi
+          python3 - <<'EOF'
+          import os
+          path = "crates/app-gpui/Packager.toml"
+          text = open(path).read()
+          assert text.count("[macos]\n") == 1, "Packager.toml needs one [macos] section"
+          identity = os.environ["APPLE_SIGNING_IDENTITY"].replace("\\", "\\\\").replace('"', '\\"')
+          text = text.replace("[macos]\n", f'[macos]\nsigning-identity = "{identity}"\n')
+          open(path, "w").write(text)
+          EOF
+          echo "SIGN_MAC_APP=1" >> "$GITHUB_ENV"
+      - name: Package GPUI installer (macOS)
+        working-directory: crates/app-gpui
+        # `--config` is needed: without it the tool skips a settings file
+        # it cannot read and only says that it found none.
+        #
+        # The certificate and the Apple account are only handed over when
+        # the app is signed. With the account the tool has Apple check the
+        # app and staples the ticket to und.app before it goes into the
+        # disk image, so the app shows as notarized even offline once it
+        # is copied out of the disk image (issue #487). The next step has
+        # Apple check the disk image too, and staples it.
+        env:
+          APPLE_CERTIFICATE: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_TEAM_ID || '' }}
+        run: cargo packager --release --config Packager.toml --formats dmg --target universal-apple-darwin --out-dir ../../target/gpui-bundle
+      - name: Collect and name the GPUI installer (macOS)
+        shell: bash
+        run: |
+          mkdir -p gpui-installers
+          found=$(find target/gpui-bundle -type f -name "*.dmg" | head -n 1)
+          if [ -z "$found" ]; then
+            echo "Expected installer matching *.dmg in target/gpui-bundle" >&2
+            ls -laR target/gpui-bundle
+            exit 1
+          fi
+          cp -p "$found" "gpui-installers/und-mac.dmg"
+          ls -la gpui-installers
+      - name: Notarize the disk image (macOS)
+        if: env.SIGN_MAC_APP == '1'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          dmg="gpui-installers/und-mac.dmg"
+          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$dmg"
+      # Confirms the packaged app is universal (arm64 + x86_64) and, when
+      # signed, fails the job if macOS would not open it without a warning.
+      - name: Check the signature as macOS does
+        run: |
+          dmg="gpui-installers/und-mac.dmg"
+          if [ "${SIGN_MAC_APP:-}" = "1" ]; then
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          fi
+          mount=$(mktemp -d)
+          trap 'hdiutil detach "$mount" 2>/dev/null || true' EXIT
+          # The disk image shows the license and asks for a "Y" before it
+          # opens, so one is typed for it.
+          yes | PAGER=cat hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount" > /dev/null
+          app=$(find "$mount" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$app" ]; then
+            echo "Expected .app bundle inside $dmg" >&2
+            ls -la "$mount"
+            exit 1
+          fi
+          info=$(lipo -info "$app/Contents/MacOS/und-gpui")
+          echo "$info"
+          echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
+            echo "Expected universal app binary with arm64 and x86_64" >&2
+            exit 1
+          }
+          if [ "${SIGN_MAC_APP:-}" = "1" ]; then
+            # The app carries its own ticket, not only the disk image.
+            xcrun stapler validate "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            spctl --assess --type execute --verbose=2 "$app"
+          fi
+      # A run started by hand keeps the installer for 3 days, so that a
+      # person can download it and open it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-gpui-macos-latest
+          path: gpui-installers/*
+          if-no-files-found: error
+          retention-days: 3
+
   publish:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, app-gpui]
+    needs: [cli, app-gpui, app-gpui-mac-package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: docs/releases
+      # Download only the final CLI binaries and installers, skipping the
+      # intermediate macOS build artifacts (`gpui-mac-bin-*`).
       - uses: actions/download-artifact@v4
         with:
+          pattern: und-cli-*
+          path: files
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-gpui-*
           path: files
           merge-multiple: true
       - name: Write the checksums
