@@ -235,10 +235,18 @@ fn render_brand_row(
 ) -> AnyElement {
     let brand = row.brand;
     let logo = render_agent_logo_static(brand, row.state, theme, 18.0, window, cx);
-    let action_label = if row.is_selected {
+    let live_mcp_active = !row.can_run_in_app
+        && matches!(
+            row.state,
+            AgentBadgeState::Connected | AgentBadgeState::Working
+        );
+    let highlighted = row.is_selected || live_mcp_active;
+    let action_label = if highlighted {
         "Active"
     } else if row.installed && row.can_run_in_app {
         "Use"
+    } else if !row.can_run_in_app && row.mcp_configured {
+        "MCP"
     } else {
         "Set up"
     };
@@ -257,8 +265,8 @@ fn render_brand_row(
         .font_weight(FontWeight::NORMAL)
         .text_color(rgb(theme.text_primary))
         .shadow(popover.ring(&Pick::AgentBrand(brand), theme))
-        .when(row.is_selected, |el| el.bg(rgba(theme.control_active_bg)))
-        .when(!row.is_selected, |el| {
+        .when(highlighted, |el| el.bg(rgba(theme.control_active_bg)))
+        .when(!highlighted, |el| {
             el.border_1()
                 .border_color(rgba(theme.border_subtle))
                 .hover(|s| s.bg(rgba(theme.control_hover_bg)))

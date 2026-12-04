@@ -21,6 +21,9 @@ use gpui::{
 };
 use image::imageops::FilterType;
 use image::{Frame, ImageBuffer, Rgba, RgbaImage};
+use und_core::agent_status::{
+    self, AgentBrand as CoreAgentBrand, AgentConnectionState, LiveMcpSession, McpConfigured,
+};
 use und_core::agents::Found;
 
 use crate::assets::{
@@ -82,6 +85,25 @@ impl AgentBrand {
     /// Whether `und` can invoke this agent directly in-app (`und_core::agents::KNOWN`).
     pub fn can_run_in_app(self) -> bool {
         matches!(self, Self::Claude | Self::Codex)
+    }
+
+    /// Converts this UI brand to the corresponding [`und_core::agent_status::AgentBrand`].
+    pub fn to_core(self) -> CoreAgentBrand {
+        match self {
+            Self::Claude => CoreAgentBrand::Claude,
+            Self::Codex => CoreAgentBrand::Codex,
+            Self::Antigravity => CoreAgentBrand::Antigravity,
+        }
+    }
+
+    /// Maps an [`und_core::agent_status::AgentBrand`] into a known UI brand.
+    pub fn from_core(brand: &CoreAgentBrand) -> Option<Self> {
+        match brand {
+            CoreAgentBrand::Claude => Some(Self::Claude),
+            CoreAgentBrand::Codex => Some(Self::Codex),
+            CoreAgentBrand::Antigravity => Some(Self::Antigravity),
+            CoreAgentBrand::Custom(name) => Self::from_id(name),
+        }
     }
 
     /// Maps an agent ID, CLI binary name, or MCP client name to a brand.
@@ -184,19 +206,27 @@ impl AgentSnapshot {
     }
 }
 
+/// Inputs used by [`resolve_agent_snapshot`] to combine settings, local CLI
+/// detection, read-only MCP config checks, live MCP sessions, and in-app work.
+#[derive(Debug, Clone, Default)]
+pub struct AgentStatusInputs<'a> {
+    pub found: Option<&'a [Found]>,
+    pub antigravity_installed: bool,
+    pub mcp_configured: McpConfigured,
+    pub live_sessions: &'a [LiveMcpSession],
+    pub in_app_working: bool,
+    pub recent_trail_active: bool,
+    pub trail_connected_recently: bool,
+}
+
 /// Pure snapshot resolver combining `AppSettings`, detected `FoundAgents`,
+/// Antigravity CLI detection, read-only MCP config status, live MCP leases,
 /// in-app explain/change work, and live `AgentTrail` activity.
-///
-/// Kept side-effect-free so the integrator can feed `und_core::agent_status`
-/// live MCP leases, MCP config checks, and `agy` detection directly into it.
 pub fn resolve_agent_snapshot(
     settings: &AppSettings,
-    found: Option<&[Found]>,
-    in_app_working: bool,
-    recent_trail_active: bool,
-    trail_connected_recently: bool,
+    inputs: &AgentStatusInputs<'_>,
 ) -> AgentSnapshot {
-    let found_slice = found.unwrap_or(&[]);
+    let found_slice = inputs.found.unwrap_or(&[]);
     let is_off = matches!(settings.agent, AgentChoice::Off);
     let custom_command = match &settings.agent {
         AgentChoice::Command(words) => words.first().map(|program| {
@@ -232,25 +262,100 @@ pub fn resolve_agent_snapshot(
             }),
     };
 
-    let active_brand = selected_brand.unwrap_or(AgentBrand::Claude);
+    // Live MCP sessions are pre-sorted with project matches and actively
+    // working sessions first.
+    let live_project_brand = inputs
+        .live_sessions
+        .iter()
+        .find(|session| session.project_match)
+        .and_then(|session| AgentBrand::from_core(&session.brand));
+    let live_any_brand = inputs
+        .live_sessions
+        .iter()
+        .find_map(|session| AgentBrand::from_core(&session.brand));
+    let selected_has_live = selected_brand.is_some_and(|brand| {
+        inputs
+            .live_sessions
+            .iter()
+            .any(|session| AgentBrand::from_core(&session.brand) == Some(brand))
+    });
+
+    let first_ready_brand = AgentBrand::ALL.into_iter().find(|&brand| {
+        let installed = match brand {
+            AgentBrand::Antigravity => inputs.antigravity_installed,
+            AgentBrand::Claude | AgentBrand::Codex => found_slice
+                .iter()
+                .any(|f| AgentBrand::from_id(f.agent.id) == Some(brand)),
+        };
+        installed || inputs.mcp_configured.is_configured(&brand.to_core())
+    });
+
+    let active_brand = if is_off {
+        selected_brand.unwrap_or(AgentBrand::Claude)
+    } else if inputs.in_app_working {
+        selected_brand
+            .or(live_project_brand)
+            .or(live_any_brand)
+            .unwrap_or(AgentBrand::Claude)
+    } else if selected_has_live {
+        selected_brand.unwrap_or(AgentBrand::Claude)
+    } else if let Some(brand) = live_project_brand {
+        brand
+    } else if matches!(settings.agent, AgentChoice::Auto) {
+        live_any_brand
+            .or(selected_brand)
+            .or(first_ready_brand)
+            .unwrap_or(AgentBrand::Claude)
+    } else {
+        selected_brand
+            .or(live_any_brand)
+            .or(first_ready_brand)
+            .unwrap_or(AgentBrand::Claude)
+    };
+
     let mut rows = Vec::with_capacity(AgentBrand::ALL.len());
 
     for brand in AgentBrand::ALL {
         let matched = found_slice
             .iter()
             .find(|f| AgentBrand::from_id(f.agent.id) == Some(brand));
-        let installed = matched.is_some();
+        let installed = match brand {
+            AgentBrand::Antigravity => inputs.antigravity_installed,
+            AgentBrand::Claude | AgentBrand::Codex => matched.is_some(),
+        };
+        let mcp_configured = inputs.mcp_configured.is_configured(&brand.to_core());
         let version = matched.and_then(|f| f.version.clone());
         let is_selected = !is_off && custom_command.is_none() && selected_brand == Some(brand);
         let is_active_brand = !is_off && brand == active_brand;
 
+        let core_state = agent_status::brand_connection_state(
+            brand.to_core(),
+            inputs.live_sessions,
+            installed,
+            mcp_configured,
+        );
+
         let state = if is_off {
             AgentBadgeState::Disconnected
-        } else if is_active_brand && (in_app_working || recent_trail_active) {
+        } else if matches!(
+            core_state,
+            AgentConnectionState::ConnectedLive {
+                working_now: true,
+                ..
+            }
+        ) || (is_active_brand && (inputs.in_app_working || inputs.recent_trail_active))
+        {
             AgentBadgeState::Working
-        } else if is_active_brand && trail_connected_recently {
+        } else if matches!(
+            core_state,
+            AgentConnectionState::ConnectedLive {
+                working_now: false,
+                ..
+            }
+        ) || (is_active_brand && inputs.trail_connected_recently)
+        {
             AgentBadgeState::Connected
-        } else if installed {
+        } else if matches!(core_state, AgentConnectionState::Ready { .. }) {
             AgentBadgeState::Ready
         } else {
             AgentBadgeState::Disconnected
@@ -260,24 +365,29 @@ pub fn resolve_agent_snapshot(
             brand,
             state,
             installed,
-            mcp_configured: false,
+            mcp_configured,
             is_selected,
             version,
             can_run_in_app: brand.can_run_in_app(),
         });
     }
 
+    let active_row_state = rows
+        .iter()
+        .find(|row| row.brand == active_brand)
+        .map(|row| row.state)
+        .unwrap_or(AgentBadgeState::Disconnected);
+
     let active_state = if is_off {
         AgentBadgeState::Disconnected
-    } else if in_app_working || recent_trail_active {
-        AgentBadgeState::Working
-    } else if trail_connected_recently {
-        AgentBadgeState::Connected
-    } else if custom_command.is_some()
-        || rows
-            .iter()
-            .any(|row| row.brand == active_brand && row.installed)
+    } else if active_row_state == AgentBadgeState::Working
+        || inputs.in_app_working
+        || inputs.recent_trail_active
     {
+        AgentBadgeState::Working
+    } else if active_row_state == AgentBadgeState::Connected || inputs.trail_connected_recently {
+        AgentBadgeState::Connected
+    } else if custom_command.is_some() || active_row_state == AgentBadgeState::Ready {
         AgentBadgeState::Ready
     } else {
         AgentBadgeState::Disconnected
@@ -807,16 +917,22 @@ mod tests {
         };
         let settings = AppSettings::default();
 
-        let empty = resolve_agent_snapshot(&settings, Some(&[]), false, false, false);
+        let empty = resolve_agent_snapshot(
+            &settings,
+            &AgentStatusInputs {
+                found: Some(&[]),
+                ..Default::default()
+            },
+        );
         assert_eq!(empty.active_state, AgentBadgeState::Disconnected);
         assert_eq!(empty.hover_label(), "not connected");
 
         let ready = resolve_agent_snapshot(
             &settings,
-            Some(std::slice::from_ref(&claude)),
-            false,
-            false,
-            false,
+            &AgentStatusInputs {
+                found: Some(std::slice::from_ref(&claude)),
+                ..Default::default()
+            },
         );
         assert_eq!(ready.active_brand, AgentBrand::Claude);
         assert_eq!(ready.active_state, AgentBadgeState::Ready);
@@ -824,20 +940,22 @@ mod tests {
 
         let connected = resolve_agent_snapshot(
             &settings,
-            Some(std::slice::from_ref(&claude)),
-            false,
-            false,
-            true,
+            &AgentStatusInputs {
+                found: Some(std::slice::from_ref(&claude)),
+                trail_connected_recently: true,
+                ..Default::default()
+            },
         );
         assert_eq!(connected.active_state, AgentBadgeState::Connected);
         assert_eq!(connected.hover_label(), "claude code · connected");
 
         let working = resolve_agent_snapshot(
             &settings,
-            Some(std::slice::from_ref(&claude)),
-            true,
-            false,
-            false,
+            &AgentStatusInputs {
+                found: Some(std::slice::from_ref(&claude)),
+                in_app_working: true,
+                ..Default::default()
+            },
         );
         assert_eq!(working.active_state, AgentBadgeState::Working);
         assert_eq!(working.hover_label(), "claude code · working");
@@ -846,9 +964,96 @@ mod tests {
             agent: AgentChoice::Off,
             ..AppSettings::default()
         };
-        let off = resolve_agent_snapshot(&off_settings, Some(&[claude]), true, true, true);
+        let off = resolve_agent_snapshot(
+            &off_settings,
+            &AgentStatusInputs {
+                found: Some(&[claude]),
+                in_app_working: true,
+                recent_trail_active: true,
+                trail_connected_recently: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(off.active_state, AgentBadgeState::Disconnected);
         assert_eq!(off.hover_label(), "not connected");
+    }
+
+    #[test]
+    fn resolve_agent_snapshot_reflects_live_mcp_sessions_config_and_antigravity() {
+        let settings = AppSettings::default();
+        let claude = Found {
+            agent: known("claude").unwrap(),
+            path: PathBuf::from("/usr/local/bin/claude"),
+            version: Some("1.0.0".to_string()),
+        };
+
+        // Antigravity CLI installed with MCP configured becomes Ready even when
+        // neither Claude nor Codex is installed.
+        let agy_ready = resolve_agent_snapshot(
+            &settings,
+            &AgentStatusInputs {
+                found: Some(&[]),
+                antigravity_installed: true,
+                mcp_configured: McpConfigured {
+                    claude: false,
+                    codex: false,
+                    antigravity: true,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(agy_ready.active_brand, AgentBrand::Antigravity);
+        assert_eq!(agy_ready.active_state, AgentBadgeState::Ready);
+        let agy_row = agy_ready
+            .rows
+            .iter()
+            .find(|r| r.brand == AgentBrand::Antigravity)
+            .unwrap();
+        assert!(agy_row.installed);
+        assert!(agy_row.mcp_configured);
+        assert_eq!(agy_row.state, AgentBadgeState::Ready);
+
+        // Live project-matched Antigravity MCP session takes top-bar precedence
+        // over an idle installed Claude CLI and surfaces Connected vs Working.
+        let live_connected = LiveMcpSession {
+            session: agent_status::McpSession {
+                pid: 4242,
+                started_ms: 1_000,
+                last_seen_ms: 1_000,
+                client_name: "antigravity".to_string(),
+                project_root: "/tmp/repo".to_string(),
+            },
+            brand: CoreAgentBrand::Antigravity,
+            project_match: true,
+            working_now: false,
+        };
+        let connected = resolve_agent_snapshot(
+            &settings,
+            &AgentStatusInputs {
+                found: Some(std::slice::from_ref(&claude)),
+                antigravity_installed: true,
+                live_sessions: std::slice::from_ref(&live_connected),
+                ..Default::default()
+            },
+        );
+        assert_eq!(connected.active_brand, AgentBrand::Antigravity);
+        assert_eq!(connected.active_state, AgentBadgeState::Connected);
+        assert_eq!(connected.hover_label(), "antigravity · connected");
+
+        let mut live_working = live_connected;
+        live_working.working_now = true;
+        let working = resolve_agent_snapshot(
+            &settings,
+            &AgentStatusInputs {
+                found: Some(std::slice::from_ref(&claude)),
+                antigravity_installed: true,
+                live_sessions: &[live_working],
+                ..Default::default()
+            },
+        );
+        assert_eq!(working.active_brand, AgentBrand::Antigravity);
+        assert_eq!(working.active_state, AgentBadgeState::Working);
+        assert_eq!(working.hover_label(), "antigravity · working");
     }
 
     #[test]

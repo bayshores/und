@@ -9,9 +9,11 @@
 //! a real agent.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{canvas, Global};
+use und_core::agent_status::{self, LiveMcpSession, McpConfigured};
 use und_core::agents::{self, Found};
 
 use super::*;
@@ -30,6 +32,18 @@ use crate::theme::{chosen_agent, AgentChoice, AppSettings, SpendRule};
 pub(crate) struct FoundAgents(pub(crate) Option<Vec<Found>>);
 
 impl Global for FoundAgents {}
+
+/// Non-blocking snapshot of Antigravity CLI presence, read-only MCP config
+/// status, and fallback live MCP sessions (used when no project watch is open).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentEnvironment {
+    pub(crate) antigravity_installed: bool,
+    pub(crate) mcp_configured: McpConfigured,
+    pub(crate) live_sessions: Vec<LiveMcpSession>,
+    pub(crate) project_root: Option<PathBuf>,
+}
+
+impl Global for AgentEnvironment {}
 
 /// Re-entrancy guard ensuring only one background agent detection runs at once.
 static AGENTS_REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -53,15 +67,32 @@ pub(crate) fn look_for_agents(cx: &mut App) {
         return;
     }
     cx.set_global(FoundAgents(None));
+    cx.set_global(AgentEnvironment::default());
     refresh_agents(cx);
 }
 
-/// Re-checks installed coding agents off the main thread without restart.
-/// Guarded by an atomic in-flight flag so overlapping triggers (Settings open,
-/// manual "Check again", window focus regain, CLI install completion) coalesce.
+/// Re-checks installed coding agents, Antigravity CLI, read-only MCP configs,
+/// and live MCP sessions off the main thread without restart.
 pub(crate) fn refresh_agents(cx: &mut App) {
+    let project_root = cx
+        .try_global::<AgentEnvironment>()
+        .and_then(|env| env.project_root.clone());
+    refresh_agents_for_project(project_root, cx);
+}
+
+/// Like [`refresh_agents`], targeting a specific open project root for
+/// project-local `.mcp.json` / `.codex/config.toml` and `project_match` checks.
+pub(crate) fn refresh_agents_for_project(project_root: Option<PathBuf>, cx: &mut App) {
     if !cx.has_global::<FoundAgents>() {
         cx.set_global(FoundAgents(None));
+    }
+    if !cx.has_global::<AgentEnvironment>() {
+        cx.set_global(AgentEnvironment {
+            project_root: project_root.clone(),
+            ..AgentEnvironment::default()
+        });
+    } else {
+        cx.global_mut::<AgentEnvironment>().project_root = project_root.clone();
     }
     // Tests give their own list; they never look on this computer.
     if cfg!(test) {
@@ -73,14 +104,28 @@ pub(crate) fn refresh_agents(cx: &mut App) {
     {
         return;
     }
-    let looking = cx.background_executor().spawn(async {
+    let looking = cx.background_executor().spawn(async move {
         let _guard = RefreshGuard;
-        agents::detect_in(&agents::search_dirs())
+        let found = agents::detect_in(&agents::search_dirs());
+        let antigravity_installed = agent_status::detect_antigravity_cli().is_some();
+        let mcp_configured = agent_status::detect_mcp_configured(project_root.as_deref());
+        let live_sessions =
+            agent_status::read_live_sessions(project_root.as_deref(), agent_status::now_epoch_ms());
+        (
+            found,
+            AgentEnvironment {
+                antigravity_installed,
+                mcp_configured,
+                live_sessions,
+                project_root,
+            },
+        )
     });
     cx.spawn(async move |cx| {
-        let found = looking.await;
+        let (found, env) = looking.await;
         let _ = cx.update(|cx| {
             cx.set_global(FoundAgents(Some(found)));
+            cx.set_global(env);
             cx.refresh_windows();
         });
     })
@@ -91,6 +136,13 @@ pub(crate) fn refresh_agents(cx: &mut App) {
 pub(crate) fn found_agents(cx: &App) -> Option<&[Found]> {
     cx.try_global::<FoundAgents>()
         .and_then(|found| found.0.as_deref())
+}
+
+/// Last background-detected Antigravity CLI, MCP config, and live MCP sessions.
+pub(crate) fn agent_environment(cx: &App) -> AgentEnvironment {
+    cx.try_global::<AgentEnvironment>()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The current choice in words, for the row of the themes panel.

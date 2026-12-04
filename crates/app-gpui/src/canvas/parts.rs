@@ -3801,6 +3801,57 @@ impl PartsState {
     // The keyboard's choice of a block or a bridge
     // -----------------------------------------------------------------
 
+    /// Selects the block belonging to `file_id` on the active Parts picture
+    /// (whether in normal or by-feature view), clearing transient overlays so
+    /// the jumped-to file is focused cleanly on the 3D map.
+    pub fn select_file(&mut self, file_id: &str) -> bool {
+        let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
+            return false;
+        };
+        let (scene, words) = match picture.features.as_ref() {
+            Some(features) if self.shows_by_feature() => (&features.scene, &features.words),
+            _ => (&picture.scene, &picture.words),
+        };
+        let found = words.file_ids.iter().enumerate().find_map(|(g, slabs)| {
+            slabs.iter().enumerate().find_map(|(s, id)| {
+                if id != file_id {
+                    return None;
+                }
+                let slab = scene.grounds.get(g)?.slabs.get(s)?;
+                if slab.blocks.is_empty() {
+                    return None;
+                }
+                let b = slab
+                    .blocks
+                    .iter()
+                    .position(|block| block.node == slab.file)
+                    .unwrap_or(0);
+                Some(BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: b,
+                })
+            })
+        });
+        let Some(block) = found else {
+            return false;
+        };
+        self.follow = None;
+        self.tour = false;
+        self.found = None;
+        self.block_code = None;
+        if self.shows_by_feature() {
+            if let Some(features) = picture.features.as_ref() {
+                self.edit
+                    .select_block(&features.scene, &features.said, block);
+            }
+            self.selected = None;
+        } else {
+            self.selected = Some(Target::Block(block));
+        }
+        true
+    }
+
     /// The arrow keys: `dx` along a slab, `dy` from slab to slab, the
     /// slabs of the web app first, then those across the gap. With
     /// nothing chosen, the block where the web app starts is chosen.

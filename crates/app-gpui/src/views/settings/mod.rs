@@ -26,7 +26,9 @@ use crate::theme::{
 use crate::theme_import;
 use crate::updates::center::{self, UpdateCenter};
 use crate::updates::Choice;
-use crate::views::agent_logo::{resolve_agent_snapshot, AgentBrand, AgentSnapshot};
+use crate::views::agent_logo::{
+    resolve_agent_snapshot, AgentBadgeState, AgentBrand, AgentSnapshot, AgentStatusInputs,
+};
 use crate::views::welcome::agent_view;
 
 /// Swatches per row in the Themes section grid.
@@ -215,7 +217,17 @@ impl SettingsPopover {
         }
         let settings = &cx.global::<ThemeStore>().settings;
         let found = agent_view::found_agents(cx);
-        resolve_agent_snapshot(settings, found, false, false, false)
+        let env = agent_view::agent_environment(cx);
+        resolve_agent_snapshot(
+            settings,
+            &AgentStatusInputs {
+                found,
+                antigravity_installed: env.antigravity_installed,
+                mcp_configured: env.mcp_configured,
+                live_sessions: &env.live_sessions,
+                ..Default::default()
+            },
+        )
     }
 
     /// Every keyboard-navigable choice in the active section, row by row,
@@ -488,12 +500,26 @@ impl SettingsPopover {
         }
 
         sound::play(Moment::Press);
+        let mcp_configured = row.is_some_and(|r| r.mcp_configured);
+        let live_connected = row.is_some_and(|r| {
+            matches!(
+                r.state,
+                AgentBadgeState::Connected | AgentBadgeState::Working
+            )
+        });
         self.agent_note = Some(match brand {
             AgentBrand::Claude => {
                 "install Claude Code and run `und mcp`, then click Check again".to_string()
             }
             AgentBrand::Codex => {
                 "install Codex CLI and add `und mcp` in ~/.codex/config.toml, then Check again"
+                    .to_string()
+            }
+            AgentBrand::Antigravity if live_connected => {
+                "Antigravity is connected to und over MCP right now".to_string()
+            }
+            AgentBrand::Antigravity if mcp_configured => {
+                "Antigravity has und MCP configured — open it in this project to connect"
                     .to_string()
             }
             AgentBrand::Antigravity => {

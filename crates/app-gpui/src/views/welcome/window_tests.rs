@@ -10623,3 +10623,113 @@ fn quiz_marks_highlights_correct_answer_block_not_wrong_guess(cx: &mut TestAppCo
         );
     });
 }
+
+#[gpui::test]
+fn live_mcp_session_and_antigravity_env_update_top_bar_and_settings(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("mcp-live-bridge");
+    let (window, cx) = open_window(&project, false, cx);
+
+    // 1. Antigravity CLI + MCP config present -> Ready even with no Claude/Codex.
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        cx.set_global(agent_view::AgentEnvironment {
+            antigravity_installed: true,
+            mcp_configured: und_core::agent_status::McpConfigured {
+                claude: false,
+                codex: false,
+                antigravity: true,
+            },
+            live_sessions: Vec::new(),
+            project_root: Some(project.root.clone()),
+        });
+    });
+    step(cx);
+    let snap = window.read_with(cx, |w, cx| w.agent_snapshot(cx));
+    assert_eq!(
+        snap.active_brand,
+        crate::views::agent_logo::AgentBrand::Antigravity
+    );
+    assert_eq!(snap.active_state, AgentBadgeState::Ready);
+
+    // 2. Live MCP session for this project transitions to Connected, then Working.
+    let mut live = und_core::agent_status::LiveMcpSession {
+        session: und_core::agent_status::McpSession {
+            pid: std::process::id(),
+            started_ms: 1_000,
+            last_seen_ms: 1_000,
+            client_name: "antigravity".to_string(),
+            project_root: project.root.to_string_lossy().into_owned(),
+        },
+        brand: und_core::agent_status::AgentBrand::Antigravity,
+        project_match: true,
+        working_now: false,
+    };
+    window.update(cx, |w, cx| {
+        w.live_mcp_sessions = vec![live.clone()];
+        cx.notify();
+    });
+    step(cx);
+    let snap = window.read_with(cx, |w, cx| w.agent_snapshot(cx));
+    assert_eq!(snap.active_state, AgentBadgeState::Connected);
+    assert_eq!(snap.hover_label(), "antigravity · connected");
+
+    live.working_now = true;
+    window.update(cx, |w, cx| {
+        w.live_mcp_sessions = vec![live];
+        w.open_settings(SettingsSection::Agents, cx);
+    });
+    step(cx);
+    let snap = window.read_with(cx, |w, cx| w.agent_snapshot(cx));
+    assert_eq!(snap.active_state, AgentBadgeState::Working);
+    assert_eq!(snap.hover_label(), "antigravity · working");
+    assert!(
+        cx.debug_bounds("agent-brand-action-antigravity").is_some(),
+        "Antigravity row should render in Settings ai & agents"
+    );
+}
+
+#[gpui::test]
+fn jump_to_file_on_parts_project_focuses_block_and_opens_code_sheet(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("jump-parts-focus");
+    let (window, cx) = open_window(&project, false, cx);
+
+    let file_id = window.read_with(cx, |w, _| {
+        assert!(w.shows_parts(), "webapp fixture should show Parts map");
+        let root = &w.project.as_ref().unwrap().root;
+        let pic = w.parts.picture(root).expect("parts picture");
+        pic.words
+            .file_ids
+            .iter()
+            .flatten()
+            .find(|id| !id.is_empty())
+            .cloned()
+            .expect("at least one file in parts picture")
+    });
+
+    window.update_in(cx, |w, window, cx| {
+        w.select_tab(ActiveTab::Story, cx);
+        w.jump_to_file(file_id.clone(), window, cx);
+    });
+    step(cx);
+
+    window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        assert_eq!(proj.active_tab, ActiveTab::Map);
+        assert_eq!(proj.selected_file_id.as_deref(), Some(file_id.as_str()));
+        assert!(
+            w.parts_code_sheet,
+            "code sheet should open over Parts map after Story file jump"
+        );
+        assert!(
+            matches!(
+                w.parts.selected,
+                Some(crate::canvas::parts_frame::Target::Block(_))
+            ) || w.parts.edit.block.is_some(),
+            "Parts 3D map should focus the jumped-to file's block"
+        );
+    });
+}

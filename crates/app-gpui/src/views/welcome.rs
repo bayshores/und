@@ -51,8 +51,8 @@ use crate::state::{
 };
 use crate::theme::{ExplainProgress, RecentProject, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{
-    resolve_agent_snapshot, AgentBadgeState, AgentSnapshot, SHINE_CONNECTED_CADENCE_MS,
-    SHINE_HOVER_COOLDOWN_MS,
+    resolve_agent_snapshot, AgentBadgeState, AgentSnapshot, AgentStatusInputs,
+    SHINE_CONNECTED_CADENCE_MS, SHINE_HOVER_COOLDOWN_MS,
 };
 use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
@@ -232,6 +232,8 @@ pub struct ShellWindow {
     catch_up: Option<CatchUpRun>,
     /// What a coding agent does in the project right now.
     agent: AgentTrail,
+    /// Verified live `und mcp` sessions observed via mtime-gated polling.
+    live_mcp_sessions: Vec<und_core::agent_status::LiveMcpSession>,
     /// Top-bar agent logo pill hover and metallic-shine cadence state.
     agent_pill_hovered: bool,
     agent_pill_hover_gen: u64,
@@ -396,6 +398,7 @@ impl ShellWindow {
             catch_up_read: false,
             catch_up: None,
             agent: AgentTrail::default(),
+            live_mcp_sessions: Vec::new(),
             agent_pill_hovered: false,
             agent_pill_hover_gen: 0,
             agent_shine_gen: 0,
@@ -539,7 +542,8 @@ impl ShellWindow {
         if active {
             if let Some(away_since) = self.last_window_inactive_at.take() {
                 if crate::clock::since(away_since) >= Duration::from_secs(15) {
-                    agent_view::refresh_agents(cx);
+                    let root = self.project.as_ref().map(|proj| proj.root.clone());
+                    agent_view::refresh_agents_for_project(root, cx);
                 }
             }
         } else {
@@ -550,6 +554,7 @@ impl ShellWindow {
     pub(crate) fn agent_snapshot(&self, cx: &App) -> AgentSnapshot {
         let settings = &cx.global::<ThemeStore>().settings;
         let found = agent_view::found_agents(cx);
+        let env = agent_view::agent_environment(cx);
         let in_app_working = self
             .parts
             .explain
@@ -566,12 +571,22 @@ impl ShellWindow {
             .iter()
             .any(|mark| !matches!(mark.did, AgentDid::Saved));
         let trail_connected_recently = !self.agent.rows(now_ms).is_empty();
+        let live_sessions = if self.project.is_some() {
+            self.live_mcp_sessions.as_slice()
+        } else {
+            env.live_sessions.as_slice()
+        };
         resolve_agent_snapshot(
             settings,
-            found,
-            in_app_working,
-            recent_trail_active,
-            trail_connected_recently,
+            &AgentStatusInputs {
+                found,
+                antigravity_installed: env.antigravity_installed,
+                mcp_configured: env.mcp_configured,
+                live_sessions,
+                in_app_working,
+                recent_trail_active,
+                trail_connected_recently,
+            },
         )
     }
 
@@ -668,7 +683,8 @@ impl ShellWindow {
             panel.set_section(section, cx);
         });
         crate::cli_tool::refresh(cx);
-        agent_view::refresh_agents(cx);
+        let project_root = self.project.as_ref().map(|proj| proj.root.clone());
+        agent_view::refresh_agents_for_project(project_root, cx);
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -1280,6 +1296,8 @@ impl ShellWindow {
                         } else if initial_tab == ActiveTab::Changes {
                             view.refresh_changes(None, cx);
                         }
+                        let opened_root = view.project.as_ref().map(|p| p.root.clone());
+                        agent_view::refresh_agents_for_project(opened_root, cx);
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
                     }
@@ -1343,6 +1361,7 @@ impl ShellWindow {
         const STILL_OPEN_MS: i64 = 10_000;
 
         self.agent = AgentTrail::default();
+        self.live_mcp_sessions.clear();
         self.agent_watch_gen = self.agent_watch_gen.wrapping_add(1);
         let watch = self.agent_watch_gen;
         self.stop_agent_watch();
@@ -1375,6 +1394,9 @@ impl ShellWindow {
                 .map(|watch| watch.saved.clone())
                 .unwrap_or_default();
             let mut seen_trail = None;
+            let mut seen_sessions_mtime = None;
+            let mut session_wake_at: Option<i64> = None;
+            let mut had_live_sessions = false;
             let mut after = 0;
             let mut wake_at = None;
             let mut first_look = true;
@@ -1396,28 +1418,62 @@ impl ShellWindow {
                                 let timer = executor.timer(Duration::from_millis(wait as u64));
                                 futures::future::select(timer, woken.next()).await;
                             }
+                            let now = agent::now_ms();
                             let saves = saved.take();
                             let folder_gone = !root.is_dir();
                             let trail_stamp = agent::trail_stamp(&root);
                             let map_stamp = agent::map_stamp(&root);
+                            let sessions_mtime = und_core::agent_status::sessions_dir_mtime();
                             let new_events = first_look || trail_stamp != seen_trail;
+                            let sessions_changed =
+                                first_look || sessions_mtime != seen_sessions_mtime;
+                            let session_working_due = session_wake_at.is_some_and(|at| now >= at);
                             first_look = false;
-                            let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
+                            let due = wake_at.is_some_and(|at: i64| now >= at);
+                            let check_sessions = sessions_changed
+                                || session_working_due
+                                || (due && had_live_sessions);
                             let news = new_events
                                 || map_stamp != seen_map
                                 || !saves.is_empty()
-                                || folder_gone != seen_gone;
+                                || folder_gone != seen_gone
+                                || check_sessions;
                             if news || due || stopped.load(Ordering::Relaxed) {
                                 let events = new_events.then(|| agent::ask_trail(&root, after));
-                                return (events, trail_stamp, map_stamp, saves, folder_gone, woken);
+                                let live_sessions = check_sessions.then(|| {
+                                    und_core::agent_status::read_live_sessions(
+                                        Some(&root),
+                                        und_core::agent_status::now_epoch_ms(),
+                                    )
+                                });
+                                return (
+                                    events,
+                                    trail_stamp,
+                                    map_stamp,
+                                    saves,
+                                    folder_gone,
+                                    live_sessions,
+                                    sessions_mtime,
+                                    woken,
+                                );
                             }
                         }
                     })
                 };
-                let (events, trail_stamp, map_stamp, saves, folder_gone, back) = look.await;
+                let (
+                    events,
+                    trail_stamp,
+                    map_stamp,
+                    saves,
+                    folder_gone,
+                    live_sessions,
+                    sessions_mtime,
+                    back,
+                ) = look.await;
                 woken = back;
                 seen_gone = folder_gone;
                 seen_trail = trail_stamp;
+                seen_sessions_mtime = sessions_mtime;
                 first_look = false;
                 let next = this.update(cx, |view, cx| {
                     if view.agent_watch_gen != watch || view.project.is_none() {
@@ -1439,20 +1495,47 @@ impl ShellWindow {
                     if edited || (map_stamp.is_some() && map_stamp != view.map_stamp) {
                         view.reload_map(edited, cx);
                     }
-                    if view.agent.changed(now, fades) {
+                    let mut notify = view.agent.changed(now, fades);
+                    if let Some(sessions) = live_sessions {
+                        if sessions != view.live_mcp_sessions {
+                            view.live_mcp_sessions = sessions;
+                            notify = true;
+                        }
+                    }
+                    if notify {
                         cx.notify();
                     }
+                    let next_session_wake = view
+                        .live_mcp_sessions
+                        .iter()
+                        .filter(|s| s.working_now)
+                        .map(|s| {
+                            s.session
+                                .last_seen_ms
+                                .saturating_add(und_core::agent_status::WORKING_WINDOW_MS)
+                                .saturating_add(50)
+                        })
+                        .min();
                     let still_open = now + STILL_OPEN_MS;
                     let wake_at = view
                         .agent
                         .next_change(now, fades)
-                        .map_or(still_open, |at| at.min(still_open));
-                    Some((view.agent.last_id, wake_at, view.map_stamp))
+                        .into_iter()
+                        .chain(next_session_wake)
+                        .fold(still_open, i64::min);
+                    Some((
+                        view.agent.last_id,
+                        wake_at,
+                        view.map_stamp,
+                        next_session_wake,
+                        !view.live_mcp_sessions.is_empty(),
+                    ))
                 });
-                let Ok(Some((last_id, at, map))) = next else {
+                let Ok(Some((last_id, at, map, next_session_wake, has_live))) = next else {
                     break;
                 };
-                (after, wake_at, seen_map) = (last_id, Some(at), map);
+                (after, wake_at, seen_map, session_wake_at, had_live_sessions) =
+                    (last_id, Some(at), map, next_session_wake, has_live);
             }
             drop(save_watch);
             if std::env::var_os("UND_WATCH_LOG").is_some() {
@@ -1906,6 +1989,7 @@ impl ShellWindow {
         self.ways_in = None;
         self.make_yours = None;
         self.parts_code_sheet = false;
+        self.live_mcp_sessions.clear();
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -2009,7 +2093,12 @@ impl ShellWindow {
 
         self.search_closing = false;
         self.ways_in = None;
-        self.parts_code_sheet = !missing_in_map && self.shows_parts();
+        let showing_parts = self.shows_parts();
+        self.parts_code_sheet = !missing_in_map && showing_parts;
+        if !missing_in_map && showing_parts {
+            let target_id = selected_after.as_deref().unwrap_or(file_id.as_str());
+            self.parts.select_file(target_id);
+        }
         if self.catch_up.take().is_some() {
             self.stack.look_at(None);
         }
@@ -2523,6 +2612,25 @@ impl ShellWindow {
         if self.agent_escape(cx) || self.make_yours_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
+        // If a docked code sheet was opened over the parts picture (via Find,
+        // Story, Quiz, or Changes), Esc closes that sheet first so one press
+        // returns cleanly to the 3D map.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() && self.parts_code_sheet {
+            if let Some(proj) = self.project.as_mut() {
+                proj.clear_selection();
+            }
+            self.parts.selected = None;
+            self.cached_proof = None;
+            self.expanded_neighbors = None;
+            self.parts_code_sheet = false;
+            sound::play(Moment::View);
+            cx.notify();
+            return;
+        }
         if self.parts_escape(cx) {
             return;
         }
@@ -2535,24 +2643,9 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        // The picture had nothing left to leave. Close a code sheet that was
-        // opened over it (from Find, Story, Quiz, or Changes); otherwise the
-        // building waits behind it and keeps its selection and folders.
-        let on_map = self
-            .project
-            .as_ref()
-            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        // The picture had nothing left to leave: the building waits behind
+        // it and keeps its selection and folders.
         if on_map && self.shows_parts() {
-            if self.parts_code_sheet {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.clear_selection();
-                }
-                self.cached_proof = None;
-                self.expanded_neighbors = None;
-                self.parts_code_sheet = false;
-                sound::play(Moment::View);
-                cx.notify();
-            }
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -4813,7 +4906,8 @@ impl Render for ShellWindow {
             .try_global::<crate::cli_tool::CliToolCenter>()
             .is_some_and(crate::cli_tool::CliToolCenter::working);
         if self.cli_was_working && !cli_working_now {
-            agent_view::refresh_agents(cx);
+            let project_root = self.project.as_ref().map(|proj| proj.root.clone());
+            agent_view::refresh_agents_for_project(project_root, cx);
         }
         self.cli_was_working = cli_working_now;
 
