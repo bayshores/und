@@ -11,6 +11,6 @@ argument-hint: [commit, default HEAD]
    - which files changed, and which functions inside them
    - which files did not change but use that code (these can break)
    - which tests to run (the command prints them)
-3. If the user wants to see it, start `und serve` in the background and tell them to press **Show changes** on the map.
+3. If the user wants to see it, tell them to open the project in the und desktop app and choose the **Changes** tab.
 
 `und diff --json` gives the same facts for a script. If the command says the folder is not a git project or has no commits, pass that message on: there is no earlier version to compare with.

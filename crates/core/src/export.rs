@@ -1,6 +1,5 @@
 //! Ways to take the map out of the program and share it:
 //!
-//! - `bundle`   everything the web UI needs, for one offline HTML file
 //! - `ua_json`  the `knowledge-graph.json` format of Understand-Anything
 //! - `svg`      a picture of the project's parts, for a README
 //! - `mermaid`  the same picture as a diagram GitHub draws by itself
@@ -8,35 +7,13 @@
 //! Nothing here contains the folder the project lives in on this
 //! computer, so an export can be published without showing it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
-use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::model::{Confidence, EdgeKind, NodeKind};
-use crate::rehearse::Question;
-use crate::store::Store;
 use crate::tour::Tour;
-use crate::view::{GraphIndex, NodeDetail, SearchHit, View, ViewNode, ROOT_VIEW};
-
-/// How many Rehearse questions an offline file carries.
-const BUNDLED_QUESTIONS: usize = 40;
-
-/// Everything the web UI asks the server for, worked out ahead of time.
-#[derive(Serialize)]
-pub struct Bundle {
-    pub project: Value,
-    /// The first page: see `overview.rs`.
-    pub overview: crate::overview::Overview,
-    pub views: BTreeMap<String, View>,
-    pub nodes: BTreeMap<String, NodeDetail>,
-    pub search: Vec<SearchHit>,
-    pub tour: Tour,
-    pub questions: Vec<Question>,
-    /// File path -> the parts of its walk-through.
-    pub lessons: BTreeMap<String, Value>,
-}
+use crate::view::{GraphIndex, View, ViewNode, ROOT_VIEW};
 
 /// `2026-11-27T21:05:09Z` for a number of seconds since 1970.
 pub fn iso_utc(seconds: u64) -> String {
@@ -151,74 +128,6 @@ impl GraphIndex {
             key_files,
             files,
         }
-    }
-
-    /// Every view that can be reached from the top one.
-    pub(crate) fn all_views(&self) -> BTreeMap<String, View> {
-        let mut views = BTreeMap::new();
-        let mut todo = VecDeque::from([ROOT_VIEW.to_string()]);
-        while let Some(id) = todo.pop_front() {
-            if views.contains_key(&id) {
-                continue;
-            }
-            let Some(view) = self.view(&id) else { continue };
-            todo.extend(view.nodes.iter().filter_map(|node| node.opens.clone()));
-            views.insert(id, view);
-        }
-        views
-    }
-
-    /// Everything the web UI needs to work without the `und` program.
-    /// `name` is the project's name, `read` gives the text of a file.
-    pub fn bundle(
-        &self,
-        store: &Store,
-        name: &str,
-        read: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Bundle> {
-        let mut nodes = BTreeMap::new();
-        let mut search = Vec::new();
-        for (index, node) in self.nodes.iter().enumerate() {
-            if node.kind == NodeKind::Module {
-                continue;
-            }
-            if let Some(detail) = self.node_detail(&node.id) {
-                nodes.insert(node.id.clone(), detail);
-            }
-            search.push(SearchHit {
-                id: node.id.clone(),
-                name: node.name.clone(),
-                kind: node.kind.as_str(),
-                subkind: node.subkind.clone(),
-                path: node.path.clone(),
-                line: node.start_line,
-                home_view: self.home_view_of(index),
-            });
-        }
-        let mut lessons = BTreeMap::new();
-        for (path, lesson) in store.lessons()? {
-            if let Ok(parts) = serde_json::from_str::<Value>(&lesson) {
-                lessons.insert(path, crate::json_order::sorted(parts));
-            }
-        }
-        Ok(Bundle {
-            project: crate::json_order::sorted(json!({
-                "name": name,
-                // Left empty on purpose: see the note at the top of this file.
-                "root": "",
-                "scanned_at": store.meta("scanned_at")?,
-                "nodes": self.node_count(),
-                "edges": self.edge_count(),
-                "languages": self.languages(),
-            })),
-            overview: self.overview(),
-            views: self.all_views(),
-            nodes,
-            search,
-            tour: self.tour(store.meta("tour")?.as_deref()),
-            questions: self.rehearse(BUNDLED_QUESTIONS, now_seconds(), read),
-            lessons,
-        })
     }
 
     // -----------------------------------------------------------------------

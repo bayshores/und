@@ -53,7 +53,8 @@ pub struct Edits {
     /// The feature that --move moves the function to, by its key.
     #[arg(long, value_name = "KEY", requires = "move_function")]
     pub to: Option<String>,
-    /// Choose how the picture is arranged: strips, islands or building.
+    /// Choose how the map is drawn: strips (rows of features), islands (one
+    /// island per feature) or building (one floor per feature).
     #[arg(
         long,
         value_name = "LOOK",
@@ -268,8 +269,12 @@ pub fn print(db_path: &Path) -> Result<()> {
         lines.push(format!("You chose {} to come first.", shown(lead)));
     }
     match changes.ways {
-        Some(Ways::Lines) => lines.push("You chose to draw the ways as lines.".to_string()),
-        Some(Ways::Off) => lines.push("You chose not to draw the ways as lines.".to_string()),
+        Some(Ways::Lines) => {
+            lines.push("You chose to draw the walk-throughs as lines on the map.".to_string())
+        }
+        Some(Ways::Off) => {
+            lines.push("You chose not to draw the walk-throughs as lines on the map.".to_string())
+        }
         None => {}
     }
     if changes.words != Words::default() {

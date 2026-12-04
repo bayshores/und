@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use und_core::agents::AgentCommand;
 use und_core::explain::{
-    apply_features, apply_way, Job, JobEvent, RunLock, Ways, ALREADY_RUNNING, CHANGED_FILES,
-    MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
+    apply_features, apply_way, continue_estimate, estimate, missing_ways, stopped_missing_ways,
+    Job, JobEvent, RunLock, Ways, ALREADY_RUNNING, CHANGED_FILES, MAP_LOOKS_DIFFERENT,
+    STOPPED_FOR_CHANGED_FILES,
 };
-use und_core::store::Store;
+use und_core::store::{RunOutcome, Store};
 use und_core::trust::NOT_YOURS;
+use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions};
 
 const KEYS: [&str; 3] = [
@@ -1124,4 +1126,346 @@ fn a_recipe_job_asks_nothing_when_it_cannot_ask() {
         .unwrap();
     assert!(report.error.is_some() && report.run == 0);
     assert!(!log.exists(), "no agent was asked");
+}
+
+// ---------------------------------------------------------------------------
+// Continuing a stopped explain job
+// ---------------------------------------------------------------------------
+
+/// Runs `Job::new` and stops it right after task A and `KEYS[0]` store
+/// their answers, leaving `KEYS[1]` and `KEYS[2]` without ways.
+fn stop_after_first_way(name: &str) -> (PathBuf, PathBuf) {
+    let folder = work_folder(name);
+    let project = folder.join("project");
+    let ways = vec![
+        (KEYS[0], vec![Step::Answer]),
+        (KEYS[1], vec![Step::Hang]),
+        (KEYS[2], vec![Step::Hang]),
+    ];
+    let agent = fake_agent(&folder, &[Step::Answer], &ways);
+    let job = Job::new(&project, None, agent, 0);
+    let cancel = AtomicBool::new(false);
+    let report = job
+        .run(&cancel, |event| {
+            if event == JobEvent::WayStored(KEYS[0].into()) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+    assert!(report.stopped);
+    assert_eq!(report.ways, [KEYS[0]]);
+    assert_eq!(stored(&project), (3, 1));
+    assert_eq!(run_row(&project, report.run).1, "stopped");
+    (folder, project)
+}
+
+#[test]
+fn stopping_after_one_way_records_missing_ways_and_continue_ways_finishes_only_the_rest() {
+    let (folder, project) = stop_after_first_way("continue-all");
+
+    // Reopening the store sees the stopped-early state and only the two
+    // features whose ways are still missing, in picture order.
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stopped)
+    );
+    assert_eq!(missing_ways(&store).unwrap(), [KEYS[1], KEYS[2]]);
+    assert_eq!(stopped_missing_ways(&store).unwrap(), [KEYS[1], KEYS[2]]);
+    let full_est = estimate(&index, &store, &project, 1_000).unwrap();
+    let cont_est = continue_estimate(&index, &store, &project, 1_000).unwrap();
+    assert_eq!(cont_est.task_a, 0);
+    assert_eq!(cont_est.features, 2);
+    assert_eq!(cont_est.calls, 2);
+    assert!(!cont_est.assumed);
+    assert!(cont_est.total > 0 && cont_est.total < full_est.total);
+    drop(store);
+
+    // Continue runs task B only for the two missing features; task A and
+    // the already-explained feature are never asked.
+    let log = folder.join("continue-log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Answer]))
+        .collect();
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log.clone(), "task-a"), Step::Answer],
+        &ways,
+    );
+    let mut events = Vec::new();
+    let report = Job::continue_ways(&project, None, agent, cont_est.total)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(
+        sorted(&logged(&log)),
+        sorted(&[KEYS[1].to_string(), KEYS[2].to_string()]),
+        "only the missing features were asked"
+    );
+    assert_eq!(report.features, [KEYS[1], KEYS[2]]);
+    assert_eq!(
+        sorted(&report.ways),
+        sorted(&[KEYS[1].to_string(), KEYS[2].to_string()])
+    );
+    assert_eq!(report.calls, 2);
+    assert!(report.used > 0 && !report.used_exact);
+    assert!(report.failed.is_empty() && report.error.is_none() && !report.stopped);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, JobEvent::FeaturesStored(_))));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        JobEvent::Tokens {
+            estimate,
+            ..
+        } if *estimate == cont_est.total
+    )));
+    for key in [KEYS[1], KEYS[2]] {
+        let read = events
+            .iter()
+            .position(|e| *e == JobEvent::Reading(key.into()));
+        let done = events
+            .iter()
+            .position(|e| *e == JobEvent::WayStored(key.into()));
+        assert!(read.unwrap() < done.unwrap());
+    }
+    assert!(matches!(events.last(), Some(JobEvent::Done(r)) if *r == report));
+    assert_eq!(stored(&project), (3, 3));
+
+    let (finished, outcome, used, exact) = run_row(&project, report.run);
+    assert!(finished);
+    assert_eq!(outcome, "stored");
+    assert_eq!(used, Some(report.used as i64));
+    assert!(!exact);
+
+    // The partial-stopped state is cleared once all missing ways are stored.
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stored)
+    );
+    assert!(missing_ways(&store).unwrap().is_empty());
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+    let after_est = continue_estimate(&index, &store, &project, 1_000).unwrap();
+    assert_eq!(after_est.calls, 0);
+    assert_eq!(after_est.total, 0);
+}
+
+#[test]
+fn stopping_again_mid_resume_preserves_newly_completed_ways() {
+    let (folder, project) = stop_after_first_way("continue-stop-again");
+
+    // Resume, let KEYS[1] finish, and stop again while KEYS[2] is hanging.
+    let log = folder.join("resume-1.txt");
+    let ways = vec![
+        (
+            KEYS[0],
+            vec![Step::Append(log.clone(), KEYS[0]), Step::Answer],
+        ),
+        (
+            KEYS[1],
+            vec![Step::Append(log.clone(), KEYS[1]), Step::Answer],
+        ),
+        (KEYS[2], vec![Step::Hang]),
+    ];
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log.clone(), "task-a"), Step::Answer],
+        &ways,
+    );
+    let cancel = AtomicBool::new(false);
+    let report = Job::continue_ways(&project, None, agent, 0)
+        .run(&cancel, |event| {
+            if event == JobEvent::WayStored(KEYS[1].into()) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+
+    assert!(report.stopped);
+    assert_eq!(report.features, [KEYS[1], KEYS[2]]);
+    assert_eq!(report.ways, [KEYS[1]]);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, KEYS[2]);
+    assert_eq!(logged(&log), [KEYS[1]], "neither task A nor KEYS[0] ran");
+    assert_eq!(stored(&project), (3, 2));
+    assert_eq!(run_row(&project, report.run).1, "stopped");
+
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stopped)
+    );
+    assert_eq!(missing_ways(&store).unwrap(), [KEYS[2]]);
+    assert_eq!(stopped_missing_ways(&store).unwrap(), [KEYS[2]]);
+    drop(store);
+
+    // A second resume asks only for KEYS[2] and clears the stopped state.
+    let log2 = folder.join("resume-2.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log2.clone(), key), Step::Answer]))
+        .collect();
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log2.clone(), "task-a"), Step::Answer],
+        &ways,
+    );
+    let report = Job::continue_ways(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+
+    assert!(!report.stopped && report.failed.is_empty());
+    assert_eq!(report.features, [KEYS[2]]);
+    assert_eq!(report.ways, [KEYS[2]]);
+    assert_eq!(report.calls, 1);
+    assert_eq!(logged(&log2), [KEYS[2]]);
+    assert_eq!(stored(&project), (3, 3));
+
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stored)
+    );
+    assert!(missing_ways(&store).unwrap().is_empty());
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+}
+
+#[test]
+fn continue_ways_respects_locks_hidden_features_and_completed_runs() {
+    // 1. A completed run where one task B timed out is NOT a stopped run:
+    //    `missing_ways` lists it, while `stopped_missing_ways` is empty.
+    let folder = work_folder("continue-timeout");
+    let project = folder.join("project");
+    let ways = vec![
+        (KEYS[0], vec![Step::Answer]),
+        (KEYS[1], vec![Step::Answer]),
+        (KEYS[2], vec![Step::Hang]),
+    ];
+    let agent = fake_agent(&folder, &[Step::Answer], &ways);
+    let mut job = Job::new(&project, None, agent, 0);
+    job.way_timeout = Duration::from_secs(10);
+    job.way_timeouts
+        .insert(KEYS[2].to_string(), Duration::from_secs(1));
+    let report = job.run(&AtomicBool::new(false), |_| {}).unwrap();
+    assert!(!report.stopped);
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stored)
+    );
+    assert_eq!(missing_ways(&store).unwrap(), [KEYS[2]]);
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+
+    // 2. Hidden missing features are excluded from detection, estimate and
+    //    continue_ways, and a held RunLock refuses without clearing state.
+    let (folder, project) = stop_after_first_way("continue-hidden-lock");
+    Store::open(&Store::default_path(&project))
+        .unwrap()
+        .hide_feature(KEYS[1], true)
+        .unwrap();
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(missing_ways(&store).unwrap(), [KEYS[2]]);
+    assert_eq!(stopped_missing_ways(&store).unwrap(), [KEYS[2]]);
+    drop(store);
+
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Step>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Step::Append(log.clone(), key), Step::Answer]))
+        .collect();
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log.clone(), "task-a"), Step::Answer],
+        &ways,
+    );
+    let _lock = RunLock::take(&project).unwrap().unwrap();
+    let locked = Job::continue_ways(&project, None, agent.clone(), 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(locked.error.as_deref(), Some(ALREADY_RUNNING));
+    assert!(!log.exists(), "no agent ran while locked");
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(stopped_missing_ways(&store).unwrap(), [KEYS[2]]);
+    drop(store);
+    drop(_lock);
+
+    let report = Job::continue_ways(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.features, [KEYS[2]]);
+    assert_eq!(report.ways, [KEYS[2]]);
+    assert_eq!(logged(&log), [KEYS[2]], "hidden KEYS[1] was skipped");
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+
+    // 3. A map that looks different refuses without calling the agent.
+    let (folder, project) = stop_after_first_way("continue-different");
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    let log = folder.join("different-log.txt");
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log.clone(), "task-a"), Step::Answer],
+        &each_key(vec![Step::Append(log.clone(), "way"), Step::Answer]),
+    );
+    let report = Job::continue_ways(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.error.as_deref(), Some(MAP_LOOKS_DIFFERENT));
+    assert!(!log.exists(), "no agent ran on a different map");
+
+    // 4. A foreign map hides run history and missing ways and refuses to run.
+    let (folder, project) = stop_after_first_way("continue-foreign");
+    rusqlite::Connection::open(Store::default_path(&project))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(store.last_explain_outcome().unwrap(), None);
+    assert!(missing_ways(&store).unwrap().is_empty());
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+    drop(store);
+    let log = folder.join("foreign-log.txt");
+    let agent = fake_agent(
+        &folder,
+        &[Step::Append(log.clone(), "task-a"), Step::Answer],
+        &each_key(vec![Step::Append(log.clone(), "way"), Step::Answer]),
+    );
+    let report = Job::continue_ways(&project, None, agent, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.as_deref().unwrap().starts_with(NOT_YOURS));
+    assert!(!log.exists(), "no agent ran on a foreign map");
+
+    // 5. Stopping before task A stores any features leaves no missing ways.
+    let folder = work_folder("continue-stopped-before-a");
+    let project = folder.join("project");
+    rescan(&project);
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    let run = store.start_explain_run("Claude Code", None, 0).unwrap();
+    store
+        .finish_explain_run(run, RunOutcome::Stopped, Some(0), false)
+        .unwrap();
+    assert_eq!(
+        store.last_explain_outcome().unwrap(),
+        Some(RunOutcome::Stopped)
+    );
+    assert!(missing_ways(&store).unwrap().is_empty());
+    assert!(stopped_missing_ways(&store).unwrap().is_empty());
+    assert_eq!(RunOutcome::from_name("unknown"), None);
+    for outcome in [
+        RunOutcome::Stored,
+        RunOutcome::Refused,
+        RunOutcome::Stopped,
+        RunOutcome::Failed,
+    ] {
+        assert_eq!(RunOutcome::from_name(outcome.as_str()), Some(outcome));
+    }
 }

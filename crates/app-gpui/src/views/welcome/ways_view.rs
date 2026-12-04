@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use gpui::canvas;
+use gpui::{canvas, Bounds};
 
 use super::*;
 use crate::anim::button::{ButtonTracker, Ms};
@@ -26,6 +26,8 @@ pub(in crate::views) struct WaysMemo {
     pub(in crate::views) hits: Vec<WayHit>,
     /// The columns as a whole, for a click on a picture.
     pub(in crate::views) zones: Vec<WayHit>,
+    /// Way 3's clickable typing line.
+    pub(in crate::views) typing_area: Option<Bounds<f32>>,
     pub(in crate::views) origin: Option<Pt>,
     room: Option<(f32, f32)>,
 }
@@ -46,6 +48,10 @@ pub(in crate::views) struct WaysIn {
     /// What was typed into the line of way 3, and what in the code
     /// matches it, the best first.
     pub(in crate::views) typed: String,
+    /// Whether way 3's typing line currently takes keyboard input.
+    pub(in crate::views) typing: bool,
+    /// Whether the pointer is currently over way 3's typing line.
+    typing_hovered: bool,
     pub(in crate::views) found: Vec<Found>,
 }
 
@@ -60,6 +66,8 @@ impl WaysIn {
             clock: crate::clock::now(),
             memo: Rc::new(RefCell::new(WaysMemo::default())),
             typed: String::new(),
+            typing: false,
+            typing_hovered: false,
             found: Vec::new(),
         }
     }
@@ -104,7 +112,10 @@ pub(in crate::views) enum Lead {
     Follow,
     /// The picture by what the project does, when an agent explained it.
     Features,
-    /// The Story tab, for a project with only the building.
+    /// The building with the agent offer (board B1), for a project with no
+    /// server and no stored features yet when an agent is chosen.
+    Explain,
+    /// The Story tab, for a project with only the building and no agent.
     Story,
     Changes,
     /// The normal picture.
@@ -116,7 +127,7 @@ pub(in crate::views) enum Lead {
 
 impl ShellWindow {
     /// Where way `way` leads in the open project.
-    pub(in crate::views) fn lead_of(&self, way: usize) -> Lead {
+    pub(in crate::views) fn lead_of(&self, way: usize, cx: &Context<Self>) -> Lead {
         let follows = self.project.as_ref().is_some_and(|proj| {
             self.parts.shows(&proj.root)
                 && self
@@ -131,9 +142,16 @@ impl ShellWindow {
                     .picture(&proj.root)
                     .is_some_and(|picture| picture.features.is_some())
         });
+        let can_explain = self.project.as_ref().is_some_and(|proj| !proj.foreign)
+            && crate::theme::chosen_agent(
+                &cx.global::<ThemeStore>().settings,
+                agent_view::found_agents(cx).unwrap_or(&[]),
+            )
+            .is_some();
         match way {
             0 if explained => Lead::Features,
             0 if follows => Lead::Follow,
+            0 if can_explain => Lead::Explain,
             0 => Lead::Story,
             1 => Lead::Changes,
             _ => Lead::Map,
@@ -217,8 +235,20 @@ impl ShellWindow {
             .picture(&root)
             .filter(|_| self.parts.shows(&root));
         let minutes = picture.as_ref().map(|picture| {
-            let stops = picture.ways.iter().flatten().map(|way| way.stops.len());
-            minutes_for(stops.sum())
+            let stops: usize = if !picture.has_exact() {
+                picture
+                    .features
+                    .as_ref()
+                    .map_or(0, |f| f.walks.iter().map(|way| way.stops.len()).sum())
+            } else {
+                picture
+                    .ways
+                    .iter()
+                    .flatten()
+                    .map(|way| way.stops.len())
+                    .sum()
+            };
+            minutes_for(stops)
         });
         let outlined: Vec<Changed> = picture
             .as_ref()
@@ -226,6 +256,8 @@ impl ShellWindow {
             .unwrap_or_default();
         // Way 3 lights what matches the typed words, else the start.
         let typed = ways.typed.clone();
+        let typing = ways.typing;
+        let typing_hovered = ways.typing_hovered;
         let nothing_found = ways.nothing_found();
         let lit: Vec<Lit> = match &picture {
             Some(picture) if !typed.trim().is_empty() => lit_of(picture, &index, &ways.found),
@@ -271,6 +303,8 @@ impl ShellWindow {
                     press,
                     buttons: &buttons,
                     typed: &typed,
+                    typing,
+                    typing_hovered,
                     nothing_found,
                 };
                 let frame = build_ways_in(&input, &WindowMeasure { window });
@@ -278,6 +312,7 @@ impl ShellWindow {
                 let mut memo = paint_memo.borrow_mut();
                 memo.hits = frame.hits;
                 memo.zones = frame.zones;
+                memo.typing_area = frame.typing_area;
                 memo.origin = Some(origin);
                 memo.room = Some(room);
             },
@@ -309,9 +344,15 @@ impl ShellWindow {
                 .h_full()
                 .overflow_hidden()
                 .bg(rgb(theme.canvas_bg))
-                .when(over_button, |screen| screen.cursor_pointer())
+                .when(typing_hovered, |screen| screen.cursor_text())
+                .when(!typing_hovered && over_button, |screen| {
+                    screen.cursor_pointer()
+                })
                 .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                    let key = way_key_at(&down_memo, event.position);
+                    let key = match way_target_at(&down_memo, event.position) {
+                        Some(WayTarget::Key(key)) => Some(key),
+                        _ => None,
+                    };
                     let _ = on_down.update(cx, |this, cx| {
                         if let Some(ways) = this.ways_in.as_mut() {
                             let now = ways.now_ms();
@@ -322,12 +363,20 @@ impl ShellWindow {
                     });
                 })
                 .on_mouse_move(move |event, _window, cx| {
-                    let key = way_key_at(&move_memo, event.position);
+                    let target = way_target_at(&move_memo, event.position);
+                    let key = match target {
+                        Some(WayTarget::Key(key)) => Some(key),
+                        _ => None,
+                    };
+                    let over_typing = matches!(target, Some(WayTarget::TypingLine));
                     let _ = on_move.update(cx, |this, cx| {
                         if let Some(ways) = this.ways_in.as_mut() {
                             let now = ways.now_ms();
                             let rm = platform::reduce_motion_enabled();
-                            if !ways.tracker.pointer_moved(key, now, rm).is_empty()
+                            let hover_changed = ways.typing_hovered != over_typing;
+                            ways.typing_hovered = over_typing;
+                            if hover_changed
+                                || !ways.tracker.pointer_moved(key, now, rm).is_empty()
                                 || ways.tracker.moving(now)
                             {
                                 cx.notify();
@@ -341,6 +390,7 @@ impl ShellWindow {
                             if let Some(ways) = this.ways_in.as_mut() {
                                 let now = ways.now_ms();
                                 let rm = platform::reduce_motion_enabled();
+                                ways.typing_hovered = false;
                                 ways.tracker.pointer_moved(None, now, rm);
                                 cx.notify();
                             }
@@ -348,14 +398,20 @@ impl ShellWindow {
                     }
                 })
                 .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
-                    let key = way_key_at(&click_memo, event.position);
+                    let target = way_target_at(&click_memo, event.position);
+                    let key = match target {
+                        Some(WayTarget::Key(key)) => Some(key),
+                        _ => None,
+                    };
                     let _ = on_release.update(cx, |this, cx| {
                         if let Some(ways) = this.ways_in.as_mut() {
                             let now = ways.now_ms();
                             ways.tracker.mouse_up(key, now);
                         }
-                        if let Some(key) = key {
-                            this.press_way_key(key, cx);
+                        match target {
+                            Some(WayTarget::TypingLine) => this.focus_way_three_typing(cx),
+                            Some(WayTarget::Key(key)) => this.press_way_key(key, cx),
+                            None => {}
                         }
                     });
                 })
@@ -499,17 +555,43 @@ impl ShellWindow {
         true
     }
 
-    /// Esc while the screen shows: the normal picture.
+    /// Esc while the screen shows: exits and clears way 3's typing line
+    /// first, then leaves for the normal picture.
     pub(super) fn ways_in_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let on_map = self
             .project
             .as_ref()
             .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
-        if !on_map || self.ways_in.is_none() {
+        if !on_map {
             return false;
+        }
+        let Some(ways) = self.ways_in.as_mut() else {
+            return false;
+        };
+        if ways.typing {
+            ways.typing = false;
+            ways.typed.clear();
+            ways.found.clear();
+            sound::play(Moment::Press);
+            cx.notify();
+            return true;
         }
         self.press_way_key(WayKey::Map, cx);
         true
+    }
+
+    /// Selects way 3 and focuses its typing line (e.g. from a click on it).
+    fn focus_way_three_typing(&mut self, cx: &mut Context<Self>) {
+        let Some(ways) = self.ways_in.as_mut() else {
+            return;
+        };
+        let changed = ways.chosen != 2 || !ways.typing;
+        ways.choose(2);
+        ways.typing = true;
+        if changed {
+            sound::play(Moment::Select);
+            cx.notify();
+        }
     }
 
     /// A key of the screen goes down: its button goes down at once, and the
@@ -519,14 +601,27 @@ impl ShellWindow {
         let Some(ways) = self.ways_in.as_mut() else {
             return;
         };
+        if key == WayKey::Go && ways.chosen == 2 && !ways.typing {
+            ways.typing = true;
+            sound::play(Moment::Select);
+            cx.notify();
+            return;
+        }
         if let WayKey::Choice(way) = key {
             ways.choose(way);
-            // Way 3 waits for typing, unless something was typed.
+            // Way 3 focuses its typing line until something was typed.
             if way == 2 && ways.typed.trim().is_empty() {
+                ways.typing = true;
                 sound::play(Moment::Select);
                 cx.notify();
                 return;
             }
+            if way != 2 {
+                ways.typing = false;
+            }
+        }
+        if key == WayKey::Map {
+            ways.typing = false;
         }
         // Enter on words that match nothing stays: the screen says so.
         if key != WayKey::Map && ways.chosen == 2 && ways.nothing_found() {
@@ -569,7 +664,7 @@ impl ShellWindow {
         let lead = match key {
             WayKey::Map => Lead::Map,
             _ if ways.chosen == 2 && !ways.found.is_empty() => Lead::Found,
-            _ => self.lead_of(ways.chosen),
+            _ => self.lead_of(ways.chosen, cx),
         };
         match lead {
             Lead::Follow => {
@@ -582,6 +677,14 @@ impl ShellWindow {
             Lead::Features => {
                 self.parts.show_by_feature();
             }
+            Lead::Explain => {
+                // No server and no stored features yet: the offer (or run)
+                // sits over the building, falling back to Story if no agent
+                // can run.
+                if !self.begin_explain(cx) {
+                    self.select_tab(ActiveTab::Story, cx);
+                }
+            }
             Lead::Story => self.select_tab(ActiveTab::Story, cx),
             Lead::Changes => self.select_tab(ActiveTab::Changes, cx),
             Lead::Found => self.show_found(&ways.typed, &ways.found, cx),
@@ -592,32 +695,36 @@ impl ShellWindow {
 }
 
 impl ShellWindow {
-    /// Typing on the screen while way 3 is chosen: letters, digits and
-    /// signs go into its line, Backspace takes the last one away. `true`
-    /// when the key was typed.
+    /// Typing on the screen while way 3's typing line is focused: letters,
+    /// digits and signs go into its line, Backspace takes the last one away,
+    /// and Enter submits. `true` when the key was handled by the line.
     pub(super) fn ways_in_typing(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let on_map = self
             .project
             .as_ref()
             .is_some_and(|proj| proj.active_tab == ActiveTab::Map && !proj.search_open);
-        let Some(ways) = self
-            .ways_in
-            .as_mut()
-            .filter(|ways| on_map && ways.chosen == 2)
-        else {
+        let Some(ways) = self.ways_in.as_mut().filter(|ways| on_map && ways.typing) else {
             return false;
         };
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            ways.typed.pop();
-        } else {
-            let Some(ch) = event.keystroke.key_char.as_deref() else {
-                return false;
-            };
-            if ch.is_empty() || ch.chars().any(char::is_control) {
-                return false;
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                ways.typed.pop();
             }
-            ways.typed.push_str(ch);
+            "enter" => {
+                self.press_way_key(WayKey::Go, cx);
+                return true;
+            }
+            // Esc leaves and clears the line (`ways_in_escape`).
+            "escape" => return false,
+            _ => {
+                let Some(ch) = event.keystroke.key_char.as_deref() else {
+                    return true;
+                };
+                if ch.is_empty() || ch.chars().any(char::is_control) {
+                    return true;
+                }
+                ways.typed.push_str(ch);
+            }
         }
         self.find_typed();
         cx.notify();
@@ -717,25 +824,36 @@ fn changed_on_picture(
     out
 }
 
-/// The key of the button, or of the column, at `position` of the window.
-/// Buttons come first, so a button wins over the column it stands in.
-fn way_key_at(memo: &Rc<RefCell<WaysMemo>>, position: Point<Pixels>) -> Option<WayKey> {
+/// What the pointer is over on the first screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WayTarget {
+    Key(WayKey),
+    TypingLine,
+}
+
+/// The button, typing line, or column at `position` of the window.
+/// Buttons come first, then way 3's typing line, then the columns as a whole.
+fn way_target_at(memo: &Rc<RefCell<WaysMemo>>, position: Point<Pixels>) -> Option<WayTarget> {
     let memo = memo.borrow();
     let origin = memo.origin?;
     let at = (
         f32::from(position.x) - origin.x,
         f32::from(position.y) - origin.y,
     );
-    let inside = |hit: &&WayHit| {
-        let a = hit.area;
+    let contains = |a: Bounds<f32>| {
         at.0 >= a.origin.x
             && at.0 < a.origin.x + a.size.width
             && at.1 >= a.origin.y
             && at.1 < a.origin.y + a.size.height
     };
-    memo.hits
+    if let Some(hit) = memo.hits.iter().find(|hit| contains(hit.area)) {
+        return Some(WayTarget::Key(hit.key));
+    }
+    if memo.typing_area.is_some_and(contains) {
+        return Some(WayTarget::TypingLine);
+    }
+    memo.zones
         .iter()
-        .find(inside)
-        .or_else(|| memo.zones.iter().find(inside))
-        .map(|hit| hit.key)
+        .find(|hit| contains(hit.area))
+        .map(|hit| WayTarget::Key(hit.key))
 }

@@ -1248,6 +1248,7 @@ fn render_mode_pill(
         } else {
             rgb(theme.text_secondary)
         })
+        .active(|s| s.opacity(0.78))
         .on_click(move |_: &ClickEvent, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
@@ -1258,6 +1259,11 @@ fn render_mode_pill(
             .bg(rgba(theme.control_active_bg))
             .border_1()
             .border_color(rgba(theme.border_strong));
+    } else {
+        btn = btn.hover(|s| {
+            s.bg(rgba(theme.control_hover_bg))
+                .text_color(rgb(theme.text_primary))
+        });
     }
     btn.into_any_element()
 }

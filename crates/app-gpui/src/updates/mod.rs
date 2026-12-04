@@ -194,9 +194,12 @@ impl Drop for Busy {
     }
 }
 
-/// Whether an agent run or a scan is going on now.
+/// Whether an agent run or a scan is going on now, in this app or in
+/// another `und` process.
 pub fn is_busy() -> bool {
-    BUSY.load(Ordering::SeqCst) > 0 || und_core::agents::running_count() > 0
+    BUSY.load(Ordering::SeqCst) > 0
+        || und_core::agents::running_count() > 0
+        || und_core::other_process_working()
 }
 
 /// Everything an install needs from outside, so tests give their own.

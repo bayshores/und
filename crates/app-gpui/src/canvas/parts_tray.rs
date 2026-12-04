@@ -444,12 +444,103 @@ pub fn code_lines_all(path: &str, code: &[(u32, String)]) -> Vec<CodeLine> {
     colored(path, code, None)
 }
 
-/// The tallest tray of a way: the picture keeps the room above it for the
-/// whole walk, so it does not move between steps.
-pub fn tallest(way: &Way, colors: &PartsColors, measure: &dyn Measure) -> f32 {
-    (0..way.stops.len())
-        .map(|n| content(way, n, BUTTONS_WIDTH, colors, measure).height)
-        .fold(0.0, f32::max)
+/// The trimmed, dedented, cut lines of one stop, without syntax highlighting,
+/// so `steady_size` can scan every stop in a walk sequence cheaply.
+fn stop_lines_text(code: &[(u32, String)], line: u32) -> Vec<String> {
+    let chosen: Vec<(u32, &str)> = code
+        .iter()
+        .filter(|(number, _)| *number + AROUND >= line && *number <= line + AROUND)
+        .map(|(number, text)| (*number, text.as_str()))
+        .collect();
+    let indent = chosen
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(_, text)| text.len() - text.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut lines: Vec<(u32, String)> = chosen
+        .into_iter()
+        .map(|(number, text)| {
+            let dedented: String = text.chars().skip(indent).collect();
+            let shown = if dedented.chars().count() > MOST_CHARS {
+                let mut s: String = dedented.chars().take(MOST_CHARS - 1).collect();
+                s.push('…');
+                s
+            } else {
+                dedented
+            };
+            (number, shown)
+        })
+        .collect();
+    let empty = |(number, text): &(u32, String)| *number != line && text.trim().is_empty();
+    while lines.first().is_some_and(empty) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(empty) {
+        lines.pop();
+    }
+    lines.into_iter().map(|(_, text)| text).collect()
+}
+
+/// One steady `(width, height)` for the whole walk (and across all commands
+/// or requests in `sequence` when walking a sequence), so the centered tray
+/// and its `<` / `>` buttons do not shift between stops.
+pub fn steady_size(
+    way: &Way,
+    sequence: &[Option<Way>],
+    current: &TrayContent,
+    buttons: f32,
+    measure: &dyn Measure,
+) -> (f32, f32) {
+    let mut widest_line = String::new();
+    let mut widest_line_chars = 0usize;
+    let mut widest_place = String::new();
+    let mut widest_place_chars = 0usize;
+    let mut max_lines = LEAST_ROWS;
+    let mut scan_way = |w: &Way| {
+        for stop in &w.stops {
+            let place = format!("{}:{}", stop.path, stop.line);
+            let place_chars = place.chars().count();
+            if place_chars > widest_place_chars {
+                widest_place_chars = place_chars;
+                widest_place = place;
+            }
+            let lines = stop_lines_text(&stop.code, stop.line);
+            max_lines = max_lines.max(lines.len());
+            for text in lines {
+                let chars = text.chars().count();
+                if chars > widest_line_chars {
+                    widest_line_chars = chars;
+                    widest_line = text;
+                }
+            }
+        }
+    };
+    if sequence.is_empty() {
+        scan_way(way);
+    } else {
+        for w in sequence.iter().flatten() {
+            scan_way(w);
+        }
+    }
+    let code_w = if widest_line.is_empty() {
+        0.0
+    } else {
+        measure.width(&widest_line, CODE_SIZE, FontWeight::BOLD, true)
+    };
+    let place_w = if widest_place.is_empty() {
+        0.0
+    } else {
+        measure.width(&widest_place, PLACE_SIZE, FontWeight::NORMAL, true)
+    };
+    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
+        .max(2.0 * WELL_PAD + place_w)
+        + 8.0;
+    let width = (2.0 * PAD + buttons + COLUMN_GAP + well_w).max(current.width);
+    let height =
+        (2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + max_lines.max(LEAST_ROWS) as f32 * CODE_ROW)
+            .max(current.height);
+    (width, height)
 }
 
 /// Where the parts of the tray go in `r` with `buttons` of room for the
@@ -758,6 +849,10 @@ pub struct TrayMode<'a> {
     /// seconds since it opened (or since it began to close), and whether it
     /// is closing.
     pub block: Option<(&'a BlockCode, usize, f32, bool)>,
+    /// All ways in the current walk sequence (for example every command of a
+    /// command-line tool, or every request of a tour), so the tray keeps one
+    /// steady size across stops and across commands.
+    pub sequence: &'a [Option<Way>],
 }
 
 // ---------------------------------------------------------------------------
@@ -768,6 +863,7 @@ pub struct TrayMode<'a> {
 pub const MORPH_IN: f32 = 0.42;
 pub const MORPH_OUT: f32 = 0.36;
 /// How long the tray takes to change its size between steps.
+#[cfg(test)]
 pub const RESIZE: f32 = 0.42;
 /// The code's crossfade between steps, and its fade in after landing.
 pub const CODE_FADE: f32 = 0.25;
@@ -866,6 +962,7 @@ pub fn drop_out(from: Bounds<f32>, to: Pt, t: f32) -> Option<(Bounds<f32>, f32)>
 
 /// The tray's box `t` seconds after a step, from the step before's box to
 /// this step's.
+#[cfg(test)]
 pub fn resize(from: Bounds<f32>, to: Bounds<f32>, t: f32) -> Bounds<f32> {
     let k = spring(t, RESIZE);
     let m = |p: f32, q: f32| p + (q - p) * k;
@@ -1075,6 +1172,7 @@ mod tests {
                         since_begin: (!leaving).then_some(begun),
                         leaving: leaving.then_some((way, stop, begun)),
                         block: None,
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -1358,6 +1456,7 @@ mod tests {
                         since_begin: None,
                         leaving: None,
                         block: Some((code, scroll, since, closing)),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
