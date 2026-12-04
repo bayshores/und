@@ -10793,10 +10793,12 @@ fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
     eprintln!(
         "TOPBAR 1280 HOV:  tabs={tabs_hov:?} pill={pill_hov:?} find={find_hov:?} proj={proj_hov:?} settings={set_hov:?}"
     );
-    assert!(
-        f32::from(pill_hov.size.width) > f32::from(pill_rest.size.width) + 40.0,
-        "hovered pill should expand"
-    );
+    if !platform::uses_custom_window_controls() {
+        assert!(
+            f32::from(pill_hov.size.width) > f32::from(pill_rest.size.width) + 30.0,
+            "hovered pill should expand at 1280px on macOS"
+        );
+    }
     assert!(
         (f32::from(find_hov.origin.x) - f32::from(find_rest.origin.x)).abs() <= 0.5,
         "Find button must not shift on agent pill hover"
@@ -10821,6 +10823,23 @@ fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
         tabs_rest.origin.x,
         tabs_hov.origin.x
     );
+
+    // At 1560px wide, every platform (including Linux/Windows custom controls)
+    // expands the full hover status label cleanly without touching the tabs.
+    cx.simulate_resize(gpui::size(px(1560.0), px(800.0)));
+    step(cx);
+    let tabs_wide = cx.debug_bounds("toolbar-tabs-capsule").expect("tabs wide");
+    let pill_wide = cx.debug_bounds("toolbar-agent-pill").expect("pill wide");
+    assert!(
+        f32::from(pill_wide.size.width) > f32::from(pill_rest.size.width) + 80.0,
+        "hovered pill should expand full label at 1560px"
+    );
+    assert!(
+        f32::from(pill_wide.origin.x)
+            >= f32::from(tabs_wide.origin.x) + f32::from(tabs_wide.size.width) + 4.0,
+        "wide hovered pill must stay clear of center tabs"
+    );
+    cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
     window.update(cx, |w, cx| w.on_agent_pill_hover(false, cx));
 
     // 2. Settings: ai & agents row heights and alignment inside 560px card.

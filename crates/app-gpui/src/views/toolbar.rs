@@ -563,16 +563,24 @@ fn render_agent_pill(
     );
 
     // Only expand inline when the right wing has comfortable breathing room
-    // between the centered tab capsule and the right control cluster:
-    // - >= 1440px (or no project open, so no center tabs): full "brand · status"
-    // - 1240..1440px: concise status word ("connected", "working", "ready", "not connected")
-    // - < 1240px: keep compact icon pill so hover never collides with the tabs capsule.
+    // between the centered tab capsule and the right control cluster (accounting
+    // for client-side `- + x` window controls on Linux/Windows):
+    // - >= full_threshold (or no project open, so no center tabs): full "brand · status"
+    // - short_threshold..full_threshold: concise status word ("connected", "working", "ready", "not connected")
+    // - < short_threshold: keep compact icon pill so hover never collides with the tabs capsule.
     let has_project = props.project_name.is_some();
-    let (label, target_label_w) = if !has_project || props.window_width >= 1440.0 {
+    let controls_reserve = if platform::uses_custom_window_controls() {
+        110.0
+    } else {
+        0.0
+    };
+    let full_threshold = 1440.0 + controls_reserve;
+    let short_threshold = 1240.0 + controls_reserve;
+    let (label, target_label_w) = if !has_project || props.window_width >= full_threshold {
         let full = snapshot.hover_label();
         let w = (full.chars().count() as f32 * 6.9 + 12.0).ceil();
         (full, w)
-    } else if props.window_width >= 1240.0 {
+    } else if props.window_width >= short_threshold {
         let short = snapshot.active_state.status_word().to_string();
         let w = (short.chars().count() as f32 * 6.3 + 10.0).ceil();
         (short, w)
