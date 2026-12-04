@@ -7,8 +7,9 @@
 //! files changed, with the update task, one call per feature, through the
 //! same workers. It first removes the features whose code is gone, with
 //! no agent call. A recipe job (`Job::recipe`) is one call: the person's
-//! words turned into a recipe (`recipe_task`). Only one job runs on a
-//! project at a time (`RunLock`), and none on a map someone else made.
+//! words turned into a recipe (`recipe_task`). A lesson job (`Job::lesson`) is
+//! one call: a walk-through of one source file (`lesson_task`). Only one job
+//! runs on a project at a time (`RunLock`), and none on a map someone else made.
 //!
 //! What a stop means: after it, no new agent starts and the running ones
 //! are killed. An answer that was already received in full is still
@@ -28,10 +29,11 @@ use anyhow::Result;
 use super::lock::RunLock;
 use super::{
     apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run, apply_way_in_run,
-    features_task, gone_features, map_looks_different, recipe_task, update_task, way_task, Refused,
-    SaidRecipe, Task, MAP_LOOKS_DIFFERENT,
+    features_task, gone_features, lesson_task, map_looks_different, recipe_task, update_task,
+    way_task, Refused, SaidRecipe, Task, MAP_LOOKS_DIFFERENT,
 };
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
+use crate::enrich::{apply_lesson, Lesson};
 use crate::requests::requests_in_store;
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
@@ -42,6 +44,8 @@ pub const FEATURES_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const WAY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How long the recipe task may take: it answers with a few words.
 pub const RECIPE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// How long the file lesson task may take.
+pub const LESSON_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How many tasks B run at the same time.
 pub const WAYS_AT_ONCE: usize = 2;
 
@@ -118,6 +122,8 @@ pub struct JobReport {
     /// In a recipe job: what the person's words changed, and und's own
     /// sentence about it.
     pub said: Option<Box<SaidRecipe>>,
+    /// In a lesson job: the stored lesson for the file, checked against disk.
+    pub lesson: Option<Lesson>,
 }
 
 /// What a job asks the agent.
@@ -130,6 +136,8 @@ pub enum Kind {
     Update { keys: Vec<String>, all: bool },
     /// The recipe task for the person's own words.
     Recipe { sentence: String },
+    /// The lesson task for one source file.
+    Lesson { path: String },
 }
 
 /// One run of the user's agent over a project.
@@ -145,6 +153,8 @@ pub struct Job {
     pub way_timeout: Duration,
     /// How long the recipe task may take.
     pub recipe_timeout: Duration,
+    /// How long the file lesson task may take.
+    pub lesson_timeout: Duration,
     /// A timeout for one feature's task B instead of `way_timeout`, by
     /// key. For tests only, to let one task time out quickly while the
     /// others have plenty of time.
@@ -202,6 +212,7 @@ impl Job {
             features_timeout: FEATURES_TIMEOUT,
             way_timeout: WAY_TIMEOUT,
             recipe_timeout: RECIPE_TIMEOUT,
+            lesson_timeout: LESSON_TIMEOUT,
             way_timeouts: HashMap::new(),
         }
     }
@@ -255,6 +266,24 @@ impl Job {
         }
     }
 
+    /// A job that asks the agent to write a lesson for one source file
+    /// `path`, in one call, and stores it. `estimate` is `lesson_estimate`
+    /// for the file.
+    pub fn lesson(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        path: &str,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::Lesson {
+                path: path.to_string(),
+            },
+            ..Job::new(root, db, agent, estimate)
+        }
+    }
+
     /// Runs the job. `cancel` stops it (see the module comment). Events
     /// go to `on_event` on this thread. An `Err` is a problem of und
     /// itself, like a map that cannot be written; the run row is then
@@ -300,13 +329,19 @@ impl Job {
         }
         // Answers about a map that is not the one the features were
         // written for would be about the wrong code: no run, no agent.
-        if !matches!(self.kind, Kind::Explain) && map_looks_different(&store)? {
+        if matches!(self.kind, Kind::Update { .. } | Kind::Recipe { .. })
+            && map_looks_different(&store)?
+        {
             return end_before(MAP_LOOKS_DIFFERENT.to_string(), &mut on_event);
         }
-        // The recipe task is made before the run: with no feature shown,
-        // or no words, there is nothing to ask.
-        let recipe = match &self.kind {
+        // Single-call tasks are built before the run: when there is nothing
+        // valid to ask about, no run is recorded and no agent is started.
+        let once = match &self.kind {
             Kind::Recipe { sentence } => match recipe_task(&store, sentence) {
+                Ok(task) => Some(task),
+                Err(error) => return end_before(error.to_string(), &mut on_event),
+            },
+            Kind::Lesson { path } => match lesson_task(&store, &self.root, path) {
                 Ok(task) => Some(task),
                 Err(error) => return end_before(error.to_string(), &mut on_event),
             },
@@ -320,7 +355,7 @@ impl Job {
         let worked = catch_unwind(AssertUnwindSafe(|| {
             self.work(
                 &mut store,
-                recipe.as_ref(),
+                once.as_ref(),
                 cancel,
                 &mut report,
                 &mut on_event,
@@ -347,12 +382,12 @@ impl Job {
         Ok(report)
     }
 
-    /// Both phases, the update, or the recipe (its task in `recipe`); the
-    /// outcome for the run row.
+    /// Both phases, the update, the recipe, or the lesson (its task in
+    /// `once`); the outcome for the run row.
     fn work(
         &self,
         store: &mut Store,
-        recipe: Option<&Task>,
+        once: Option<&Task>,
         cancel: &AtomicBool,
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
@@ -368,8 +403,16 @@ impl Job {
                 self.update_features(store, keys, *all, cancel, report, on_event)?;
             }
             Kind::Recipe { .. } => {
-                let task = recipe.expect("a recipe job has its task");
+                let task = once.expect("a recipe job has its task");
                 if let Some(outcome) = self.say_recipe(store, task, cancel, report, on_event)? {
+                    return Ok(outcome);
+                }
+            }
+            Kind::Lesson { path } => {
+                let task = once.expect("a lesson job has its task");
+                if let Some(outcome) =
+                    self.say_lesson(store, path, task, cancel, report, on_event)?
+                {
                     return Ok(outcome);
                 }
             }
@@ -443,10 +486,36 @@ impl Job {
         }
     }
 
-    /// One call of the agent, for task A or the recipe task: its answer,
-    /// or `None` when the job ends here (the agent failed, the person
-    /// stopped it, or the agent changed a file of the project), with the
-    /// reason in `report.error`.
+    /// The lesson task for one file. `Some(outcome)` when nothing was stored.
+    fn say_lesson(
+        &self,
+        store: &mut Store,
+        path: &str,
+        task: &Task,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<Option<RunOutcome>> {
+        let timeout = self.lesson_timeout;
+        let Some(answer) = self.ask_once(store, task, timeout, cancel, report, on_event)? else {
+            return Ok(Some(Self::ended(report)));
+        };
+        match apply_lesson(store, &self.root, path, &answer) {
+            Ok(lesson) => {
+                report.lesson = Some(lesson);
+                Ok(None)
+            }
+            Err(error) => {
+                report.error = Some(error.downcast::<Refused>()?.to_string());
+                Ok(Some(RunOutcome::Refused))
+            }
+        }
+    }
+
+    /// One call of the agent, for task A, the recipe task, or a lesson task:
+    /// its answer, or `None` when the job ends here (the agent failed, the
+    /// person stopped it, or the agent changed a file of the project), with
+    /// the reason in `report.error`.
     fn ask_once(
         &self,
         store: &Store,

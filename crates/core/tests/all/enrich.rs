@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use und_core::enrich::{apply, Plan};
+use rusqlite::Connection;
+use serde_json::json;
+use und_core::enrich::{apply, apply_lesson, lesson_of, Lesson, Plan, Segment};
+use und_core::explain::Refused;
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions};
@@ -201,5 +204,256 @@ fn groups_of_files_get_names_that_are_checked_and_kept() {
     assert_eq!(second.groups_named, 1);
     assert_eq!(second.group_list.len(), first.groups - 1);
     assert!(second.group_list.iter().all(|group| group.key != keys[0]));
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn file_hash_and_lesson_of_verify_disk_content_json_and_ownership() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
+    let work = crate::own_file::own_path("lesson-of");
+    let _ = fs::remove_dir_all(&work);
+    let project = work.join("shop");
+    copy_folder(&fixture, &project);
+    let db_path = work.join("graph.db");
+
+    scan(&ScanOptions {
+        root: project.clone(),
+        db_path: Some(db_path.clone()),
+        force: false,
+    })
+    .unwrap();
+
+    let mut store = Store::open(&db_path).unwrap();
+    let path = "src/lib/math.ts";
+    let disk_bytes = fs::read(project.join(path)).unwrap();
+    let expected_hash = blake3::hash(&disk_bytes).to_hex().to_string();
+    assert_eq!(store.file_hash(path).unwrap(), Some(expected_hash.clone()));
+    assert_eq!(store.file_hash("src/no-such-file.ts").unwrap(), None);
+
+    // No lesson stored yet.
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    // Store a valid lesson through `apply_lesson` and read it back with `lesson_of`.
+    let text = String::from_utf8(disk_bytes.clone()).unwrap();
+    let line_count = text.lines().count() as u32;
+    let answer = json!({
+        "lessons": [{
+            "path": format!("./{path}"),
+            "segments": [
+                {"from": 1, "to": 1, "text": "\u{1b}[31mFirst\u{1b}[0m   line."},
+                {"from": 2, "to": line_count, "text": "The rest of the math helpers."}
+            ]
+        }]
+    });
+    let stored = apply_lesson(&mut store, &project, path, &answer.to_string()).unwrap();
+    let expected = Lesson {
+        path: path.to_string(),
+        parts: vec![
+            Segment {
+                from: 1,
+                to: 1,
+                text: "First line.".to_string(),
+            },
+            Segment {
+                from: 2,
+                to: line_count,
+                text: "The rest of the math helpers.".to_string(),
+            },
+        ],
+        text: text.clone(),
+    };
+    assert_eq!(stored, expected);
+    assert_eq!(
+        lesson_of(&store, &project, path).unwrap(),
+        Some(expected.clone())
+    );
+
+    // Path escaping `root` returns `None` even if rows exist in SQLite.
+    let outside = work.join("outside.ts");
+    fs::write(&outside, "export const x = 1;\n").unwrap();
+    let outside_hash = blake3::hash(b"export const x = 1;\n").to_hex().to_string();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO files (path, hash, lang, facts) VALUES (?1, ?2, 'typescript', '{}')",
+            ["../outside.ts", outside_hash.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lessons (path, hash, lesson) VALUES (?1, ?2, ?3)",
+            [
+                "../outside.ts",
+                outside_hash.as_str(),
+                r#"[{"from":1,"to":1,"text":"Escapes root."}]"#,
+            ],
+        )
+        .unwrap();
+    }
+    assert_eq!(lesson_of(&store, &project, "../outside.ts").unwrap(), None);
+
+    // Malformed JSON in the `lessons` table reads as `None`.
+    store
+        .save_lesson(path, &expected_hash, "not valid json")
+        .unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    // Valid JSON that fails `check_lesson` (overlapping or past EOF) reads as `None`.
+    let overlapping = serde_json::to_string(&vec![
+        Segment {
+            from: 1,
+            to: 2,
+            text: "First.".to_string(),
+        },
+        Segment {
+            from: 2,
+            to: line_count,
+            text: "Overlaps.".to_string(),
+        },
+    ])
+    .unwrap();
+    store
+        .save_lesson(path, &expected_hash, &overlapping)
+        .unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    let past_eof = serde_json::to_string(&vec![Segment {
+        from: 1,
+        to: line_count + 5,
+        text: "Too far.".to_string(),
+    }])
+    .unwrap();
+    store.save_lesson(path, &expected_hash, &past_eof).unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    // Restore a valid lesson, then verify disk hash mismatch and missing file return `None`.
+    apply_lesson(&mut store, &project, path, &answer.to_string()).unwrap();
+    assert!(lesson_of(&store, &project, path).unwrap().is_some());
+
+    fs::write(project.join(path), format!("{text}\n// changed\n")).unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    fs::remove_file(project.join(path)).unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    // Non-UTF-8 bytes matching the stored hash still return `None`.
+    let bad_utf8: &[u8] = &[0xff, 0xfe, b'\n'];
+    let bad_hash = blake3::hash(bad_utf8).to_hex().to_string();
+    fs::write(project.join(path), bad_utf8).unwrap();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE files SET hash = ?1 WHERE path = ?2",
+            [&bad_hash, path],
+        )
+        .unwrap();
+    store
+        .save_lesson(
+            path,
+            &bad_hash,
+            r#"[{"from":1,"to":1,"text":"Cannot decode."}]"#,
+        )
+        .unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+
+    // Restore original file and valid lesson, then verify unowned/foreign store returns `None`.
+    fs::write(project.join(path), &disk_bytes).unwrap();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE files SET hash = ?1 WHERE path = ?2",
+            [&expected_hash, path],
+        )
+        .unwrap();
+    apply_lesson(&mut store, &project, path, &answer.to_string()).unwrap();
+    assert!(lesson_of(&store, &project, path).unwrap().is_some());
+
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let foreign = Store::open(&db_path).unwrap();
+    assert!(!foreign.is_mine());
+    assert_eq!(lesson_of(&foreign, &project, path).unwrap(), None);
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn apply_lesson_stores_only_target_file_and_refuses_bad_answers() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
+    let work = crate::own_file::own_path("apply-lesson");
+    let _ = fs::remove_dir_all(&work);
+    let project = work.join("shop");
+    copy_folder(&fixture, &project);
+    let db_path = work.join("graph.db");
+
+    scan(&ScanOptions {
+        root: project.clone(),
+        db_path: Some(db_path.clone()),
+        force: false,
+    })
+    .unwrap();
+
+    let mut store = Store::open(&db_path).unwrap();
+    let target = "src/lib/math.ts";
+    let other = "src/app.ts";
+
+    // An answer that also carries summaries and another file's lesson stores
+    // ONLY the target file's lesson.
+    let mixed = format!(
+        "Here you go:\n```json\n{}\n```",
+        json!({
+            "summaries": [{"path": other, "summary": "Should not be stored."}],
+            "lessons": [
+                {
+                    "path": other,
+                    "segments": [{"from": 1, "to": 1, "text": "Other file."}]
+                },
+                {
+                    "path": target,
+                    "segments": [{"from": 1, "to": 2, "text": "Math helpers."}]
+                }
+            ]
+        })
+    );
+    let saved = apply_lesson(&mut store, &project, target, &mixed).unwrap();
+    assert_eq!(saved.path, target);
+    assert_eq!(saved.parts.len(), 1);
+    assert_eq!(saved.parts[0].text, "Math helpers.");
+    assert!(lesson_of(&store, &project, target).unwrap().is_some());
+    assert_eq!(lesson_of(&store, &project, other).unwrap(), None);
+    assert!(store.summaries().unwrap().is_empty());
+
+    // Single-file JSON shape (`{"path": ..., "segments": [...]}` or `{"segments": [...]}`) works too.
+    let direct = json!({
+        "path": target,
+        "segments": [{"from": 1, "to": 1, "text": "Direct shape."}]
+    });
+    let updated = apply_lesson(&mut store, &project, target, &direct.to_string()).unwrap();
+    assert_eq!(updated.parts[0].text, "Direct shape.");
+
+    // Refused answers hold `Refused` and leave the stored lesson unchanged.
+    for bad in [
+        "no json at all".to_string(),
+        json!({"lessons": [{"path": other, "segments": [{"from": 1, "to": 1, "text": "Wrong file."}]}]}).to_string(),
+        json!({"path": other, "segments": [{"from": 1, "to": 1, "text": "Wrong file."}]}).to_string(),
+        json!({"lessons": [{"path": target, "segments": [{"from": 1, "to": 9999, "text": "Past EOF."}]}]}).to_string(),
+        json!({"lessons": [{"path": target, "segments": [{"from": 1, "to": 2, "text": "x".repeat(501)}]}]}).to_string(),
+        json!({"lessons": [{"path": target, "segments": []}]}).to_string(),
+    ] {
+        let error = apply_lesson(&mut store, &project, target, &bad).unwrap_err();
+        assert!(error.is::<Refused>(), "expected Refused for {bad}, got {error}");
+    }
+    assert_eq!(
+        lesson_of(&store, &project, target).unwrap().unwrap().parts[0].text,
+        "Direct shape."
+    );
+
+    // Unknown file path is an error.
+    assert!(apply_lesson(&mut store, &project, "src/missing.ts", &direct.to_string()).is_err());
+
     let _ = fs::remove_dir_all(&work);
 }

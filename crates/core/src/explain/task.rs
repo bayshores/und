@@ -37,7 +37,7 @@ pub const FUNCTIONS_LISTED: usize = 400;
 /// limit so the response is never rejected inline.
 pub const TASK_CHAR_LIMIT: usize = 55_000;
 /// Length of the `task <12-hex>\n\n` header added by `finish_task`.
-const TASK_HEADER_LEN: usize = "task 0123456789ab\n\n".len();
+pub(super) const TASK_HEADER_LEN: usize = "task 0123456789ab\n\n".len();
 /// The most lines of one function task B shows; longer ones are cut.
 pub const LINES_SHOWN: usize = 80;
 /// The most functions task B shows the code of; more are listed by id.
@@ -871,30 +871,42 @@ impl<'a> SourceFiles<'a> {
         let Some(hash) = hashes.get(path) else {
             return Err("not a file the scan read");
         };
-        let relative = Path::new(path);
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err("not a file inside the project");
-        }
-        let full = root.join(relative);
-        let inside = match (full.canonicalize(), root.canonicalize()) {
-            (Ok(full), Ok(root)) => full.starts_with(root),
-            _ => false,
-        };
-        if !inside {
-            return Err("not a file inside the project");
-        }
-        let Ok(bytes) = std::fs::read(&full) else {
-            return Err("the file could not be read");
-        };
-        if blake3::hash(&bytes).to_hex().as_str() != hash {
-            return Err("the file changed since the scan; scan again to see its code");
-        }
+        let bytes = read_source_bytes(root, hash, path)?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(text.lines().map(str::to_string).collect())
     }
+}
+
+/// Reads the bytes of `path` inside `root` when its content on disk still
+/// matches `expected_hash`.
+pub(super) fn read_source_bytes(
+    root: &Path,
+    expected_hash: &str,
+    path: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("not a file inside the project");
+    }
+    let full = root.join(relative);
+    let inside = match (full.canonicalize(), root.canonicalize()) {
+        (Ok(full), Ok(root)) => full.starts_with(root),
+        _ => false,
+    };
+    if !inside {
+        return Err("not a file inside the project");
+    }
+    let Ok(bytes) = std::fs::read(&full) else {
+        return Err("the file could not be read");
+    };
+    if blake3::hash(&bytes).to_hex().as_str() != expected_hash {
+        return Err("the file changed since the scan; scan again to see its code");
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------

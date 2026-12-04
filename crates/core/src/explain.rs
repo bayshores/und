@@ -26,6 +26,7 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod lesson;
 mod lock;
 mod recipe;
 mod task;
@@ -34,8 +35,9 @@ mod way;
 
 pub use job::{
     Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
-    RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
+    LESSON_TIMEOUT, RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
 };
+pub use lesson::{lesson_estimate, lesson_task, LESSON_TASK};
 pub use lock::RunLock;
 pub use recipe::{
     apply_said_recipe, apply_said_recipe_in_run, recipe_task, SaidRecipe, RECIPE_TASK,
@@ -1432,7 +1434,7 @@ fn check_recipe(
 /// print it in many ways: inside their own JSON (`result` for Claude Code,
 /// `response` for Gemini CLI), as JSON lines (Amp, Codex), in a Markdown
 /// code fence, or with sentences around it. `Err` says why none was found.
-fn find_answer(text: &str, key: &str) -> Result<Map<String, Value>, String> {
+pub(crate) fn find_answer(text: &str, key: &str) -> Result<Map<String, Value>, String> {
     if text.len() > ANSWER_LIMIT {
         return Err(format!(
             "it has {} bytes; an answer has at most {ANSWER_LIMIT}",
