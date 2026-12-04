@@ -15,8 +15,8 @@ use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
 use crate::store::{
-    CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, OtherFileToSave,
-    ScanCacheSave, Store,
+    CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, MapLocation,
+    OtherFileToSave, ScanCacheSave, Store,
 };
 use crate::walk::{system_time_ns, walk_with_skipped, FoundFile, WalkResult};
 
@@ -65,7 +65,17 @@ pub struct ScanReport {
     /// Classified files left out because they exceed 1 MB.
     pub skipped_large: Vec<String>,
     pub db_path: PathBuf,
+    /// Whether the map was saved in the project (or `--db`) or fell back to
+    /// und's private cache folder because `.und` is read-only.
+    pub map_location: MapLocation,
     pub elapsed: Duration,
+}
+
+impl ScanReport {
+    /// True when the scan stored the map in und's private cache folder.
+    pub fn is_in_cache(&self) -> bool {
+        self.map_location.is_in_cache()
+    }
 }
 
 /// How far a scan has come, for a line that tells someone waiting what
@@ -319,6 +329,7 @@ fn try_fast_unchanged_scan(
         problems: Vec::new(),
         skipped_large: skipped_large.to_vec(),
         db_path: db_path.to_path_buf(),
+        map_location: store.map_location(),
         elapsed: started.elapsed(),
     }))
 }
@@ -350,11 +361,11 @@ fn scan_inner(
         files: found,
         skipped_large,
     } = walk_with_skipped(&root)?;
-    let db_path = options
-        .db_path
-        .clone()
-        .unwrap_or_else(|| Store::default_path(&root));
-    let mut store = Store::open(&db_path)?;
+    let mut store = match &options.db_path {
+        Some(explicit) => Store::open(explicit)?,
+        None => Store::open_for_project(&root)?,
+    };
+    let db_path = store.path().to_path_buf();
     if !options.force && !need_unlinked && store.can_fast_rescan() {
         if let Some(report) = try_fast_unchanged_scan(
             &root,
@@ -709,6 +720,7 @@ fn scan_inner(
         problems,
         skipped_large,
         db_path,
+        map_location: store.map_location(),
         elapsed: started.elapsed(),
     })
 }

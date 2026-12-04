@@ -10,7 +10,7 @@ use und_core::model::NodeKind;
 use und_core::screens::{self, Screen, Shelf, Source};
 use und_core::store::Store;
 
-use crate::answers::rescan;
+use crate::answers::{note_cached_map, rescan};
 use crate::explain::shown;
 use crate::trail::{ago, now_ms};
 
@@ -68,6 +68,7 @@ pub fn map_of(path: &Path) -> Result<Store> {
     let root = crate::mcp::project_root(path)?;
     let report = rescan(&root, None)?;
     let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
     if !store.is_mine() {
         return Err(store.refusal());
     }
