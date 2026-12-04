@@ -551,6 +551,192 @@ fn external_import_name(raw_line: &str) -> Option<String> {
     None
 }
 
+/// Disambiguate colliding display labels across a list of `(base_label, relative_path)` pairs.
+///
+/// Unique labels (compared case-insensitively) are returned unchanged. When two or more items
+/// share the same base label, each colliding item receives the shortest unique folder suffix
+/// (`"<label> · <folder>"`), preferring a meaningful non-generic folder name, then expanding
+/// trailing folder segments, and falling back to the file name when two colliding items share
+/// the exact same folder.
+pub fn disambiguate_labels(items: &[(String, String)]) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, (label, _)) in items.iter().enumerate() {
+        groups
+            .entry(label.trim().to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut out: Vec<String> = items.iter().map(|(label, _)| label.clone()).collect();
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let qualifiers = shortest_unique_qualifiers(
+            &indices
+                .iter()
+                .map(|&idx| items[idx].1.as_str())
+                .collect::<Vec<_>>(),
+        );
+        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
+            if !qualifier.is_empty() {
+                out[idx] = format!("{} · {}", items[idx].0, qualifier);
+            }
+        }
+    }
+    out
+}
+
+/// Computes the shortest unique folder (or file-name) qualifier for each path in a colliding group.
+fn shortest_unique_qualifiers(paths: &[&str]) -> Vec<String> {
+    let dir_segments: Vec<Vec<String>> = paths
+        .iter()
+        .map(|path| {
+            let normalized = path.replace('\\', "/");
+            let trimmed = normalized.trim_matches('/');
+            let mut parts: Vec<String> = trimmed
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !parts.is_empty() {
+                parts.pop(); // drop file name, keep parent folders
+            }
+            parts
+        })
+        .collect();
+
+    let file_names: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let normalized = path.replace('\\', "/");
+            normalized.rsplit('/').next().unwrap_or(path).to_string()
+        })
+        .collect();
+
+    let all_unique_and_nonempty = |candidates: &[String]| -> bool {
+        if candidates.iter().any(|c| c.is_empty()) {
+            return false;
+        }
+        let unique: std::collections::BTreeSet<String> =
+            candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
+        unique.len() == candidates.len()
+    };
+
+    // Pass 1: innermost non-generic folder name (e.g. `app-gpui` vs `core`).
+    let meaningful: Vec<String> = dir_segments
+        .iter()
+        .map(|segs| {
+            segs.iter()
+                .rev()
+                .find(|seg| !GENERIC_FOLDERS.contains(&seg.to_ascii_lowercase().as_str()))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    if all_unique_and_nonempty(&meaningful) {
+        return meaningful;
+    }
+
+    // Pass 2: progressively deeper trailing folder suffixes (`a`, `b/a`, ...).
+    let max_depth = dir_segments.iter().map(Vec::len).max().unwrap_or(0);
+    for depth in 1..=max_depth {
+        let suffixes: Vec<String> = dir_segments
+            .iter()
+            .map(|segs| {
+                if segs.is_empty() {
+                    String::new()
+                } else {
+                    let start = segs.len().saturating_sub(depth);
+                    segs[start..].join("/")
+                }
+            })
+            .collect();
+        if all_unique_and_nonempty(&suffixes) {
+            return suffixes;
+        }
+    }
+
+    // Pass 3: file names when colliding labels live in the same folder (e.g. `utils.ts` vs `helpers.ts`).
+    if all_unique_and_nonempty(&file_names) {
+        return file_names;
+    }
+
+    // Pass 4: per-item best-effort fallback (preferring innermost meaningful folder, else relative path).
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            if !meaningful[i].is_empty() {
+                let count = meaningful
+                    .iter()
+                    .filter(|m| m.eq_ignore_ascii_case(&meaningful[i]))
+                    .count();
+                if count == 1 {
+                    return meaningful[i].clone();
+                }
+            }
+            let dir = dir_segments[i].join("/");
+            if !dir.is_empty() {
+                let dir_count = dir_segments
+                    .iter()
+                    .filter(|segs| segs.join("/").eq_ignore_ascii_case(&dir))
+                    .count();
+                if dir_count == 1 {
+                    return dir;
+                }
+            }
+            path.replace('\\', "/")
+        })
+        .collect()
+}
+
+/// Shortens a file path to at most `max_chars` characters by replacing the middle
+/// with `…`, keeping the leading context and trailing folder/file name legible.
+pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars {
+        return path.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    if max_chars <= 4 {
+        let tail: String = chars[chars.len() - (max_chars - 1)..].iter().collect();
+        return format!("…{tail}");
+    }
+
+    let budget = max_chars - 1; // 1 char reserved for `…`
+    let normalized = path.replace('\\', "/");
+    let norm_chars: Vec<char> = normalized.chars().collect();
+
+    // Favor the trailing end (~2/3) so file name and parent folder remain visible.
+    let mut tail_len = (budget * 2).div_ceil(3);
+    let mut head_len = budget.saturating_sub(tail_len);
+
+    // If the file name alone is shorter than tail_len, try snapping the tail start
+    // to a `/` boundary near `norm_chars.len() - tail_len` when it keeps enough text.
+    let tail_start_raw = norm_chars.len() - tail_len;
+    if let Some(rel_slash) = norm_chars[tail_start_raw..].iter().position(|&c| c == '/') {
+        let snapped_tail_len = norm_chars.len() - (tail_start_raw + rel_slash);
+        if snapped_tail_len >= budget / 2 && snapped_tail_len <= budget.saturating_sub(2) {
+            tail_len = snapped_tail_len;
+            head_len = budget - tail_len;
+        }
+    }
+
+    let head: String = norm_chars[..head_len].iter().collect();
+    let tail: String = norm_chars[norm_chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +877,69 @@ mod tests {
         assert_eq!(plain_term("blast radius"), Some("what else uses this"));
         assert_eq!(plain_term_or("unknown_word"), "unknown_word");
         assert!(!glossary().is_empty());
+    }
+
+    #[test]
+    fn disambiguate_labels_only_suffixes_colliding_items() {
+        let items = vec![
+            ("helpers".to_string(), "frontend/src/utils.ts".to_string()),
+            ("helpers".to_string(), "backend/src/utils.py".to_string()),
+            (
+                "toolbar".to_string(),
+                "frontend/src/toolbar.tsx".to_string(),
+            ),
+        ];
+        assert_eq!(
+            disambiguate_labels(&items),
+            vec![
+                "helpers · frontend".to_string(),
+                "helpers · backend".to_string(),
+                "toolbar".to_string(),
+            ]
+        );
+
+        // Nested collisions with same immediate parent expand to shortest unique suffix.
+        let nested = vec![
+            ("words".to_string(), "made/week1/words.py".to_string()),
+            ("words".to_string(), "practice/week1/words.py".to_string()),
+        ];
+        assert_eq!(
+            disambiguate_labels(&nested),
+            vec![
+                "words · made/week1".to_string(),
+                "words · practice/week1".to_string(),
+            ]
+        );
+
+        // Collisions inside the same folder fall back to file names.
+        let same_dir = vec![
+            ("helpers".to_string(), "src/utils.ts".to_string()),
+            ("helpers".to_string(), "src/helpers.ts".to_string()),
+        ];
+        assert_eq!(
+            disambiguate_labels(&same_dir),
+            vec![
+                "helpers · utils.ts".to_string(),
+                "helpers · helpers.ts".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn middle_truncate_path_preserves_ends_and_bounds_length() {
+        assert_eq!(middle_truncate_path("src/api.ts", 20), "src/api.ts");
+        assert_eq!(middle_truncate_path("src/api.ts", 0), "");
+        assert_eq!(middle_truncate_path("src/api.ts", 1), "…");
+
+        let long = "crates/app-gpui/src/views/settings/themes.rs";
+        let cut = middle_truncate_path(long, 26);
+        assert!(
+            cut.chars().count() <= 26,
+            "got {} chars: {cut}",
+            cut.chars().count()
+        );
+        assert!(cut.contains('…'));
+        assert!(cut.ends_with("themes.rs"), "tail lost in: {cut}");
+        assert!(cut.starts_with("crates"), "head lost in: {cut}");
     }
 }

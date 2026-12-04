@@ -288,7 +288,7 @@ fn tasks_in_a_programmer_s_words_match_their_snapshots() {
 
     let task_a = features_task(&index, &requests, &store).unwrap();
     assert!(task_a.text.contains(
-        "- about: one sentence of at most 160 characters for a programmer who is new to this project: name the patterns and libraries it uses, no file names.\n"
+        "- about: 1 to 2 sentences of at most 280 characters for a programmer who is new to this project: name the patterns and libraries it uses, no file names.\n"
     ));
     assert!(!task_a.text.contains("for someone new to programming"));
     matches_snapshot(&task_a.text, "features-task-webapp-programmer.txt");

@@ -305,7 +305,7 @@ fn hostile_answers_are_cleaned_or_dropped() {
         "an earlier feature has the same name",
         "its name is empty",
         "its name is too long. a name has at most 5 words and 40 characters",
-        "its sentence must have 1 to 200 characters, it has 100000",
+        "its sentence must have 1 to 280 characters, it has 100000",
         "it has no name",
         "`functions` is not a list",
         "it is not an object",
@@ -699,4 +699,209 @@ fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
         assert!(tables(&db).contains(&table.to_string()), "{table}");
     }
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn project_story_two_tier_stages_and_ask_pins_round_trip_with_validation() {
+    use und_core::explain::{
+        apply_features, apply_way, ask_answers_of, ask_task, parse_and_check_ask, project_story_of,
+        save_ask_answer, stored_project_story, ASK_HISTORY_LIMIT, ASK_TASK, FEATURES_TASK,
+        LESSON_TASK, UPDATE_TASK, WAY_TASK,
+    };
+
+    // Every explain prompt explicitly enforces American English and avoids British "tick off".
+    for (name, prompt) in [
+        ("FEATURES_TASK", FEATURES_TASK),
+        ("WAY_TASK", WAY_TASK),
+        ("UPDATE_TASK", UPDATE_TASK),
+        ("LESSON_TASK", LESSON_TASK),
+        ("ASK_TASK", ASK_TASK),
+    ] {
+        assert!(
+            prompt.contains("Use American English spelling"),
+            "{name} must enforce American English"
+        );
+        let lower = prompt.to_lowercase();
+        assert!(!lower.contains("tick off"), "{name} has British 'tick off'");
+        assert!(
+            !lower.contains("tick them off"),
+            "{name} has British 'tick them off'"
+        );
+        assert!(
+            !lower.contains("ticking off"),
+            "{name} has British 'ticking off'"
+        );
+    }
+
+    let project = Project::new("webapp", "story-stages-ask");
+    let mut store = project.store();
+    let case = |name: &str| {
+        fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/explain")
+                .join(name),
+        )
+        .unwrap()
+    };
+
+    // 1. Older Task A answer without `story`: `project_story_of` synthesizes one cleanly.
+    let older_answer = case("good.json");
+    apply_features(&mut store, &older_answer, "Claude Code").unwrap();
+    assert!(stored_project_story(&store).unwrap().is_none());
+    let synthesized = project_story_of(&store)
+        .unwrap()
+        .expect("synthesized story");
+    assert!(!synthesized.what_it_is.is_empty());
+    assert!(!synthesized.chapters.is_empty());
+    assert!(!synthesized.pitch_30s.is_empty());
+
+    // 2. Older Task B answer without `stages`: `effective_stages()` auto-synthesizes stages.
+    let older_way = case("way-uploading-a-video.json");
+    apply_way(&mut store, "uploading-a-video", &older_way).unwrap();
+    let explained = store.explained().unwrap().unwrap();
+    let upload = explained
+        .features
+        .iter()
+        .find(|f| f.key == "uploading-a-video")
+        .unwrap();
+    assert!(upload.body.stages.is_empty());
+    let auto_stages = upload.effective_stages();
+    assert!(!auto_stages.is_empty());
+    assert_eq!(auto_stages.first().unwrap().stop_range.0, 0);
+    assert_eq!(
+        auto_stages.last().unwrap().stop_range.1,
+        upload.body.way.len()
+    );
+
+    // 3. Rich Task A answer WITH `story` (including hallucinated refs that must be dropped).
+    let rich_answer = r#"{
+        "summary": "lets you record a video scan and inspect past scans",
+        "story": {
+            "what_it_is": "a web app and FastAPI server that lets you upload video scans and browse past ones",
+            "chapters": [
+                {
+                    "title": "uploading a scan",
+                    "summary": "the browser creates a scan record and sends the video file to the server",
+                    "features": ["uploading-a-video", "fake-feature"],
+                    "files": ["src/api.ts", "backend/app/api/scans.py", "does/not/exist.ts"],
+                    "visual_hint": "upload page showing the video picker"
+                }
+            ],
+            "pitch_30s": [
+                "this app records and stores video scans",
+                "the React web app sends each video to a FastAPI server",
+                "you can browse past scans anytime from the list"
+            ]
+        },
+        "features": [
+            {
+                "key": "uploading-a-video",
+                "name": "uploading a video",
+                "about": "asks the server for a new scan id and streams your video up to it so it can be stored and reviewed later",
+                "functions": ["src/api.ts#createScan", "src/api.ts#uploadVideo", "backend/app/api/scans.py#create_scan", "backend/app/api/scans.py#upload_video"],
+                "requests": ["POST /scans", "POST /scans/*/video"]
+            }
+        ],
+        "recipe": { "arrangement": "strips", "lead": "uploading-a-video" }
+    }"#;
+    let report = apply_features(&mut store, rich_answer, "Claude Code").unwrap();
+    assert!(report.dropped.iter().any(|d| d.what == "fake-feature"));
+    assert!(report.dropped.iter().any(|d| d.what == "does/not/exist.ts"));
+
+    let stored_story = stored_project_story(&store)
+        .unwrap()
+        .expect("stored ProjectStory");
+    assert_eq!(stored_story.chapters.len(), 1);
+    assert_eq!(stored_story.chapters[0].features, vec!["uploading-a-video"]);
+    assert_eq!(
+        stored_story.chapters[0].files,
+        vec!["src/api.ts", "backend/app/api/scans.py"]
+    );
+    assert_eq!(
+        stored_story.chapters[0].visual_hint.as_deref(),
+        Some("upload page showing the video picker")
+    );
+    assert_eq!(stored_story.pitch_30s.len(), 3);
+
+    // 4. Rich Task B answer WITH conceptual `stages`.
+    let rich_way = r#"{
+        "key": "uploading-a-video",
+        "stages": [
+            {
+                "title": "starting a new scan",
+                "summary": "the web app asks the server to create an empty scan record",
+                "functions": ["src/api.ts#createScan", "src/fake.ts#nope"],
+                "stop_range": [0, 1]
+            },
+            {
+                "title": "sending the video",
+                "summary": "the web app posts the video bytes to that scan",
+                "functions": ["src/api.ts#uploadVideo"],
+                "stop_range": [1, 2]
+            }
+        ],
+        "way": [
+            { "at": "src/api.ts#createScan", "line": 6, "text": "this is where the web app asks the server for a new scan id" },
+            { "at": "src/api.ts#uploadVideo", "line": 13, "text": "this is where the video file is sent to the server" }
+        ],
+        "notes": []
+    }"#;
+    let way_report = apply_way(&mut store, "uploading-a-video", rich_way).unwrap();
+    assert!(way_report
+        .dropped
+        .iter()
+        .any(|d| d.what == "src/fake.ts#nope"));
+    let explained = store.explained().unwrap().unwrap();
+    let upload = &explained.features[0];
+    assert_eq!(upload.body.stages.len(), 2);
+    assert_eq!(
+        upload.body.stages[0].functions,
+        vec!["src/api.ts#createScan"]
+    );
+    assert_eq!(upload.effective_stages(), upload.body.stages);
+
+    // 5. Freeform Ask Q&A task, verification, and 20-item pin cap.
+    let index = und_core::view::GraphIndex::new(store.load_graph().unwrap());
+    let q_task = ask_task(
+        &index,
+        Some(&explained),
+        "how does video upload reach the server?",
+    )
+    .unwrap();
+    assert!(q_task.text.contains("src/api.ts#uploadVideo"));
+    let raw_ask = r#"{
+        "answer": "createScan first reserves an id, then uploadVideo sends the file to the server",
+        "anchors": [
+            { "feature": "uploading-a-video", "node": "src/api.ts#uploadVideo", "line": 13 },
+            { "feature": "hallucinated", "node": "src/ghost.ts#boo", "line": 1 }
+        ]
+    }"#;
+    let checked_ask = parse_and_check_ask(
+        &index,
+        Some(&explained),
+        "how does video upload reach the server?",
+        raw_ask,
+    )
+    .unwrap();
+    assert_eq!(checked_ask.anchors.len(), 1);
+    assert_eq!(
+        checked_ask.anchors[0].feature.as_deref(),
+        Some("uploading-a-video")
+    );
+    assert_eq!(
+        checked_ask.anchors[0].node.as_deref(),
+        Some("src/api.ts#uploadVideo")
+    );
+
+    for i in 0..(ASK_HISTORY_LIMIT + 5) {
+        let mut pin = checked_ask.clone();
+        pin.question = format!("question {i}");
+        save_ask_answer(&store, pin).unwrap();
+    }
+    let saved_asks = ask_answers_of(&store).unwrap();
+    assert_eq!(saved_asks.len(), ASK_HISTORY_LIMIT);
+    assert_eq!(
+        saved_asks[0].question,
+        format!("question {}", ASK_HISTORY_LIMIT + 4)
+    );
 }

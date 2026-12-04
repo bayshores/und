@@ -643,6 +643,546 @@ impl GraphIndex {
         )
     }
 
+    /// Make up to `count` questions, blending concept-aware questions grounded
+    /// in `explained` (feature responsibility, stage flow, and hub impact) with
+    /// exact graph questions. When `explained` is `None` or has no features,
+    /// falls back cleanly to `rehearse_with_options`.
+    pub fn rehearse_with_explained(
+        &self,
+        explained: Option<&crate::explain::Explained>,
+        count: usize,
+        seed: u64,
+        options: RehearseOptions,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
+        let Some(exp) = explained.filter(|exp| !exp.features.is_empty()) else {
+            return self.rehearse_with_options(count, seed, options, read);
+        };
+        if count == 0 {
+            return Vec::new();
+        }
+
+        let mut conceptual = self.explained_questions(exp, count, seed, options);
+        // Aim to blend ~2/3 conceptual questions and ~1/3 exact code-link questions
+        // when both are available, while still filling up to `count` from whichever
+        // pool has questions.
+        let ast_pool = self.rehearse_with_options(count, seed, options, read);
+        if ast_pool.is_empty() {
+            conceptual.truncate(count);
+            return conceptual;
+        }
+        let conceptual_target = if conceptual.len() < count {
+            conceptual.len()
+        } else {
+            ((count * 2) + 1) / 3
+        };
+        let mut out: Vec<Question> = Vec::with_capacity(count);
+        let mut concept_iter = conceptual.into_iter().take(conceptual_target);
+        let mut ast_iter = ast_pool.into_iter();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+
+        // Interleave 2 conceptual + 1 AST so rounds feel varied and engaging.
+        while out.len() < count {
+            let before = out.len();
+            for _ in 0..2 {
+                if out.len() >= count {
+                    break;
+                }
+                if let Some(q) = concept_iter.next() {
+                    let right = q.choices[q.answer].id.clone();
+                    if seen.insert((q.node.clone(), right)) {
+                        out.push(q);
+                    }
+                }
+            }
+            if out.len() < count {
+                if let Some(q) = ast_iter.next() {
+                    let right = q.choices[q.answer].id.clone();
+                    if seen.insert((q.node.clone(), right)) {
+                        out.push(q);
+                    }
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Convenience wrapper for the desktop Quiz tab: map-click distinct-file
+    /// questions in spoken voice, blending `explained` conceptual questions.
+    pub fn rehearse_distinct_files_with_explained(
+        &self,
+        explained: Option<&crate::explain::Explained>,
+        count: usize,
+        seed: u64,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<Question> {
+        self.rehearse_with_explained(
+            explained,
+            count,
+            seed,
+            RehearseOptions {
+                distinct_files: true,
+                voice: Voice::Spoken,
+            },
+            read,
+        )
+    }
+
+    /// Builds concept-aware questions grounded 100% in verified `GraphIndex`
+    /// nodes/edges and `Explained` features/stages. Every question strictly has
+    /// `CHOICES` (4) unique choices.
+    fn explained_questions(
+        &self,
+        explained: &crate::explain::Explained,
+        count: usize,
+        seed: u64,
+        options: RehearseOptions,
+    ) -> Vec<Question> {
+        let mut rng = Rng::new(seed ^ 0x51A7_E501);
+        let non_test_files: Vec<usize> = (0..self.nodes.len())
+            .filter(|&node| {
+                self.nodes[node].kind == NodeKind::File
+                    && self.file_of[node] == Some(node)
+                    && !is_test_path(&self.nodes[node].id)
+            })
+            .collect();
+
+        let lead_file_of = |feature: &crate::explain::Feature| -> Option<usize> {
+            feature
+                .body
+                .functions
+                .iter()
+                .filter_map(|id| self.by_id.get(id).copied())
+                .filter_map(|at| self.file_of[at])
+                .find(|&f| !is_test_path(&self.nodes[f].id))
+                .or_else(|| {
+                    feature
+                        .files
+                        .iter()
+                        .filter_map(|path| self.by_id.get(path).copied())
+                        .find(|&f| !is_test_path(&self.nodes[f].id))
+                })
+        };
+
+        // 1. "which part handles <feature.about>?"
+        let mut feature_part_qs: Vec<Question> = Vec::new();
+        let mut features_order: Vec<usize> = (0..explained.features.len()).collect();
+        rng.shuffle(&mut features_order);
+        for &f_idx in &features_order {
+            let feature = &explained.features[f_idx];
+            let about = feature.about.trim().trim_end_matches('.');
+            if about.is_empty() {
+                continue;
+            }
+            let Some(right_file) = lead_file_of(feature) else {
+                continue;
+            };
+            let owned_files: HashSet<&str> = feature.files.iter().map(String::as_str).collect();
+            let right_id = self.nodes[right_file].id.clone();
+
+            // Prefer distractors that are lead files of OTHER features, then other non-test files.
+            let mut candidates: Vec<usize> = explained
+                .features
+                .iter()
+                .filter(|other| other.key != feature.key)
+                .filter_map(lead_file_of)
+                .filter(|&f| f != right_file && !owned_files.contains(self.nodes[f].id.as_str()))
+                .collect();
+            let mut extra: Vec<usize> = non_test_files
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    f != right_file
+                        && !owned_files.contains(self.nodes[f].id.as_str())
+                        && !candidates.contains(&f)
+                })
+                .collect();
+            rng.shuffle(&mut candidates);
+            rng.shuffle(&mut extra);
+            candidates.extend(extra);
+
+            let mut wrong_files: Vec<usize> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::from([right_id.clone()]);
+            for cand in candidates {
+                if wrong_files.len() == CHOICES - 1 {
+                    break;
+                }
+                let id = self.nodes[cand].id.clone();
+                if seen_ids.insert(id) {
+                    wrong_files.push(cand);
+                }
+            }
+            if wrong_files.len() < CHOICES - 1 {
+                continue;
+            }
+
+            let mut choices: Vec<Choice> = wrong_files
+                .into_iter()
+                .map(|f| {
+                    let path = self.nodes[f].id.clone();
+                    Choice {
+                        label: path.clone(),
+                        id: path.clone(),
+                        file: Some(path),
+                    }
+                })
+                .collect();
+            choices.push(Choice {
+                label: right_id.clone(),
+                id: right_id.clone(),
+                file: Some(right_id.clone()),
+            });
+            rng.shuffle(&mut choices);
+            let Some(answer) = choices.iter().position(|c| c.id == right_id) else {
+                continue;
+            };
+
+            let prompt = match options.voice {
+                Voice::Spoken => format!("which part handles this: {about}?"),
+                Voice::Written => format!("Which part handles this: {about}?"),
+            };
+            let explanation = match options.voice {
+                Voice::Spoken => format!(
+                    "{} is part of {}, starting in {}",
+                    right_id,
+                    feature.name.to_lowercase(),
+                    right_id
+                ),
+                Voice::Written => format!(
+                    "{} handles {} as part of {}.",
+                    right_id,
+                    about,
+                    feature.name.to_lowercase()
+                ),
+            };
+            feature_part_qs.push(Question {
+                kind: "feature_part",
+                prompt,
+                choices,
+                answer,
+                explanation,
+                node: format!("feature:{}", feature.key),
+                view: self.home_view_of(right_file),
+            });
+        }
+
+        // 2. "in <feature>, what happens right after <stage>?"
+        let mut next_stage_qs: Vec<Question> = Vec::new();
+        for &f_idx in &features_order {
+            let feature = &explained.features[f_idx];
+            let stages = feature.effective_stages();
+            if stages.len() < 2 {
+                continue;
+            }
+            for pair in stages.windows(2) {
+                let (prev_stage, next_stage) = (&pair[0], &pair[1]);
+                let prev_node = prev_stage
+                    .functions
+                    .first()
+                    .and_then(|id| self.by_id.get(id).copied());
+                let next_node = next_stage
+                    .functions
+                    .first()
+                    .and_then(|id| self.by_id.get(id).copied());
+                let (Some(prev_at), Some(next_at)) = (prev_node, next_node) else {
+                    continue;
+                };
+                let (Some(prev_file), Some(next_file)) =
+                    (self.file_of[prev_at], self.file_of[next_at])
+                else {
+                    continue;
+                };
+                if options.distinct_files && prev_file == next_file {
+                    continue;
+                }
+                let next_label = next_stage.title.trim().to_lowercase();
+                if next_label.is_empty() {
+                    continue;
+                }
+
+                // Collect distractors from other stages or other files.
+                let mut distractors: Vec<Choice> = Vec::new();
+                let mut used_files: HashSet<usize> = HashSet::from([prev_file, next_file]);
+                let mut used_labels: HashSet<String> = HashSet::from([next_label.clone()]);
+
+                // First: other stages across other features.
+                for other_f in &explained.features {
+                    for st in other_f.effective_stages() {
+                        if distractors.len() == CHOICES - 1 {
+                            break;
+                        }
+                        let lbl = st.title.trim().to_lowercase();
+                        if lbl.is_empty() || used_labels.contains(&lbl) {
+                            continue;
+                        }
+                        let Some(at) = st
+                            .functions
+                            .first()
+                            .and_then(|id| self.by_id.get(id).copied())
+                        else {
+                            continue;
+                        };
+                        let Some(file) = self.file_of[at] else {
+                            continue;
+                        };
+                        if options.distinct_files && used_files.contains(&file) {
+                            continue;
+                        }
+                        used_files.insert(file);
+                        used_labels.insert(lbl.clone());
+                        distractors.push(Choice {
+                            label: lbl,
+                            id: self.nodes[at].id.clone(),
+                            file: Some(self.nodes[file].id.clone()),
+                        });
+                    }
+                }
+                // Fill remaining distractors from non-test files with distinct plain roles.
+                let mut extra_files = non_test_files.clone();
+                rng.shuffle(&mut extra_files);
+                for f in extra_files {
+                    if distractors.len() == CHOICES - 1 {
+                        break;
+                    }
+                    if options.distinct_files && used_files.contains(&f) {
+                        continue;
+                    }
+                    let lbl = crate::plain::plain_role_for_file(&self.nodes[f]).to_lowercase();
+                    if lbl.is_empty() || used_labels.contains(&lbl) {
+                        continue;
+                    }
+                    used_files.insert(f);
+                    used_labels.insert(lbl.clone());
+                    let path = self.nodes[f].id.clone();
+                    distractors.push(Choice {
+                        label: lbl,
+                        id: path.clone(),
+                        file: Some(path),
+                    });
+                }
+                if distractors.len() < CHOICES - 1 {
+                    continue;
+                }
+
+                let right_id = self.nodes[next_at].id.clone();
+                let mut choices = distractors;
+                choices.push(Choice {
+                    label: next_label.clone(),
+                    id: right_id.clone(),
+                    file: Some(self.nodes[next_file].id.clone()),
+                });
+                rng.shuffle(&mut choices);
+                let Some(answer) = choices.iter().position(|c| c.id == right_id) else {
+                    continue;
+                };
+
+                let prev_title = prev_stage.title.trim().to_lowercase();
+                let feat_name = feature.name.to_lowercase();
+                let prompt = match options.voice {
+                    Voice::Spoken => {
+                        format!("in {feat_name}, what happens right after {prev_title}?")
+                    }
+                    Voice::Written => {
+                        format!("In {feat_name}, what happens right after {prev_title}?")
+                    }
+                };
+                let next_summary = next_stage.summary.trim().trim_end_matches('.');
+                let explanation = match options.voice {
+                    Voice::Spoken => format!(
+                        "next comes {next_label} in {} — {next_summary}",
+                        self.nodes[next_file].id
+                    ),
+                    Voice::Written => format!(
+                        "Next comes {next_label} in {}: {next_summary}.",
+                        self.nodes[next_file].id
+                    ),
+                };
+                next_stage_qs.push(Question {
+                    kind: "next_stage",
+                    prompt,
+                    choices,
+                    answer,
+                    explanation,
+                    node: self.nodes[prev_at].id.clone(),
+                    view: self.home_view_of(prev_file),
+                });
+                break; // at most 1 stage question per feature so rounds stay diverse
+            }
+        }
+
+        // 3. "if you change <hub>, which feature is affected?"
+        let mut hub_impact_qs: Vec<Question> = Vec::new();
+        if explained.features.len() >= CHOICES {
+            // Compute exact file-level dependencies so we never mark an actually
+            // dependent feature as a wrong choice.
+            let mut file_uses: HashMap<usize, HashSet<usize>> = HashMap::new();
+            for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+                if edge.kind == EdgeKind::TestedBy {
+                    continue;
+                }
+                if let (Some(f_src), Some(f_dst)) = (self.file_of[src], self.file_of[dst]) {
+                    if f_src != f_dst {
+                        file_uses.entry(f_src).or_default().insert(f_dst);
+                    }
+                }
+            }
+
+            let feature_uses_file = |feature: &crate::explain::Feature, hub_file: usize| -> bool {
+                let hub_path = &self.nodes[hub_file].id;
+                if feature.files.iter().any(|p| p == hub_path) {
+                    return true;
+                }
+                feature.files.iter().any(|p| {
+                    self.by_id
+                        .get(p)
+                        .and_then(|&f| file_uses.get(&f))
+                        .is_some_and(|deps| deps.contains(&hub_file))
+                })
+            };
+
+            let mut candidate_hubs: Vec<usize> = non_test_files.clone();
+            candidate_hubs.sort_by_key(|&f| (std::cmp::Reverse(self.users[f]), f));
+            for hub_file in candidate_hubs.into_iter().take(12) {
+                let affected: Vec<&crate::explain::Feature> = explained
+                    .features
+                    .iter()
+                    .filter(|f| feature_uses_file(f, hub_file))
+                    .collect();
+                let unaffected: Vec<&crate::explain::Feature> = explained
+                    .features
+                    .iter()
+                    .filter(|f| !feature_uses_file(f, hub_file))
+                    .collect();
+                if affected.is_empty() || unaffected.len() < CHOICES - 1 {
+                    continue;
+                }
+                let Some(right_feature) = affected.first().copied() else {
+                    continue;
+                };
+                // Pick a lead file for the right feature that differs from `hub_file` when distinct_files is on.
+                let right_lead = right_feature
+                    .files
+                    .iter()
+                    .filter_map(|p| self.by_id.get(p).copied())
+                    .find(|&f| !options.distinct_files || f != hub_file)
+                    .or_else(|| lead_file_of(right_feature));
+                let Some(right_file) = right_lead else {
+                    continue;
+                };
+                if options.distinct_files && right_file == hub_file {
+                    continue;
+                }
+
+                let mut wrong_choices: Vec<Choice> = Vec::new();
+                let mut used_files: HashSet<usize> = HashSet::from([hub_file, right_file]);
+                let mut used_labels: HashSet<String> =
+                    HashSet::from([right_feature.name.to_lowercase()]);
+                let mut pool = unaffected;
+                rng.shuffle(&mut pool);
+                for other in pool {
+                    if wrong_choices.len() == CHOICES - 1 {
+                        break;
+                    }
+                    let lbl = other.name.to_lowercase();
+                    if used_labels.contains(&lbl) {
+                        continue;
+                    }
+                    let other_file = other
+                        .files
+                        .iter()
+                        .filter_map(|p| self.by_id.get(p).copied())
+                        .find(|&f| !options.distinct_files || !used_files.contains(&f));
+                    let Some(of) = other_file else {
+                        continue;
+                    };
+                    used_files.insert(of);
+                    used_labels.insert(lbl.clone());
+                    let path = self.nodes[of].id.clone();
+                    wrong_choices.push(Choice {
+                        label: lbl,
+                        id: path.clone(),
+                        file: Some(path),
+                    });
+                }
+                if wrong_choices.len() < CHOICES - 1 {
+                    continue;
+                }
+
+                let right_path = self.nodes[right_file].id.clone();
+                let right_label = right_feature.name.to_lowercase();
+                let mut choices = wrong_choices;
+                choices.push(Choice {
+                    label: right_label.clone(),
+                    id: right_path.clone(),
+                    file: Some(right_path.clone()),
+                });
+                rng.shuffle(&mut choices);
+                let Some(answer) = choices.iter().position(|c| c.id == right_path) else {
+                    continue;
+                };
+
+                let hub_id = self.nodes[hub_file].id.clone();
+                let hub_plain = crate::plain::plain_role_for_file(&self.nodes[hub_file]);
+                let prompt = match options.voice {
+                    Voice::Spoken => {
+                        format!(
+                            "if you change `{hub_id}` ({hub_plain}), which feature is affected?"
+                        )
+                    }
+                    Voice::Written => {
+                        format!(
+                            "If you change `{hub_id}` ({hub_plain}), which feature is affected?"
+                        )
+                    }
+                };
+                let explanation = match options.voice {
+                    Voice::Spoken => {
+                        format!("{right_label} relies on `{hub_id}` through `{right_path}`")
+                    }
+                    Voice::Written => {
+                        format!("{right_label} relies on `{hub_id}` through `{right_path}`.")
+                    }
+                };
+                hub_impact_qs.push(Question {
+                    kind: "hub_impact",
+                    prompt,
+                    choices,
+                    answer,
+                    explanation,
+                    node: hub_id,
+                    view: self.home_view_of(hub_file),
+                });
+            }
+        }
+
+        // Round-robin across the 3 conceptual pools up to `count`.
+        let mut out = Vec::with_capacity(count);
+        let mut pools = [
+            feature_part_qs.into_iter(),
+            next_stage_qs.into_iter(),
+            hub_impact_qs.into_iter(),
+        ];
+        while out.len() < count {
+            let mut progressed = false;
+            for pool in &mut pools {
+                if out.len() >= count {
+                    break;
+                }
+                if let Some(q) = pool.next() {
+                    out.push(q);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        out
+    }
+
     /// Make up to `count` questions with explicit generation options.
     pub fn rehearse_with_options(
         &self,
@@ -1083,5 +1623,207 @@ mod tests {
             "should fall back to colliding roles when fewer than 3 distinct roles exist"
         );
         assert!(qs.iter().all(|q| q.choices.len() == 4));
+    }
+
+    #[test]
+    fn rehearse_with_explained_blends_concept_questions_with_four_unique_choices() {
+        use crate::explain::{Arrangement, Explained, Feature, FeatureBody, FeatureStage, Recipe};
+        use crate::extract::extract;
+        use crate::lang::{classify, FileClass};
+        use crate::resolve::{build_graph, ProjectFile};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let sources = [
+            (
+                "src/upload.ts",
+                "import { saveFile } from './storage';\nexport function uploadVideo() { return saveFile('v'); }\n",
+            ),
+            (
+                "src/storage.ts",
+                "export function saveFile(name: string) { return name; }\n",
+            ),
+            (
+                "src/history.ts",
+                "export function listScans() { return []; }\n",
+            ),
+            (
+                "src/auth.ts",
+                "export function checkLogin() { return true; }\n",
+            ),
+            (
+                "src/settings.ts",
+                "export function loadTheme() { return 'dark'; }\n",
+            ),
+            (
+                "src/share.ts",
+                "export function shareLink() { return 'https://example.com'; }\n",
+            ),
+        ];
+        let files: Vec<ProjectFile> = sources
+            .iter()
+            .map(|(path, src)| {
+                let class = classify(path).unwrap();
+                let facts = match class {
+                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                    _ => None,
+                };
+                ProjectFile {
+                    path: path.to_string(),
+                    class,
+                    facts,
+                    loc: Some(crate::extract::count_lines(src)),
+                }
+            })
+            .collect();
+        let graph = build_graph(Path::new("/none"), &files).graph;
+        let index = GraphIndex::new(graph);
+        let read = |path: &str| {
+            sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+
+        let make_feature = |key: &str,
+                            name: &str,
+                            about: &str,
+                            fns: &[&str],
+                            file_list: &[&str],
+                            stages: Vec<FeatureStage>| Feature {
+            key: key.to_string(),
+            name: name.to_string(),
+            about: about.to_string(),
+            place: 0,
+            body: FeatureBody {
+                functions: fns.iter().map(|s| (*s).to_string()).collect(),
+                requests: Vec::new(),
+                way: Vec::new(),
+                notes: Vec::new(),
+                stages,
+            },
+            agent: "Claude Code".to_string(),
+            made_at: 0,
+            run: 1,
+            files: file_list.iter().map(|s| (*s).to_string()).collect(),
+            stale_files: Vec::new(),
+            edited: Vec::new(),
+            hidden: false,
+            gone: false,
+        };
+
+        let explained = Explained {
+            agent: "Claude Code".to_string(),
+            summary: "a video scanning app".to_string(),
+            features: vec![
+                make_feature(
+                    "uploading-a-video",
+                    "uploading a video",
+                    "sends your recorded video to storage",
+                    &["src/upload.ts#uploadVideo", "src/storage.ts#saveFile"],
+                    &["src/upload.ts", "src/storage.ts"],
+                    vec![
+                        FeatureStage {
+                            title: "picking the video".to_string(),
+                            summary: "reads the video you chose".to_string(),
+                            functions: vec!["src/upload.ts#uploadVideo".to_string()],
+                            stop_range: (0, 0),
+                        },
+                        FeatureStage {
+                            title: "saving the file".to_string(),
+                            summary: "writes the video into storage".to_string(),
+                            functions: vec!["src/storage.ts#saveFile".to_string()],
+                            stop_range: (0, 0),
+                        },
+                    ],
+                ),
+                make_feature(
+                    "viewing-past-scans",
+                    "viewing past scans",
+                    "lists every scan you saved before",
+                    &["src/history.ts#listScans"],
+                    &["src/history.ts"],
+                    vec![],
+                ),
+                make_feature(
+                    "signing-in",
+                    "signing in",
+                    "checks whether you are allowed in",
+                    &["src/auth.ts#checkLogin"],
+                    &["src/auth.ts"],
+                    vec![],
+                ),
+                make_feature(
+                    "picking-a-theme",
+                    "picking a theme",
+                    "loads your chosen color theme",
+                    &["src/settings.ts#loadTheme"],
+                    &["src/settings.ts"],
+                    vec![],
+                ),
+                make_feature(
+                    "sharing-a-link",
+                    "sharing a link",
+                    "creates a public share link",
+                    &["src/share.ts#shareLink"],
+                    &["src/share.ts"],
+                    vec![],
+                ),
+            ],
+            recipe: Recipe {
+                arrangement: Arrangement::Strips,
+                order: vec![
+                    "uploading-a-video".to_string(),
+                    "viewing-past-scans".to_string(),
+                    "signing-in".to_string(),
+                    "picking-a-theme".to_string(),
+                    "sharing-a-link".to_string(),
+                ],
+                lead: "uploading-a-video".to_string(),
+                home: Default::default(),
+                show: Vec::new(),
+                ways: Default::default(),
+            },
+            hidden: Vec::new(),
+            gone: Vec::new(),
+            recipe_edited: Vec::new(),
+        };
+
+        let qs = index.rehearse_distinct_files_with_explained(Some(&explained), 6, 42, &read);
+        assert!(!qs.is_empty(), "should produce concept-aware questions");
+        let kinds: BTreeSet<&str> = qs.iter().map(|q| q.kind).collect();
+        assert!(
+            kinds.contains("feature_part"),
+            "expected feature_part in {kinds:?}"
+        );
+        assert!(
+            kinds.contains("next_stage"),
+            "expected next_stage in {kinds:?}"
+        );
+        assert!(
+            kinds.contains("hub_impact"),
+            "expected hub_impact in {kinds:?}"
+        );
+
+        for q in &qs {
+            assert_eq!(
+                q.choices.len(),
+                4,
+                "every question must have 4 choices: {q:?}"
+            );
+            let unique_ids: BTreeSet<&str> = q.choices.iter().map(|c| c.id.as_str()).collect();
+            let unique_labels: BTreeSet<String> =
+                q.choices.iter().map(|c| c.label.to_lowercase()).collect();
+            let unique_files: BTreeSet<&str> =
+                q.choices.iter().filter_map(|c| c.file.as_deref()).collect();
+            assert_eq!(unique_ids.len(), 4, "duplicate choice ids in {q:?}");
+            assert_eq!(unique_labels.len(), 4, "duplicate choice labels in {q:?}");
+            assert_eq!(unique_files.len(), 4, "duplicate choice files in {q:?}");
+        }
+
+        // None explained falls back cleanly to standard rehearse_distinct_files.
+        let fallback = index.rehearse_distinct_files_with_explained(None, 5, 42, &read);
+        let plain = index.rehearse_distinct_files(5, 42, &read);
+        assert_eq!(fallback, plain);
     }
 }

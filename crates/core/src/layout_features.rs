@@ -1245,6 +1245,7 @@ pub(crate) mod tests {
                 requests: requests.iter().map(|r| r.to_string()).collect(),
                 way: Vec::new(),
                 notes: Vec::new(),
+                stages: Vec::new(),
             },
             agent: "Claude Code".to_string(),
             made_at: 0,
