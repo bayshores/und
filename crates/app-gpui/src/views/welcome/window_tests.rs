@@ -4947,3 +4947,212 @@ fn walking_a_file_lesson_from_its_code_tray_with_keys_and_esc(cx: &mut TestAppCo
     assert!(window.read_with(cx, |window, _| window.parts.follow.is_none()));
     drop(window);
 }
+
+#[gpui::test]
+fn explaining_a_file_from_its_code_tray_saves_lesson_and_auto_starts_walk(cx: &mut TestAppContext) {
+    use crate::canvas::parts::{FileLesson, WayAt};
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::layout_parts::BlockRef;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("explain-file-lesson");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let answer_path = folder.join("lesson-api.json");
+    let answer = r#"{"lessons":[{"path":"src/api.ts","segments":[
+        {"from":1,"to":1,"text":"Imports getJson and postJson from the shared client."},
+        {"from":3,"to":8,"text":"createScan and uploadVideo post new scans and video files."},
+        {"from":10,"to":17,"text":"getScan, listScans, and deleteScan read or remove scans."}
+    ]}]}"#;
+    std::fs::write(&answer_path, answer).unwrap();
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Print(answer_path)], &[])
+    else {
+        unreachable!()
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    let api_block = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().expect("project").root;
+        let picture = window.parts.picture(root).expect("picture");
+        picture
+            .words
+            .file_ids
+            .iter()
+            .enumerate()
+            .find_map(|(g, slabs)| {
+                slabs.iter().enumerate().find_map(|(s, id)| {
+                    (id == "src/api.ts" && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                        .then_some(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: 0,
+                        })
+                })
+            })
+            .expect("block for src/api.ts")
+    });
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    // Open src/api.ts with no stored lesson: ExplainFile appears leftmost.
+    window.update(cx, |window, cx| window.open_parts_block(api_block, cx));
+    wait_for(&window, cx, "Explain this file button appears", |window| {
+        window.parts.block_code_at() == Some(api_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/api.ts"
+            )
+            && window.parts.file_key() == Some(ActionKey::ExplainFile)
+            && has_button(window, ActionKey::ExplainFile)
+    });
+    let leftmost_key = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Key(key) => Some((key, hit.area.origin.x)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key)
+    });
+    assert_eq!(leftmost_key, Some(ActionKey::ExplainFile));
+
+    // Press W -> offer appears; Esc -> dismisses offer without closing code tray.
+    cx.simulate_keystrokes("w");
+    wait_for(&window, cx, "lesson offer shows", |window| {
+        window
+            .parts
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+            && window.parts.explain.is_none()
+            && window.parts.block_code_at() == Some(api_block)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc dismisses lesson offer", |window| {
+        window.parts.lesson_run.is_none()
+            && window.parts.block_code_at() == Some(api_block)
+            && has_button(window, ActionKey::ExplainFile)
+    });
+
+    // Click "Explain this file" -> offer appears -> Enter runs fake agent ->
+    // lesson is saved in SQLite and walk starts automatically.
+    let explain_btn = button_place(&window, cx, ActionKey::ExplainFile);
+    cx.simulate_click(explain_btn, Modifiers::none());
+    wait_for(&window, cx, "lesson offer shows on click", |window| {
+        window
+            .parts
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "lesson finishes and auto-starts walk",
+        |window| {
+            window.parts.lesson_run.is_none()
+                && window
+                    .parts
+                    .follow
+                    .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+        },
+    );
+
+    // Verify the lesson was persisted in SQLite.
+    let db = und_core::store::Store::default_path(project.path());
+    let store = und_core::store::Store::open(&db).expect("open store");
+    let stored = und_core::enrich::lesson_of(&store, project.path(), "src/api.ts")
+        .expect("read lesson")
+        .expect("lesson saved in SQLite");
+    assert_eq!(stored.parts.len(), 3);
+    drop(store);
+
+    // Esc returns to the code tray, which now offers "Walk this file".
+    cx.simulate_keystrokes("escape");
+    wait_for(
+        &window,
+        cx,
+        "Esc returns to code tray with Walk this file",
+        |window| {
+            window.parts.follow.is_none()
+                && window.parts.block_code_at() == Some(api_block)
+                && window.parts.file_key() == Some(ActionKey::WalkFile)
+                && has_button(window, ActionKey::WalkFile)
+        },
+    );
+
+    // Turning agent off hides ExplainFile on a file with no stored lesson.
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    let client_block = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().expect("project").root;
+        let picture = window.parts.picture(root).expect("picture");
+        picture
+            .words
+            .file_ids
+            .iter()
+            .enumerate()
+            .find_map(|(g, slabs)| {
+                slabs.iter().enumerate().find_map(|(s, id)| {
+                    (id == "src/client.ts" && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                        .then_some(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: 0,
+                        })
+                })
+            })
+            .expect("block for src/client.ts")
+    });
+    window.update(cx, |window, cx| window.open_parts_block(client_block, cx));
+    wait_for(&window, cx, "client lookup finishes", |window| {
+        window.parts.block_code_at() == Some(client_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/client.ts"
+            )
+    });
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        window.parts.file_key().is_none() && !has_button(window, ActionKey::ExplainFile)
+    }));
+
+    drop(window);
+    let _ = std::fs::remove_dir_all(&folder);
+}

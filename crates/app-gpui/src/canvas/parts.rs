@@ -1213,6 +1213,10 @@ pub struct PartsState {
     /// failed. Dropping it stops the run, so opening another project
     /// stops it.
     pub explain: Option<ExplainRun>,
+    /// The person's agent explaining one open file's lesson: offered, at
+    /// work or failed. Kept separate from `explain` so the picture is not
+    /// dimmed while a file is explained. Dropping it stops the run.
+    pub lesson_run: Option<ExplainRun>,
     /// The person's agent can be offered (an agent is chosen and found).
     /// Set by the window from the settings; with no features stored, the
     /// exact picture then offers "What it does" again after "not now" or a
@@ -1297,6 +1301,7 @@ impl PartsState {
             reframe: None,
             by_feature: None,
             explain: None,
+            lesson_run: None,
             can_offer: false,
             edit: Default::default(),
             hiding: None,
@@ -1344,6 +1349,7 @@ impl PartsState {
         self.reframe = None;
         self.by_feature = None;
         self.explain = None;
+        self.lesson_run = None;
         self.edit = Default::default();
         self.hiding = None;
         self.closing = None;
@@ -1477,6 +1483,7 @@ impl PartsState {
             self.block_code = None;
             self.file_lesson = None;
             self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+            self.dismiss_idle_lesson_run();
         } else if let Some(FileLesson::Ready {
             path,
             lesson: Some(lesson),
@@ -1759,6 +1766,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.selected = None;
         self.pointed = None;
         true
@@ -1782,6 +1790,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -1923,6 +1932,7 @@ impl PartsState {
         // A block's code makes room for the walk's.
         self.block_code = None;
         self.tray_left = None;
+        self.dismiss_idle_lesson_run();
         if !was_following {
             self.start_reframe();
         }
@@ -1961,6 +1971,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -1992,6 +2003,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.selected = None;
         self.pointed = None;
         self.by_feature = Some(!by_feature);
@@ -2078,6 +2090,7 @@ impl PartsState {
         self.can_offer
             && self.by_feature.is_none()
             && self.explain.is_none()
+            && self.lesson_run.is_none()
             && self.follow.is_none()
             && self.found.is_none()
             && self.picture.as_ref().is_some_and(|(_, picture)| {
@@ -2242,6 +2255,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.block_code = Some((Rc::new(code), 0, crate::clock::now(), false));
     }
 
@@ -2312,10 +2326,15 @@ impl PartsState {
     }
 
     /// The action offered for the currently open block's file: `WalkFile`
-    /// when a valid lesson is ready for it, and never on a foreign map or
-    /// when no lesson exists.
+    /// when a valid lesson is ready for it, `ExplainFile` when no lesson
+    /// exists yet and an agent is set up, and `None` on a foreign map or
+    /// when no agent is configured and no lesson exists.
     pub fn file_key(&self) -> Option<ActionKey> {
-        if self.follow.is_some() || self.found.is_some() || self.explain.is_some() {
+        if self.follow.is_some()
+            || self.found.is_some()
+            || self.explain.is_some()
+            || self.lesson_run.is_some()
+        {
             return None;
         }
         let (_, picture) = self.picture.as_ref()?;
@@ -2328,6 +2347,11 @@ impl PartsState {
                 path,
                 lesson: Some(_),
             }) if path == open_path => Some(ActionKey::WalkFile),
+            Some(FileLesson::Ready { path, lesson: None })
+                if path == open_path && self.can_offer =>
+            {
+                Some(ActionKey::ExplainFile)
+            }
             _ => None,
         }
     }
@@ -2428,6 +2452,7 @@ impl PartsState {
                 *when = crate::clock::now();
                 self.file_lesson = None;
                 self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+                self.dismiss_idle_lesson_run();
                 true
             }
             _ => false,
@@ -2612,6 +2637,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.dismiss_idle_lesson_run();
         self.tour = false;
         self.selected = None;
         self.found = Some(Rc::new(FoundState {
@@ -2767,6 +2793,7 @@ impl PartsState {
         self.lesson = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.lesson_run = None;
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -2788,6 +2815,42 @@ impl PartsState {
         self.explain.take().is_some()
     }
 
+    /// Offers or starts an agent run to explain one file's lesson, keeping
+    /// the current picture and open code tray in place. `false` when a
+    /// project explain run is already active.
+    pub fn begin_lesson_explain(&mut self, run: ExplainRun) -> bool {
+        if self.explain.is_some() {
+            return false;
+        }
+        self.lesson_run = Some(run);
+        true
+    }
+
+    /// Dismisses a file-lesson offer or failed run without closing the code
+    /// tray. A running job is stopped first.
+    pub fn end_lesson_explain(&mut self) -> bool {
+        if self
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Running)
+        {
+            return false;
+        }
+        self.lesson_run.take().is_some()
+    }
+
+    /// Clears a file-lesson offer or failed run when switching blocks or
+    /// leaving the code tray, while leaving an in-flight run alone.
+    fn dismiss_idle_lesson_run(&mut self) {
+        if self
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step != Step::Running)
+        {
+            self.lesson_run = None;
+        }
+    }
+
     /// Reads the run's news. When features or a way were stored, the
     /// picture is read again from the map of `index`'s project; when the
     /// run ended with features, board B3 shows with the lead feature.
@@ -2798,7 +2861,7 @@ impl PartsState {
         let polled = run.poll();
         let root = run.root.clone();
         let db = run.db.clone();
-        if polled.stored || polled.ended == Some(Ended::Features) {
+        if polled.stored || matches!(polled.ended, Some(Ended::Features)) {
             let db = db.unwrap_or_else(|| Store::default_path(&root));
             if let Ok(store) = Store::open(&db) {
                 if let Some(picture) = PartsPicture::from_store(index, &store, project, &root) {
@@ -2811,7 +2874,7 @@ impl PartsState {
                 }
             }
         }
-        match polled.ended {
+        match &polled.ended {
             Some(Ended::Features) => {
                 self.explain = None;
                 if self.follow.is_none() {
@@ -2822,17 +2885,56 @@ impl PartsState {
                 self.explain = None;
                 self.by_feature = None;
             }
-            Some(Ended::Failed) | None => {}
+            Some(Ended::Failed) | Some(Ended::Lesson(_)) | None => {}
+        }
+        polled
+    }
+
+    /// Reads a file-lesson run's news. When the lesson is stored, updates
+    /// `file_lesson` (if that file's tray is open) and starts walking the
+    /// lesson automatically.
+    pub fn poll_lesson(&mut self, index: &GraphIndex) -> Polled {
+        let Some(run) = self.lesson_run.as_mut() else {
+            return Polled::default();
+        };
+        let polled = run.poll();
+        match &polled.ended {
+            Some(Ended::Lesson(lesson)) => {
+                self.lesson_run = None;
+                if self.open_block_path() == Some(lesson.path.as_str()) {
+                    self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+                    self.file_lesson = Some(FileLesson::Ready {
+                        path: lesson.path.clone(),
+                        lesson: Some(lesson.clone()),
+                    });
+                }
+                self.start_lesson_with(index, lesson.clone());
+            }
+            Some(Ended::Stopped) => {
+                self.lesson_run = None;
+            }
+            Some(Ended::Failed) | Some(Ended::Features) | None => {}
         }
         polled
     }
 
     /// What a key does while the agent is offered, at work or failed.
     /// `None` when there is no run, or the key is for the picture (`R`
-    /// turns it, and a walk of a done feature keeps its keys).
+    /// turns it, a walk of a done feature keeps its keys, and an open code
+    /// tray keeps its scroll keys during a file-lesson run).
     pub fn explain_key(&self, key: &str) -> Option<FeatureKey> {
-        let run = self.explain.as_ref()?;
+        let run = self.explain.as_ref().or(self.lesson_run.as_ref())?;
         if self.follow.is_some() || key == "r" {
+            return None;
+        }
+        if self.explain.is_none()
+            && self.lesson_run.is_some()
+            && self.block_code_at().is_some()
+            && matches!(
+                key,
+                "up" | "down" | "pageup" | "pagedown" | "space" | "home" | "end"
+            )
+        {
             return None;
         }
         Some(match (&run.step, key) {
@@ -2856,7 +2958,11 @@ impl PartsState {
         let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
             offer_back: self.offers_again(),
-            run: self.explain.as_ref().map(ExplainRun::now),
+            run: self
+                .explain
+                .as_ref()
+                .or(self.lesson_run.as_ref())
+                .map(ExplainRun::now),
             selected: self.selected,
             by_feature: self.by_feature,
             follow: self.follow.map(|follow| {
@@ -5279,6 +5385,153 @@ mod feature_screens {
         assert!(state.end_lesson_walk(false));
         assert_eq!(state.block_code_at(), Some(api_block));
         assert_eq!(state.file_key(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_key_matrix_and_lesson_offer_lifecycle() {
+        use crate::canvas::parts_explain::ExplainRun;
+        use crate::canvas::parts_tray::BlockCode;
+        use und_core::agents::AgentCommand;
+        use und_core::enrich::{Lesson, Segment};
+
+        let (root, picture, _index) =
+            sample::picture_and_index("lesson-explain-state", &[sample::FILES]);
+        sample::write(&root);
+        let api_path = "src/api.ts";
+        let client_path = "src/client.ts";
+        let api_text = std::fs::read_to_string(root.join(api_path)).unwrap();
+        let client_text = std::fs::read_to_string(root.join(client_path)).unwrap();
+
+        let block_for = |path: &str| -> BlockRef {
+            picture
+                .words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == path && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .unwrap_or_else(|| panic!("block for {path}"))
+        };
+        let api_block = block_for(api_path);
+        let client_block = block_for(client_path);
+        let lesson = Lesson {
+            path: api_path.to_string(),
+            parts: vec![Segment {
+                from: 1,
+                to: 1,
+                text: "Imports the JSON helpers.".to_string(),
+            }],
+            text: api_text.clone(),
+        };
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        state.open_block_code(BlockCode::of(api_block, api_path, &api_text, None, None));
+
+        // Loading -> None regardless of agent.
+        let _seq = state.begin_file_lesson_lookup(api_path.to_string());
+        state.can_offer = true;
+        assert_eq!(state.file_key(), None);
+
+        // No lesson + no agent -> None.
+        state.can_offer = false;
+        state.set_file_lesson(api_path, None);
+        assert_eq!(state.file_key(), None);
+
+        // No lesson + agent -> ExplainFile.
+        state.can_offer = true;
+        assert_eq!(state.file_key(), Some(ActionKey::ExplainFile));
+
+        // Lesson + no agent -> WalkFile.
+        state.can_offer = false;
+        state.set_file_lesson(api_path, Some(lesson.clone()));
+        assert_eq!(state.file_key(), Some(ActionKey::WalkFile));
+
+        // Lesson + agent -> WalkFile.
+        state.can_offer = true;
+        assert_eq!(state.file_key(), Some(ActionKey::WalkFile));
+
+        // Foreign map -> None for both lesson and no-lesson, even with an agent.
+        let mut foreign_pic = picture.clone();
+        foreign_pic.foreign = true;
+        let mut foreign = PartsState::new();
+        foreign.open(&root, Some(foreign_pic));
+        foreign.can_offer = true;
+        foreign.open_block_code(BlockCode::of(api_block, api_path, &api_text, None, None));
+        foreign.set_file_lesson(api_path, None);
+        assert_eq!(foreign.file_key(), None);
+        foreign.set_file_lesson(api_path, Some(lesson));
+        assert_eq!(foreign.file_key(), None);
+
+        // Offer lifecycle on owned map with no lesson.
+        state.set_file_lesson(api_path, None);
+        let dummy = AgentCommand::Other(vec!["echo".into()]);
+        assert!(state.begin_lesson_explain(ExplainRun::offer_lesson(
+            &root,
+            None,
+            api_path,
+            dummy.clone()
+        )));
+        assert_eq!(state.file_key(), None, "hidden while offer shows");
+        assert!(state.mode_now().run.is_some());
+        assert_eq!(
+            state.explain_key("enter"),
+            Some(FeatureKey::Press(ActionKey::Explain))
+        );
+        assert_eq!(
+            state.explain_key("escape"),
+            Some(FeatureKey::Press(ActionKey::NotNow))
+        );
+        assert_eq!(
+            state.explain_key("a"),
+            Some(FeatureKey::Press(ActionKey::OtherAgent))
+        );
+        // Code tray scroll keys still pass through during a file-lesson offer.
+        assert_eq!(state.explain_key("down"), None);
+        assert_eq!(state.explain_key("pagedown"), None);
+
+        // "Not now" / Esc clears lesson_run without closing the code tray.
+        assert!(state.end_lesson_explain());
+        assert!(state.lesson_run.is_none());
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert_eq!(state.file_key(), Some(ActionKey::ExplainFile));
+
+        // Switching blocks dismisses an idle offer.
+        assert!(state.begin_lesson_explain(ExplainRun::offer_lesson(
+            &root,
+            None,
+            api_path,
+            dummy.clone()
+        )));
+        state.open_block_code(BlockCode::of(
+            client_block,
+            client_path,
+            &client_text,
+            None,
+            None,
+        ));
+        assert!(state.lesson_run.is_none());
+
+        // Closing the code tray dismisses an idle offer.
+        state.set_file_lesson(client_path, None);
+        assert!(state.begin_lesson_explain(ExplainRun::offer_lesson(
+            &root,
+            None,
+            client_path,
+            dummy
+        )));
+        assert!(state.close_block_code());
+        assert!(state.lesson_run.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -46,24 +46,71 @@ impl ShellWindow {
         true
     }
 
+    /// "Explain this file" from a block's code tray: offers the agent (or
+    /// starts it right away, as the person's settings say) for the open
+    /// file's lesson. `false` when there is no agent to run or no eligible
+    /// open file.
+    pub(super) fn begin_lesson_explain(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.parts.file_key() != Some(ActionKey::ExplainFile) {
+            return false;
+        }
+        let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
+            return false;
+        };
+        let Some(path) = self.parts.open_block_path().map(str::to_string) else {
+            return false;
+        };
+        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
+        let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
+        let (agent, at_once) = match start {
+            Start::Nothing => return false,
+            Start::Offer(agent) => (agent, false),
+            Start::Run(agent) => (agent, true),
+        };
+        if !self
+            .parts
+            .begin_lesson_explain(ExplainRun::offer_lesson(&root, None, path, agent))
+        {
+            return false;
+        }
+        if at_once {
+            self.start_lesson_explain(cx);
+        }
+        cx.notify();
+        true
+    }
+
     /// While the offer or a failed run shows, the agent chosen on the
     /// agent screen: the offer names the new one when the person comes
     /// back, and "try again" does not run the agent that failed.
     pub(super) fn refresh_offer(&mut self, cx: &mut Context<Self>) {
-        let Some(run) = self
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let chosen = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found);
+        if let Some(run) = self
             .parts
             .explain
             .as_mut()
             .filter(|run| run.step != Step::Running)
-        else {
-            return;
-        };
-        let found = agent_view::found_agents(cx).unwrap_or(&[]);
-        match crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found) {
-            Some(agent) => run.change_agent(agent),
-            // "no agent" now: no offer, no failed run, nothing spent.
-            None => {
-                self.parts.end_explain();
+        {
+            match chosen.clone() {
+                Some(agent) => run.change_agent(agent),
+                // "no agent" now: no offer, no failed run, nothing spent.
+                None => {
+                    self.parts.end_explain();
+                }
+            }
+        }
+        if let Some(run) = self
+            .parts
+            .lesson_run
+            .as_mut()
+            .filter(|run| run.step != Step::Running)
+        {
+            match chosen {
+                Some(agent) => run.change_agent(agent),
+                None => {
+                    self.parts.end_lesson_explain();
+                }
             }
         }
     }
@@ -81,6 +128,28 @@ impl ShellWindow {
             cx.background_executor().timer(POLL_EVERY).await;
             let going = this
                 .update(cx, |view, cx| view.poll_explain(cx))
+                .unwrap_or(false);
+            if !going {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Runs the file-lesson agent, and reads its news until the run ends.
+    fn start_lesson_explain(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.parts.lesson_run.as_mut() else {
+            return;
+        };
+        if !run.start() {
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(POLL_EVERY).await;
+            let going = this
+                .update(cx, |view, cx| view.poll_lesson_explain(cx))
                 .unwrap_or(false);
             if !going {
                 break;
@@ -109,15 +178,49 @@ impl ShellWindow {
         let polled = self.parts.poll_explain(&index, &name);
         // The token count moves between the events that store too.
         cx.notify();
-        match polled.ended {
-            Some(Ended::Features) => sound::play(Moment::AgentDone),
+        match &polled.ended {
+            Some(Ended::Features) | Some(Ended::Lesson(_)) => sound::play(Moment::AgentDone),
             Some(Ended::Failed) => sound::play(Moment::Error),
             Some(Ended::Stopped) => {}
             None if polled.stored => sound::play(Moment::Answer),
             None => {}
         }
-        if let Some(ended) = polled.ended {
-            if ended != Ended::Stopped {
+        if let Some(ended) = &polled.ended {
+            if !matches!(ended, Ended::Stopped) {
+                cx.global_mut::<ThemeStore>().set_last_agent(&agent);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Reads the file-lesson run's news. `false` once there is nothing more
+    /// to read.
+    fn poll_lesson_explain(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        let index = Arc::clone(&proj.index);
+        let Some(agent) = self
+            .parts
+            .lesson_run
+            .as_ref()
+            .filter(|run| run.step == Step::Running)
+            .map(|run| agent_id(&run.agent))
+        else {
+            return false;
+        };
+        let polled = self.parts.poll_lesson(&index);
+        cx.notify();
+        match &polled.ended {
+            Some(Ended::Lesson(_)) => sound::play(Moment::AgentDone),
+            Some(Ended::Failed) => sound::play(Moment::Error),
+            Some(Ended::Stopped) | Some(Ended::Features) => {}
+            None if polled.stored => sound::play(Moment::Answer),
+            None => {}
+        }
+        if let Some(ended) = &polled.ended {
+            if !matches!(ended, Ended::Stopped) {
                 cx.global_mut::<ThemeStore>().set_last_agent(&agent);
             }
             return false;
@@ -134,27 +237,55 @@ impl ShellWindow {
             run.stop();
         }
         self.parts.explain = None;
+        if let Some(run) = self.parts.lesson_run.as_mut() {
+            run.stop();
+        }
+        self.parts.lesson_run = None;
     }
 
     /// A key of the run's row.
     pub(super) fn run_explain_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        let is_lesson = self.parts.explain.is_none() && self.parts.lesson_run.is_some();
         match key {
             ActionKey::Explain => {
                 let allow =
                     cx.global::<ThemeStore>().settings.spend == SpendRule::AskOncePerProject;
-                if let Some(run) = self.parts.explain.as_ref().filter(|_| allow) {
+                let active = if is_lesson {
+                    self.parts.lesson_run.as_ref()
+                } else {
+                    self.parts.explain.as_ref()
+                };
+                if let Some(run) = active.filter(|_| allow) {
                     let (root, agent) = (run.root.clone(), run.agent.clone());
                     cx.global_mut::<ThemeStore>().allow_explain(&root, &agent);
                 }
-                self.start_explain(cx);
+                if is_lesson {
+                    self.start_lesson_explain(cx);
+                } else {
+                    self.start_explain(cx);
+                }
             }
-            ActionKey::TryAgain => self.start_explain(cx),
+            ActionKey::TryAgain => {
+                if is_lesson {
+                    self.start_lesson_explain(cx);
+                } else {
+                    self.start_explain(cx);
+                }
+            }
             ActionKey::NotNow | ActionKey::ShowExact => {
-                self.parts.end_explain();
+                if is_lesson {
+                    self.parts.end_lesson_explain();
+                } else {
+                    self.parts.end_explain();
+                }
             }
             ActionKey::OtherAgent => self.open_agent_screen(cx),
             ActionKey::Stop => {
-                if let Some(run) = self.parts.explain.as_mut() {
+                if is_lesson {
+                    if let Some(run) = self.parts.lesson_run.as_mut() {
+                        run.stop();
+                    }
+                } else if let Some(run) = self.parts.explain.as_mut() {
                     run.stop();
                 }
             }

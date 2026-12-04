@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use und_core::agents::{AgentCommand, Found};
-use und_core::explain::{estimate, strip_controls, Job, JobEvent};
+use und_core::enrich::Lesson;
+use und_core::explain::{estimate, lesson_estimate, strip_controls, Job, JobEvent};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
 use crate::canvas::parts_features::Progress;
-use crate::canvas::parts_frame::RunRow;
+use crate::canvas::parts_frame::{RunRow, RunTarget};
 use crate::theme::{chosen_agent, AppSettings, SpendRule};
 
 /// What way 1 does for a project with no stored features.
@@ -63,13 +64,18 @@ fn same_command(a: &AgentCommand, b: &AgentCommand) -> bool {
     }
 }
 
+/// The agent's own instruction tokens, for estimates.
+fn agent_overhead(agent: &AgentCommand) -> usize {
+    match agent {
+        AgentCommand::Known { agent, .. } => agent.overhead_tokens,
+        AgentCommand::Other(_) => 0,
+    }
+}
+
 /// und's estimate of the tokens `agent` spends on the project, the
 /// agent's own instructions included. 0 when the map cannot be read.
 pub fn estimate_for(root: &Path, db: Option<&Path>, agent: &AgentCommand) -> usize {
-    let overhead = match agent {
-        AgentCommand::Known { agent, .. } => agent.overhead_tokens,
-        AgentCommand::Other(_) => 0,
-    };
+    let overhead = agent_overhead(agent);
     let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
     let counted = (|| {
         let store = Store::open(&db).ok()?;
@@ -77,6 +83,33 @@ pub fn estimate_for(root: &Path, db: Option<&Path>, agent: &AgentCommand) -> usi
         estimate(&index, &store, root, overhead).ok()
     })();
     counted.map_or(0, |estimate| estimate.total)
+}
+
+/// und's estimate of the tokens `agent` spends explaining one source file,
+/// the agent's own instructions included. 0 when the map or file cannot be
+/// read.
+pub fn lesson_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    path: &str,
+    agent: &AgentCommand,
+) -> usize {
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        lesson_estimate(&store, root, path, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total)
+}
+
+/// What an `ExplainRun` asks the agent to explain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunKind {
+    /// The whole project: its features and ways.
+    Project,
+    /// One source file's step-by-step lesson.
+    Lesson { path: String },
 }
 
 /// Where a run is.
@@ -91,21 +124,22 @@ pub enum Step {
 }
 
 /// What changed when the job's events were read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Polled {
-    /// Features or a way were stored: the picture is read again.
+    /// Features, a way, or a lesson were stored.
     pub stored: bool,
     /// The run ended.
     pub ended: Option<Ended>,
 }
 
 /// How a run ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// Features are stored: board B3 shows them.
     Features,
-    /// The person stopped it before any feature was stored: the exact
-    /// picture again.
+    /// One file's lesson is stored and ready to walk.
+    Lesson(Lesson),
+    /// The person stopped it before any feature or lesson was stored.
     Stopped,
     /// It failed: the top line says why (`Step::Failed`).
     Failed,
@@ -135,8 +169,9 @@ fn shown_name(agent: &AgentCommand) -> String {
     }
 }
 
-/// An agent's run over one project, from the offer to its end.
+/// An agent's run over one project or one file, from the offer to its end.
 pub struct ExplainRun {
+    pub kind: RunKind,
     pub root: PathBuf,
     /// The project's map, when it is not in the default place.
     pub db: Option<PathBuf>,
@@ -162,6 +197,32 @@ impl ExplainRun {
     pub fn offer(root: &Path, db: Option<&Path>, agent: AgentCommand) -> Self {
         let estimate = estimate_for(root, db, &agent);
         Self {
+            kind: RunKind::Project,
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// The offer of `agent` for one source file's lesson in `root`.
+    pub fn offer_lesson(
+        root: &Path,
+        db: Option<&Path>,
+        path: impl Into<String>,
+        agent: AgentCommand,
+    ) -> Self {
+        let path = path.into();
+        let estimate = lesson_estimate_for(root, db, &path, &agent);
+        Self {
+            kind: RunKind::Lesson { path },
             root: root.to_path_buf(),
             db: db.map(Path::to_path_buf),
             agent_name: shown_name(&agent),
@@ -182,7 +243,12 @@ impl ExplainRun {
     /// its agent.
     pub fn change_agent(&mut self, agent: AgentCommand) {
         if self.step != Step::Running && !same_command(&agent, &self.agent) {
-            *self = Self::offer(&self.root, self.db.as_deref(), agent);
+            *self = match &self.kind {
+                RunKind::Project => Self::offer(&self.root, self.db.as_deref(), agent),
+                RunKind::Lesson { path } => {
+                    Self::offer_lesson(&self.root, self.db.as_deref(), path.clone(), agent)
+                }
+            };
         }
     }
 
@@ -199,12 +265,21 @@ impl ExplainRun {
         self.used = 0;
         let cancel = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let job = Job::new(
-            &self.root,
-            self.db.as_deref(),
-            self.agent.clone(),
-            self.estimate,
-        );
+        let job = match &self.kind {
+            RunKind::Project => Job::new(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                self.estimate,
+            ),
+            RunKind::Lesson { path } => Job::lesson(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                path,
+                self.estimate,
+            ),
+        };
         let (stop, heard) = (cancel.clone(), events.clone());
         let working = crate::updates::busy();
         let thread = std::thread::Builder::new()
@@ -275,7 +350,21 @@ impl ExplainRun {
                 JobEvent::Tokens { used, .. } => self.used = used,
                 JobEvent::Done(report) => {
                     self.used = report.used;
-                    polled.ended = Some(Ended::Features);
+                    polled.ended = Some(match &self.kind {
+                        RunKind::Project => Ended::Features,
+                        RunKind::Lesson { .. } => match report.lesson {
+                            Some(lesson) => {
+                                polled.stored = true;
+                                Ended::Lesson(lesson)
+                            }
+                            None => {
+                                self.step = Step::Failed(
+                                    "something went wrong, so und stopped the agent".to_string(),
+                                );
+                                Ended::Failed
+                            }
+                        },
+                    });
                 }
                 JobEvent::Failed(why) => {
                     polled.ended = Some(if stopped && self.features.is_none() {
@@ -313,6 +402,7 @@ impl ExplainRun {
     /// The run as it is now, for the painter: it holds no borrow.
     pub fn now(&self) -> RunNow {
         RunNow {
+            kind: self.kind.clone(),
             agent_name: self.agent_name.clone(),
             estimate: self.estimate,
             used: self.used,
@@ -327,6 +417,7 @@ impl ExplainRun {
 /// A run at one moment (`ExplainRun::now`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunNow {
+    pub kind: RunKind,
     pub agent_name: String,
     pub estimate: usize,
     pub used: usize,
@@ -339,9 +430,10 @@ pub struct RunNow {
 }
 
 impl RunNow {
-    /// The picture's progress, while the agent works.
+    /// The picture's progress, while a project-explain agent works.
+    /// File-lesson runs return `None` so the picture is never dimmed.
     pub fn progress(&self) -> Option<Progress<'_>> {
-        if self.step != Step::Running {
+        if self.step != Step::Running || !matches!(self.kind, RunKind::Project) {
             return None;
         }
         Some(match (self.features_known, &self.reading) {
@@ -356,14 +448,21 @@ impl RunNow {
 
     /// The key row of the run.
     pub fn row(&self) -> RunRow<'_> {
+        let target = match &self.kind {
+            RunKind::Project => RunTarget::Project,
+            RunKind::Lesson { path } => RunTarget::Lesson(path),
+        };
         match &self.step {
             Step::Offer => RunRow::Offer {
                 agent: &self.agent_name,
                 estimate: self.estimate,
+                target,
             },
             Step::Running => RunRow::Working {
+                agent: &self.agent_name,
                 used: self.used,
                 estimate: self.estimate,
+                target,
             },
             Step::Failed(error) => RunRow::Failed { error },
         }
@@ -393,6 +492,9 @@ pub(crate) mod fake {
         /// Prints the canned answer `good.json` (task A) or
         /// `way-<key>.json`.
         Answer,
+        /// Prints the contents of an arbitrary file (such as a canned lesson
+        /// JSON answer).
+        Print(PathBuf),
         /// Waits 30 seconds.
         Hang,
         /// Waits until this file exists.
@@ -439,6 +541,7 @@ pub(crate) mod fake {
                 for step in steps {
                     match step {
                         Step::Answer => lines.push(format!("type \"{}\"", text(&answer(key)))),
+                        Step::Print(file) => lines.push(format!("type \"{}\"", text(file))),
                         Step::Hang => lines.push("ping -n 30 127.0.0.1 >nul".to_string()),
                         Step::WaitFor(file) => {
                             label += 1;
@@ -479,6 +582,7 @@ pub(crate) mod fake {
                 for step in steps {
                     lines.push(match step {
                         Step::Answer => format!("cat '{}'", text(&answer(key))),
+                        Step::Print(file) => format!("cat '{}'", text(file)),
                         Step::Hang => "sleep 30".to_string(),
                         Step::WaitFor(file) => {
                             format!("while [ ! -e '{}' ]; do sleep 0.02; done", text(file))
@@ -903,6 +1007,219 @@ mod tests {
         poll_until(&mut state, &index, |_, polled| polled.ended.is_some());
         assert!(state.end_explain());
         assert!(state.explain.is_none() && !state.shows_by_feature());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn poll_lesson_until(
+        state: &mut PartsState,
+        index: &GraphIndex,
+        mut until: impl FnMut(&PartsState, &Polled) -> bool,
+    ) {
+        let began = Instant::now();
+        loop {
+            let polled = state.poll_lesson(index);
+            if until(state, &polled) {
+                return;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "waited a minute");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn lesson_answer_file(folder: &Path) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join("lesson-api.json");
+        let answer = r#"{"lessons":[{"path":"src/api.ts","segments":[
+            {"from":1,"to":1,"text":"Imports getJson and postJson from the shared client."},
+            {"from":3,"to":8,"text":"createScan and uploadVideo post new scans and video files."},
+            {"from":10,"to":17,"text":"getScan, listScans, and deleteScan read or remove scans."}
+        ]}]}"#;
+        std::fs::write(&path, answer).unwrap();
+        path
+    }
+
+    #[test]
+    fn lesson_run_offers_runs_without_dimming_and_auto_starts_walk() {
+        use crate::canvas::parts::WayAt;
+        use crate::canvas::parts_tray::BlockCode;
+        use und_core::layout_parts::BlockRef;
+
+        let (root, index, mut state, folder) = opened("lesson-flow");
+        let pic = picture(&state, &root);
+        let api_path = "src/api.ts";
+        let api_block =
+            pic.words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == api_path && !pic.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .expect("api block");
+        let api_text = std::fs::read_to_string(root.join(api_path)).unwrap();
+        state.can_offer = true;
+        state.open_block_code(BlockCode::of(api_block, api_path, &api_text, None, None));
+        state.set_file_lesson(api_path, None);
+        assert_eq!(state.file_key(), Some(ActionKey::ExplainFile));
+
+        let answer = lesson_answer_file(&folder);
+        let gate = folder.join("go-lesson");
+        let agent = fake::agent(
+            &folder,
+            &[Does::WaitFor(gate.clone()), Does::Print(answer)],
+            &[],
+        );
+        let run = ExplainRun::offer_lesson(&root, None, api_path, agent);
+        assert_eq!(
+            run.kind,
+            RunKind::Lesson {
+                path: api_path.to_string()
+            }
+        );
+        assert!(run.estimate > 0, "estimate should be positive");
+        assert!(state.begin_lesson_explain(run));
+
+        // Offer frame: mono path in TopLine, RunRow keys, not dimmed.
+        let offer_frame = frame_of(&state, &pic);
+        assert_eq!(
+            keys(&offer_frame),
+            [ActionKey::Explain, ActionKey::NotNow, ActionKey::OtherAgent]
+        );
+        assert!(offer_frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text {
+                text,
+                mono: true,
+                what: Thing::TopLine,
+                ..
+            } if text == api_path
+        )));
+        assert_eq!(state.mode_now().run.unwrap().progress(), None);
+
+        // Start running: TopLine updates, Stop button shown, progress is still None (no dimming).
+        assert!(state.lesson_run.as_mut().unwrap().start());
+        let running_now = state.mode_now().run.unwrap();
+        assert_eq!(running_now.step, Step::Running);
+        assert_eq!(running_now.progress(), None);
+        let working_frame = frame_of(&state, &pic);
+        assert_eq!(keys(&working_frame), [ActionKey::Stop]);
+        assert!(working_frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text {
+                text,
+                mono: true,
+                what: Thing::TopLine,
+                ..
+            } if text == api_path
+        )));
+
+        // Release the gate and wait for completion: walk starts automatically.
+        std::fs::write(&gate, "").unwrap();
+        poll_lesson_until(&mut state, &index, |state, polled| {
+            polled.ended.is_some() && state.lesson_run.is_none()
+        });
+        assert_eq!(
+            state.follow.map(|f| (f.way, f.stop)),
+            Some((WayAt::Lesson, 0))
+        );
+        // Lesson is stored in SQLite.
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        let stored = und_core::enrich::lesson_of(&store, &root, api_path)
+            .unwrap()
+            .expect("lesson persisted in SQLite");
+        assert_eq!(stored.parts.len(), 3);
+
+        // Ending the walk returns to the code tray with WalkFile now offered.
+        assert!(state.end_lesson_walk(false));
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert_eq!(state.file_key(), Some(ActionKey::WalkFile));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn lesson_run_stop_and_failure_preserve_code_tray_and_allow_retry() {
+        use crate::canvas::parts_tray::BlockCode;
+        use und_core::layout_parts::BlockRef;
+
+        let (root, index, mut state, folder) = opened("lesson-stop-fail");
+        let pic = picture(&state, &root);
+        let api_path = "src/api.ts";
+        let api_block =
+            pic.words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == api_path && !pic.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .expect("api block");
+        let api_text = std::fs::read_to_string(root.join(api_path)).unwrap();
+        state.can_offer = true;
+        state.open_block_code(BlockCode::of(api_block, api_path, &api_text, None, None));
+        state.set_file_lesson(api_path, None);
+
+        // 1. Stop a hanging lesson run: clears lesson_run, keeps code tray, stores nothing.
+        let hanging = fake::agent(&folder, &[Does::Hang], &[]);
+        assert!(
+            state.begin_lesson_explain(ExplainRun::offer_lesson(&root, None, api_path, hanging))
+        );
+        assert!(state.lesson_run.as_mut().unwrap().start());
+        state.lesson_run.as_mut().unwrap().stop();
+        poll_lesson_until(&mut state, &index, |state, polled| {
+            matches!(polled.ended, Some(Ended::Stopped)) && state.lesson_run.is_none()
+        });
+        assert!(state.follow.is_none());
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert_eq!(state.file_key(), Some(ActionKey::ExplainFile));
+
+        // 2. Failing lesson run: shows red error, offers TryAgain & ShowExact,
+        //    and changing agent preserves RunKind::Lesson.
+        let failing = fake::agent(&folder, &[Does::Fail], &[]);
+        assert!(
+            state.begin_lesson_explain(ExplainRun::offer_lesson(&root, None, api_path, failing))
+        );
+        assert!(state.lesson_run.as_mut().unwrap().start());
+        poll_lesson_until(&mut state, &index, |_, polled| {
+            matches!(polled.ended, Some(Ended::Failed))
+        });
+        let failed = state.lesson_run.as_ref().expect("failed run stays");
+        assert!(matches!(failed.step, Step::Failed(_)));
+        let frame = frame_of(&state, &pic);
+        assert_eq!(keys(&frame), [ActionKey::TryAgain, ActionKey::ShowExact]);
+        assert_eq!(
+            state.explain_key("enter"),
+            Some(FeatureKey::Press(ActionKey::TryAgain))
+        );
+
+        let other = AgentCommand::Other(vec!["other-agent".into()]);
+        state.lesson_run.as_mut().unwrap().change_agent(other);
+        assert_eq!(
+            state.lesson_run.as_ref().unwrap().kind,
+            RunKind::Lesson {
+                path: api_path.to_string()
+            }
+        );
+        assert_eq!(state.lesson_run.as_ref().unwrap().step, Step::Offer);
+        assert!(state.end_lesson_explain());
+        assert_eq!(state.block_code_at(), Some(api_block));
+
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&folder);
     }

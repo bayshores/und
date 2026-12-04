@@ -982,6 +982,9 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
+            ActionKey::ExplainFile => {
+                self.begin_lesson_explain(cx);
+            }
             ActionKey::Explain
             | ActionKey::NotNow
             | ActionKey::OtherAgent
