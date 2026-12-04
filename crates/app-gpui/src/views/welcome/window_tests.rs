@@ -7039,3 +7039,367 @@ fn project_screenshot_choose_another_file_cancel_and_zero_candidates_flow(cx: &m
         w.parts.pending_screen.is_none()
     });
 }
+
+/// Issue #427 (Box 2): stopping an explain run after Task A + 1 feature way
+/// shows a plain lowercase stopped-early notice and clickable glass `Continue`
+/// button on the feature picture, survives reload and project reopen, resumes
+/// ONLY the missing features via `Job::continue_ways` (never re-running Task A
+/// or already-explained features), handles `Esc` mid-continue cleanly, and
+/// clears the notice once all missing ways finish.
+#[gpui::test]
+fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_features::Progress;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("stop-resume-427");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let gate1 = folder.join("go-past");
+    let gate2 = folder.join("go-keep");
+    let words = fake_command_words_full(
+        &folder,
+        &[Does::Log(log.clone()), Does::Answer],
+        &[
+            (KEYS[0], vec![Does::Log(log.clone()), Does::Answer]),
+            (
+                KEYS[1],
+                vec![
+                    Does::WaitFor(gate1.clone()),
+                    Does::Log(log.clone()),
+                    Does::Answer,
+                ],
+            ),
+            (
+                KEYS[2],
+                vec![
+                    Does::WaitFor(gate2.clone()),
+                    Does::Log(log.clone()),
+                    Does::Answer,
+                ],
+            ),
+        ],
+    );
+
+    let mark_text = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| -> String {
+        window.read_with(cx, |w, _| {
+            let root = &w.project.as_ref().unwrap().root;
+            let frame = crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root);
+            frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::Mark)
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    };
+    let has_continue_button = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| -> bool {
+        window.read_with(cx, |w, _| {
+            let root = &w.project.as_ref().unwrap().root;
+            let frame = crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root);
+            frame
+                .ops
+                .iter()
+                .any(|op| op.what() == Thing::Key(ActionKey::Continue))
+        })
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    // Way 1 offers the agent; Enter starts the explain run.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "explain offer shows", |w| {
+        w.ways_in.is_none() && w.parts.explain.is_some()
+    });
+    cx.simulate_keystrokes("enter");
+
+    // Wait until Task A + KEYS[0] way are stored, while KEYS[1] and KEYS[2] wait.
+    wait_long(&window, cx, "first feature way stored", |w| {
+        w.parts.shows_by_feature()
+            && w.parts
+                .mode_now()
+                .run
+                .is_some_and(|run| run.done.contains(&KEYS[0].to_string()))
+    });
+
+    // Esc stops the run cleanly after Task A + 1 feature way.
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "stopped explain run lands on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[1].to_string(), KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window, cx),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window, cx));
+
+    // Reloading the map keeps the stopped-early notice and Continue button.
+    window.update(cx, |w, cx| {
+        w.map_print.clear();
+        w.reload_map(true, cx);
+    });
+    wait_for(&window, cx, "reload finishes", |w| !w.map_reloading);
+    assert_eq!(
+        mark_text(&window, cx),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window, cx));
+
+    // Reopening the project in a fresh window persists the notice and Continue button.
+    let (window2, cx2) = open_by_feature(&project, true, cx);
+    cx2.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx2);
+    assert_eq!(
+        window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[1].to_string(), KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window2, cx2),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window2, cx2));
+
+    // Clear the log before clicking Continue so we verify ONLY remaining ways run.
+    let _ = std::fs::remove_file(&log);
+    // Allow KEYS[1] to finish, keep KEYS[2] gated so we can verify Progress::Continuing
+    // and mid-continue Esc stop.
+    std::fs::write(&gate1, "").unwrap();
+
+    let continue_btn = button_place(&window2, cx2, ActionKey::Continue);
+    cx2.simulate_click(continue_btn, Modifiers::none());
+
+    wait_long(
+        &window2,
+        cx2,
+        "continue finishes KEYS[1] while reading KEYS[2]",
+        |w| {
+            w.parts.mode_now().run.is_some_and(|run| {
+                run.is_continue
+                    && run.done.contains(&KEYS[1].to_string())
+                    && run.reading.as_deref() == Some(KEYS[2])
+            })
+        },
+    );
+
+    // While continuing: Progress::Continuing targets ONLY KEYS[1] & KEYS[2],
+    // leaving KEYS[0] untouched, and concurrent start_continue is rejected.
+    window2.update(cx2, |w, cx| {
+        let mode = w.parts.mode_now();
+        let run = mode.run.as_ref().expect("continue run active");
+        assert_eq!(
+            run.progress(),
+            Some(Progress::Continuing {
+                missing: &[KEYS[1].to_string(), KEYS[2].to_string()],
+                reading: Some(KEYS[2]),
+                done: &[KEYS[1].to_string()],
+            })
+        );
+        assert!(
+            !w.start_continue(cx),
+            "concurrent run guard rejects overlapping continue"
+        );
+    });
+
+    // Pressing Esc mid-continue keeps KEYS[1]'s newly stored way and still shows
+    // the notice for the 1 remaining feature (KEYS[2]).
+    cx2.simulate_keystrokes("escape");
+    wait_long(&window2, cx2, "mid-continue stop settles on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+    assert_eq!(
+        window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window2, cx2),
+        "stopped early — 1 feature still needs to be read"
+    );
+    assert!(has_continue_button(&window2, cx2));
+
+    // Release gate2 and click Continue to finish the last remaining feature.
+    std::fs::write(&gate2, "").unwrap();
+    let continue_btn = button_place(&window2, cx2, ActionKey::Continue);
+    cx2.simulate_click(continue_btn, Modifiers::none());
+    wait_long(
+        &window2,
+        cx2,
+        "continue finishes final way and clears notice",
+        |w| {
+            w.parts.explain.is_none()
+                && w.parts.shows_by_feature()
+                && w.parts.stopped_missing_ways().is_empty()
+        },
+    );
+
+    // Notice and Continue button disappear once all missing ways finish.
+    assert_eq!(mark_text(&window2, cx2), "");
+    assert!(!has_continue_button(&window2, cx2));
+    assert!(window2.read_with(cx2, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Continue))
+    }));
+
+    // Fake agent was NEVER asked for Task A or KEYS[0] during Continue — only KEYS[1] and KEYS[2].
+    let called = read_log_lines(&log);
+    assert_eq!(called, vec![KEYS[1].to_string(), KEYS[2].to_string()]);
+
+    // Every shown feature now has its way stored in the database.
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let features = store.features().unwrap();
+    assert_eq!(features.len(), 3);
+    assert!(
+        features.iter().all(|f| !f.body.way.is_empty()),
+        "all 3 features have stored ways"
+    );
+    assert!(und_core::explain::stopped_missing_ways(&store)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Issue #427 (Box 2): `Continue` respects `no_agent` (`AgentChoice::Off`) and
+/// foreign maps cleanly without showing a clickable Continue button or running
+/// any agent.
+#[gpui::test]
+fn stopped_run_continue_respects_no_agent_and_foreign_map(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("stop-guards-427");
+    let folder = project.root.with_extension("agent");
+    let gate = folder.join("never-released");
+    let words = fake_command_words_full(
+        &folder,
+        &[Does::Answer],
+        &[
+            (KEYS[0], vec![Does::Answer]),
+            (KEYS[1], vec![Does::WaitFor(gate.clone()), Does::Answer]),
+            (KEYS[2], vec![Does::WaitFor(gate.clone()), Does::Answer]),
+        ],
+    );
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    // Produce a real stopped partial run (Task A + KEYS[0] stored, 2 missing).
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "offer shows", |w| w.parts.explain.is_some());
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "first way stored", |w| {
+        w.parts
+            .mode_now()
+            .run
+            .is_some_and(|run| run.done.contains(&KEYS[0].to_string()))
+    });
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "stopped on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    // Switch to no_agent: notice stays truthful, but Continue button disappears
+    // and pressing `c` or calling `start_continue` does nothing.
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    let no_agent_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        !no_agent_frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Continue)),
+        "Continue button hidden with no_agent"
+    );
+    cx.simulate_keystrokes("c");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.explain.is_none()));
+    assert!(!window.update(cx, |w, cx| w.start_continue(cx)));
+
+    // Restore agent, seal the map as foreign, and reopen: neither stopped notice
+    // nor Continue button appears, and start_continue refuses cleanly.
+    make_foreign(&project);
+    let (window2, cx2) = open_window(&project, true, cx);
+    cx2.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx2);
+    cx2.simulate_keystrokes("escape");
+    wait_for(&window2, cx2, "foreign picture shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.has_begun()
+    });
+    assert!(window2.read_with(cx2, |w, _| w.project.as_ref().unwrap().foreign));
+    assert!(window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().is_empty()));
+    let foreign_frame = window2.read_with(cx2, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let foreign_mark: String = foreign_frame
+        .ops
+        .iter()
+        .filter(|op| op.what() == Thing::Mark)
+        .filter_map(|op| match op {
+            DrawOp::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !foreign_mark.contains("stopped early"),
+        "foreign map shows foreign notice, not stopped-early notice: {foreign_mark:?}"
+    );
+    assert!(
+        !foreign_frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Continue)),
+        "foreign map hides Continue button"
+    );
+    assert!(!window2.update(cx2, |w, cx| w.start_continue(cx)));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -70,6 +70,9 @@ pub struct PartsPicture {
     pub screens: Vec<crate::canvas::screens::LoadedScreen>,
     /// True when the project has a web, phone, or desktop app part.
     pub has_app: bool,
+    /// Keys of shown features still missing a way after the last explain run
+    /// stopped early (`und_core::explain::stopped_missing_ways`, issue #427).
+    pub stopped_missing: Vec<String>,
 }
 
 /// True when the project holds a web, phone, or desktop app part (where B3's
@@ -252,6 +255,7 @@ impl PartsPicture {
             from_folder: None,
             screens: Vec::new(),
             has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -276,6 +280,7 @@ impl PartsPicture {
             from_folder: None,
             screens: Vec::new(),
             has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -296,6 +301,7 @@ impl PartsPicture {
             from_folder: self.from_folder.clone(),
             screens: self.screens.clone(),
             has_app: self.has_app,
+            stopped_missing: self.stopped_missing.clone(),
         })
     }
 
@@ -357,6 +363,11 @@ impl PartsPicture {
             picture.foreign = !store.is_mine();
             picture.from_folder = store.made_for_folder().map(str::to_string);
             picture.screens = screens;
+            picture.stopped_missing = if store.is_mine() {
+                und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             return Some(picture);
         }
         let mut picture = Self::by_feature_from_store(index, store, project, root)?;
@@ -380,6 +391,11 @@ impl PartsPicture {
         let screens = crate::canvas::screens::app_shelf()
             .map(|shelf| crate::canvas::screens::load_screens(index, store, &shelf))
             .unwrap_or_default();
+        let stopped_missing = if store.is_mine() {
+            und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             scene: features.scene.clone(),
             words: features.words.clone(),
@@ -391,6 +407,7 @@ impl PartsPicture {
             from_folder: store.made_for_folder().map(str::to_string),
             screens,
             has_app: has_app(index),
+            stopped_missing,
         })
     }
 
@@ -569,6 +586,12 @@ pub struct ModeNow {
     pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
     /// Warning sentence shown next to the action row when a screenshot is refused (#285).
     pub screen_warning: Option<String>,
+    /// How many shown features still lack a way after an earlier explain
+    /// run stopped early (issue #427).
+    pub stopped_missing: usize,
+    /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
+    /// agent is chosen, and the map is ours).
+    pub can_continue: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -799,6 +822,12 @@ impl ModeNow {
                 .as_ref()
                 .map(|picker| picker.as_view()),
             screen_warning: self.screen_warning.as_deref(),
+            stopped_missing: if picture.foreign {
+                0
+            } else {
+                self.stopped_missing
+            },
+            can_continue: !picture.foreign && self.can_continue,
         }
     }
 
@@ -2481,6 +2510,9 @@ impl PartsState {
                 }
                 Some(match key {
                     "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "c" if self.edit.selected.is_none() && self.can_continue() => {
+                        FeatureKey::Press(ActionKey::Continue)
+                    }
                     "s" => FeatureKey::Press(ActionKey::AddScreen),
                     "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
                     "delete" | "backspace" if self.selected_screen_id().is_some() => {
@@ -2518,6 +2550,29 @@ impl PartsState {
             }
             _ => None,
         }
+    }
+
+    /// The keys of the shown features still missing a way after an earlier
+    /// explain run stopped early (`PartsPicture::stopped_missing`, #427).
+    pub fn stopped_missing_ways(&self) -> &[String] {
+        self.picture
+            .as_ref()
+            .filter(|(_, picture)| !picture.foreign)
+            .map_or(&[], |(_, picture)| picture.stopped_missing.as_slice())
+    }
+
+    /// `true` when the feature picture can offer `Continue` to finish
+    /// missing ways after a stopped run: there are missing ways, an agent
+    /// is chosen, the map is ours, and nothing else is taking over.
+    pub fn can_continue(&self) -> bool {
+        self.can_offer
+            && self.shows_by_feature()
+            && self.explain.is_none()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && !self.lights_on
+            && self.active_out_of_date().is_none()
+            && !self.stopped_missing_ways().is_empty()
     }
 
     /// The exact picture of a project no agent explained yet, with nothing
@@ -2932,9 +2987,10 @@ impl PartsState {
     }
 
     /// Way 1 offers the agent, or starts it (`run.step`), on the exact
-    /// picture; an update run keeps the picture by feature on screen.
+    /// picture; an update or continue run keeps the picture by feature on
+    /// screen.
     pub fn begin_explain(&mut self, run: ExplainRun) {
-        let is_update = run.is_update();
+        let keep_features = run.is_update() || run.is_continue();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -2944,7 +3000,7 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
-        self.by_feature = is_update.then_some(true);
+        self.by_feature = keep_features.then_some(true);
         self.explain = Some(run);
     }
 
@@ -2972,6 +3028,7 @@ impl PartsState {
         let root = run.root.clone();
         let db = run.db.clone();
         let is_update = run.is_update();
+        let is_continue = run.is_continue();
         let overhead = agent_overhead(Some(&run.agent));
         if !polled.gone.is_empty() {
             self.acknowledged_gone.extend(polled.gone.iter().cloned());
@@ -3010,14 +3067,14 @@ impl PartsState {
                 if self.follow.is_none() {
                     let was_by_feature = self.shows_by_feature();
                     self.show_by_feature();
-                    if was_by_feature || is_update {
+                    if was_by_feature || is_update || is_continue {
                         self.entered_by_feature = false;
                     }
                 }
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
-                self.by_feature = if is_update || self.by_feature_only() {
+                self.by_feature = if is_update || is_continue || self.by_feature_only() {
                     Some(true)
                 } else {
                     None
@@ -3128,6 +3185,8 @@ impl PartsState {
             pending_screen: self.pending_screen.clone(),
             candidate_picker: self.candidate_picker.clone(),
             screen_warning: self.screen_warning.clone(),
+            stopped_missing: self.stopped_missing_ways().len(),
+            can_continue: self.can_continue(),
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),

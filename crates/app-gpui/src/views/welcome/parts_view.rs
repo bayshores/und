@@ -1151,6 +1151,9 @@ impl ShellWindow {
             ActionKey::Update => {
                 self.start_update(cx);
             }
+            ActionKey::Continue => {
+                self.start_continue(cx);
+            }
             ActionKey::Later => {
                 if self.parts.dismiss_out_of_date() {
                     cx.notify();
