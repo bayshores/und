@@ -49,7 +49,7 @@ use crate::state::{
     ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, QuizSessionSlot,
     RepoPreferencesStore,
 };
-use crate::theme::{RecentProject, ThemeMode, ThemeStore, ThemeTokens};
+use crate::theme::{ExplainProgress, RecentProject, ThemeMode, ThemeStore, ThemeTokens};
 use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
     load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
@@ -426,6 +426,23 @@ impl ShellWindow {
         true
     }
 
+    /// Updates the open project's cached `ExplainProgress` in `ThemeStore`
+    /// strictly from the picture already loaded in memory (zero disk/SQLite I/O).
+    pub(super) fn sync_recent_explain_progress(&self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let picture = self.parts.picture(&proj.root);
+        let running = self.parts.explain.as_ref().is_some_and(|run| {
+            run.step == crate::canvas::parts_explain::Step::Running && run.saves_progress()
+        });
+        let progress = explain_progress_of(picture.as_deref(), proj.foreign, running);
+        let root = proj.root.clone();
+        cx.update_global::<ThemeStore, _>(|store, _| {
+            store.update_recent_explain_progress(&root, progress);
+        });
+    }
+
     /// Moves a foreign map aside and scans the project into a new one of the
     /// person's own (`Store::start_fresh`); the open project is then read
     /// again from it.
@@ -434,6 +451,9 @@ impl ShellWindow {
         match Store::start_fresh(&db) {
             Ok(store) => {
                 drop(store);
+                cx.update_global::<ThemeStore, _>(|store, _| {
+                    store.update_recent_explain_progress(root, ExplainProgress::None);
+                });
                 // The files are the same, so the map would read as
                 // unchanged: it is read again in any case.
                 self.map_print.clear();
@@ -1003,6 +1023,8 @@ impl ShellWindow {
                 view.scanning = None;
                 match result {
                     Ok(bundle) => {
+                        let explain_progress =
+                            explain_progress_of(bundle.parts.as_ref(), bundle.foreign, false);
                         let recent = RecentProject {
                             path: bundle.root.clone(),
                             name: bundle.name.clone(),
@@ -1010,6 +1032,7 @@ impl ShellWindow {
                             file_count: bundle.overview.files,
                             code_file_count: bundle.overview.code_files,
                             opened_at: Some(unix_now()),
+                            explain_progress,
                         };
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
@@ -1480,6 +1503,7 @@ impl ShellWindow {
                         proj.cache_notice = cache_notice;
                     }
                 }
+                view.sync_recent_explain_progress(cx);
                 if !foreign {
                     view.foreign_fresh_asked = false;
                 }
@@ -3259,14 +3283,35 @@ impl ShellWindow {
                                             })
                                             .child(abbreviate_path(&proj.path)),
                                     )
-                                    .children(proj.opened_at.map(|at| {
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(theme.text_muted))
-                                            .child(format_opened_ago(at, now))
-                                    })),
+                                    .children({
+                                        let (cue, ago_tail) = recent_row_meta(
+                                            proj.explain_progress,
+                                            proj.opened_at,
+                                            now,
+                                        );
+                                        let cue_color = match proj.explain_progress {
+                                            ExplainProgress::Paused => theme.accent_warning,
+                                            ExplainProgress::Saved | ExplainProgress::None => {
+                                                theme.text_secondary
+                                            }
+                                        };
+                                        (cue.is_some() || ago_tail.is_some()).then(|| {
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .font_family(FONT_UI_FAMILY)
+                                                .text_size(px(12.0))
+                                                .children(cue.map(|text| {
+                                                    div().text_color(rgb(cue_color)).child(text)
+                                                }))
+                                                .children(ago_tail.map(|text| {
+                                                    div()
+                                                        .text_color(rgb(theme.text_muted))
+                                                        .child(text)
+                                                }))
+                                        })
+                                    }),
                             )
                             .children(summary.map(|line| {
                                 // `truncate` cuts once more if the window
@@ -4811,15 +4856,35 @@ impl Render for ShellWindow {
                                     .text_color(rgb(theme.text_primary))
                                     .child(item.name.clone()),
                             )
-                            .children(is_current.then(|| {
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(rgb(theme.accent_outgoing))
-                                    .child("you're here")
-                            })),
+                            .children(if is_current {
+                                Some(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI_FAMILY)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(theme.accent_outgoing))
+                                        .child("you're here")
+                                        .into_any_element(),
+                                )
+                            } else {
+                                recent_explain_cue(item.explain_progress).map(|cue| {
+                                    let color = match item.explain_progress {
+                                        ExplainProgress::Paused => theme.accent_warning,
+                                        ExplainProgress::Saved | ExplainProgress::None => {
+                                            theme.text_secondary
+                                        }
+                                    };
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI_FAMILY)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(rgb(color))
+                                        .child(cue)
+                                        .into_any_element()
+                                })
+                            }),
                     )
                     .child(
                         div()
@@ -5601,6 +5666,69 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Derives `ExplainProgress` strictly from an in-memory `PartsPicture` (zero
+/// disk/SQLite I/O). While a project explain run is still in progress and some
+/// shown features lack a way, reports `Paused` so an interrupted session is
+/// accurately remembered as partly explained.
+fn explain_progress_of(
+    picture: Option<&PartsPicture>,
+    foreign: bool,
+    running: bool,
+) -> ExplainProgress {
+    if foreign {
+        return ExplainProgress::None;
+    }
+    let Some(picture) = picture else {
+        return ExplainProgress::None;
+    };
+    if picture.foreign {
+        return ExplainProgress::None;
+    }
+    let Some(features) = picture.features.as_ref() else {
+        return ExplainProgress::None;
+    };
+    if !picture.stopped_missing.is_empty() {
+        return ExplainProgress::Paused;
+    }
+    if running
+        && features
+            .said
+            .explained
+            .features
+            .iter()
+            .any(|f| !f.hidden && !f.gone && f.body.way.is_empty())
+    {
+        return ExplainProgress::Paused;
+    }
+    ExplainProgress::Saved
+}
+
+/// Plain lowercase progress cue for a recent project row, or `None` when
+/// unexplained.
+pub(crate) fn recent_explain_cue(progress: ExplainProgress) -> Option<&'static str> {
+    match progress {
+        ExplainProgress::None => None,
+        ExplainProgress::Saved => Some("explained"),
+        ExplainProgress::Paused => Some("partly explained"),
+    }
+}
+
+/// Right-hand inline text parts for a Welcome recent row: `(cue, time_tail)`.
+/// When both exist, `time_tail` begins with `", "` so it reads
+/// `"explained, 2 hours ago"` or `"partly explained, 2 hours ago"`.
+pub(crate) fn recent_row_meta(
+    progress: ExplainProgress,
+    opened_at: Option<u64>,
+    now: u64,
+) -> (Option<&'static str>, Option<String>) {
+    let cue = recent_explain_cue(progress);
+    let ago = opened_at.map(|at| format_opened_ago(at, now));
+    match (cue, ago) {
+        (Some(cue), Some(ago)) => (Some(cue), Some(format!(", {ago}"))),
+        (cue, ago) => (cue, ago),
+    }
+}
+
 /// When a project was opened, in plain words: "Just now", "5 minutes ago",
 /// "2 hours ago", "Yesterday", "3 days ago", or a date such as "Nov 21".
 fn format_opened_ago(opened_at: u64, now: u64) -> String {
@@ -6082,7 +6210,38 @@ mod tests {
             file_count: 12,
             code_file_count: 9,
             opened_at: None,
+            explain_progress: ExplainProgress::None,
         }
+    }
+
+    #[test]
+    fn welcome_recent_row_meta_formats_inline_progress_and_time() {
+        let now = 1_764_507_200;
+        let two_hours_ago = now - 7_200;
+        assert_eq!(
+            recent_row_meta(ExplainProgress::None, Some(two_hours_ago), now),
+            (None, Some("2 hours ago".to_string()))
+        );
+        assert_eq!(
+            recent_row_meta(ExplainProgress::None, None, now),
+            (None, None)
+        );
+        assert_eq!(
+            recent_row_meta(ExplainProgress::Saved, Some(two_hours_ago), now),
+            (Some("explained"), Some(", 2 hours ago".to_string()))
+        );
+        assert_eq!(
+            recent_row_meta(ExplainProgress::Saved, None, now),
+            (Some("explained"), None)
+        );
+        assert_eq!(
+            recent_row_meta(ExplainProgress::Paused, Some(two_hours_ago), now),
+            (Some("partly explained"), Some(", 2 hours ago".to_string()))
+        );
+        assert_eq!(
+            recent_row_meta(ExplainProgress::Paused, None, now),
+            (Some("partly explained"), None)
+        );
     }
 
     #[test]

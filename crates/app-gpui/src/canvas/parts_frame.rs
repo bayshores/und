@@ -1493,6 +1493,9 @@ pub struct PartsMode<'a> {
     /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
     /// agent is chosen, and the map is ours).
     pub can_continue: bool,
+    /// `true` right after a project explain/continue/update run finishes
+    /// cleanly, until the person walks, edits, reloads, or opens another project.
+    pub just_saved: bool,
 }
 
 /// The selected feature as the frame draws it.
@@ -1516,6 +1519,7 @@ pub struct EditView<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunTarget<'a> {
     Project,
+    Recipe,
     Lesson(&'a str),
     Change,
 }
@@ -1577,11 +1581,11 @@ impl RunRow<'_> {
                 Piece::plain("to explain it part by part", colors.text, size).bold(),
             ]),
             RunRow::Offer {
-                target: RunTarget::Project | RunTarget::Change,
+                target: RunTarget::Project | RunTarget::Recipe | RunTarget::Change,
                 ..
             }
             | RunRow::Working {
-                target: RunTarget::Project | RunTarget::Change,
+                target: RunTarget::Project | RunTarget::Recipe | RunTarget::Change,
                 ..
             } => None,
         }
@@ -4418,14 +4422,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let line = lay_out(&line_pieces, title_width, title_height, measure);
     let line_origin = point(LEFT, LINE_TOP);
     word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
-    let (line_w, mut line_h) = line.size();
+    let (mut line_w, mut line_h) = line.size();
     // Under the headline, the features whose code is gone. Who wrote
     // the words shows on hover (`wrote_hint`).
     let mark = explained
         .filter(|_| following.is_none())
         .and_then(|ex| features::gone_pieces(&ex, colors));
+    // While a project explain, continue, or update run is working (not a
+    // recipe, file lesson, or git change run): quiet reassurance under the
+    // headline that progress saves as it goes (issue #598).
+    let running_saved_mark = (following.is_none()
+        && found.is_none()
+        && matches!(
+            mode.run,
+            Some(RunRow::Working {
+                target: RunTarget::Project,
+                ..
+            })
+        ))
+    .then(|| features::running_saved_pieces(colors));
     // After a stopped explain run with features still missing ways: a short
-    // plain lowercase notice under the headline (issue #427).
+    // plain lowercase notice under the headline (issue #427, #598).
     let stopped_mark = explained
         .filter(|ex| {
             ex.progress == Progress::Shown
@@ -4434,7 +4451,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 && !mode.foreign
                 && mode.run.is_none()
         })
-        .and_then(|_| features::stopped_pieces(mode.stopped_missing, colors));
+        .and_then(|ex| {
+            let shown = ex.words.map_or(0, |words| {
+                words
+                    .explained
+                    .features
+                    .iter()
+                    .filter(|f| !f.hidden && !f.gone)
+                    .count()
+            });
+            let done = shown.saturating_sub(mode.stopped_missing);
+            features::stopped_pieces(done, mode.stopped_missing, colors)
+        });
+    // Right after an explain, continue, or update run finishes cleanly: quiet
+    // confirmation under the headline (issue #598).
+    let just_saved_mark = explained
+        .filter(|ex| {
+            mode.just_saved
+                && ex.progress == Progress::Shown
+                && following.is_none()
+                && found.is_none()
+                && !mode.foreign
+                && mode.run.is_none()
+        })
+        .map(|_| features::just_saved_pieces(colors));
     // Under an agent's sentence for a step: its notes.
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
@@ -4466,7 +4506,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
     });
     let mark = mark
+        .or(running_saved_mark)
         .or(stopped_mark)
+        .or(just_saved_mark)
         .or(said_mark)
         .or_else(|| {
             let left_out = commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE));
@@ -4490,7 +4532,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             (pieces, laid, origin)
         });
     if let Some((_, laid, _)) = &mark {
-        line_h += 4.0 + laid.size().1;
+        let (mark_w, mark_h) = laid.size();
+        line_w = line_w.max(mark_w);
+        line_h += 4.0 + mark_h;
     } else if explained.is_some_and(|ex| ex.words.is_some() && ex.progress == Progress::Shown)
         && following.is_none()
     {
@@ -10283,6 +10327,7 @@ mod tests {
                 screen_warning: None,
                 stopped_missing: 0,
                 can_continue: false,
+                just_saved: false,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -12734,5 +12779,179 @@ def delete_item():
                 .any(|hit| hit.target == Target::Key(ActionKey::PutBack)),
             "Cancel stays clickable on refusal"
         );
+    }
+
+    #[test]
+    fn running_and_just_saved_marks_respect_target_priority_and_clear_notes() {
+        use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+
+        let (_, picture) = crate::canvas::parts::sample::explained("mark-priority", |_| {});
+        let features = picture.features.as_ref().expect("explained");
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+
+        let build = |mode: PartsMode<'_>| {
+            build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode,
+                },
+                &measure,
+            )
+        };
+        let mark_of = |frame: &Frame| {
+            frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        what: Thing::Mark,
+                        ..
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        // 1. Running sub-line shows for RunTarget::Project, NOT for Recipe or Lesson.
+        let project_running = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: features::Progress::Done(&[]),
+            }),
+            run: Some(RunRow::Working {
+                agent: "Claude Code",
+                used: 1200,
+                estimate: 3000,
+                target: RunTarget::Project,
+            }),
+            ..PartsMode::default()
+        });
+        assert_eq!(mark_of(&project_running), features::RUNNING_SAVED_NOTE);
+
+        let recipe_running = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: features::Progress::Done(&[]),
+            }),
+            run: Some(RunRow::Working {
+                agent: "Claude Code",
+                used: 400,
+                estimate: 800,
+                target: RunTarget::Recipe,
+            }),
+            ..PartsMode::default()
+        });
+        assert_eq!(mark_of(&recipe_running), "");
+
+        let lesson_running = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: features::Progress::Shown,
+            }),
+            run: Some(RunRow::Working {
+                agent: "Claude Code",
+                used: 400,
+                estimate: 800,
+                target: RunTarget::Lesson("src/api.ts"),
+            }),
+            ..PartsMode::default()
+        });
+        assert_eq!(mark_of(&lesson_running), "");
+
+        // 2. just_saved shows "saved in this project" on B3 and clears all notes.
+        let just_saved = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: features::Progress::Shown,
+            }),
+            just_saved: true,
+            ..PartsMode::default()
+        });
+        assert_eq!(mark_of(&just_saved), features::JUST_SAVED_NOTE);
+        let mark_bounds: Vec<Bounds<f32>> = just_saved
+            .ops
+            .iter()
+            .filter(|op| op.what() == Thing::Mark)
+            .filter_map(|op| op_bounds(op, &measure))
+            .collect();
+        assert!(!mark_bounds.is_empty());
+        for mb in &mark_bounds {
+            for note in &just_saved.notes {
+                let clear = mb.origin.x + mb.size.width <= note.bounds.origin.x
+                    || note.bounds.origin.x + note.bounds.size.width <= mb.origin.x
+                    || mb.origin.y + mb.size.height <= note.bounds.origin.y
+                    || note.bounds.origin.y + note.bounds.size.height <= mb.origin.y;
+                assert!(
+                    clear,
+                    "just_saved mark {mb:?} overlaps note {:?}",
+                    note.bounds
+                );
+            }
+        }
+
+        // 3. Priority: stopped_mark overrides just_saved, and gone_pieces overrides both.
+        let stopped_beats_saved = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: features::Progress::Shown,
+            }),
+            stopped_missing: 2,
+            just_saved: true,
+            ..PartsMode::default()
+        });
+        assert_eq!(
+            mark_of(&stopped_beats_saved),
+            "stopped early, 1 saved, 2 features left to read"
+        );
+
+        let mut gone_said = features.said.clone();
+        let mut gone_feat = gone_said.explained.features[0].clone();
+        gone_feat.key = "removed-feature".to_string();
+        gone_feat.name = "removed feature".to_string();
+        gone_feat.gone = true;
+        gone_said.explained.gone.push(gone_feat);
+        let out = features::OutOfDate::of(&gone_said.explained, 0).expect("gone");
+        let gone_beats_all = build(PartsMode {
+            explained: Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&gone_said),
+                progress: features::Progress::OutOfDate(&out),
+            }),
+            stopped_missing: 1,
+            just_saved: true,
+            ..PartsMode::default()
+        });
+        assert_eq!(mark_of(&gone_beats_all), "");
+        let gone_text: String = gone_beats_all
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    what: Thing::Gone,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(gone_text.contains("gone from the code"), "{gone_text}");
     }
 }
