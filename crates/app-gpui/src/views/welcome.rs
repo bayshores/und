@@ -102,6 +102,10 @@ struct ScannedBundle {
     foreign: bool,
     /// The person's own map copied from another folder (`Store::made_for_folder`).
     from_folder: Option<String>,
+    /// The map lives in und's private cache folder because `.und` is read-only.
+    cached_map: bool,
+    /// One-time notice shown on first open of a cached read-only map.
+    cache_notice: Option<String>,
     /// The new picture of the project, when it has a web app and a server.
     parts: Option<PartsPicture>,
 }
@@ -118,6 +122,8 @@ enum MapReload {
         files_print: String,
         foreign: bool,
         from_folder: Option<String>,
+        cached_map: bool,
+        cache_notice: Option<String>,
         parts: Option<Box<PartsPicture>>,
     },
 }
@@ -848,6 +854,12 @@ impl ShellWindow {
             let store = Store::open(&report.db_path)?;
             let foreign = !store.is_mine();
             let from_folder = store.made_for_folder().map(str::to_string);
+            let cached_map = report.is_in_cache() || store.is_in_cache();
+            let cache_notice = if cached_map && store.take_cache_notice().unwrap_or(false) {
+                Some(und_core::trust::CACHED_MAP_NOTICE.to_string())
+            } else {
+                None
+            };
             let graph = store.load_graph()?;
             let files_print = store.files_print()?;
             let index = Arc::new(GraphIndex::new(graph));
@@ -867,6 +879,8 @@ impl ShellWindow {
                 files_print,
                 foreign,
                 from_folder,
+                cached_map,
+                cache_notice,
             })
         });
 
@@ -918,7 +932,11 @@ impl ShellWindow {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
-                        view.pins = Pins::load(&bundle.root).unwrap_or_default();
+                        view.pins = if bundle.cached_map {
+                            Pins::default()
+                        } else {
+                            Pins::load(&bundle.root).unwrap_or_default()
+                        };
                         view.understood = Understood::load(&bundle.root).unwrap_or_default();
                         view.file_hashes = HashMap::new();
                         view.catch_up_offer = None;
@@ -950,6 +968,8 @@ impl ShellWindow {
                         );
                         state.foreign = bundle.foreign;
                         state.from_folder = bundle.from_folder;
+                        state.cached_map = bundle.cached_map;
+                        state.cache_notice = bundle.cache_notice;
                         if !asked_tab {
                             state.set_tab(ActiveTab::Map);
                         }
@@ -1225,23 +1245,28 @@ impl ShellWindow {
         let task = cx.background_executor().spawn(async move {
             let _working = working;
             let read = || -> anyhow::Result<MapReload> {
-                let db_path = if scan_first {
-                    scan(&ScanOptions {
+                let store = if scan_first {
+                    let report = scan(&ScanOptions {
                         root: bg_root.clone(),
                         db_path: None,
                         force: false,
-                    })?
-                    .db_path
+                    })?;
+                    Store::open(&report.db_path)?
                 } else {
-                    Store::default_path(&bg_root)
+                    Store::open_for_project(&bg_root)?
                 };
-                let store = Store::open(&db_path)?;
                 let files_print = store.files_print()?;
                 if files_print == known_print {
                     return Ok(MapReload::Same);
                 }
                 let foreign = !store.is_mine();
                 let from_folder = store.made_for_folder().map(str::to_string);
+                let cached_map = store.is_in_cache();
+                let cache_notice = if cached_map && store.take_cache_notice().unwrap_or(false) {
+                    Some(und_core::trust::CACHED_MAP_NOTICE.to_string())
+                } else {
+                    None
+                };
                 let graph = store.load_graph()?;
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
@@ -1255,6 +1280,8 @@ impl ShellWindow {
                     files_print,
                     foreign,
                     from_folder,
+                    cached_map,
+                    cache_notice,
                 })
             };
             let reload = read();
@@ -1278,6 +1305,8 @@ impl ShellWindow {
                     files_print,
                     foreign,
                     from_folder,
+                    cached_map,
+                    cache_notice,
                     parts,
                 }) = reload
                 else {
@@ -1289,7 +1318,9 @@ impl ShellWindow {
                     return;
                 };
                 // `und pin` on the command line may have changed the pins.
-                if let Ok(pins) = Pins::load(&root) {
+                if cached_map {
+                    view.pins = Pins::default();
+                } else if let Ok(pins) = Pins::load(&root) {
                     view.pins = pins;
                 }
                 view.map_print = files_print;
@@ -1309,6 +1340,12 @@ impl ShellWindow {
                     proj.edge_count = edge_count;
                     proj.foreign = foreign;
                     proj.from_folder = from_folder;
+                    proj.cached_map = cached_map;
+                    if !cached_map {
+                        proj.cache_notice = None;
+                    } else if cache_notice.is_some() {
+                        proj.cache_notice = cache_notice;
+                    }
                 }
                 if !foreign {
                     view.foreign_fresh_asked = false;
@@ -2160,12 +2197,18 @@ impl ShellWindow {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
-        let pinned = if self.pins.remove(id) {
-            false
-        } else {
-            self.pins.add(id)
-        };
-        let saved = self.pins.save(&proj.root);
+        if proj.cached_map {
+            sound::play(Moment::Cannot);
+            proj.notice_message = Some(und_core::trust::PINS_OFF_READ_ONLY.to_string());
+            cx.notify();
+            return;
+        }
+        let mut next = self.pins.clone();
+        let pinned = if next.remove(id) { false } else { next.add(id) };
+        let saved = next.save(&proj.root);
+        if saved.is_ok() {
+            self.pins = next;
+        }
         sound::play(if saved.is_ok() {
             Moment::Press
         } else {
@@ -2174,6 +2217,9 @@ impl ShellWindow {
         proj.notice_message = Some(match saved {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
             Ok(()) => "unpinned. your agent no longer sees this file first".to_string(),
+            Err(err) if err.is::<und_core::trust::PinsOffReadOnly>() => {
+                und_core::trust::PINS_OFF_READ_ONLY.to_string()
+            }
             Err(err) => format!("couldn't save the pin. {err}"),
         });
         cx.notify();
@@ -2311,11 +2357,8 @@ impl ShellWindow {
         let root_for_task = last_root.clone();
         let task = cx.background_executor().spawn(async move {
             let from_project = root_for_task.and_then(|root| {
-                let db = Store::default_path(&root);
-                if !db.exists() {
-                    return None;
-                }
-                let graph = Store::open(&db).ok()?.load_graph().ok()?;
+                let store = Store::open_existing_for_project(&root).ok()??;
+                let graph = store.load_graph().ok()?;
                 let index = GraphIndex::new(graph);
                 let scene = build_stack(&index, None, WELCOME_STACK_MAX_BLOCKS);
                 (scene.block_count() >= 4).then_some(scene)
@@ -2609,6 +2652,75 @@ impl ShellWindow {
                         .child(sentence),
                 )
                 .child(actions)
+                .into_any_element(),
+        )
+    }
+
+    /// `true` when the one-time private-cache notice strip should show above
+    /// the workspace.
+    fn shows_cache_notice_banner(&self) -> bool {
+        self.catch_up.is_none()
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.cache_notice.is_some())
+    }
+
+    /// Clears the one-time private-cache notice for the open project.
+    fn dismiss_cache_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(proj) = self.project.as_mut() {
+            if proj.cache_notice.take().is_some() {
+                sound::play(Moment::View);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Compact, dismissible one-time notice shown above a read-only project
+    /// whose map lives in und's private cache folder (`trust::CACHED_MAP_NOTICE`).
+    fn render_cache_notice_banner(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.shows_cache_notice_banner() {
+            return None;
+        }
+        let message = self.project.as_ref()?.cache_notice.as_ref()?.clone();
+        let dismiss = glass_button(
+            "cache-notice-dismiss-btn",
+            "Got it",
+            "",
+            true,
+            theme,
+            window,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.dismiss_cache_notice(cx);
+            }),
+        );
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .border_b_1()
+                .border_color(rgba(theme.border_subtle))
+                .debug_selector(|| "cache-notice-banner".to_string())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(message),
+                )
+                .child(div().flex().flex_shrink_0().items_center().child(dismiss))
                 .into_any_element(),
         )
     }
@@ -3247,6 +3359,7 @@ impl ShellWindow {
                         show_full_file: self.show_full_file,
                         copied_notice: proj.notice_message.as_deref(),
                         pinned: self.pins.contains(&detail.node.id),
+                        pins_disabled: proj.cached_map,
                         knows: self.understood.mark(&detail.node.id, &self.file_hashes),
                         theme,
                     },
@@ -4109,6 +4222,7 @@ impl Render for ShellWindow {
                 .flex_col()
                 .children(self.render_scan_over_project(&theme, window, cx))
                 .children(self.render_foreign_map_banner(&theme, window, cx))
+                .children(self.render_cache_notice_banner(&theme, window, cx))
                 .child(
                     div()
                         .flex_1()
