@@ -397,6 +397,11 @@ pub struct ModeNow {
     /// The requests are followed one after the other, and one more comes
     /// after this one.
     pub next_request: bool,
+    /// A previous request or command comes before this one in the sequence.
+    pub prev_request: bool,
+    /// Following a sequence of commands or a tour of requests, so the tray
+    /// keeps one steady size across all of them.
+    pub in_sequence: bool,
     /// The places that match typed words.
     pub found: Option<Rc<FoundState>>,
     /// The walked feature, and how far the view has come to frame its
@@ -552,6 +557,7 @@ impl ModeNow {
                 .map(|(from, share)| glide_width(from, width, share)),
             bare: false,
             next_request: self.next_request,
+            prev_request: self.prev_request,
             found: self.found.as_deref(),
             now_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -644,6 +650,7 @@ impl ModeNow {
                     .map(|(code, scroll, since, closing)| {
                         (code.as_ref(), *scroll, *since, *closing)
                     }),
+                sequence: if self.in_sequence { &picture.ways } else { &[] },
             },
         }
     }
@@ -1659,6 +1666,14 @@ impl PartsState {
 
     /// Follows the way `at`, from its first stop.
     fn begin(&mut self, at: WayAt) {
+        self.begin_at(at, 0);
+    }
+
+    /// Follows the way `at`, starting at `stop`. When switching between ways
+    /// inside an active walk, keeps the current tray open and preserves the
+    /// pointer's hover target instead of flashing it off.
+    fn begin_at(&mut self, at: WayAt, stop: usize) {
+        let was_following = self.follow.is_some();
         let camera_before = self
             .follow
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
@@ -1667,12 +1682,12 @@ impl PartsState {
         // A block's code makes room for the walk's.
         self.block_code = None;
         self.tray_left = None;
-        if self.follow.is_none() {
+        if !was_following {
             self.start_reframe();
         }
         self.follow = Some(FollowState {
             way: at,
-            stop: 0,
+            stop,
             step_at: crate::clock::now(),
             came_from: None,
             camera_before,
@@ -1680,7 +1695,9 @@ impl PartsState {
             changed: None,
         });
         self.selected = None;
-        self.pointed = None;
+        if !was_following {
+            self.pointed = None;
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1912,12 +1929,55 @@ impl PartsState {
         (bridge + 1..picture.ways.len()).find(|&b| picture.ways[b].is_some())
     }
 
+    /// The bridge of the request or command before the followed one, while
+    /// walking through a tour or a command-line tool's commands.
+    pub fn prev_request(&self) -> Option<usize> {
+        let (_, picture) = self.picture.as_ref()?;
+        let follow = self
+            .follow
+            .filter(|_| self.tour || picture.commands.is_some())?;
+        let WayAt::Request(bridge) = follow.way else {
+            return None;
+        };
+        (0..bridge).rev().find(|&b| picture.ways[b].is_some())
+    }
+
     /// On to the next request, from its first stop. `false` when there is
     /// none.
     pub fn go_to_next_request(&mut self) -> bool {
         match self.next_request() {
             Some(bridge) => self.start_following(bridge),
             None => false,
+        }
+    }
+
+    /// Back to the previous request or command, landing on its last stop.
+    /// `false` when there is none.
+    pub fn go_to_prev_request(&mut self) -> bool {
+        let Some(bridge) = self.prev_request() else {
+            return false;
+        };
+        let last = self
+            .picture
+            .as_ref()
+            .and_then(|(_, p)| p.ways.get(bridge)?.as_ref())
+            .map_or(0, |way| way.stops.len().saturating_sub(1));
+        self.begin_at(WayAt::Request(bridge), last);
+        true
+    }
+
+    /// Steps one stop forward (`1`) or back (`-1`), seamlessly crossing into
+    /// the next or previous command/request when walking a sequence.
+    pub fn step_walk(&mut self, by: isize) -> bool {
+        if self.step(by) {
+            return true;
+        }
+        if by > 0 {
+            self.go_to_next_request()
+        } else if by < 0 {
+            self.go_to_prev_request()
+        } else {
+            false
         }
     }
 
@@ -2318,6 +2378,15 @@ impl PartsState {
             walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
+            prev_request: self.prev_request().is_some(),
+            in_sequence: self.follow.is_some_and(|follow| {
+                matches!(follow.way, WayAt::Request(_))
+                    && (self.tour
+                        || self
+                            .picture
+                            .as_ref()
+                            .is_some_and(|(_, p)| p.commands.is_some()))
+            }),
             found: self.found.clone(),
             walk_view: match (self.follow, self.walk_left) {
                 (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
@@ -2805,6 +2874,29 @@ impl PartsState {
             .mouse_down(over, now, |key| !cannot.contains(&key));
     }
 
+    /// Re-checks what lies under the stationary pointer against the latest
+    /// frame's hit boxes, so cursor and hover state stay accurate after clicks
+    /// or layout transitions without waiting for a mouse move.
+    pub fn sync_pointer_hover(&mut self) {
+        if self.tray_grab.is_some() || self.drag.is_some_and(|(_, _, moved)| moved) {
+            return;
+        }
+        let Some(position) = self.pointer else {
+            return;
+        };
+        let under = self.target_at(position);
+        if under != self.pointed {
+            self.pointed = under;
+            let over = match under {
+                Some(Target::Key(key)) => Some(key),
+                _ => None,
+            };
+            let now = self.now_ms();
+            let rm = crate::platform::reduce_motion_enabled();
+            self.buttons.pointer_moved(over, now, rm);
+        }
+    }
+
     /// The mouse moved. With the button down it turns and tilts the
     /// picture, without it the thing under the pointer lights up.
     /// `true` when the picture changed.
@@ -2897,6 +2989,12 @@ impl PartsState {
                 PartsClick::Drag
             }
         }
+    }
+
+    /// Clears any in-flight keyboard press animation (for example when a
+    /// mouse click runs a new action).
+    pub fn clear_press(&mut self) {
+        self.press = None;
     }
 
     /// A key of the action row goes down now. `false` while the same key
@@ -3574,16 +3672,20 @@ mod tests {
     }
 
     #[test]
-    fn on_a_tour_the_last_stop_says_next_request_and_the_last_one_done() {
+    fn on_a_tour_intermediate_last_stops_keep_back_and_next_and_the_final_one_says_done() {
         let (root, picture) = sample::picture("tour-keys");
         let mut state = PartsState::new();
         state.open(&root, Some(picture));
         assert!(state.start_tour());
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::Back, ActionKey::NextRequest]
+            [ActionKey::Back, ActionKey::Next]
         );
-        assert_eq!(ActionKey::NextRequest.words(), "Next request");
+        assert!(state.step_walk(1));
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(state.prev_request().is_some());
+        assert!(state.step_walk(-1));
+        assert!(state.step_walk(1));
         while state.go_to_next_request() {}
         assert_eq!(
             keys_at_last_stop(&mut state, &root),

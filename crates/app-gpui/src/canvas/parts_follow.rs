@@ -125,14 +125,6 @@ impl Way {
             .find(|on| *on != StopOn::Nowhere)
             .unwrap_or(StopOn::Nowhere)
     }
-
-    /// The key on the last stop that follows the next way of its kind.
-    pub fn next_key(&self) -> crate::canvas::parts_frame::ActionKey {
-        match self.source {
-            WaySource::Command(_) => crate::canvas::parts_frame::ActionKey::NextCommand,
-            _ => crate::canvas::parts_frame::ActionKey::NextRequest,
-        }
-    }
 }
 
 /// How many lines of code the panel shows around a stop's line.

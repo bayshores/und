@@ -272,11 +272,6 @@ pub enum ActionKey {
     Back,
     /// On the last stop, Enter: stops following.
     Done,
-    /// On the last stop of a request while the requests are followed one
-    /// after the other, Enter: the next request.
-    NextRequest,
-    /// On the last stop of a command, Enter: follows the next command.
-    NextCommand,
     /// On a found place, Enter: opens its code.
     OpenFound,
     /// On a found place, P: pins its file for the agent, or unpins it.
@@ -356,7 +351,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 40] = [
+    pub const ALL: [ActionKey; 38] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -365,8 +360,6 @@ impl ActionKey {
         ActionKey::Next,
         ActionKey::Back,
         ActionKey::Done,
-        ActionKey::NextRequest,
-        ActionKey::NextCommand,
         ActionKey::OpenFound,
         ActionKey::Pin,
         ActionKey::Unpin,
@@ -414,9 +407,7 @@ impl ActionKey {
             | ActionKey::GotIt
             | ActionKey::Building
             | ActionKey::Quiz
-            | ActionKey::OtherCommands
-            | ActionKey::NextRequest
-            | ActionKey::NextCommand => Moment::View,
+            | ActionKey::OtherCommands => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
             ActionKey::Explain | ActionKey::TryAgain => Moment::AgentStart,
@@ -435,8 +426,6 @@ impl ActionKey {
             | ActionKey::Open
             | ActionKey::FollowThis
             | ActionKey::Done
-            | ActionKey::NextRequest
-            | ActionKey::NextCommand
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::Explain
@@ -478,8 +467,6 @@ impl ActionKey {
             ActionKey::Next => "Next",
             ActionKey::Back => "Back",
             ActionKey::Done => "Done",
-            ActionKey::NextRequest => "Next request",
-            ActionKey::NextCommand => "Next command",
             ActionKey::OpenFound => "Show code",
             ActionKey::Pin => "Pin for my agent",
             ActionKey::Unpin => "Unpin",
@@ -523,8 +510,6 @@ impl ActionKey {
                 | ActionKey::FollowThis
                 | ActionKey::Next
                 | ActionKey::Done
-                | ActionKey::NextRequest
-                | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
                 | ActionKey::Explain
@@ -1255,9 +1240,12 @@ pub struct PartsMode<'a> {
     /// Only the boxes, fitted to the whole room: no words, keys, notes,
     /// lights or flags. The small pictures of the first screen.
     pub bare: bool,
-    /// On the last stop of a request, Enter goes on to the next request
+    /// On the last stop of a request, Next goes on to the next request
     /// instead of being done.
     pub next_request: bool,
+    /// On the first stop of a request or command, Back goes back to the
+    /// previous request or command in the sequence.
+    pub prev_request: bool,
     /// The places that match typed words, lit and numbered.
     pub found: Option<&'a FoundState>,
     /// The picture by feature, with what an agent wrote and how far its
@@ -3465,11 +3453,22 @@ fn tray_now<'a>(
         key_places.iter().map(|place| place.plan.width).sum::<f32>()
             + BUTTON_GAP * (key_places.len() - 1) as f32
     };
+    let steady_buttons = if way.bridge().is_some() {
+        let done_row = ButtonPlan::plain(ActionKey::Back, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::Done, measure).width;
+        buttons.max(done_row)
+    } else {
+        buttons
+    };
     let content = parts_tray::content(way, stop, buttons, colors, measure);
-    let target = parts_tray::tray_box(content.width, content.height, room);
-    let reserve = parts_tray::tallest(way, colors, measure) + parts_tray::INSET + 16.0;
+    let (steady_w, steady_h) =
+        parts_tray::steady_size(way, mode.sequence, &content, steady_buttons, measure);
+    let target = parts_tray::tray_box(steady_w, steady_h, room);
+    let reserve = steady_h + parts_tray::INSET + 16.0;
     let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
-    // Between steps: the box springs, the code crossfades.
+    // Between steps: the tray stays steady so `<` and `>` never move out
+    // from under a stationary pointer, while the code crossfades cleanly.
     let (since_step, came_from) = following.map_or((f32::MAX, None), |f| (f.since, f.came_from));
     let before = came_from
         .filter(|&prev| prev < way.stops.len() && prev != stop)
@@ -3482,14 +3481,7 @@ fn tray_now<'a>(
                 }
         })
         .map(|prev| parts_tray::content(way, prev, buttons, colors, measure));
-    let drawn = match &before {
-        Some(prev) if !rm => parts_tray::resize(
-            parts_tray::tray_box(prev.width, prev.height, room),
-            target,
-            since_step,
-        ),
-        _ => target,
-    };
+    let drawn = target;
     let (glass, base, share) = if leaving {
         if rm {
             let k = fade(since, parts_tray::LESS_FADE);
@@ -3661,10 +3653,20 @@ fn key_row(
     (places, row_y)
 }
 
-/// Whether an action can be done now: the first stop has no stop before
-/// it to go back to.
-pub(crate) fn can_press(key: ActionKey, following: Option<&Following>) -> bool {
-    !(key == ActionKey::Back && following.is_some_and(|following| following.stop == 0))
+/// Whether an action can be done now: Back is dim only at the very first
+/// stop with no previous command/request, and Next is dim only at the last
+/// stop with no next command/request.
+pub(crate) fn can_press(
+    key: ActionKey,
+    following: Option<&Following>,
+    prev_request: bool,
+    next_request: bool,
+) -> bool {
+    match (key, following) {
+        (ActionKey::Back, Some(following)) => following.stop > 0 || prev_request,
+        (ActionKey::Next, Some(following)) => !following.at_last() || next_request,
+        _ => true,
+    }
 }
 
 /// Builds the whole frame.
@@ -3920,12 +3922,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             };
             keys.extend([ActionKey::OpenFound, pin]);
         }
-        (Some(following), _) if walking => {
-            keys.push(ActionKey::Back);
-            if !following.at_last() {
-                keys.push(ActionKey::Next);
-            }
-            keys.push(ActionKey::GotIt);
+        (Some(_), _) if walking => {
+            keys.extend([ActionKey::Back, ActionKey::Next, ActionKey::GotIt]);
         }
         (None, _) if commands.is_some() => {
             // Only when a command can be followed: else the button would
@@ -3962,13 +3960,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 keys.push(ActionKey::Exact);
             }
         }
-        (Some(following), _) if following.at_last() => {
-            let enter = if mode.next_request {
-                following.way.next_key()
-            } else {
-                ActionKey::Done
-            };
-            keys.extend([ActionKey::Back, enter]);
+        (Some(following), _) if following.at_last() && !mode.next_request => {
+            keys.extend([ActionKey::Back, ActionKey::Done]);
         }
         (Some(_), _) => keys.extend([ActionKey::Back, ActionKey::Next]),
         // Once a block's code shows, "Show code" has nothing left to do
@@ -4056,7 +4049,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let cannot: Vec<ActionKey> = keys
         .iter()
         .copied()
-        .filter(|&key| !can_press(key, following.as_ref()))
+        .filter(|&key| {
+            !can_press(
+                key,
+                following.as_ref(),
+                mode.prev_request,
+                mode.next_request,
+            )
+        })
         .collect();
     let words_of = |key: ActionKey| match key {
         ActionKey::LightUp if next_light.is_some() => next_light
@@ -5997,14 +5997,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None => 1.0,
     };
 
-    // The key row.
+    // The key row. Inside the walk tray, keep the glass light reactive to
+    // the pointer while anchoring the buttons to the tray (no parallax drift).
     let buttons_now = ButtonsNow {
         colors: &colors.buttons,
         beats: mode.buttons,
         cannot: &cannot,
         press,
         reduce_motion: rm,
-        glass: mode.glass,
+        glass: if following.is_some() {
+            Glass {
+                parallax: point(0.0, 0.0),
+                ..mode.glass
+            }
+        } else {
+            mode.glass
+        },
     };
     // A button that has not arrived yet is not there to click.
     let mut unseen: Vec<ActionKey> = Vec::new();
@@ -6579,7 +6587,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
     }
-    if button_by.x != 0.0 || button_by.y != 0.0 {
+    if following.is_none() && (button_by.x != 0.0 || button_by.y != 0.0) {
         for hit in &mut hits {
             if matches!(hit.target, Target::Key(_)) {
                 hit.area.origin = point(
@@ -8816,6 +8824,7 @@ mod tests {
                 fit_width: None,
                 bare: false,
                 next_request: false,
+                prev_request: false,
                 found: None,
                 explained: None,
                 walk: None,
@@ -8982,7 +8991,7 @@ mod tests {
                 let lefts = button_lefts(&following_frame(&picture, at, room));
                 let left = |key: ActionKey| lefts.iter().find(|(of, _)| *of == key).map(|b| b.1);
                 let back = left(ActionKey::Back).expect("back is always there");
-                for forward in [ActionKey::Next, ActionKey::Done, ActionKey::NextRequest] {
+                for forward in [ActionKey::Next, ActionKey::Done] {
                     if let Some(forward) = left(forward) {
                         seen += 1;
                         assert!(back < forward, "stop {at} in {room:?}: {lefts:?}");
