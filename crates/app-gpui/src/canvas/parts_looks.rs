@@ -599,6 +599,28 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     halo: halo.map(|h| h.opacity(k)),
                     what,
                 },
+                DrawOp::StyledLine {
+                    text,
+                    runs,
+                    at,
+                    size,
+                    line_height,
+                    weight,
+                    mono,
+                    what,
+                } => DrawOp::StyledLine {
+                    text,
+                    runs: runs
+                        .into_iter()
+                        .map(|(len, c)| (len, c.opacity(k)))
+                        .collect(),
+                    at,
+                    size,
+                    line_height,
+                    weight,
+                    mono,
+                    what,
+                },
                 button @ DrawOp::Button { .. } => button,
                 DrawOp::Image {
                     bounds,
@@ -965,6 +987,16 @@ mod tests {
             .iter()
             .filter_map(|op| match op {
                 DrawOp::Text {
+                    text,
+                    at,
+                    size,
+                    line_height,
+                    weight,
+                    mono,
+                    what,
+                    ..
+                }
+                | DrawOp::StyledLine {
                     text,
                     at,
                     size,

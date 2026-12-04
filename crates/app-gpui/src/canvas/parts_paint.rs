@@ -2,20 +2,25 @@
 //! command becomes one call of `canvas::draw`, or a shaped line of text.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Corners, Font,
     FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, SharedString,
+    MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, Styled, TextRun, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::draw::button::paint_button;
-use crate::canvas::draw::shape::{fill_polygon, stroke_line, stroke_rings, Pt};
+use crate::canvas::draw::shape::{
+    fill_ellipse_at, fill_polygon_at, stroke_line, stroke_rings_at, Pt,
+};
 use crate::canvas::parts::{ModeNow, PartsMemo, PartsPicture};
 use crate::canvas::parts_frame::{
     build_frame, ActionKey, DrawOp, FrameInput, Measure, PartsColors,
@@ -46,18 +51,336 @@ fn text_run(len: usize, weight: FontWeight, mono: bool, color: Hsla) -> TextRun 
     }
 }
 
+const WIDTH_CACHE_MAX: usize = 4096;
+const SHAPED_TEXT_CACHE_MAX: usize = 1024;
+const SHAPED_STYLED_CACHE_MAX: usize = 512;
+
+/// Generous overscan margin (in logical pixels) around the window viewport so
+/// conservative culling never clips shadows, wide glyphs, or partially visible shapes.
+pub(crate) const VIEWPORT_CULL_PAD: f32 = 160.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WidthBucketKey {
+    text_system: usize,
+    scale_bits: u32,
+    size_bits: u32,
+    weight: u16,
+    mono: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapedTextBucketKey {
+    text_system: usize,
+    scale_bits: u32,
+    size_bits: u32,
+    weight: u16,
+    mono: bool,
+    color_bits: [u32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapedStyledBucketKey {
+    text_system: usize,
+    scale_bits: u32,
+    size_bits: u32,
+    weight: u16,
+    mono: bool,
+    runs_hash: u64,
+}
+
+struct WidthCache {
+    buckets: HashMap<WidthBucketKey, HashMap<String, f32>>,
+    total: usize,
+}
+
+struct ShapedTextCache {
+    buckets: HashMap<ShapedTextBucketKey, HashMap<String, Rc<ShapedLine>>>,
+    total: usize,
+}
+
+type StyledEntry = (Vec<(usize, Hsla)>, Rc<ShapedLine>);
+type StyledBucket = HashMap<String, StyledEntry>;
+
+struct ShapedStyledCache {
+    buckets: HashMap<ShapedStyledBucketKey, StyledBucket>,
+    total: usize,
+}
+
+thread_local! {
+    static WIDTH_CACHE: RefCell<WidthCache> = RefCell::new(WidthCache {
+        buckets: HashMap::new(),
+        total: 0,
+    });
+    static SHAPED_TEXT_CACHE: RefCell<ShapedTextCache> = RefCell::new(ShapedTextCache {
+        buckets: HashMap::new(),
+        total: 0,
+    });
+    static SHAPED_STYLED_CACHE: RefCell<ShapedStyledCache> = RefCell::new(ShapedStyledCache {
+        buckets: HashMap::new(),
+        total: 0,
+    });
+}
+
+#[inline]
+fn color_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+fn hash_styled_runs(runs: &[(usize, Hsla)]) -> u64 {
+    let mut h = DefaultHasher::new();
+    runs.len().hash(&mut h);
+    for &(len, color) in runs {
+        len.hash(&mut h);
+        color_bits(color).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn shape_plain_cached(
+    window: &Window,
+    text: &str,
+    font_size: f32,
+    weight: FontWeight,
+    mono: bool,
+    color: Hsla,
+) -> Rc<ShapedLine> {
+    let key = ShapedTextBucketKey {
+        text_system: Arc::as_ptr(window.text_system()) as usize,
+        scale_bits: window.scale_factor().to_bits(),
+        size_bits: font_size.to_bits(),
+        weight: weight.0 as u16,
+        mono,
+        color_bits: color_bits(color),
+    };
+    if let Some(hit) = SHAPED_TEXT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .buckets
+            .get(&key)
+            .and_then(|bucket| bucket.get(text))
+            .cloned()
+    }) {
+        return hit;
+    }
+    let shared: SharedString = text.to_string().into();
+    let len = shared.len();
+    #[cfg(test)]
+    crate::perf_counters::record_shape_line();
+    let shaped = Rc::new(window.text_system().shape_line(
+        shared,
+        px(font_size),
+        &[text_run(len, weight, mono, color)],
+        None,
+    ));
+    SHAPED_TEXT_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        if c.total >= SHAPED_TEXT_CACHE_MAX {
+            c.buckets.clear();
+            c.total = 0;
+        }
+        c.buckets
+            .entry(key)
+            .or_default()
+            .insert(text.to_string(), Rc::clone(&shaped));
+        c.total += 1;
+    });
+    shaped
+}
+
+fn shape_styled_cached(
+    window: &Window,
+    text: &str,
+    runs: &[(usize, Hsla)],
+    font_size: f32,
+    weight: FontWeight,
+    mono: bool,
+) -> Rc<ShapedLine> {
+    let key = ShapedStyledBucketKey {
+        text_system: Arc::as_ptr(window.text_system()) as usize,
+        scale_bits: window.scale_factor().to_bits(),
+        size_bits: font_size.to_bits(),
+        weight: weight.0 as u16,
+        mono,
+        runs_hash: hash_styled_runs(runs),
+    };
+    if let Some(hit) = SHAPED_STYLED_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .buckets
+            .get(&key)
+            .and_then(|bucket| bucket.get(text))
+            .filter(|(cached_runs, _)| cached_runs.as_slice() == runs)
+            .map(|(_, line)| Rc::clone(line))
+    }) {
+        return hit;
+    }
+    let shared: SharedString = text.to_string().into();
+    let text_runs: Vec<TextRun> = runs
+        .iter()
+        .map(|&(len, color)| text_run(len, weight, mono, color))
+        .collect();
+    #[cfg(test)]
+    crate::perf_counters::record_shape_line();
+    let shaped = Rc::new(
+        window
+            .text_system()
+            .shape_line(shared, px(font_size), &text_runs, None),
+    );
+    SHAPED_STYLED_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        if c.total >= SHAPED_STYLED_CACHE_MAX {
+            c.buckets.clear();
+            c.total = 0;
+        }
+        c.buckets
+            .entry(key)
+            .or_default()
+            .insert(text.to_string(), (runs.to_vec(), Rc::clone(&shaped)));
+        c.total += 1;
+    });
+    shaped
+}
+
 impl Measure for WindowMeasure<'_> {
     fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
-        let text: SharedString = text.to_string().into();
-        let len = text.len();
+        let key = WidthBucketKey {
+            text_system: Arc::as_ptr(self.window.text_system()) as usize,
+            scale_bits: self.window.scale_factor().to_bits(),
+            size_bits: size.to_bits(),
+            weight: weight.0 as u16,
+            mono,
+        };
+        if let Some(w) = WIDTH_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .buckets
+                .get(&key)
+                .and_then(|bucket| bucket.get(text))
+                .copied()
+        }) {
+            return w;
+        }
+        let shared: SharedString = text.to_string().into();
+        let len = shared.len();
         let run = text_run(len, weight, mono, Hsla::default());
-        f32::from(
+        #[cfg(test)]
+        crate::perf_counters::record_shape_line();
+        let w = f32::from(
             self.window
                 .text_system()
-                .shape_line(text, px(size), &[run], None)
+                .shape_line(shared, px(size), &[run], None)
                 .width,
-        )
+        );
+        WIDTH_CACHE.with(|cache| {
+            let mut c = cache.borrow_mut();
+            if c.total >= WIDTH_CACHE_MAX {
+                c.buckets.clear();
+                c.total = 0;
+            }
+            c.buckets
+                .entry(key)
+                .or_default()
+                .insert(text.to_string(), w);
+            c.total += 1;
+        });
+        w
     }
+}
+
+/// Conservative viewport visibility predicate used by `paint_ops` (and tested
+/// directly in `perf_budgets.rs`). Uses a generous `VIEWPORT_CULL_PAD` margin
+/// and an upper-bound text width so nothing visible or partially visible is
+/// ever clipped.
+pub(crate) fn op_visible_in_viewport(op: &DrawOp, origin: Pt, viewport: Bounds<f32>) -> bool {
+    if viewport.size.width <= 0.0 || viewport.size.height <= 0.0 {
+        return true;
+    }
+    let min_x = viewport.origin.x - VIEWPORT_CULL_PAD;
+    let min_y = viewport.origin.y - VIEWPORT_CULL_PAD;
+    let max_x = viewport.origin.x + viewport.size.width + VIEWPORT_CULL_PAD;
+    let max_y = viewport.origin.y + viewport.size.height + VIEWPORT_CULL_PAD;
+
+    let overlaps = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        x1 >= min_x && x0 <= max_x && y1 >= min_y && y0 <= max_y
+    };
+
+    match op {
+        DrawOp::Polygon { points, .. } | DrawOp::Ring { points, .. } => {
+            let Some(&first) = points.first() else {
+                return false;
+            };
+            let (mut x0, mut x1) = (first.x, first.x);
+            let (mut y0, mut y1) = (first.y, first.y);
+            for &p in &points[1..] {
+                x0 = x0.min(p.x);
+                x1 = x1.max(p.x);
+                y0 = y0.min(p.y);
+                y1 = y1.max(p.y);
+            }
+            overlaps(x0 + origin.x, y0 + origin.y, x1 + origin.x, y1 + origin.y)
+        }
+        DrawOp::Line {
+            from, to, width, ..
+        } => {
+            let hw = width * 0.5 + 2.0;
+            overlaps(
+                from.x.min(to.x) + origin.x - hw,
+                from.y.min(to.y) + origin.y - hw,
+                from.x.max(to.x) + origin.x + hw,
+                from.y.max(to.y) + origin.y + hw,
+            )
+        }
+        DrawOp::Ellipse { center, rx, ry, .. } => overlaps(
+            center.x + origin.x - *rx,
+            center.y + origin.y - *ry,
+            center.x + origin.x + *rx,
+            center.y + origin.y + *ry,
+        ),
+        DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => overlaps(
+            bounds.origin.x + origin.x,
+            bounds.origin.y + origin.y,
+            bounds.origin.x + bounds.size.width + origin.x,
+            bounds.origin.y + bounds.size.height + origin.y,
+        ),
+        DrawOp::Text {
+            text,
+            at,
+            size: font_size,
+            line_height,
+            ..
+        }
+        | DrawOp::StyledLine {
+            text,
+            at,
+            size: font_size,
+            line_height,
+            ..
+        } => {
+            // Conservative 1.0em-per-char upper bound + halo margin so wide
+            // labels are never falsely culled before scrolling into view.
+            let est_w = text.chars().count() as f32 * (*font_size) + 32.0;
+            let x0 = at.x + origin.x - 4.0;
+            let y0 = at.y + origin.y - 4.0;
+            overlaps(x0, y0, x0 + est_w, y0 + *line_height + 8.0)
+        }
+        DrawOp::Button { drawing, .. } => {
+            let b = drawing.face.bounds;
+            overlaps(
+                b.origin.x + origin.x - 32.0,
+                b.origin.y + origin.y - 32.0,
+                b.origin.x + b.size.width + origin.x + 32.0,
+                b.origin.y + b.size.height + origin.y + 32.0,
+            )
+        }
+    }
+}
+
+/// Counts how many drawing commands survive conservative viewport culling.
+#[cfg(test)]
+pub(crate) fn count_visible_ops(ops: &[DrawOp], origin: Pt, viewport: Bounds<f32>) -> usize {
+    ops.iter()
+        .filter(|op| op_visible_in_viewport(op, origin, viewport))
+        .count()
 }
 
 /// The corners of an ellipse, enough of them to look round.
@@ -73,16 +396,23 @@ pub fn ellipse_points(center: Pt, rx: f32, ry: f32) -> Vec<Pt> {
 
 /// Paints the commands, each moved by `origin`.
 pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) {
+    let vp_size = window.viewport_size();
+    let viewport = Bounds {
+        origin: point(0.0, 0.0),
+        size: size(f32::from(vp_size.width), f32::from(vp_size.height)),
+    };
     let at = |p: Pt| point(p.x + origin.x, p.y + origin.y);
     for op in ops {
+        if !op_visible_in_viewport(op, origin, viewport) {
+            continue;
+        }
         match op {
             DrawOp::Polygon {
                 points, fill, edge, ..
             } => {
-                let points: Vec<Pt> = points.iter().map(|&p| at(p)).collect();
-                fill_polygon(window, &points, *fill);
+                fill_polygon_at(window, origin, points, *fill);
                 if let Some(edge) = edge {
-                    stroke_rings(window, &[points.as_slice()], 1.0, *edge);
+                    stroke_rings_at(window, origin, &[points.as_slice()], 1.0, *edge);
                 }
             }
             DrawOp::Line {
@@ -98,8 +428,7 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                 color,
                 ..
             } => {
-                let points: Vec<Pt> = points.iter().map(|&p| at(p)).collect();
-                stroke_rings(window, &[points.as_slice()], *width, *color);
+                stroke_rings_at(window, origin, &[points.as_slice()], *width, *color);
             }
             DrawOp::Ellipse {
                 center,
@@ -107,7 +436,7 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                 ry,
                 color,
                 ..
-            } => fill_polygon(window, &ellipse_points(at(*center), *rx, *ry), *color),
+            } => fill_ellipse_at(window, origin, *center, *rx, *ry, *color),
             DrawOp::Rect {
                 bounds,
                 radius,
@@ -141,19 +470,9 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                 ..
             } => {
                 let corner = at(*corner);
-                let shape = |tint: Hsla, window: &mut Window| {
-                    let text: SharedString = text.clone().into();
-                    let len = text.len();
-                    window.text_system().shape_line(
-                        text,
-                        px(*font_size),
-                        &[text_run(len, *weight, *mono, tint)],
-                        None,
-                    )
-                };
                 // A dark rim: the text drawn in the dark color around it.
                 if let Some(halo) = halo {
-                    let line = shape(*halo, window);
+                    let line = shape_plain_cached(window, text, *font_size, *weight, *mono, *halo);
                     for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
                         let _ = line.paint(
                             point(px(corner.x + dx), px(corner.y + dy)),
@@ -163,7 +482,29 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                         );
                     }
                 }
-                let line = shape(*color, window);
+                let line = shape_plain_cached(window, text, *font_size, *weight, *mono, *color);
+                let _ = line.paint(
+                    point(px(corner.x), px(corner.y)),
+                    px(*line_height),
+                    window,
+                    cx,
+                );
+            }
+            DrawOp::StyledLine {
+                text,
+                runs,
+                at: corner,
+                size: font_size,
+                line_height,
+                weight,
+                mono,
+                ..
+            } => {
+                if text.is_empty() || runs.is_empty() {
+                    continue;
+                }
+                let corner = at(*corner);
+                let line = shape_styled_cached(window, text, runs, *font_size, *weight, *mono);
                 let _ = line.paint(
                     point(px(corner.x), px(corner.y)),
                     px(*line_height),
@@ -258,6 +599,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
     } = actions;
     div()
         .id("parts-picture")
+        .debug_selector(|| "canvas-mode-parts".to_string())
         .relative()
         .flex_1()
         .min_w_0()

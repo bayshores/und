@@ -679,6 +679,714 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
     Ok(scene)
 }
 
+/// Maximum number of grounds in the general bespoke 3D layout so any repo
+/// stays balanced, legible, and airy.
+const GENERAL_MAX_GROUNDS: usize = 5;
+/// Maximum slabs per ground in the general bespoke 3D layout.
+const GENERAL_MAX_SLABS_PER_GROUND: usize = 8;
+/// Maximum blocks per slab in the general bespoke 3D layout.
+const GENERAL_MAX_BLOCKS_PER_SLAB: usize = 4;
+/// Maximum inter-ground dependency bridges in the general bespoke 3D layout.
+const GENERAL_MAX_BRIDGES: usize = 8;
+
+/// One logical group of files before it becomes a `PartsGround` in
+/// `layout_general`.
+struct GeneralGroup {
+    part: usize,
+    kind: PartKind,
+    name: String,
+    files: Vec<usize>,
+}
+
+/// Builds a bespoke 3D `PartsScene` for any scanned codebase with at least
+/// one file — used whenever the web-app/server (`build_parts`), CLI command
+/// (`layout_commands`), or agent-explained feature layouts do not apply.
+///
+/// Groups the project's real parts or top-level directories into 1–5 balanced
+/// 3D island grounds, curates key entry/hub/connected file slabs and symbol
+/// blocks, and spans real inter-ground dependency bridges across the gap.
+/// Deterministic for a given `GraphIndex`. Returns `None` only when `index`
+/// contains no files.
+pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
+    let nodes = index.nodes();
+    let mut files: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(idx, node)| {
+            node.kind == NodeKind::File && index.file_of(idx) == Some(idx) && !index.is_test(idx)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    // If a repo only has test files, still give it a bespoke 3D scene.
+    if files.is_empty() {
+        files = nodes
+            .iter()
+            .enumerate()
+            .filter(|&(idx, node)| node.kind == NodeKind::File && index.file_of(idx) == Some(idx))
+            .map(|(idx, _)| idx)
+            .collect();
+    }
+    if files.is_empty() {
+        return None;
+    }
+
+    let entry_set: BTreeSet<usize> = index.entry_files().iter().copied().collect();
+    let (used_by, uses) = index.file_links();
+    let file_set: BTreeSet<usize> = files.iter().copied().collect();
+
+    let groups = general_groups(index, &files, &entry_set, &used_by, &uses);
+    if groups.is_empty() {
+        return None;
+    }
+
+    // Map each file to its group index.
+    let mut file_group: BTreeMap<usize, usize> = BTreeMap::new();
+    for (g, group) in groups.iter().enumerate() {
+        for &f in &group.files {
+            file_group.insert(f, g);
+        }
+    }
+
+    // Collect directed inter-group edges `(from_file, to_file, count)` from
+    // non-test code edges.
+    let mut pair_edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut file_cross_degree: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut group_out_count: Vec<usize> = vec![0; groups.len()];
+    let mut group_in_count: Vec<usize> = vec![0; groups.len()];
+    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
+        if matches!(edge.kind, EdgeKind::Contains | EdgeKind::TestedBy) {
+            continue;
+        }
+        let (Some(from_file), Some(to_file)) = (index.file_of(src), index.file_of(dst)) else {
+            continue;
+        };
+        if from_file == to_file || !file_set.contains(&from_file) || !file_set.contains(&to_file) {
+            continue;
+        }
+        let (Some(&from_g), Some(&to_g)) = (file_group.get(&from_file), file_group.get(&to_file))
+        else {
+            continue;
+        };
+        if from_g == to_g {
+            continue;
+        }
+        *pair_edges.entry((from_file, to_file)).or_default() += 1;
+        *file_cross_degree.entry(from_file).or_default() += 1;
+        *file_cross_degree.entry(to_file).or_default() += 1;
+        group_out_count[from_g] += 1;
+        group_in_count[to_g] += 1;
+    }
+
+    // Choose the primary sending ground (ground 0): prefers a ground with
+    // outgoing edges to other grounds, tie-breaking by having an entry file
+    // and then by size.
+    let sender_idx = (0..groups.len())
+        .max_by_key(|&g| {
+            let has_entry = groups[g].files.iter().any(|f| entry_set.contains(f));
+            (
+                group_out_count[g],
+                has_entry,
+                groups[g].files.len(),
+                Reverse(g),
+            )
+        })
+        .unwrap_or(0);
+
+    // Build curated drafts per group.
+    let mut drafts: Vec<Draft> = Vec::with_capacity(groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        let mut draft = Draft::default();
+        let group_files: BTreeSet<usize> = group.files.iter().copied().collect();
+        let mut ranked = group.files.clone();
+        ranked.sort_by_key(|&f| {
+            let is_entry = entry_set.contains(&f);
+            let cross = file_cross_degree.get(&f).copied().unwrap_or(0);
+            let incoming = used_by.get(&f).map_or(0, BTreeSet::len);
+            let outgoing = uses.get(&f).map_or(0, BTreeSet::len);
+            let loc = lines_of(index, f);
+            (
+                !is_entry,
+                Reverse(cross),
+                Reverse(incoming),
+                Reverse(outgoing),
+                Reverse(loc),
+                nodes[f].id.as_str(),
+            )
+        });
+
+        let mut kept_blocks_total = 0usize;
+        for (rank_pos, &file) in ranked.iter().enumerate() {
+            if rank_pos >= GENERAL_MAX_SLABS_PER_GROUND
+                || kept_blocks_total >= MAX_BLOCKS_PER_GROUND
+            {
+                break;
+            }
+            let is_entry = entry_set.contains(&file);
+            if is_entry {
+                draft.starts.insert(file);
+            }
+            let cross = file_cross_degree.get(&file).copied().unwrap_or(0);
+            let role = if g == sender_idx && cross > 0 {
+                BlockRole::Sends
+            } else if g != sender_idx && cross > 0 {
+                BlockRole::Handles
+            } else {
+                BlockRole::Used
+            };
+
+            let mut sym_list: Vec<usize> = index
+                .symbols_of_file(file)
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    matches!(nodes[s].kind, NodeKind::Function | NodeKind::Class)
+                        && !index.is_test(s)
+                })
+                .collect();
+            let chosen_nodes: Vec<usize> = if sym_list.is_empty() {
+                vec![file]
+            } else {
+                // Prefer `main`, exported symbols, and symbols called by other files.
+                let mut sym_in: BTreeMap<usize, usize> = BTreeMap::new();
+                for (edge, &(from, to)) in index.edges().iter().zip(index.edge_ends()) {
+                    if edge.kind != EdgeKind::Contains
+                        && index.file_of(to) == Some(file)
+                        && index.file_of(from) != Some(file)
+                    {
+                        *sym_in.entry(to).or_default() += 1;
+                    }
+                }
+                sym_list.sort_by_key(|&s| {
+                    let is_main = nodes[s].name == "main" && nodes[s].kind == NodeKind::Function;
+                    let called = sym_in.get(&s).copied().unwrap_or(0);
+                    let exported = nodes[s].exported;
+                    let loc = lines_of(index, s);
+                    (
+                        !is_main,
+                        Reverse(called),
+                        !exported,
+                        Reverse(loc),
+                        source_order(index, s),
+                    )
+                });
+                let budget =
+                    (MAX_BLOCKS_PER_GROUND - kept_blocks_total).min(GENERAL_MAX_BLOCKS_PER_SLAB);
+                let kept_count = sym_list.len().min(budget).max(1);
+                let left_out = sym_list.len().saturating_sub(kept_count);
+                if left_out > 0 {
+                    draft.left_out.insert(file, left_out);
+                }
+                sym_list.into_iter().take(kept_count).collect()
+            };
+
+            let row = if cross > 0 {
+                0
+            } else if is_entry {
+                2
+            } else {
+                1
+            };
+            draft.rows.insert(file, row);
+            for &node in &chosen_nodes {
+                let mut cand = candidate(index, node, file, role);
+                cand.linked = cross;
+                cand.total = cross + used_by.get(&file).map_or(0, BTreeSet::len);
+                draft.candidates.insert(node, cand);
+                draft.kept.entry(file).or_default().push(node);
+                kept_blocks_total += 1;
+            }
+        }
+        // Make sure `quiet_files` counts files in this group that didn't get a slab.
+        let _ = group_files;
+        drafts.push(draft);
+    }
+
+    // Collect candidate inter-ground bridges from `sender_idx` to other grounds
+    // (or in either direction if `sender_idx` only receives, normalizing direction
+    // from ground 0 across the gap to the answering grounds).
+    struct BridgeCandidate {
+        from_file: usize,
+        to_file: usize,
+        to_group: usize,
+        to_node: usize,
+        from_node: usize,
+        weight: usize,
+    }
+    let mut bridge_cands: Vec<BridgeCandidate> = Vec::new();
+    for (&(f1, f2), &weight) in &pair_edges {
+        let g1 = file_group[&f1];
+        let g2 = file_group[&f2];
+        let (send_f, ans_f, ans_g) = if g1 == sender_idx && g2 != sender_idx {
+            (f1, f2, g2)
+        } else if g2 == sender_idx && g1 != sender_idx {
+            (f2, f1, g1)
+        } else {
+            continue;
+        };
+        let Some(send_blocks) = drafts[sender_idx].kept.get(&send_f) else {
+            continue;
+        };
+        let Some(ans_blocks) = drafts[ans_g].kept.get(&ans_f) else {
+            continue;
+        };
+        let (Some(&from_node), Some(&to_node)) = (send_blocks.first(), ans_blocks.first()) else {
+            continue;
+        };
+        // Avoid duplicate bridges between the same file pair.
+        if bridge_cands
+            .iter()
+            .any(|c| c.from_file == send_f && c.to_file == ans_f)
+        {
+            continue;
+        }
+        bridge_cands.push(BridgeCandidate {
+            from_file: send_f,
+            to_file: ans_f,
+            to_group: ans_g,
+            to_node,
+            from_node,
+            weight,
+        });
+    }
+    bridge_cands.sort_by_key(|c| {
+        (
+            Reverse(c.weight),
+            nodes[c.from_file].id.as_str(),
+            nodes[c.to_file].id.as_str(),
+        )
+    });
+
+    let mut chosen_bridges: Vec<BridgeCandidate> = Vec::new();
+    let mut per_target_block: BTreeMap<usize, usize> = BTreeMap::new();
+    for cand in bridge_cands {
+        if chosen_bridges.len() >= GENERAL_MAX_BRIDGES {
+            break;
+        }
+        let count = per_target_block.entry(cand.to_node).or_default();
+        if *count < MAX_BRIDGES_PER_BLOCK {
+            *count += 1;
+            chosen_bridges.push(cand);
+        }
+    }
+    let left_out_bridges = 0;
+
+    let mut first_rank: BTreeMap<usize, usize> = BTreeMap::new();
+    for (rank, cand) in chosen_bridges.iter().enumerate().rev() {
+        first_rank.insert(cand.to_node, rank);
+        first_rank.insert(cand.to_file, rank);
+        first_rank.insert(cand.from_node, rank);
+        first_rank.insert(cand.from_file, rank);
+    }
+
+    // Order the other (answering) grounds: those with bridges first, then by size.
+    let mut answer_order: Vec<usize> = (0..groups.len()).filter(|&g| g != sender_idx).collect();
+    answer_order.sort_by_key(|&g| {
+        let first = chosen_bridges.iter().position(|c| c.to_group == g);
+        (
+            first.unwrap_or(usize::MAX),
+            Reverse(groups[g].files.len()),
+            g,
+        )
+    });
+
+    // Single-ground codebase: place cleanly at origin.
+    if answer_order.is_empty() {
+        let rows = pack_rows(rows_of(index, &drafts[sender_idx], &first_rank), 0.0);
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_general_ground(
+            index,
+            &groups[sender_idx],
+            GroundSide::Sends,
+            &drafts[sender_idx],
+            rows,
+            (0.0, width),
+            (0.0, depth),
+            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        return Some(PartsScene {
+            grounds: vec![ground],
+            bridges: Vec::new(),
+            left_out_bridges: 0,
+            other_requests: 0,
+            left_out_features: 0,
+        });
+    }
+
+    // Multi-ground codebase: answering grounds side-by-side along `x`,
+    // sending ground across `GAP` centered on the bridges (or answering span).
+    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
+        .iter()
+        .map(|&g| pack_rows(rows_of(index, &drafts[g], &first_rank), 0.0))
+        .collect();
+    let gap_edge = answer_rows
+        .iter()
+        .map(|rows| ground_depth(rows.len()))
+        .fold(0.0, f32::max);
+
+    let mut grounds: Vec<PartsGround> = Vec::with_capacity(groups.len());
+    let mut x = 0.0_f32;
+    for (&g, rows) in answer_order.iter().zip(answer_rows) {
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_general_ground(
+            index,
+            &groups[g],
+            GroundSide::Answers,
+            &drafts[g],
+            rows,
+            (x, width),
+            (gap_edge - depth, depth),
+            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        grounds.push(ground);
+        x += width + GROUND_GAP_X;
+    }
+    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
+
+    // Map group index -> ground index in final `grounds` (where 0 will be sender).
+    let mut group_to_final: BTreeMap<usize, usize> = BTreeMap::new();
+    group_to_final.insert(sender_idx, 0);
+    for (pos, &g) in answer_order.iter().enumerate() {
+        group_to_final.insert(g, pos + 1);
+    }
+
+    // Compute bridge lanes across the gap.
+    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
+    for (idx, cand) in chosen_bridges.iter().enumerate() {
+        let final_g = group_to_final[&cand.to_group];
+        let ans_ground = &grounds[final_g - 1];
+        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
+            if slab.file != cand.to_file {
+                return None;
+            }
+            let b = slab
+                .blocks
+                .iter()
+                .position(|block| block.node == cand.to_node)
+                .unwrap_or(0);
+            (!slab.blocks.is_empty()).then_some(BlockRef {
+                ground: final_g,
+                slab: s,
+                block: b,
+            })
+        });
+        if let Some(block_ref) = found {
+            to_blocks.entry(block_ref).or_default().push(idx);
+        }
+    }
+    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
+    for (block, indices) in to_blocks {
+        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
+        let count = indices.len() as f32;
+        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
+        let mut lane_x = area.x + (area.width - filled) / 2.0;
+        for idx in indices {
+            lanes.push((idx, block, lane_x));
+            lane_x += BRIDGE_WIDTH + LANE_GAP;
+        }
+    }
+    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let (lane_low, lane_high) = if lanes.is_empty() {
+        (0.0_f32, answer_span_right)
+    } else {
+        (
+            lanes.iter().map(|l| l.2).fold(f32::INFINITY, f32::min),
+            lanes
+                .iter()
+                .map(|l| l.2 + BRIDGE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let min_bridge_width = if lanes.is_empty() {
+        0.0
+    } else {
+        lane_high - lane_low
+    };
+    let send_rows = pack_rows(
+        rows_of(index, &drafts[sender_idx], &first_rank),
+        min_bridge_width,
+    );
+    let send_width = content_width(&send_rows).max(min_bridge_width) + 2.0 * GROUND_MARGIN;
+    let middle = (lane_low + lane_high) / 2.0;
+    let near = gap_edge + GAP;
+    let send_depth = ground_depth(send_rows.len());
+    let send_ground = place_general_ground(
+        index,
+        &groups[sender_idx],
+        GroundSide::Sends,
+        &drafts[sender_idx],
+        send_rows,
+        (middle - send_width / 2.0, send_width),
+        (near, send_depth),
+        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+    );
+    grounds.insert(0, send_ground);
+
+    let mut bridges = Vec::with_capacity(lanes.len());
+    for (idx, to_block, lane_x) in lanes {
+        let cand = &chosen_bridges[idx];
+        let Some(from_slab) = grounds[0]
+            .slabs
+            .iter()
+            .position(|slab| slab.file == cand.from_file)
+        else {
+            continue;
+        };
+        let from_block = grounds[0].slabs[from_slab]
+            .blocks
+            .iter()
+            .position(|block| block.node == cand.from_node)
+            .map(|block| BlockRef {
+                ground: 0,
+                slab: from_slab,
+                block,
+            });
+        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
+        let start_z = end.z + end.depth;
+        let target_name = if cand.to_node != cand.to_file {
+            nodes[cand.to_node].name.clone()
+        } else {
+            let p = nodes[cand.to_file]
+                .path
+                .as_deref()
+                .unwrap_or(&nodes[cand.to_file].id);
+            p.rsplit('/').next().unwrap_or(p).to_string()
+        };
+        let from_place = CodePlace {
+            part: groups[sender_idx].part,
+            file: cand.from_file,
+            function: (cand.from_node != cand.from_file).then_some(cand.from_node),
+            line: nodes[cand.from_node].start_line.unwrap_or(1),
+        };
+        let to_place = CodePlace {
+            part: groups[cand.to_group].part,
+            file: cand.to_file,
+            function: (cand.to_node != cand.to_file).then_some(cand.to_node),
+            line: nodes[cand.to_node].start_line.unwrap_or(1),
+        };
+        bridges.push(PartsBridge {
+            method: None,
+            path: target_name,
+            from: from_place,
+            to: to_place,
+            from_slab: SlabRef {
+                ground: 0,
+                slab: from_slab,
+            },
+            from_block,
+            to_block,
+            area: Box3 {
+                x: lane_x,
+                y: SLAB_HEIGHT,
+                z: start_z,
+                width: BRIDGE_WIDTH,
+                height: BRIDGE_HEIGHT,
+                depth: near + GROUND_MARGIN - start_z,
+            },
+        });
+    }
+
+    let mut scene = PartsScene {
+        grounds,
+        bridges,
+        left_out_bridges,
+        other_requests: 0,
+        left_out_features: 0,
+    };
+    let left = scene
+        .grounds
+        .iter()
+        .map(|ground| ground.area.x)
+        .fold(f32::INFINITY, f32::min);
+    scene.shift_x(-left);
+    Some(scene)
+}
+
+/// Groups a codebase's files into 1–5 balanced grounds for `layout_general`.
+fn general_groups(
+    index: &GraphIndex,
+    files: &[usize],
+    entry_set: &BTreeSet<usize>,
+    used_by: &BTreeMap<usize, BTreeSet<usize>>,
+    uses: &BTreeMap<usize, BTreeSet<usize>>,
+) -> Vec<GeneralGroup> {
+    let nodes = index.nodes();
+    let parts = index.parts();
+
+    // 1. First try real `GraphIndex::parts()` when the project has >= 2
+    //    non-empty parts.
+    let mut by_part: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &f in files {
+        let part = index.part_number_of(f).unwrap_or(0);
+        by_part.entry(part).or_default().push(f);
+    }
+    if by_part.len() >= 2 {
+        let mut groups: Vec<GeneralGroup> = by_part
+            .into_iter()
+            .map(|(part, pfiles)| {
+                let (kind, name) = parts
+                    .get(part)
+                    .map(|p| (p.kind, p.name.clone()))
+                    .unwrap_or((PartKind::Code, format!("part {}", part + 1)));
+                GeneralGroup {
+                    part,
+                    kind,
+                    name,
+                    files: pfiles,
+                }
+            })
+            .collect();
+        collapse_groups(&mut groups, GENERAL_MAX_GROUNDS);
+        return groups;
+    }
+
+    // 2. Single-part project: group by top-level meaningful directory.
+    let single_part = by_part.keys().next().copied().unwrap_or(0);
+    let (single_kind, single_name) = parts
+        .get(single_part)
+        .map(|p| (p.kind, p.name.clone()))
+        .unwrap_or((PartKind::Library, "project".to_string()));
+
+    let rel_paths: Vec<(usize, Vec<&str>)> = files
+        .iter()
+        .map(|&f| {
+            let raw = nodes[f].path.as_deref().unwrap_or(&nodes[f].id);
+            let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+            (f, segs)
+        })
+        .collect();
+
+    // Strip any shared leading directory prefix (such as `src/` or `lib/`)
+    // as long as every file still has at least one segment left.
+    let mut prefix_len = 0usize;
+    loop {
+        let first_dir = rel_paths
+            .first()
+            .and_then(|(_, segs)| (segs.len() > prefix_len + 1).then_some(segs[prefix_len]));
+        let Some(dir) = first_dir else {
+            break;
+        };
+        if rel_paths
+            .iter()
+            .all(|(_, segs)| segs.len() > prefix_len + 1 && segs[prefix_len] == dir)
+        {
+            prefix_len += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut by_dir: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (f, segs) in &rel_paths {
+        let key = if segs.len() > prefix_len + 1 {
+            segs[prefix_len].to_string()
+        } else {
+            "core".to_string()
+        };
+        by_dir.entry(key).or_default().push(*f);
+    }
+
+    if by_dir.len() >= 2 {
+        let mut groups: Vec<GeneralGroup> = by_dir
+            .into_iter()
+            .map(|(dir, dfiles)| GeneralGroup {
+                part: single_part,
+                kind: single_kind,
+                name: dir,
+                files: dfiles,
+            })
+            .collect();
+        collapse_groups(&mut groups, GENERAL_MAX_GROUNDS);
+        return groups;
+    }
+
+    // 3. Flat single-directory project: split into 2 balanced grounds when
+    //    there are >= 4 files and clear entry/caller vs core/shared files.
+    if files.len() >= 4 {
+        let mut entry_side = Vec::new();
+        let mut core_side = Vec::new();
+        for &f in files {
+            let incoming = used_by.get(&f).map_or(0, BTreeSet::len);
+            let outgoing = uses.get(&f).map_or(0, BTreeSet::len);
+            if entry_set.contains(&f) || (outgoing > incoming && incoming == 0) {
+                entry_side.push(f);
+            } else {
+                core_side.push(f);
+            }
+        }
+        if !entry_side.is_empty() && !core_side.is_empty() {
+            return vec![
+                GeneralGroup {
+                    part: single_part,
+                    kind: single_kind,
+                    name: "entry".to_string(),
+                    files: entry_side,
+                },
+                GeneralGroup {
+                    part: single_part,
+                    kind: single_kind,
+                    name: "core".to_string(),
+                    files: core_side,
+                },
+            ];
+        }
+    }
+
+    vec![GeneralGroup {
+        part: single_part,
+        kind: single_kind,
+        name: single_name,
+        files: files.to_vec(),
+    }]
+}
+
+/// Keeps at most `max_grounds` balanced groups, merging the smallest overflow
+/// groups into one `"other"` group so the 3D scene stays clean and readable.
+fn collapse_groups(groups: &mut Vec<GeneralGroup>, max_grounds: usize) {
+    if groups.len() <= max_grounds {
+        return;
+    }
+    groups.sort_by(|a, b| b.files.len().cmp(&a.files.len()).then(a.name.cmp(&b.name)));
+    let overflow = groups.split_off(max_grounds - 1);
+    let mut merged_files = Vec::new();
+    let part = overflow.first().map_or(0, |g| g.part);
+    let kind = overflow.first().map_or(PartKind::Code, |g| g.kind);
+    for g in overflow {
+        merged_files.extend(g.files);
+    }
+    if !merged_files.is_empty() {
+        groups.push(GeneralGroup {
+            part,
+            kind,
+            name: "other".to_string(),
+            files: merged_files,
+        });
+    }
+}
+
+/// Places a `PartsGround` for `layout_general`, preserving the group's own
+/// name and counting `quiet_files` against that group's file list.
+#[allow(clippy::too_many_arguments)]
+fn place_general_ground(
+    index: &GraphIndex,
+    group: &GeneralGroup,
+    side: GroundSide,
+    draft: &Draft,
+    rows: Vec<Vec<SlabDraft>>,
+    across: (f32, f32),
+    along: (f32, f32),
+    row_z: impl Fn(usize) -> f32,
+) -> PartsGround {
+    let mut ground = place_ground(index, (group.part, side), draft, rows, across, along, row_z);
+    ground.name = group.name.clone();
+    ground.kind = group.kind;
+    let shown: BTreeSet<usize> = ground.slabs.iter().map(|s| s.file).collect();
+    ground.quiet_files = group.files.iter().filter(|f| !shown.contains(f)).count();
+    ground
+}
+
 fn slab_width(blocks: usize) -> f32 {
     let blocks = blocks.max(1) as f32;
     blocks * BLOCK_WIDTH + (blocks - 1.0) * BLOCK_GAP + 2.0 * SLAB_PAD
@@ -835,19 +1543,27 @@ fn place_ground(
             x += slab_w + SLAB_GAP;
         }
     }
-    let info = &index.parts()[part];
+    let (kind, name) = index
+        .parts()
+        .get(part)
+        .map(|info| (info.kind, info.name.clone()))
+        .unwrap_or((PartKind::Code, "project".to_string()));
     let mattering: BTreeSet<usize> = draft.candidates.values().map(|c| c.file).collect();
     PartsGround {
         part,
-        kind: info.kind,
-        name: info.name.clone(),
+        kind,
+        name,
         side,
         slabs,
-        quiet_files: index
-            .files_of_part(part)
-            .iter()
-            .filter(|file| !mattering.contains(file))
-            .count(),
+        quiet_files: if part < index.parts().len() {
+            index
+                .files_of_part(part)
+                .iter()
+                .filter(|file| !mattering.contains(file))
+                .count()
+        } else {
+            0
+        },
         left_out_functions: draft.left_out.values().sum(),
         feature: None,
         area: Box3 {
@@ -2534,6 +3250,92 @@ export class LoginService {
         assert_eq!(scene.bridges.len(), 3);
         let commands = crate::commands::find_commands(&index, &store).unwrap();
         assert!(commands.commands.is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn layout_general_groups_plain_multi_folder_library_with_bridges() {
+        let root =
+            std::env::temp_dir().join(format!("und-layout-general-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            (
+                "src/app/main.ts",
+                "import { formatTitle } from '../util/format';\n\
+                 import { loadStore } from '../data/store';\n\
+                 export function main() {\n  const s = loadStore();\n  return formatTitle(s);\n}\n",
+            ),
+            (
+                "src/util/format.ts",
+                "export function formatTitle(name: string) {\n  return name.trim().toLowerCase();\n}\n",
+            ),
+            (
+                "src/data/store.ts",
+                "export function loadStore() {\n  return 'ready';\n}\n",
+            ),
+        ];
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let report = crate::scan(&crate::ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = crate::store::Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let scene =
+            layout_general(&index).expect("general bespoke layout builds for plain library");
+        assert!(
+            scene.grounds.len() >= 2 && scene.grounds.len() <= GENERAL_MAX_GROUNDS,
+            "expected 2..=5 grounds, got {}",
+            scene.grounds.len()
+        );
+        assert!(
+            scene.grounds.iter().all(|g| !g.slabs.is_empty()),
+            "every ground holds at least one curated slab"
+        );
+        assert!(
+            !scene.bridges.is_empty(),
+            "cross-folder imports produce real inter-ground dependency bridges"
+        );
+        // Deterministic across repeated calls.
+        assert_eq!(scene, layout_general(&index).unwrap());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn layout_general_handles_single_file_and_empty_graph() {
+        let empty = GraphIndex::new(crate::model::Graph::default());
+        assert!(layout_general(&empty).is_none());
+
+        let root =
+            std::env::temp_dir().join(format!("und-layout-general-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("index.ts"),
+            "export function greet(who: string) {\n  return `hi ${who}`;\n}\n",
+        )
+        .unwrap();
+        let report = crate::scan(&crate::ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = crate::store::Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let scene =
+            layout_general(&index).expect("single-file project still gets bespoke 3D scene");
+        assert_eq!(scene.grounds.len(), 1);
+        assert_eq!(scene.grounds[0].slabs.len(), 1);
+        assert!(!scene.grounds[0].slabs[0].blocks.is_empty());
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }

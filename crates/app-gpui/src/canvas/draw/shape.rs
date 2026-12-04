@@ -184,8 +184,47 @@ fn ear_clip(mut ring: Vec<Pt>) -> Vec<[Pt; 3]> {
     triangles
 }
 
+/// Fast triangulation for simple 3- and strictly convex 4-vertex polygons,
+/// bypassing `oriented` + `ear_clip` allocations. Returns `None` for concave,
+/// degenerate, or 5+-vertex rings so the caller falls back to `ear_clip`.
+#[inline]
+fn try_convex_small(outer: &[Pt]) -> Option<([Pt; 3], Option<[Pt; 3]>)> {
+    match *outer {
+        [a, b, c] => {
+            let turn = cross(a, b, c);
+            if turn > 0.0 {
+                Some(([a, b, c], None))
+            } else if turn < 0.0 {
+                Some(([a, c, b], None))
+            } else {
+                None
+            }
+        }
+        [a, b, c, d] => {
+            let c0 = cross(d, a, b);
+            let c1 = cross(a, b, c);
+            let c2 = cross(b, c, d);
+            let c3 = cross(c, d, a);
+            if c0 > 0.0 && c1 > 0.0 && c2 > 0.0 && c3 > 0.0 {
+                Some(([a, b, c], Some([a, c, d])))
+            } else if c0 < 0.0 && c1 < 0.0 && c2 < 0.0 && c3 < 0.0 {
+                Some(([d, c, b], Some([d, b, a])))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Triangles that exactly cover a simple polygon, convex or not.
 pub fn triangulate(outer: &[Pt]) -> Vec<[Pt; 3]> {
+    if let Some((t0, t1)) = try_convex_small(outer) {
+        return match t1 {
+            Some(t1) => vec![t0, t1],
+            None => vec![t0],
+        };
+    }
     triangulate_with_holes(outer, &[])
 }
 
@@ -227,12 +266,18 @@ pub fn line_triangles(from: Pt, to: Pt, width: f32) -> Option<[[Pt; 3]; 2]> {
     Some([[a, b, c], [a, c, d]])
 }
 
-/// Paints triangles as one shape. Does nothing when there are none.
-pub fn paint_triangles(window: &mut Window, triangles: &[[Pt; 3]], color: impl Into<Background>) {
+/// Paints triangles as one shape, shifted by `origin`. Does nothing when there
+/// are none.
+pub fn paint_triangles_at(
+    window: &mut Window,
+    origin: Pt,
+    triangles: &[[Pt; 3]],
+    color: impl Into<Background>,
+) {
     let Some(first) = triangles.first() else {
         return;
     };
-    let to_px = |p: Pt| point(px(p.x), px(p.y));
+    let to_px = |p: Pt| point(px(p.x + origin.x), px(p.y + origin.y));
     let mut path = Path::new(to_px(first[0]));
     // A fill with no curve: every corner sits at the "inside" spot of
     // GPUI's curve shader.
@@ -240,13 +285,72 @@ pub fn paint_triangles(window: &mut Window, triangles: &[[Pt; 3]], color: impl I
     for [a, b, c] in triangles {
         path.push_triangle((to_px(*a), to_px(*b), to_px(*c)), inside);
     }
+    #[cfg(test)]
+    crate::perf_counters::record_path();
     window.paint_path(path, color);
+}
+
+/// Paints triangles as one shape. Does nothing when there are none.
+pub fn paint_triangles(window: &mut Window, triangles: &[[Pt; 3]], color: impl Into<Background>) {
+    paint_triangles_at(window, point(0.0, 0.0), triangles, color);
+}
+
+/// Fills a polygon shifted by `origin` without allocating an offset copy of
+/// `points`. Uses a zero-allocation stack fast-path for 3-vertex and strictly
+/// convex 4-vertex polygons.
+pub fn fill_polygon_at(
+    window: &mut Window,
+    origin: Pt,
+    points: &[Pt],
+    color: impl Into<Background>,
+) {
+    if let Some((t0, t1)) = try_convex_small(points) {
+        match t1 {
+            Some(t1) => paint_triangles_at(window, origin, &[t0, t1], color),
+            None => paint_triangles_at(window, origin, &[t0], color),
+        }
+        return;
+    }
+    paint_triangles_at(window, origin, &triangulate(points), color);
 }
 
 /// Fills a polygon with any number of corners, also one that is not
 /// convex. The corners must not cross each other.
 pub fn fill_polygon(window: &mut Window, points: &[Pt], color: impl Into<Background>) {
-    paint_triangles(window, &triangulate(points), color);
+    fill_polygon_at(window, point(0.0, 0.0), points, color);
+}
+
+/// Fills a convex ellipse centered at `center + origin` with radii `(rx, ry)`
+/// as a direct triangle fan, bypassing `ear_clip` and `Vec<Pt>` allocation.
+pub fn fill_ellipse_at(
+    window: &mut Window,
+    origin: Pt,
+    center: Pt,
+    rx: f32,
+    ry: f32,
+    color: impl Into<Background>,
+) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    let steps: usize = if rx.max(ry) < 3.0 { 12 } else { 24 };
+    let cx = center.x + origin.x;
+    let cy = center.y + origin.y;
+    let to_px = |x: f32, y: f32| point(px(x), px(y));
+    let p0 = to_px(cx + rx, cy);
+    let mut path = Path::new(p0);
+    let inside = (point(0.0, 1.0), point(0.0, 1.0), point(0.0, 1.0));
+    let step_angle = std::f32::consts::TAU / steps as f32;
+    let mut prev = to_px(cx + step_angle.cos() * rx, cy + step_angle.sin() * ry);
+    for k in 2..steps {
+        let a = k as f32 * step_angle;
+        let next = to_px(cx + a.cos() * rx, cy + a.sin() * ry);
+        path.push_triangle((p0, prev, next), inside);
+        prev = next;
+    }
+    #[cfg(test)]
+    crate::perf_counters::record_path();
+    window.paint_path(path, color);
 }
 
 /// Fills a polygon with holes in it, like a letter.
@@ -259,6 +363,33 @@ pub fn fill_polygon_with_holes(
     paint_triangles(window, &triangulate_with_holes(outer, holes), color);
 }
 
+/// Draws the edges of closed rings shifted by `origin` as thin lines, all in
+/// one shape, without allocating offset copies of the rings.
+pub fn stroke_rings_at(
+    window: &mut Window,
+    origin: Pt,
+    rings: &[&[Pt]],
+    width: f32,
+    color: impl Into<Background>,
+) {
+    let total_edges: usize = rings.iter().map(|r| r.len()).sum();
+    let mut triangles = Vec::with_capacity(total_edges * 2);
+    for ring in rings {
+        if ring.len() < 2 {
+            continue;
+        }
+        for (index, &from) in ring.iter().enumerate() {
+            let to = ring[(index + 1) % ring.len()];
+            let a = point(from.x + origin.x, from.y + origin.y);
+            let b = point(to.x + origin.x, to.y + origin.y);
+            if let Some(pair) = line_triangles(a, b, width) {
+                triangles.extend(pair);
+            }
+        }
+    }
+    paint_triangles(window, &triangles, color);
+}
+
 /// Draws the edges of closed rings as thin lines, all in one shape.
 pub fn stroke_rings(
     window: &mut Window,
@@ -266,16 +397,7 @@ pub fn stroke_rings(
     width: f32,
     color: impl Into<Background>,
 ) {
-    let mut triangles = Vec::new();
-    for ring in rings {
-        for (index, &from) in ring.iter().enumerate() {
-            let to = ring[(index + 1) % ring.len()];
-            if let Some(pair) = line_triangles(from, to, width) {
-                triangles.extend(pair);
-            }
-        }
-    }
-    paint_triangles(window, &triangles, color);
+    stroke_rings_at(window, point(0.0, 0.0), rings, width, color);
 }
 
 /// Draws one thin straight line.

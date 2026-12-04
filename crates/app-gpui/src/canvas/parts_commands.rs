@@ -1250,9 +1250,8 @@ pub(crate) mod tests {
         let mut state = PartsState::new();
         state.open(&root, Some(picture));
         assert!(state.shows(&root), "the command picture shows first");
-        assert!(state.switch(&root));
-        assert!(!state.shows(&root), "B shows the building");
-        assert!(state.switch(&root));
+        // Building fallback is retired: switch keeps the bespoke 3D picture.
+        assert!(!state.switch(&root));
         assert!(state.shows(&root));
     }
 

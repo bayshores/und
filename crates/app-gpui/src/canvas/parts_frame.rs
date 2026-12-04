@@ -240,6 +240,10 @@ pub enum Thing {
     ScreenCandidate(usize),
     /// Warning sentence next to the action row when a screenshot is refused (#285).
     ScreenWarning,
+    /// Clickable A/B/C/D choice badge on the Quiz / Catch-Up 3D picture.
+    QuizBadge(usize),
+    /// Crisp accent outline ring for Story, Quiz, Changes, or Catch-Up focus.
+    FocusRing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,7 +309,8 @@ pub enum ActionKey {
     FollowThis,
     /// Q: goes to the quiz.
     Quiz,
-    /// B: shows the building instead.
+    /// B: legacy building action (retired from workspace tabs).
+    #[allow(dead_code)]
     Building,
     /// While following, the right arrow (or Enter): the next stop.
     Next,
@@ -702,6 +707,19 @@ pub enum DrawOp {
         halo: Option<Hsla>,
         what: Thing,
     },
+    /// One line of multi-colored text shaped in a single `shape_line` call
+    /// (for example one syntax-highlighted row of code in the tray).
+    /// `runs` are `(byte_len, color)` slices partitioning `text` in order.
+    StyledLine {
+        text: String,
+        runs: Vec<(usize, Hsla)>,
+        at: Pt,
+        size: f32,
+        line_height: f32,
+        weight: FontWeight,
+        mono: bool,
+        what: Thing,
+    },
     /// A round or capsule button (`canvas::draw::button`): the shapes are
     /// worked out here, the painter only hands them on.
     Button {
@@ -729,6 +747,7 @@ impl DrawOp {
             | DrawOp::Ellipse { what, .. }
             | DrawOp::Rect { what, .. }
             | DrawOp::Text { what, .. }
+            | DrawOp::StyledLine { what, .. }
             | DrawOp::Button { what, .. }
             | DrawOp::Image { what, .. } => *what,
         }
@@ -760,6 +779,8 @@ pub enum Target {
     Screen(i64),
     /// A project image candidate in the "found in your project" picker (#286).
     ScreenCandidate(usize),
+    /// A clickable A/B/C/D choice badge on the Quiz / Catch-Up 3D picture.
+    QuizChoice(usize),
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -1028,21 +1049,25 @@ impl PartsWords {
             .grounds
             .iter()
             .map(|ground| {
-                // Two parts of one kind; the strips of one part by feature
-                // are still one part.
+                // Two parts of one kind, or multiple general grounds with
+                // distinct names; the strips of one part by feature are still
+                // one part.
                 let twin = scene
                     .grounds
                     .iter()
-                    .filter(|other| other.kind == ground.kind)
-                    .map(|other| other.part)
+                    .filter(|other| other.kind == ground.kind && other.feature.is_none())
+                    .map(|other| (other.part, other.name.as_str()))
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
                     > 1;
                 if twin {
-                    parts.get(ground.part).map_or_else(
-                        || ground.name.to_lowercase(),
-                        |part| part.name.to_lowercase(),
-                    )
+                    if !ground.name.is_empty() {
+                        ground.name.to_lowercase()
+                    } else {
+                        parts
+                            .get(ground.part)
+                            .map_or_else(|| kind_name(ground.kind), |part| part.name.to_lowercase())
+                    }
                 } else {
                     kind_name(ground.kind)
                 }
@@ -1505,6 +1530,11 @@ pub struct PartsMode<'a> {
     /// `true` right after a project explain/continue/update run finishes
     /// cleanly, until the person walks, edits, reloads, or opens another project.
     pub just_saved: bool,
+    /// `true` when this picture was laid out by `layout_general` (structural
+    /// grounds and dependency bridges rather than HTTP requests).
+    pub general: bool,
+    /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
+    pub tab_focus: Option<&'a crate::canvas::parts::TabFocus>,
 }
 
 /// The selected feature as the frame draws it.
@@ -1801,26 +1831,23 @@ impl Laid {
 /// Characters that stick to the word before them (as in `draw::text`).
 const NO_SPACE_BEFORE: &[char] = &[',', '.', ';', ':', '!', '?', ')'];
 
-pub(crate) fn lay_out(
-    pieces: &[Piece],
-    max_width: f32,
-    line_height: f32,
-    measure: &dyn Measure,
-) -> Laid {
-    let mut words: Vec<Placed> = Vec::new();
-    let mut row_widths: Vec<f32> = Vec::new();
-    let mut first_row = 0;
-    let mut group = 0;
-    // Each run of pieces up to a new row is wrapped on its own.
+struct MeasuredRun<'a> {
+    items: Vec<(usize, &'a str, bool)>,
+    sized: Vec<Word>,
+    space: f32,
+}
+
+fn measure_runs<'a>(pieces: &'a [Piece], measure: &dyn Measure) -> Vec<MeasuredRun<'a>> {
+    let mut runs = Vec::new();
     let mut start = 0;
     while start < pieces.len() {
         let mut end = start + 1;
         while end < pieces.len() && !pieces[end].new_row {
             end += 1;
         }
-        let mut items: Vec<(usize, &str, bool)> = Vec::new();
+        let mut items: Vec<(usize, &'a str, bool)> = Vec::new();
         for (index, piece) in pieces.iter().enumerate().take(end).skip(start) {
-            let parts: Vec<&str> = if piece.whole {
+            let parts: Vec<&'a str> = if piece.whole {
                 vec![piece.text.trim()]
             } else {
                 piece.text.split_whitespace().collect()
@@ -1845,26 +1872,41 @@ pub(crate) fn lay_out(
             })
             .collect();
         let space = measure.width(" ", pieces[start].size, FontWeight::NORMAL, false);
-        let placed = wrap_words(&sized, space, max_width);
+        runs.push(MeasuredRun {
+            items,
+            sized,
+            space,
+        });
+        start = end;
+    }
+    runs
+}
+
+fn wrap_runs(runs: &[MeasuredRun<'_>], max_width: f32, line_height: f32) -> Laid {
+    let mut words: Vec<Placed> = Vec::new();
+    let mut row_widths: Vec<f32> = Vec::new();
+    let mut first_row = 0;
+    let mut group = 0;
+    for run in runs {
+        let placed = wrap_words(&run.sized, run.space, max_width);
         let rows = placed.last().map_or(1, |p| p.row + 1);
         row_widths.resize(first_row + rows, 0.0);
-        for (k, (&(index, word, space_before), at)) in items.iter().zip(&placed).enumerate() {
+        for (k, (&(index, word, space_before), at)) in run.items.iter().zip(&placed).enumerate() {
             if k == 0 || space_before {
                 group += 1;
             }
             let row = first_row + at.row;
-            row_widths[row] = row_widths[row].max(at.x + sized[k].width);
+            row_widths[row] = row_widths[row].max(at.x + run.sized[k].width);
             words.push(Placed {
                 piece: index,
                 text: word.to_string(),
                 x: at.x,
                 row,
-                width: sized[k].width,
+                width: run.sized[k].width,
                 group,
             });
         }
         first_row += rows;
-        start = end;
     }
     let width = row_widths.iter().copied().fold(0.0, f32::max);
     Laid {
@@ -1874,6 +1916,16 @@ pub(crate) fn lay_out(
         width,
         line_height,
     }
+}
+
+pub(crate) fn lay_out(
+    pieces: &[Piece],
+    max_width: f32,
+    line_height: f32,
+    measure: &dyn Measure,
+) -> Laid {
+    let runs = measure_runs(pieces, measure);
+    wrap_runs(&runs, max_width, line_height)
 }
 
 /// A note's sentence, wrapped so that no row it wraps to holds a single
@@ -1889,7 +1941,8 @@ fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
             groups.len() == 1 && !words.first().is_some_and(|w| pieces[w.piece].new_row)
         })
     };
-    let first = lay_out(pieces, width, NOTE_HEIGHT, measure);
+    let runs = measure_runs(pieces, measure);
+    let first = wrap_runs(&runs, width, NOTE_HEIGHT);
     if !alone(&first) {
         return first;
     }
@@ -1899,7 +1952,7 @@ fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
         if narrower < width * 0.5 {
             break;
         }
-        let laid = lay_out(pieces, narrower, NOTE_HEIGHT, measure);
+        let laid = wrap_runs(&runs, narrower, NOTE_HEIGHT);
         if !alone(&laid) {
             return laid;
         }
@@ -1984,20 +2037,41 @@ fn answering_kinds(words: &PartsWords, scene: &PartsScene) -> Vec<(String, usize
 /// that talks to its own server".
 #[cfg(test)]
 pub fn top_line_text(words: &PartsWords, scene: &PartsScene) -> String {
-    top_line_pieces(words, scene, &PartsColors::plain())
+    top_line_pieces(words, scene, &PartsColors::plain(), false)
         .iter()
         .map(|piece| piece.text.as_str())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn top_line_pieces(words: &PartsWords, scene: &PartsScene, colors: &PartsColors) -> Vec<Piece> {
+fn top_line_pieces(
+    words: &PartsWords,
+    scene: &PartsScene,
+    colors: &PartsColors,
+    general: bool,
+) -> Vec<Piece> {
+    let kinds = answering_kinds(words, scene);
+    if general || kinds.is_empty() {
+        let count = scene.grounds.len();
+        let rest = if count <= 1 {
+            "is organized around its main files".to_string()
+        } else if !scene.bridges.is_empty() {
+            format!("has {count} connected parts")
+        } else {
+            format!("has {count} main parts")
+        };
+        return vec![
+            Piece::plain(&words.project, colors.accent, LINE_SIZE)
+                .bold()
+                .naming(Names::Project),
+            Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+        ];
+    }
     let sends = scene
         .grounds
         .iter()
         .position(|ground| ground.side == GroundSide::Sends)
         .map_or_else(|| "project".to_string(), |g| kind_name(words.kinds[g]));
-    let kinds = answering_kinds(words, scene);
     let one = kinds.len() == 1 && kinds[0].1 == 1;
     let said: Vec<String> = kinds
         .iter()
@@ -2039,6 +2113,7 @@ fn note_pieces(
     words: &PartsWords,
     scene: &PartsScene,
     colors: &PartsColors,
+    general: bool,
 ) -> Vec<Piece> {
     let sends = scene
         .grounds
@@ -2059,6 +2134,13 @@ fn note_pieces(
                     .on_new_row(),
             ]
         }
+        NoteKind::Bridge if general => vec![
+            Piece::plain("each", text, NOTE_SIZE),
+            Piece::plain("bridge", colors.bridge_word, NOTE_SIZE)
+                .bold()
+                .naming(Names::Bridges),
+            Piece::plain("links code across parts", text, NOTE_SIZE),
+        ],
         NoteKind::Bridge => vec![
             Piece::plain("each", text, NOTE_SIZE),
             Piece::plain("bridge", colors.bridge_word, NOTE_SIZE)
@@ -4256,8 +4338,55 @@ pub(crate) fn can_press(
     }
 }
 
+type FrameWidthBuckets =
+    std::collections::HashMap<(u32, u16, bool), std::collections::HashMap<String, f32>>;
+
+/// Per-frame width cache wrapping any `Measure` implementation so repeated
+/// probes of the same `(text, size, weight, mono)` during `build_frame` shape
+/// only once, with zero heap allocation on cache hits.
+struct FrameMeasureCache<'a> {
+    inner: &'a dyn Measure,
+    widths: std::cell::RefCell<FrameWidthBuckets>,
+}
+
+impl<'a> FrameMeasureCache<'a> {
+    fn new(inner: &'a dyn Measure) -> Self {
+        Self {
+            inner,
+            widths: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl Measure for FrameMeasureCache<'_> {
+    fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+        let style = (size.to_bits(), weight.0 as u16, mono);
+        if let Some(w) = self
+            .widths
+            .borrow()
+            .get(&style)
+            .and_then(|bucket| bucket.get(text))
+            .copied()
+        {
+            return w;
+        }
+        let w = self.inner.width(text, size, weight, mono);
+        self.widths
+            .borrow_mut()
+            .entry(style)
+            .or_default()
+            .insert(text.to_string(), w);
+        w
+    }
+}
+
 /// Builds the whole frame.
 pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
+    let cached = FrameMeasureCache::new(measure);
+    build_frame_inner(input, &cached)
+}
+
+fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let FrameInput {
         scene,
         words,
@@ -4284,7 +4413,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         mode.edit,
     ) {
         (Some(_), Some(_), Some(edit)) if !rm && edit.carrying => {
-            build_frame(
+            build_frame_inner(
                 &FrameInput {
                     mode: PartsMode {
                         closing: None,
@@ -4332,7 +4461,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut group = 0usize;
 
     // The top line.
-    let found = mode.found.filter(|_| following.is_none() && !bare);
+    let tab_focus = mode.tab_focus.filter(|_| !bare);
+    let has_tab_focus = tab_focus.is_some();
+    let found = mode
+        .found
+        .filter(|_| following.is_none() && !bare && !has_tab_focus);
     // While a request is followed or places are found, what is not on
     // them is dim, in one look (`parts_follow::faces_for`).
     // A feature being walked keeps the picture by feature under it.
@@ -4390,6 +4523,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let run = mode.run.filter(|_| following.is_none() && found.is_none());
     let run_top_line = run.and_then(|run| run.top_line_pieces(colors, LINE_SIZE));
     let screens_allowed = !bare
+        && !has_tab_focus
         && following.is_none()
         && found.is_none()
         && mode.run.is_none()
@@ -4406,7 +4540,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut title_height = LINE_HEIGHT;
     let mut title_width = LINE_WIDTH.min(room.0 - 2.0 * LEFT);
     let line_pieces = match &following {
-        _ if bare => Vec::new(),
+        _ if bare || has_tab_focus => Vec::new(),
         // A failed run says why (in the agent's red), and a file-lesson
         // offer/working run names the file in monospace.
         None if run_top_line.is_some() => run_top_line.clone().unwrap(),
@@ -4468,7 +4602,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 .map(|piece| piece.sized(title_size))
                 .collect()
         }
-        None => top_line_pieces(words, scene, colors),
+        None => top_line_pieces(words, scene, colors, mode.general),
     };
     let line = lay_out(&line_pieces, title_width, title_height, measure);
     let line_origin = point(LEFT, LINE_TOP);
@@ -4477,12 +4611,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // Under the headline, the features whose code is gone. Who wrote
     // the words shows on hover (`wrote_hint`).
     let mark = explained
-        .filter(|_| following.is_none())
+        .filter(|_| following.is_none() && !has_tab_focus)
         .and_then(|ex| features::gone_pieces(&ex, colors));
     // While a project explain, continue, or update run is working (not a
     // recipe, file lesson, or git change run): quiet reassurance under the
     // headline that progress saves as it goes (issue #598).
-    let running_saved_mark = (following.is_none()
+    let running_saved_mark = (!has_tab_focus
+        && following.is_none()
         && found.is_none()
         && matches!(
             mode.run,
@@ -4496,7 +4631,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // plain lowercase notice under the headline (issue #427, #598).
     let stopped_mark = explained
         .filter(|ex| {
-            ex.progress == Progress::Shown
+            !has_tab_focus
+                && ex.progress == Progress::Shown
                 && following.is_none()
                 && found.is_none()
                 && !mode.foreign
@@ -4518,7 +4654,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // confirmation under the headline (issue #598).
     let just_saved_mark = explained
         .filter(|ex| {
-            mode.just_saved
+            !has_tab_focus
+                && mode.just_saved
                 && ex.progress == Progress::Shown
                 && following.is_none()
                 && found.is_none()
@@ -4548,7 +4685,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     });
     // A map someone else made: one sentence says so (`trust::FOREIGN_MAP`),
     // and the row offers to start fresh.
-    let foreign = mode.foreign && following.is_none() && found.is_none() && mode.run.is_none();
+    let foreign = !has_tab_focus
+        && mode.foreign
+        && following.is_none()
+        && found.is_none()
+        && mode.run.is_none();
     let foreign_note = foreign.then(|| {
         let said = match mode.from_folder {
             Some(folder) => und_core::trust::from_elsewhere(folder),
@@ -4599,7 +4740,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .hid
         .map(|name| Piece::plain(&format!("you hid {name}."), colors.text_quiet, NOTE_SIZE));
     let left_out = explained
-        .filter(|_| following.is_none() && !bare)
+        .filter(|_| following.is_none() && !bare && !has_tab_focus)
         .and_then(|_| {
             let more = looks::left_out_pieces(scene, colors, NOTE_SIZE).unwrap_or_default();
             let after_hid = hid.is_some();
@@ -4767,7 +4908,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && candidate_picker.is_none()
         && selected_screen.is_none()
     {
-        keys.extend([ActionKey::Quiz, ActionKey::Building]);
+        keys.push(ActionKey::Quiz);
     }
     if foreign && mode.fresh_asked {
         // The yes stands alone, so it is not pressed by habit.
@@ -4782,19 +4923,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             && run.is_none()
             && !foreign
             && !bare
+            && !has_tab_focus
             && code_shows
         {
             keys.insert(0, key);
         }
     }
-    if bare {
+    if bare || has_tab_focus {
         keys.clear();
     }
     let next_light = lights.and_then(|lights| lights.next.as_ref());
     // What acts on a chosen block or bridge stands beside it, not in the
     // row: a block's code, pinning it for an agent while places are
     // found, and following a bridge's request (beside its label).
-    let aside_on: Option<Target> = if following.is_some() || bare {
+    let aside_on: Option<Target> = if following.is_some() || bare || has_tab_focus {
         None
     } else if let Some(found) = found {
         found.chosen_place().and_then(|place| match place.on {
@@ -4982,6 +5124,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
         )
+    } else if has_tab_focus {
+        Some(44.0)
     } else if !bare && !line_pieces.is_empty() {
         Some((line_origin.y + line_h + 28.0).max(PICTURE_TOP))
     } else {
@@ -5263,6 +5407,26 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (view, _) => view,
     };
 
+    let view = match (view, tab_focus) {
+        (Some(rest), Some(focus))
+            if camera.pan_x.abs() < 0.5
+                && camera.pan_y.abs() < 0.5
+                && (camera.zoom - 1.0).abs() < 0.01 =>
+        {
+            Some(
+                tab_focus_view(
+                    scene,
+                    rest,
+                    focus,
+                    (fit_width.unwrap_or(room.0), room.1),
+                    picture_top.unwrap_or(44.0),
+                )
+                .unwrap_or(rest),
+            )
+        }
+        (view, _) => view,
+    };
+
     // The paragraph stands beside the middle of the picture.
     let said = said.map(|(pieces, laid, x)| {
         let top = picture_top.unwrap_or(PICTURE_TOP);
@@ -5288,13 +5452,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // They wait while the view glides back from a walked feature's
     // stops, so that no sentence lies over a block on the way.
     let gliding_back = mode.walk_view.is_some();
-    if let (Some(view), None, None, None, false, false) = (
+    if let (Some(view), None, None, None, false, false, false) = (
         &view,
         &following,
         pending_screen,
         candidate_picker,
         bare,
         gliding_back,
+        has_tab_focus,
     ) {
         let mut taken = vec![line_bounds, row_bounds];
         // The paragraph's whole column: a note above or below it would
@@ -5600,7 +5765,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 (NoteKind::Odd, _) => commands
                     .map(|said| said.odd_pieces(colors, NOTE_SIZE, PLACE_SIZE))
                     .unwrap_or_default(),
-                _ => note_pieces(kind, words, scene, colors),
+                _ => note_pieces(kind, words, scene, colors, mode.general),
             };
             if pieces.is_empty() {
                 continue;
@@ -5862,6 +6027,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The bridge farthest along `x` grows first, as the top one in the clip.
     let bridge_rank = |b: usize| bridge_count - 1 - b;
 
+    let changed_ground_set: std::collections::HashSet<usize> = explained
+        .filter(|_| following.is_none())
+        .map(|ex| {
+            ex.changed_grounds(scene)
+                .into_iter()
+                .map(|(at, _)| at)
+                .collect()
+        })
+        .unwrap_or_default();
+
     // The boxes, farthest first.
     for item in scene.paint_order(&view.projection) {
         match item {
@@ -5878,10 +6053,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: (1.0 - settle) * GROUND_SETTLE_PX,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Ground(g));
-                if let Some(ex) = explained.filter(|_| following.is_none()) {
-                    if ex.changed_grounds(scene).iter().any(|(at, _)| *at == g) {
-                        features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
-                    }
+                if changed_ground_set.contains(&g) {
+                    features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
                 }
                 if let Some(following) = following
                     .as_ref()
@@ -5889,8 +6062,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 {
                     call_line_ops(&mut ops, scene, &view, following, g, colors, rm);
                 }
+                let focus_rim = tab_focus.and_then(|f| tab_focus_ground_rim(f, scene, g, colors));
                 let rim_lit = ground_lit_strength(g);
-                if rim_lit > 0.01 {
+                if let Some((tint, strength)) = focus_rim {
+                    let a = scene.grounds[g].area;
+                    let y = a.y + a.height;
+                    let ring = vec![
+                        view.at(a.x, y, a.z),
+                        view.at(a.x + a.width, y, a.z),
+                        view.at(a.x + a.width, y, a.z + a.depth),
+                        view.at(a.x, y, a.z + a.depth),
+                    ];
+                    ops.push(DrawOp::Ring {
+                        points: ring.clone(),
+                        width: 9.0,
+                        color: tint.opacity(0.16 * strength),
+                        what: Thing::Rim(g),
+                    });
+                    ops.push(DrawOp::Ring {
+                        points: ring,
+                        width: 1.8,
+                        color: tint.opacity(0.92 * strength),
+                        what: Thing::Rim(g),
+                    });
+                } else if rim_lit > 0.01 {
                     let a = scene.grounds[g].area;
                     let y = a.y + a.height;
                     let ring = vec![
@@ -5922,18 +6117,20 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 let mut area = scene.slab(at).area;
                 area.height *= grow;
-                let faces = match (&following, found) {
-                    (Some(following), _) => {
+                let faces = match (tab_focus, &following, found) {
+                    (Some(focus), _, _) => tab_focus_slab_faces(focus, at, colors.slab, colors),
+                    (None, Some(following), _) => {
                         following.faces(StopOn::Slab(at), colors.slab, colors, rm).0
                     }
-                    (None, Some(found)) => {
+                    (None, None, Some(found)) => {
                         faces_for(found.look(StopOn::Slab(at)), colors.slab, colors)
                     }
-                    (None, None) => match explained.and_then(|ex| ex.look(scene, StopOn::Slab(at)))
-                    {
-                        Some(look) => features::faces(look, colors.slab, colors),
-                        None => colors.slab,
-                    },
+                    (None, None, None) => {
+                        match explained.and_then(|ex| ex.look(scene, StopOn::Slab(at))) {
+                            Some(look) => features::faces(look, colors.slab, colors),
+                            None => colors.slab,
+                        }
+                    }
                 };
                 let shown = Shown {
                     area,
@@ -5986,35 +6183,40 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 } else {
                     faces
                 };
-                let faces = match (&following, found, pending_screen, candidate_picker) {
-                    (Some(following), _, _, _) => {
-                        following.faces(StopOn::Block(at), faces, colors, rm).0
-                    }
-                    (None, Some(found), _, _) => {
-                        faces_for(found.look(StopOn::Block(at)), faces, colors)
-                    }
-                    (None, None, Some(pending), _) => {
-                        let look = if pending.block == at {
-                            Look::Now
-                        } else {
-                            Look::Dim
-                        };
-                        features::faces(look, faces, colors)
-                    }
-                    (None, None, None, Some(_)) => features::faces(Look::Dim, faces, colors),
-                    (None, None, None, None) => match (
-                        lights,
-                        explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
-                    ) {
-                        // Each light comes on in turn.
-                        (Some(lights), _) => blend_faces(
-                            features::faces(Look::Dim, faces, colors),
-                            features::faces(Look::Done, faces, colors),
-                            lights.share(scene.block(at).node, lights_t, rm),
-                        ),
-                        (None, Some(look)) => features::faces(look, faces, colors),
-                        (None, None) => faces,
-                    },
+                let (faces, focus_ring, focus_lift_px) = if let Some(focus) = tab_focus {
+                    tab_focus_block_visual(focus, at, faces, colors)
+                } else {
+                    let f = match (&following, found, pending_screen, candidate_picker) {
+                        (Some(following), _, _, _) => {
+                            following.faces(StopOn::Block(at), faces, colors, rm).0
+                        }
+                        (None, Some(found), _, _) => {
+                            faces_for(found.look(StopOn::Block(at)), faces, colors)
+                        }
+                        (None, None, Some(pending), _) => {
+                            let look = if pending.block == at {
+                                Look::Now
+                            } else {
+                                Look::Dim
+                            };
+                            features::faces(look, faces, colors)
+                        }
+                        (None, None, None, Some(_)) => features::faces(Look::Dim, faces, colors),
+                        (None, None, None, None) => match (
+                            lights,
+                            explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
+                        ) {
+                            // Each light comes on in turn.
+                            (Some(lights), _) => blend_faces(
+                                features::faces(Look::Dim, faces, colors),
+                                features::faces(Look::Done, faces, colors),
+                                lights.share(scene.block(at).node, lights_t, rm),
+                            ),
+                            (None, Some(look)) => features::faces(look, faces, colors),
+                            (None, None) => faces,
+                        },
+                    };
+                    (f, None, 0.0)
                 };
                 // A block answers like a block: subtle tactile lift on hover
                 // and crisp sink/spring on press. Motion: Less keeps it still
@@ -6023,7 +6225,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     0.0
                 } else {
                     let lift_hover = if selected_here { 0.0 } else { beat.lit };
-                    BLOCK_HOVER_LIFT_PX * lift_hover - BLOCK_PRESS_SINK_PX * beat.sink
+                    focus_lift_px + BLOCK_HOVER_LIFT_PX * lift_hover
+                        - BLOCK_PRESS_SINK_PX * beat.sink
                 };
                 let block_shake_dx = beat.cannot_since.map_or(0.0, |ms| cannot_shake_dx(ms, rm));
                 let before_box = ops.len();
@@ -6034,6 +6237,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: block_lift_px,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Block(at));
+                if let Some(ring_color) = focus_ring {
+                    let mut lifted_area = area;
+                    let outline: Vec<Pt> = box_outline(&view, &lifted_area)
+                        .into_iter()
+                        .map(|p| point(p.x, p.y - block_lift_px))
+                        .collect();
+                    let _ = &mut lifted_area;
+                    let alpha = shown.alpha;
+                    ops.push(DrawOp::Ring {
+                        points: outline.clone(),
+                        width: 7.0,
+                        color: ring_color.opacity(0.18 * alpha),
+                        what: Thing::FocusRing,
+                    });
+                    ops.push(DrawOp::Ring {
+                        points: outline,
+                        width: 1.8,
+                        color: ring_color.opacity(0.95 * alpha),
+                        what: Thing::FocusRing,
+                    });
+                }
                 if block_shake_dx.abs() > 1e-4 {
                     for op in &mut ops[before_box..] {
                         *op = shift_op(op.clone(), point(block_shake_dx, 0.0));
@@ -6099,30 +6323,36 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let beat = item_beat(Target::Bridge(b)).unwrap_or_default();
                 let lit_strength = bridge_lit_strength(b);
                 let dip = beat.cannot_since.map_or(0.0, cannot_dip);
-                let faces = match &following {
-                    Some(following) => {
-                        faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
-                    }
-                    // The places found stand on the boxes; every bridge is dim.
-                    None if found.is_some()
-                        || pending_screen.is_some()
-                        || candidate_picker.is_some() =>
-                    {
-                        faces_for(Look::Dim, colors.bridge, colors)
-                    }
-                    None if lights.is_some() => {
-                        let lights = lights.expect("lights are on");
-                        blend_faces(
-                            features::faces(Look::Dim, colors.bridge, colors),
-                            features::faces(Look::Done, colors.bridge, colors),
-                            lights.bridge_share(scene, &scene.bridges[b], lights_t, rm),
-                        )
-                    }
-                    None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
-                        Some(look) => features::faces(look, colors.bridge, colors),
-                        None => brighten(colors.bridge, LIT_BRIGHTEN * lit_strength),
-                    },
+                let (faces, focus_bridge_lit) = if let Some(focus) = tab_focus {
+                    tab_focus_bridge_visual(focus, b, colors.bridge, colors)
+                } else {
+                    let f = match &following {
+                        Some(following) => {
+                            faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
+                        }
+                        // The places found stand on the boxes; every bridge is dim.
+                        None if found.is_some()
+                            || pending_screen.is_some()
+                            || candidate_picker.is_some() =>
+                        {
+                            faces_for(Look::Dim, colors.bridge, colors)
+                        }
+                        None if lights.is_some() => {
+                            let lights = lights.expect("lights are on");
+                            blend_faces(
+                                features::faces(Look::Dim, colors.bridge, colors),
+                                features::faces(Look::Done, colors.bridge, colors),
+                                lights.bridge_share(scene, &scene.bridges[b], lights_t, rm),
+                            )
+                        }
+                        None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
+                            Some(look) => features::faces(look, colors.bridge, colors),
+                            None => brighten(colors.bridge, LIT_BRIGHTEN * lit_strength),
+                        },
+                    };
+                    (f, false)
                 };
+                let lit_strength = if focus_bridge_lit { 1.0 } else { lit_strength };
                 let faces = if dip > 0.0 {
                     blend_faces(faces, colors.ground, 0.35 * dip)
                 } else {
@@ -6264,7 +6494,6 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 if name.is_empty() {
                     continue;
                 }
-                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let keep_interpolated_y =
                     transition_matched.is_some_and(|matched| matched.blocks.contains(&block.node));
@@ -6273,10 +6502,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 } else {
                     slab.area.y + slab.area.height * slab_grow + a.height * grow
                 };
-                // On the building, a window's name lies on its face.
+                // On the building, a window's name lies on its face; check face
+                // visibility before shaping/measuring the label text.
                 let Some(roof) = looks::name_face(&view, &a, top) else {
                     continue;
                 };
+                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let beat = item_beat(Target::Block(at)).unwrap_or_default();
                 let selected_here = mode.selected == Some(Target::Block(at))
                     || coded == Some(Target::Block(at))
@@ -7015,6 +7246,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             crate::canvas::parts_found::flag_ops(&mut ops, found, number, roof, colors, measure);
         }
     }
+    // Clickable A/B/C/D choice badges for Quiz and Catch-Up question focus.
+    if let Some(quiz) = tab_focus.and_then(|focus| match focus {
+        crate::canvas::parts::TabFocus::Quiz(q)
+        | crate::canvas::parts::TabFocus::CatchUp(crate::canvas::parts::CatchUpFocus::Question(
+            q,
+        )) => Some(q),
+        _ => None,
+    }) {
+        draw_quiz_badges(
+            &mut ops, &mut hits, scene, &view, quiz, pointer, room, colors, measure,
+        );
+    }
 
     // When zoomed or orbited so blocks or labels project into the top-left
     // headline rect, paint a soft theme-bg backing scrim behind the headline
@@ -7656,6 +7899,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let kind = match op {
                     _ if mine(op.what()) || matches!(op.what(), Thing::Light(_)) => continue,
                     DrawOp::Text { .. }
+                    | DrawOp::StyledLine { .. }
                     | DrawOp::Rect { .. }
                     | DrawOp::Button { .. }
                     | DrawOp::Image { .. } => 0,
@@ -7838,7 +8082,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 // A note's line and mark may pass behind the block; its
                 // words may not.
-                .filter(|op| matches!(op, DrawOp::Text { .. } | DrawOp::Rect { .. }))
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Text { .. } | DrawOp::StyledLine { .. } | DrawOp::Rect { .. }
+                    )
+                })
                 .flat_map(|op| marks_of(op, measure))
                 .collect();
             // What the keys keep away from, in three kinds: words, tags and
@@ -7850,6 +8099,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let kind = match op {
                     _ if matches!(op.what(), Thing::Light(_)) => continue,
                     DrawOp::Text { .. }
+                    | DrawOp::StyledLine { .. }
                     | DrawOp::Rect { .. }
                     | DrawOp::Button { .. }
                     | DrawOp::Image { .. } => 0,
@@ -9032,13 +9282,6 @@ pub(crate) fn marks_of(op: &DrawOp, measure: &dyn Measure) -> Vec<Mark> {
     }
 }
 
-/// The width of each button, as one piece on a line.
-fn key_pieces(keys: &[ActionKey], measure: &dyn Measure) -> Vec<f32> {
-    keys.iter()
-        .map(|&key| ButtonPlan::plain(key, measure).width)
-        .collect()
-}
-
 /// Where the keys next to block `rect` stand: the left of each piece and
 /// the line's middle, with the room they keep from each kind of mark in
 /// `kinds` (words; blocks and lines; edges), 24, 16, 8 or 0 px, or -1
@@ -9060,7 +9303,11 @@ fn block_key_spot(
         0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0, -112.0,
         112.0,
     ];
-    let pieces = key_pieces(keys, measure);
+    let plans: Vec<ButtonPlan> = keys
+        .iter()
+        .map(|&key| ButtonPlan::plain(key, measure))
+        .collect();
+    let pieces: Vec<f32> = plans.iter().map(|plan| plan.width).collect();
     let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len().max(1) - 1) as f32;
     let starts_at = |x: f32| {
         let mut at = x;
@@ -9122,8 +9369,14 @@ fn block_key_spot(
             .unwrap_or(-1.0)
     };
     let mut best: Option<(f32, f32, [f32; 3])> = None;
+    let mut row: Vec<Mark> = Vec::with_capacity(plans.len());
     for (_, x, mid) in places {
-        let row = beside_key_marks(keys, &starts_at(x), mid, measure);
+        row.clear();
+        let mut at = x;
+        for plan in &plans {
+            row.push(Mark::Box(plan.bounds(at, mid)));
+            at += plan.width + BESIDE_KEY_GAP;
+        }
         let Some(outer) = row.iter().map(Mark::bounds).reduce(|a, b| union(&a, &b)) else {
             continue;
         };
@@ -9325,6 +9578,25 @@ fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at: place,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        } => DrawOp::StyledLine {
+            text,
+            runs,
+            at: at(place),
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        },
         DrawOp::Button { drawing, what } => DrawOp::Button {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
@@ -9434,6 +9706,25 @@ fn fade_op(op: DrawOp, share: f32) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        } => DrawOp::StyledLine {
+            text,
+            runs: runs.into_iter().map(|(len, c)| (len, f(c))).collect(),
+            at,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        },
         DrawOp::Image {
             bounds,
             radius,
@@ -9471,6 +9762,15 @@ pub(crate) fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32
         DrawOp::Line { from, to, .. } => around(&[*from, *to]),
         DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => Some(*bounds),
         DrawOp::Text {
+            text,
+            at,
+            size: font,
+            line_height,
+            weight,
+            mono,
+            ..
+        }
+        | DrawOp::StyledLine {
             text,
             at,
             size: font,
@@ -9840,6 +10140,682 @@ pub fn frame_moves(t: f32, reduce_motion: bool, press: Option<(ActionKey, f32)>)
     crate::anim::motion::build_still_moving(t, reduce_motion)
         || crate::anim::motion::picture_still_moving(t, reduce_motion)
         || press.is_some_and(|(_, since)| !reduce_motion && since < 0.3)
+}
+
+// ---------------------------------------------------------------------------
+// Non-Map Tab Focus (Story, Quiz, Changes, Catch-Up) on Bespoke 3D Parts
+// ---------------------------------------------------------------------------
+
+fn tint_faces(faces: Faces, tint: Hsla, share: f32) -> Faces {
+    Faces {
+        top: mix(faces.top, tint, share),
+        left: mix(faces.left, tint, share * 0.85),
+        right: mix(faces.right, tint, share * 0.72),
+        edge: mix(faces.edge, tint, (share * 1.1).min(1.0)),
+    }
+}
+
+fn focus_target_box(scene: &PartsScene, target: crate::canvas::parts::FocusTarget) -> Option<Box3> {
+    use crate::canvas::parts::FocusTarget;
+    match target {
+        FocusTarget::Block(at) => scene
+            .grounds
+            .get(at.ground)
+            .and_then(|g| g.slabs.get(at.slab))
+            .and_then(|s| s.blocks.get(at.block))
+            .map(|b| b.area),
+        FocusTarget::Slab(at) => scene
+            .grounds
+            .get(at.ground)
+            .and_then(|g| g.slabs.get(at.slab))
+            .map(|s| s.area),
+        FocusTarget::Ground(g) => scene.grounds.get(g).map(|gr| gr.area),
+    }
+}
+
+/// Gently frames the highlighted boxes of a Story stop or Catch-Up stop inside
+/// the viewport while capping zoom so surrounding 3D context stays visible.
+fn tab_focus_view(
+    scene: &PartsScene,
+    rest: FrameView,
+    focus: &crate::canvas::parts::TabFocus,
+    room: (f32, f32),
+    top: f32,
+) -> Option<FrameView> {
+    use crate::canvas::parts::{CatchUpFocus, TabFocus};
+    let mut boxes: Vec<Box3> = Vec::new();
+    match focus {
+        TabFocus::Story(story) if story.frame_targets => {
+            for &b in &story.blocks {
+                if let Some(a) =
+                    focus_target_box(scene, crate::canvas::parts::FocusTarget::Block(b))
+                {
+                    boxes.push(a);
+                }
+            }
+            for &s in &story.slabs {
+                if let Some(a) = focus_target_box(scene, crate::canvas::parts::FocusTarget::Slab(s))
+                {
+                    boxes.push(a);
+                }
+            }
+            for &g in &story.grounds {
+                if let Some(a) =
+                    focus_target_box(scene, crate::canvas::parts::FocusTarget::Ground(g))
+                {
+                    boxes.push(a);
+                }
+            }
+            for &br in &story.bridges {
+                if let Some(bridge) = scene.bridges.get(br) {
+                    boxes.push(bridge.area);
+                }
+            }
+        }
+        TabFocus::CatchUp(CatchUpFocus::Stop { target: Some(t) }) => {
+            if let Some(a) = focus_target_box(scene, *t) {
+                boxes.push(a);
+            }
+        }
+        _ => return None,
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+    let (mut lo_x, mut lo_y) = (f32::MAX, f32::MAX);
+    let (mut hi_x, mut hi_y) = (f32::MIN, f32::MIN);
+    for a in &boxes {
+        for (x, y, z) in a.corners() {
+            let (fx, fy) = rest
+                .projection
+                .project(x - rest.middle.0, y, z - rest.middle.1);
+            lo_x = lo_x.min(fx);
+            hi_x = hi_x.max(fx);
+            lo_y = lo_y.min(fy);
+            hi_y = hi_y.max(fy);
+        }
+    }
+    let span_x = (hi_x - lo_x).max(40.0);
+    let span_y = (hi_y - lo_y).max(40.0);
+    let pad = 72.0;
+    let avail_w = (room.0 - 2.0 * pad).max(80.0);
+    let avail_h = (room.1 - top - pad).max(80.0);
+    let target_scale = (avail_w / span_x)
+        .min(avail_h / span_y)
+        .clamp(rest.scale, rest.scale * 1.42);
+    let mid_x = (lo_x + hi_x) * 0.5;
+    let mid_y = (lo_y + hi_y) * 0.5;
+    let center_x = room.0 * 0.5;
+    let center_y = top + (room.1 - top - 32.0) * 0.5;
+    // Blend 65% toward target framing so surrounding grounds remain legible.
+    let focused = FrameView {
+        left: center_x - mid_x * target_scale,
+        top: center_y - mid_y * target_scale,
+        scale: target_scale,
+        ..rest
+    };
+    Some(view_between(rest, focused, 0.65))
+}
+
+fn tab_focus_ground_rim(
+    focus: &crate::canvas::parts::TabFocus,
+    scene: &PartsScene,
+    g: usize,
+    colors: &PartsColors,
+) -> Option<(Hsla, f32)> {
+    use crate::canvas::parts::{CatchUpFocus, ChangeAccent, ChoiceVisual, FocusTarget, TabFocus};
+    match focus {
+        TabFocus::Story(story) => {
+            if story.grounds.contains(&g) {
+                Some((colors.accent, 0.95))
+            } else if story.highlight_all_grounds {
+                Some((colors.part_color(scene.grounds[g].side), 0.72))
+            } else {
+                None
+            }
+        }
+        TabFocus::Changes(changes) => {
+            let mut best: Option<(Hsla, f32)> = None;
+            for mark in &changes.marks {
+                if mark.target == FocusTarget::Ground(g) {
+                    let tint = match mark.accent {
+                        ChangeAccent::Edited => colors.warning,
+                        ChangeAccent::Added => colors.success,
+                        ChangeAccent::Affected => colors.accent,
+                    };
+                    let strength = if mark.selected { 1.0 } else { 0.8 };
+                    if best.is_none_or(|(_, s)| strength > s) {
+                        best = Some((tint, strength));
+                    }
+                }
+            }
+            best
+        }
+        TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+            for choice in &quiz.choices {
+                if choice.target == FocusTarget::Ground(g) {
+                    return Some(match choice.visual {
+                        ChoiceVisual::Correct => (colors.success, 1.0),
+                        ChoiceVisual::Wrong => (colors.claim, 0.95),
+                        ChoiceVisual::Neutral => (colors.accent, 0.7),
+                    });
+                }
+            }
+            (quiz.subject == Some(FocusTarget::Ground(g))).then_some((colors.accent, 0.85))
+        }
+        TabFocus::CatchUp(CatchUpFocus::Stop { target }) => {
+            (*target == Some(FocusTarget::Ground(g))).then_some((colors.accent, 0.9))
+        }
+        TabFocus::CatchUp(CatchUpFocus::End { known_grounds, .. }) => {
+            known_grounds.contains(&g).then_some((colors.success, 0.75))
+        }
+    }
+}
+
+fn tab_focus_slab_faces(
+    focus: &crate::canvas::parts::TabFocus,
+    at: SlabRef,
+    base: Faces,
+    colors: &PartsColors,
+) -> Faces {
+    use crate::canvas::parts::{CatchUpFocus, ChangeAccent, FocusTarget, TabFocus};
+    match focus {
+        TabFocus::Story(story) => {
+            let active = story.frame_targets
+                || !story.blocks.is_empty()
+                || !story.slabs.is_empty()
+                || !story.grounds.is_empty()
+                || !story.bridges.is_empty();
+            if !active {
+                return base;
+            }
+            let hit = story.slabs.contains(&at)
+                || story
+                    .blocks
+                    .iter()
+                    .any(|b| b.ground == at.ground && b.slab == at.slab)
+                || story.grounds.contains(&at.ground);
+            if hit {
+                brighten(base, 0.16)
+            } else {
+                faces_for(Look::Dim, base, colors)
+            }
+        }
+        TabFocus::Changes(changes) => {
+            if changes.marks.is_empty() {
+                return base;
+            }
+            let matched = changes.marks.iter().find(|m| match m.target {
+                FocusTarget::Slab(s) => s == at,
+                FocusTarget::Block(b) => b.ground == at.ground && b.slab == at.slab,
+                FocusTarget::Ground(g) => g == at.ground,
+            });
+            match matched {
+                Some(m) => {
+                    let tint = match m.accent {
+                        ChangeAccent::Edited => colors.warning,
+                        ChangeAccent::Added => colors.success,
+                        ChangeAccent::Affected => colors.accent,
+                    };
+                    tint_faces(base, tint, if m.selected { 0.32 } else { 0.18 })
+                }
+                None => faces_for(Look::Dim, base, colors),
+            }
+        }
+        TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+            if quiz.choices.is_empty() && quiz.subject.is_none() {
+                return base;
+            }
+            let hit = quiz.subject.is_some_and(|t| match t {
+                FocusTarget::Block(b) => b.ground == at.ground && b.slab == at.slab,
+                FocusTarget::Slab(s) => s == at,
+                FocusTarget::Ground(g) => g == at.ground,
+            }) || quiz.choices.iter().any(|c| match c.target {
+                FocusTarget::Block(b) => b.ground == at.ground && b.slab == at.slab,
+                FocusTarget::Slab(s) => s == at,
+                FocusTarget::Ground(g) => g == at.ground,
+            });
+            if hit {
+                brighten(base, 0.1)
+            } else {
+                faces_for(Look::Dim, base, colors)
+            }
+        }
+        TabFocus::CatchUp(CatchUpFocus::Stop { target }) => match target {
+            Some(FocusTarget::Block(b)) if b.ground == at.ground && b.slab == at.slab => {
+                brighten(base, 0.18)
+            }
+            Some(FocusTarget::Slab(s)) if *s == at => brighten(base, 0.18),
+            Some(FocusTarget::Ground(g)) if *g == at.ground => brighten(base, 0.12),
+            Some(_) => faces_for(Look::Dim, base, colors),
+            None => base,
+        },
+        TabFocus::CatchUp(CatchUpFocus::End {
+            known_blocks,
+            known_slabs,
+            known_grounds,
+        }) => {
+            let hit = known_slabs.contains(&at)
+                || known_blocks
+                    .iter()
+                    .any(|b| b.ground == at.ground && b.slab == at.slab)
+                || known_grounds.contains(&at.ground);
+            if hit {
+                tint_faces(base, colors.success, 0.2)
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn tab_focus_block_visual(
+    focus: &crate::canvas::parts::TabFocus,
+    at: BlockRef,
+    base: Faces,
+    colors: &PartsColors,
+) -> (Faces, Option<Hsla>, f32) {
+    use crate::canvas::parts::{CatchUpFocus, ChangeAccent, ChoiceVisual, FocusTarget, TabFocus};
+    let slab = SlabRef {
+        ground: at.ground,
+        slab: at.slab,
+    };
+    match focus {
+        TabFocus::Story(story) => {
+            let active = story.frame_targets
+                || !story.blocks.is_empty()
+                || !story.slabs.is_empty()
+                || !story.grounds.is_empty()
+                || !story.bridges.is_empty();
+            if !active {
+                return (base, None, 0.0);
+            }
+            if story.blocks.contains(&at) || story.slabs.contains(&slab) {
+                (brighten(base, 0.24), Some(colors.accent), 3.0)
+            } else if story.grounds.contains(&at.ground) {
+                (brighten(base, 0.12), None, 1.0)
+            } else {
+                (faces_for(Look::Dim, base, colors), None, 0.0)
+            }
+        }
+        TabFocus::Changes(changes) => {
+            if changes.marks.is_empty() {
+                return (base, None, 0.0);
+            }
+            // Prefer exact block/slab match and selected mark.
+            let exact = changes
+                .marks
+                .iter()
+                .filter(|m| match m.target {
+                    FocusTarget::Block(b) => {
+                        b == at || (b.ground == at.ground && b.slab == at.slab)
+                    }
+                    FocusTarget::Slab(s) => s == slab,
+                    FocusTarget::Ground(_) => false,
+                })
+                .max_by_key(|m| m.selected);
+            if let Some(m) = exact {
+                let (tint, share, lift) = match m.accent {
+                    ChangeAccent::Edited => (
+                        colors.warning,
+                        if m.selected { 0.44 } else { 0.28 },
+                        if m.selected { 4.5 } else { 1.8 },
+                    ),
+                    ChangeAccent::Added => (
+                        colors.success,
+                        if m.selected { 0.44 } else { 0.28 },
+                        if m.selected { 4.5 } else { 1.8 },
+                    ),
+                    ChangeAccent::Affected => (
+                        colors.accent,
+                        if m.selected { 0.34 } else { 0.2 },
+                        if m.selected { 3.5 } else { 1.0 },
+                    ),
+                };
+                return (tint_faces(base, tint, share), Some(tint), lift);
+            }
+            let ground_mark = changes
+                .marks
+                .iter()
+                .filter(|m| m.target == FocusTarget::Ground(at.ground))
+                .max_by_key(|m| m.selected);
+            if let Some(m) = ground_mark {
+                let tint = match m.accent {
+                    ChangeAccent::Edited => colors.warning,
+                    ChangeAccent::Added => colors.success,
+                    ChangeAccent::Affected => colors.accent,
+                };
+                return (tint_faces(base, tint, 0.14), None, 0.0);
+            }
+            (faces_for(Look::Dim, base, colors), None, 0.0)
+        }
+        TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+            if quiz.choices.is_empty() && quiz.subject.is_none() {
+                return (base, None, 0.0);
+            }
+            if let Some(choice) = quiz.choices.iter().find(|c| match c.target {
+                FocusTarget::Block(b) => b == at,
+                FocusTarget::Slab(s) => s == slab,
+                FocusTarget::Ground(_) => false,
+            }) {
+                return match choice.visual {
+                    ChoiceVisual::Correct => (
+                        tint_faces(base, colors.success, 0.45),
+                        Some(colors.success),
+                        4.0,
+                    ),
+                    ChoiceVisual::Wrong => (
+                        tint_faces(base, colors.claim, 0.45),
+                        Some(colors.claim),
+                        2.0,
+                    ),
+                    ChoiceVisual::Neutral => {
+                        (brighten(base, 0.18), Some(colors.accent.opacity(0.85)), 1.5)
+                    }
+                };
+            }
+            let is_subject = matches!(
+                quiz.subject,
+                Some(FocusTarget::Block(b)) if b == at
+            ) || matches!(
+                quiz.subject,
+                Some(FocusTarget::Slab(s)) if s == slab
+            );
+            if is_subject {
+                return (brighten(base, 0.25), Some(colors.accent), 3.5);
+            }
+            let on_involved_ground = quiz.subject == Some(FocusTarget::Ground(at.ground))
+                || quiz
+                    .choices
+                    .iter()
+                    .any(|c| c.target == FocusTarget::Ground(at.ground));
+            if on_involved_ground {
+                (base, None, 0.0)
+            } else {
+                (faces_for(Look::Dim, base, colors), None, 0.0)
+            }
+        }
+        TabFocus::CatchUp(CatchUpFocus::Stop { target }) => match target {
+            Some(FocusTarget::Block(b)) if *b == at => {
+                (brighten(base, 0.25), Some(colors.accent), 3.5)
+            }
+            Some(FocusTarget::Slab(s)) if *s == slab => {
+                (brighten(base, 0.22), Some(colors.accent), 2.5)
+            }
+            Some(FocusTarget::Ground(g)) if *g == at.ground => (brighten(base, 0.1), None, 0.0),
+            Some(_) => (faces_for(Look::Dim, base, colors), None, 0.0),
+            None => (base, None, 0.0),
+        },
+        TabFocus::CatchUp(CatchUpFocus::End {
+            known_blocks,
+            known_slabs,
+            known_grounds,
+        }) => {
+            if known_blocks.contains(&at) || known_slabs.contains(&slab) {
+                (
+                    tint_faces(base, colors.success, 0.3),
+                    Some(colors.success.opacity(0.85)),
+                    1.5,
+                )
+            } else if known_grounds.contains(&at.ground) {
+                (tint_faces(base, colors.success, 0.14), None, 0.0)
+            } else {
+                (base, None, 0.0)
+            }
+        }
+    }
+}
+
+fn tab_focus_bridge_visual(
+    focus: &crate::canvas::parts::TabFocus,
+    b: usize,
+    base: Faces,
+    colors: &PartsColors,
+) -> (Faces, bool) {
+    use crate::canvas::parts::TabFocus;
+    match focus {
+        TabFocus::Story(story) => {
+            if story.bridges.contains(&b) {
+                (brighten(base, 0.3), true)
+            } else if story.frame_targets
+                || !story.blocks.is_empty()
+                || !story.slabs.is_empty()
+                || !story.grounds.is_empty()
+                || !story.bridges.is_empty()
+            {
+                (faces_for(Look::Dim, base, colors), false)
+            } else {
+                (base, false)
+            }
+        }
+        _ => (faces_for(Look::Dim, base, colors), false),
+    }
+}
+
+/// Renders crisp, collision-free clickable A/B/C/D choice badges anchored onto
+/// the bespoke 3D scene for Quiz and Catch-Up questions.
+#[allow(clippy::too_many_arguments)]
+fn draw_quiz_badges(
+    ops: &mut Vec<DrawOp>,
+    hits: &mut Vec<Hit>,
+    scene: &PartsScene,
+    view: &FrameView,
+    quiz: &crate::canvas::parts::QuizFocus,
+    pointer: Option<Pt>,
+    room: (f32, f32),
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) {
+    use crate::canvas::parts::{ChoiceVisual, FocusTarget};
+    const BADGE_RADIUS: f32 = 12.5;
+    const BADGE_POLE: f32 = 22.0;
+    const BADGE_FONT: f32 = 13.0;
+    const BADGE_SPREAD: f32 = 30.0;
+
+    if quiz.choices.is_empty() {
+        return;
+    }
+
+    // Collect label/pill rects already drawn on the scene so A/B/C/D badges
+    // never cover file names (`main.tsx`), block names (`get_scan`), or bridge
+    // route pills (`POST /scans`), even at compact 1100x720 viewports.
+    let label_obstacles: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.what(),
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::Tag(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Sign(_)
+            )
+        })
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+
+    let disc_bounds = |c: Pt| Bounds {
+        origin: point(c.x - BADGE_RADIUS - 2.0, c.y - BADGE_RADIUS - 2.0),
+        size: size(2.0 * (BADGE_RADIUS + 2.0), 2.0 * (BADGE_RADIUS + 2.0)),
+    };
+
+    let overlap_area = |a: &Bounds<f32>, b: &Bounds<f32>, pad: f32| -> f32 {
+        let ax0 = a.origin.x - pad;
+        let ay0 = a.origin.y - pad;
+        let ax1 = a.origin.x + a.size.width + pad;
+        let ay1 = a.origin.y + a.size.height + pad;
+        let bx0 = b.origin.x;
+        let by0 = b.origin.y;
+        let bx1 = b.origin.x + b.size.width;
+        let by1 = b.origin.y + b.size.height;
+        let ox = (ax1.min(bx1) - ax0.max(bx0)).max(0.0);
+        let oy = (ay1.min(by1) - ay0.max(by0)).max(0.0);
+        ox * oy
+    };
+
+    let min_x = BADGE_RADIUS + 8.0;
+    let max_x = (room.0 - BADGE_RADIUS - 8.0).max(min_x);
+    let min_y = BADGE_RADIUS + 8.0;
+    let max_y = (room.1 - BADGE_RADIUS - 8.0).max(min_y);
+
+    // Group choices that share the same anchor target so badges fan out
+    // cleanly side by side instead of colliding.
+    let mut group_counts: std::collections::HashMap<FocusTarget, usize> =
+        std::collections::HashMap::new();
+    for choice in &quiz.choices {
+        *group_counts.entry(choice.target).or_default() += 1;
+    }
+    let mut group_seen: std::collections::HashMap<FocusTarget, usize> =
+        std::collections::HashMap::new();
+    let mut placed_discs: Vec<Bounds<f32>> = Vec::new();
+
+    for choice in &quiz.choices {
+        let Some(area) = focus_target_box(scene, choice.target) else {
+            continue;
+        };
+        let base_foot = match choice.target {
+            FocusTarget::Ground(_) => view.at(
+                area.x + area.width * 0.5,
+                area.y + area.height,
+                area.z + area.depth * 0.5,
+            ),
+            _ => flag_foot(view, &area),
+        };
+        let total = group_counts[&choice.target];
+        let slot = {
+            let entry = group_seen.entry(choice.target).or_default();
+            let s = *entry;
+            *entry += 1;
+            s
+        };
+        let spread_dx = if total > 1 {
+            (slot as f32 - (total as f32 - 1.0) * 0.5) * BADGE_SPREAD
+        } else {
+            0.0
+        };
+        let foot = point((base_foot.x + spread_dx).clamp(min_x, max_x), base_foot.y);
+
+        // Search candidate offsets (straight up first, then angled poles and
+        // gentle downward/side escapes) to pick a clean spot clear of both
+        // previously placed badges and all scene text/pill labels.
+        let candidate_offsets: &[(f32, f32)] = &[
+            (0.0, -BADGE_POLE),
+            (0.0, -(BADGE_POLE + 16.0)),
+            (0.0, -(BADGE_POLE + 32.0)),
+            (-26.0, -(BADGE_POLE + 10.0)),
+            (26.0, -(BADGE_POLE + 10.0)),
+            (-36.0, -(BADGE_POLE + 28.0)),
+            (36.0, -(BADGE_POLE + 28.0)),
+            (0.0, -(BADGE_POLE + 52.0)),
+            (-48.0, -(BADGE_POLE + 44.0)),
+            (48.0, -(BADGE_POLE + 44.0)),
+            (0.0, -(BADGE_POLE + 74.0)),
+            (-32.0, BADGE_POLE + 16.0),
+            (32.0, BADGE_POLE + 16.0),
+            (0.0, BADGE_POLE + 28.0),
+            (-56.0, -(BADGE_POLE + 68.0)),
+            (56.0, -(BADGE_POLE + 68.0)),
+            (0.0, -(BADGE_POLE + 98.0)),
+        ];
+
+        let mut best_center = point(
+            foot.x,
+            (foot.y - BADGE_POLE - BADGE_RADIUS).clamp(min_y, max_y),
+        );
+        let mut best_penalty = f32::INFINITY;
+        for &(dx, dy) in candidate_offsets {
+            let raw_y = if dy < 0.0 {
+                foot.y + dy - BADGE_RADIUS
+            } else {
+                foot.y + dy + BADGE_RADIUS
+            };
+            let cand = point((foot.x + dx).clamp(min_x, max_x), raw_y.clamp(min_y, max_y));
+            let disc = disc_bounds(cand);
+            let badge_hit: f32 = placed_discs
+                .iter()
+                .map(|other| overlap_area(&disc, other, 3.0))
+                .sum();
+            let label_hit: f32 = label_obstacles
+                .iter()
+                .map(|obs| overlap_area(&disc, obs, 2.5))
+                .sum();
+            let dist = ((cand.x - foot.x).powi(2) + (cand.y - foot.y).powi(2)).sqrt();
+            if badge_hit == 0.0 && label_hit == 0.0 {
+                best_center = cand;
+                break;
+            }
+            // Heavily penalize badge collisions and label overlaps; prefer closer poles.
+            let penalty = badge_hit * 100.0 + label_hit * 10.0 + dist * 0.2;
+            if penalty < best_penalty {
+                best_penalty = penalty;
+                best_center = cand;
+            }
+        }
+        let center = best_center;
+        let hit_bounds = disc_bounds(center);
+        placed_discs.push(hit_bounds);
+        let hovered = !quiz.answered && pointer.is_some_and(|at| contains(&hit_bounds, at));
+        let what = Thing::QuizBadge(choice.index);
+
+        // Pole from anchor to nearest point on the badge ring.
+        let vx = foot.x - center.x;
+        let vy = foot.y - center.y;
+        let vlen = (vx * vx + vy * vy).sqrt();
+        if vlen > BADGE_RADIUS + 1.0 {
+            let rim = point(
+                center.x + vx / vlen * BADGE_RADIUS,
+                center.y + vy / vlen * BADGE_RADIUS,
+            );
+            ops.push(DrawOp::Line {
+                from: foot,
+                to: rim,
+                width: 1.2,
+                color: colors.text.opacity(0.55),
+                what,
+            });
+        }
+
+        let (fill, ring, ink) = match choice.visual {
+            ChoiceVisual::Correct => (colors.success, colors.success, colors.canvas),
+            ChoiceVisual::Wrong => (colors.claim, colors.claim, colors.white),
+            ChoiceVisual::Neutral if hovered => (colors.accent, colors.accent, colors.canvas),
+            ChoiceVisual::Neutral => (colors.canvas.opacity(0.94), colors.accent, colors.text),
+        };
+        ops.push(DrawOp::Ellipse {
+            center,
+            rx: BADGE_RADIUS,
+            ry: BADGE_RADIUS,
+            color: fill,
+            what,
+        });
+        ops.push(DrawOp::Ring {
+            points: crate::canvas::parts_paint::ellipse_points(center, BADGE_RADIUS, BADGE_RADIUS),
+            width: if hovered { 2.0 } else { 1.6 },
+            color: ring,
+            what,
+        });
+        let label = choice.letter.to_string();
+        let width = measure.width(&label, BADGE_FONT, FontWeight::BOLD, false);
+        ops.push(DrawOp::Text {
+            text: label,
+            at: point(center.x - width * 0.5, center.y - 9.0),
+            size: BADGE_FONT,
+            line_height: 18.0,
+            color: ink,
+            weight: FontWeight::BOLD,
+            mono: false,
+            halo: None,
+            what,
+        });
+        if !quiz.answered {
+            hits.push(Hit {
+                target: Target::QuizChoice(choice.index),
+                area: hit_bounds,
+                group: 0,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10225,7 +11201,7 @@ mod tests {
             .iter()
             .filter(|op| what(op.what()))
             .filter_map(|op| match op {
-                DrawOp::Text { text, .. } => Some(text.clone()),
+                DrawOp::Text { text, .. } | DrawOp::StyledLine { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -10343,12 +11319,7 @@ mod tests {
         assert!(said.contains(und_core::trust::FOREIGN_MAP), "{said}");
         assert_eq!(
             keys(&theirs),
-            [
-                ActionKey::Main,
-                ActionKey::Quiz,
-                ActionKey::Building,
-                ActionKey::StartFresh
-            ]
+            [ActionKey::Main, ActionKey::Quiz, ActionKey::StartFresh]
         );
         assert_eq!(ActionKey::StartFresh.label(), "F");
         assert_eq!(ActionKey::StartFresh.words(), "Start fresh");
@@ -10485,17 +11456,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            buttons,
-            [
-                (ActionKey::Main, true),
-                (ActionKey::Quiz, false),
-                (ActionKey::Building, false)
-            ]
-        );
+        assert_eq!(buttons, [(ActionKey::Main, true), (ActionKey::Quiz, false)]);
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["See what happens", "Quiz me", "Building"]
+            ["See what happens", "Quiz me"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.
@@ -10867,6 +11831,8 @@ mod tests {
                 stopped_missing: 0,
                 can_continue: false,
                 just_saved: false,
+                general: false,
+                tab_focus: None,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -11542,7 +12508,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(buttons >= 3 && lines >= 1 && picture_ops >= 20);
+        assert!(buttons >= 2 && lines >= 1 && picture_ops >= 20);
         // The click boxes move with the glass.
         for (a, b) in still.hits.iter().zip(&moved.hits) {
             if matches!(a.target, Target::Key(_)) {

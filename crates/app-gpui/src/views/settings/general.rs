@@ -1,11 +1,12 @@
 //! `general` section of the Settings overlay:
-//! flat hairline rows for `sounds`, `open code in`, `command line tool`
-//! (preserving PR #601's `CliToolCenter`), and `updates` (`UpdateCenter`).
+//! Liquid Glass rows for `sounds`, `open code in` (stacked above its 5-choice
+//! pill track), `command line tool` (preserving PR #601's `CliToolCenter`),
+//! and `updates` (`UpdateCenter`) in plain everyday sentences.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px, rgb, rgba, AnyElement, ClickEvent, Context, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
@@ -13,6 +14,10 @@ use crate::cli_tool::CliToolCenter;
 use crate::sound::Loudness;
 use crate::theme::{EditorPreference, ThemeStore, ThemeTokens};
 use crate::updates::center::{Phase, UpdateCenter};
+use crate::views::glass::{
+    glass_pill, glass_switch_track, setting_row, stacked_setting_row, GlassPillStyle,
+    PILL_HEIGHT_SWITCH, SETTING_ROW_MIN_H, SETTING_ROW_PX, SETTING_ROW_PY,
+};
 
 use super::{Pick, SettingsPopover};
 
@@ -24,17 +29,7 @@ pub(super) fn render_general_section(
     div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .px(px(16.0))
-                .pt(px(14.0))
-                .pb(px(10.0))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(14.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child("general"),
-        )
+        .pt(px(4.0))
         .child(render_sound_switch(popover, theme, cx))
         .child(render_editor_row(popover, theme, cx))
         .child(render_cli_tool(popover, theme, cx))
@@ -62,9 +57,15 @@ fn render_sound_switch(
         })
         .collect();
 
-    SettingsPopover::switch_row("sounds".to_string(), buttons, theme)
-        .debug_selector(|| "settings-row-sounds".to_string())
-        .into_any_element()
+    SettingsPopover::switch_row(
+        "settings-row-sounds",
+        "settings-switch-track-sounds",
+        "sounds".to_string(),
+        buttons,
+        theme,
+    )
+    .border_t_0()
+    .into_any_element()
 }
 
 fn render_editor_row(
@@ -73,32 +74,35 @@ fn render_editor_row(
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let editor_pref = cx.global::<ThemeStore>().settings.editor;
+    let last_idx = EditorPreference::ALL.len().saturating_sub(1);
     let buttons = EditorPreference::ALL
         .into_iter()
-        .map(|pref| {
+        .enumerate()
+        .map(|(idx, pref)| {
             let selected = pref == editor_pref;
-            let short = match pref {
-                EditorPreference::Auto => "Auto",
-                EditorPreference::Cursor => "Cursor",
-                EditorPreference::Zed => "Zed",
-                EditorPreference::VsCode => "VS Code",
-                EditorPreference::SystemDefault => "Default",
-            };
-            let pill_id = format!("editor-pref-{}", pref.label());
-            let selector_id = pill_id.clone();
-            SettingsPopover::pill(&pill_id, short, selected, theme)
-                .debug_selector(move || selector_id.clone())
-                .px(px(8.0))
-                .shadow(popover.ring(&Pick::Editor(pref), theme))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Editor(pref), window, cx);
-                }))
+            let label = pref.label();
+            let pill =
+                SettingsPopover::pill(&format!("editor-pref-{label}"), label, selected, theme)
+                    .px(px(8.0))
+                    .shadow(popover.ring(&Pick::Editor(pref), theme))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::Editor(pref), window, cx);
+                    }));
+            if idx == last_idx {
+                pill.debug_selector(|| "settings-editor-last-pill".to_string())
+            } else {
+                pill
+            }
         })
         .collect();
 
-    SettingsPopover::switch_row("open code in".to_string(), buttons, theme)
-        .debug_selector(|| "settings-row-editor".to_string())
-        .into_any_element()
+    stacked_setting_row(
+        "settings-row-editor",
+        "open code in",
+        glass_switch_track(Some("settings-switch-track-editor"), buttons, theme),
+        theme,
+    )
+    .into_any_element()
 }
 
 /// "command line tool": preserves PR #601's `CliToolCenter` actions, status
@@ -120,27 +124,39 @@ fn render_cli_tool(
 
     let header = if let Some((id, button_label, cli_action)) = action {
         let pick = SettingsPopover::cli_pick(cli_action);
-        let pill = SettingsPopover::pill(id, button_label, false, theme)
-            .debug_selector(move || id.to_string())
-            .shadow(popover.ring(&pick, theme))
-            .when(working, |el| el.opacity(0.5).cursor_default())
-            .when(!working, |el| {
-                el.text_color(rgb(theme.text_primary))
-                    .bg(rgba(theme.control_active_bg))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick(pick.clone(), window, cx);
-                    }))
-            });
+        let style = if working {
+            GlassPillStyle::Idle
+        } else {
+            GlassPillStyle::Main
+        };
+        let pill = glass_pill(
+            id,
+            button_label,
+            style,
+            PILL_HEIGHT_SWITCH,
+            theme.popover_bg,
+            theme,
+        )
+        .debug_selector(move || id.to_string())
+        .shadow(popover.ring(&pick, theme))
+        .when(!working, |el| {
+            el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.pick(pick.clone(), window, cx);
+            }))
+        });
         div()
-            .px(px(16.0))
-            .min_h(px(46.0))
-            .py(px(7.0))
+            .debug_selector(|| "settings-row-cli".to_string())
+            .flex_shrink_0()
+            .w_full()
+            .min_h(px(SETTING_ROW_MIN_H))
+            .px(px(SETTING_ROW_PX))
+            .py(px(SETTING_ROW_PY))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .id("cli-tool-status")
@@ -148,28 +164,19 @@ fn render_cli_tool(
                     .min_w_0()
                     .flex_1()
                     .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .child(label),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .p(px(2.5))
-                    .rounded_full()
-                    .bg(rgba(theme.control_bg))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(pill),
-            )
+            .child(pill)
     } else {
         div()
-            .px(px(16.0))
-            .min_h(px(46.0))
-            .py(px(7.0))
+            .debug_selector(|| "settings-row-cli".to_string())
+            .flex_shrink_0()
+            .w_full()
+            .min_h(px(SETTING_ROW_MIN_H))
+            .px(px(SETTING_ROW_PX))
+            .py(px(SETTING_ROW_PY))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
@@ -181,7 +188,7 @@ fn render_cli_tool(
                     .min_w_0()
                     .flex_1()
                     .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .child(label),
             )
@@ -192,6 +199,7 @@ fn render_cli_tool(
     div()
         .id("cli-tool-row")
         .debug_selector(|| "cli-tool-row".to_string())
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .child(header)
@@ -200,7 +208,7 @@ fn render_cli_tool(
                 div()
                     .id("cli-tool-error")
                     .debug_selector(|| "cli-tool-error".to_string())
-                    .px(px(16.0))
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.0))
@@ -209,17 +217,22 @@ fn render_cli_tool(
             )
         })
         .when_some(hint, |el, (instruction, command)| {
-            let copy_pill = SettingsPopover::pill("cli-tool-copy", copy_label, false, theme)
-                .debug_selector(|| "cli-tool-copy".to_string())
-                .shadow(popover.ring(&Pick::CliCopy, theme))
-                .text_color(rgb(theme.text_primary))
-                .bg(rgba(theme.control_active_bg))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::CliCopy, window, cx);
-                }));
+            let copy_pill = glass_pill(
+                "cli-tool-copy",
+                copy_label,
+                GlassPillStyle::Main,
+                PILL_HEIGHT_SWITCH,
+                theme.popover_bg,
+                theme,
+            )
+            .debug_selector(|| "cli-tool-copy".to_string())
+            .shadow(popover.ring(&Pick::CliCopy, theme))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.pick(Pick::CliCopy, window, cx);
+            }));
             el.child(
                 div()
-                    .px(px(16.0))
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .flex()
                     .flex_col()
@@ -248,25 +261,14 @@ fn render_cli_tool(
                                     .text_color(rgb(theme.text_primary))
                                     .child(command),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .p(px(2.5))
-                                    .rounded_full()
-                                    .bg(rgba(theme.control_bg))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_subtle))
-                                    .flex()
-                                    .items_center()
-                                    .child(copy_pill),
-                            ),
+                            .child(copy_pill),
                     ),
             )
         })
         .when_some(note, |el, text| {
             el.child(
                 div()
-                    .px(px(16.0))
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.0))
@@ -275,6 +277,19 @@ fn render_cli_tool(
             )
         })
         .into_any_element()
+}
+
+pub(super) fn updates_status_sentence(phase: &Phase, have: &str) -> String {
+    match phase {
+        Phase::Checking => "looking for updates".to_string(),
+        Phase::UpToDate => "you have the newest version".to_string(),
+        Phase::Available(release) => format!("version {} is ready", release.version),
+        Phase::Installing(version) => format!("installing version {version}"),
+        Phase::Command(version, _) => format!("version {version} is ready"),
+        Phase::Idle | Phase::Failed(_) | Phase::InstallFailed(_) => {
+            format!("you have version {have}")
+        }
+    }
 }
 
 fn render_updates(
@@ -286,16 +301,7 @@ fn render_updates(
         return div().into_any_element();
     };
     let have = center.current.to_string();
-    let label = match &center.phase {
-        Phase::Checking => "updates, looking now".to_string(),
-        Phase::UpToDate => "updates, up to date".to_string(),
-        Phase::Available(release) => format!("updates, {} is ready", release.version),
-        Phase::Installing(version) => format!("updates, installing {version}"),
-        Phase::Command(version, _) => format!("updates, {version} is ready"),
-        Phase::Idle | Phase::Failed(_) | Phase::InstallFailed(_) => {
-            format!("updates, v{have}")
-        }
-    };
+    let label = updates_status_sentence(&center.phase, &have);
     let working = center.working();
     let by_itself = center.installs_by_itself();
     let sentence: Option<(bool, String)> = match &center.phase {
@@ -316,16 +322,24 @@ fn render_updates(
     };
     let prereleases = settings.include_prereleases;
 
-    let check = SettingsPopover::pill("updates-check-now", "Check now", false, theme)
-        .shadow(popover.ring(&Pick::CheckNow, theme))
-        .when(working, |el| el.opacity(0.5).cursor_default())
-        .when(!working, |el| {
-            el.text_color(rgb(theme.text_primary))
-                .bg(rgba(theme.control_active_bg))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::CheckNow, window, cx);
-                }))
-        });
+    let check = glass_pill(
+        "updates-check-now",
+        "Check now",
+        if working {
+            GlassPillStyle::Idle
+        } else {
+            GlassPillStyle::Main
+        },
+        PILL_HEIGHT_SWITCH,
+        theme.popover_bg,
+        theme,
+    )
+    .shadow(popover.ring(&Pick::CheckNow, theme))
+    .when(!working, |el| {
+        el.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.pick(Pick::CheckNow, window, cx);
+        }))
+    });
 
     let mut modes = vec![
         ("updates-auto-off", "Off"),
@@ -362,13 +376,14 @@ fn render_updates(
     .collect();
 
     div()
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .child(SettingsPopover::switch_row(label, vec![check], theme))
+        .child(setting_row("settings-row-updates", label, check, theme))
         .when_some(sentence, |el, (bad, said)| {
             el.child(
                 div()
-                    .px(px(16.0))
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.0))
@@ -383,7 +398,7 @@ fn render_updates(
         .when_some(command, |el, command| {
             el.child(
                 div()
-                    .px(px(16.0))
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .flex()
                     .flex_col()
@@ -406,11 +421,15 @@ fn render_updates(
             )
         })
         .child(SettingsPopover::switch_row(
+            "settings-row-auto-updates",
+            "settings-switch-track-auto-updates",
             "automatic updates".to_string(),
             automatic,
             theme,
         ))
         .child(SettingsPopover::switch_row(
+            "settings-row-prereleases",
+            "settings-switch-track-prereleases",
             "pre-releases".to_string(),
             pre_pills,
             theme,

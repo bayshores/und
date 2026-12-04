@@ -1268,20 +1268,20 @@ impl CliToolCenter {
     /// Plain lowercase status sentence shown on the `command line tool` row.
     pub fn status_line(&self) -> String {
         match &self.state {
-            CliState::Checking => "command line tool, checking".to_string(),
-            CliState::Working(CliAction::Install) => "command line tool, installing".to_string(),
-            CliState::Working(CliAction::Update) => "command line tool, updating".to_string(),
-            CliState::Working(CliAction::Remove) => "command line tool, removing".to_string(),
-            CliState::NotInstalled { .. } => "command line tool, not installed".to_string(),
-            CliState::UpToDate { .. } => "command line tool, up to date".to_string(),
+            CliState::Checking => "checking the command line tool".to_string(),
+            CliState::Working(CliAction::Install) => "installing the command line tool".to_string(),
+            CliState::Working(CliAction::Update) => "updating the command line tool".to_string(),
+            CliState::Working(CliAction::Remove) => "removing the command line tool".to_string(),
+            CliState::NotInstalled { .. } => "the command line tool is not installed".to_string(),
+            CliState::UpToDate { .. } => "the command line tool is up to date".to_string(),
             CliState::OutOfDate { installed, .. } => {
                 format!(
-                    "command line tool, {installed} is older than {}",
+                    "the command line tool is {installed} and {} is ready",
                     self.current
                 )
             }
             CliState::OtherBinary { .. } => {
-                "command line tool, another program is named und".to_string()
+                "another program on your computer is already named und".to_string()
             }
         }
     }

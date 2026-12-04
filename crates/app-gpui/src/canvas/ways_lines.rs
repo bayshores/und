@@ -1076,38 +1076,105 @@ fn self_crossings(segments: &[((usize, usize), Vec<Leg>)]) -> usize {
     count
 }
 
-fn place(
+#[cfg(test)]
+thread_local! {
+    static PLACE_ANEW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_place_anew_count() {
+    PLACE_ANEW_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn place_anew_count() -> usize {
+    PLACE_ANEW_CALLS.with(std::cell::Cell::get)
+}
+
+fn hash_box3(b: &und_core::layout_parts::Box3, h: &mut std::hash::DefaultHasher) {
+    use std::hash::Hash as _;
+    b.x.to_bits().hash(h);
+    b.y.to_bits().hash(h);
+    b.z.to_bits().hash(h);
+    b.width.to_bits().hash(h);
+    b.height.to_bits().hash(h);
+    b.depth.to_bits().hash(h);
+}
+
+/// Fast structural cache key for `place`: hashes scene geometry, `lines`, and
+/// the pan/zoom-invariant projection orientation (normalized basis axes
+/// quantized to ~0.3°) instead of `Debug`-formatting the whole scene or
+/// hashing screen-space pan/zoom coordinates.
+fn route_cache_key(
     scene: &PartsScene,
     view: &FrameView,
     lines: &[WayLine],
-    words: Words,
+    has_words: bool,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::hash::DefaultHasher::new();
+    has_words.hash(&mut h);
+    scene.grounds.len().hash(&mut h);
+    for ground in &scene.grounds {
+        hash_box3(&ground.area, &mut h);
+        ground.feature.is_some().hash(&mut h);
+        ground.slabs.len().hash(&mut h);
+        for slab in &ground.slabs {
+            hash_box3(&slab.area, &mut h);
+            slab.blocks.len().hash(&mut h);
+            for block in &slab.blocks {
+                hash_box3(&block.area, &mut h);
+            }
+        }
+    }
+    scene.bridges.len().hash(&mut h);
+    for bridge in &scene.bridges {
+        hash_box3(&bridge.area, &mut h);
+    }
+    lines.len().hash(&mut h);
+    for line in lines {
+        line.feature.hash(&mut h);
+        line.lead.hash(&mut h);
+        line.stops.len().hash(&mut h);
+        for stop in &line.stops {
+            (stop.ground, stop.slab, stop.block).hash(&mut h);
+        }
+        line.segments.hash(&mut h);
+    }
+    // Extract pan- and zoom-invariant projection orientation (depends only on
+    // orbit turn/tilt, so panning and zooming hit the cache 100% of the time).
+    let o = view.at(0.0, 0.0, 0.0);
+    let dx = view.at(100.0, 0.0, 0.0) - o;
+    let dy = view.at(0.0, 100.0, 0.0) - o;
+    let dz = view.at(0.0, 0.0, 100.0) - o;
+    let norm = (dx.x.hypot(dx.y) + dy.x.hypot(dy.y) + dz.x.hypot(dz.y)).max(1e-6);
+    for v in [
+        dx.x / norm,
+        dx.y / norm,
+        dy.x / norm,
+        dy.y / norm,
+        dz.x / norm,
+        dz.y / norm,
+    ] {
+        ((v * 200.0).round() as i32).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn place_cached(
+    scene: &PartsScene,
+    view: &FrameView,
+    lines: &[WayLine],
+    has_words: bool,
+    build_words: impl FnOnce() -> Words,
 ) -> (Surface, Vec<Placed>) {
     // The routes stay the same from frame to frame: the last ones are kept
-    // and used again while what they were made from stays the same.
+    // and used again while scene, lines, and orbit orientation stay the same.
     thread_local! {
         static LAST: std::cell::RefCell<Option<(u64, Vec<Placed>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    let key = {
-        use std::fmt::Write as _;
-        use std::hash::Hasher as _;
-        struct Hashing(std::hash::DefaultHasher);
-        impl std::fmt::Write for Hashing {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0.write(s.as_bytes());
-                Ok(())
-            }
-        }
-        let mut h = Hashing(std::hash::DefaultHasher::new());
-        let corners = [
-            view.at(0.0, 0.0, 0.0),
-            view.at(100.0, 0.0, 0.0),
-            view.at(0.0, 100.0, 0.0),
-            view.at(0.0, 0.0, 100.0),
-        ];
-        let _ = write!(h, "{scene:?}{lines:?}{words:?}{corners:?}");
-        h.0.finish()
-    };
+    let key = route_cache_key(scene, view, lines, has_words);
     let (surface, placed) = LAST.with_borrow(|last| match last {
         Some((k, placed)) if *k == key => (surface_of(scene), Some(placed.clone())),
         _ => (surface_of(scene), None),
@@ -1115,9 +1182,23 @@ fn place(
     if let Some(placed) = placed {
         return (surface, placed);
     }
+    let words = build_words();
+    #[cfg(test)]
+    PLACE_ANEW_CALLS.with(|c| c.set(c.get() + 1));
     let placed = place_anew(scene, view, lines, words, &surface);
     LAST.with_borrow_mut(|last| *last = Some((key, placed.clone())));
     (surface, placed)
+}
+
+#[cfg(test)]
+fn place(
+    scene: &PartsScene,
+    view: &FrameView,
+    lines: &[WayLine],
+    words: Words,
+) -> (Surface, Vec<Placed>) {
+    let has_words = !words.0.is_empty() || !words.1.is_empty() || !words.2.is_empty();
+    place_cached(scene, view, lines, has_words, || words)
 }
 
 /// The surface the lines of `scene` run on.
@@ -1492,6 +1573,16 @@ fn words_of(ops: &[DrawOp], measure: &dyn Measure) -> Words {
                 mono,
                 what,
                 ..
+            }
+            | DrawOp::StyledLine {
+                text,
+                at,
+                size,
+                line_height,
+                weight,
+                mono,
+                what,
+                ..
             } => {
                 let bounds = Bounds {
                     origin: *at,
@@ -1581,7 +1672,18 @@ pub fn add_lines(ops: &mut Vec<DrawOp>, input: &LinesInput, measure: &dyn Measur
         lights,
     } = *input;
     let lit_one = walked.or(selected);
-    let (surface, placed) = place(scene, view, lines, words_of(ops, measure));
+    let has_words = ops.iter().any(|op| {
+        matches!(
+            op,
+            DrawOp::Text { .. }
+                | DrawOp::StyledLine { .. }
+                | DrawOp::Rect {
+                    what: Thing::Tag(_),
+                    ..
+                }
+        )
+    });
+    let (surface, placed) = place_cached(scene, view, lines, has_words, || words_of(ops, measure));
     // What each ground or floor gets drawn after it, and each block.
     let mut after: Vec<Vec<DrawOp>> = vec![Vec::new(); scene.grounds.len()];
     let mut on_block: Vec<(BlockRef, DrawOp)> = Vec::new();
@@ -1868,6 +1970,7 @@ fn thing(op: &DrawOp) -> Thing {
         | DrawOp::Ellipse { what, .. }
         | DrawOp::Rect { what, .. }
         | DrawOp::Text { what, .. }
+        | DrawOp::StyledLine { what, .. }
         | DrawOp::Button { what, .. }
         | DrawOp::Image { what, .. } => *what,
     }
@@ -1961,7 +2064,7 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
             (0..n).any(|i| segment_meets(points[i], points[(i + 1) % n], b))
         })
     };
-    let names: Vec<(usize, usize, Bounds<f32>)> = frame
+    let colliding: Vec<(usize, usize, Bounds<f32>)> = frame
         .ops
         .iter()
         .enumerate()
@@ -1969,22 +2072,26 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
             DrawOp::Text {
                 what: Thing::FeatureName(g),
                 ..
-            } => Some((i, *g, op_bounds(op, measure)?)),
+            } => {
+                let area = op_bounds(op, measure)?;
+                crosses_a_line(area).then_some((i, *g, area))
+            }
             _ => None,
         })
         .collect();
-    for (i, g, area) in names {
-        if !crosses_a_line(area) {
-            continue;
-        }
-        // Every other word and tag, and every block.
-        let others: Vec<Bounds<f32>> = frame
-            .ops
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| j != i)
-            .filter_map(|(_, op)| match op {
+    if colliding.is_empty() {
+        return;
+    }
+    // Precompute every text/tag/block obstacle ONCE across all colliding
+    // feature names (`O(ops)` instead of `O(F * ops)`).
+    let mut all_others: Vec<(usize, Bounds<f32>)> = frame
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(j, op)| {
+            let bounds = match op {
                 DrawOp::Text { .. }
+                | DrawOp::StyledLine { .. }
                 | DrawOp::Rect {
                     what: Thing::Tag(_),
                     ..
@@ -1993,7 +2100,7 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
                     points,
                     what: Thing::Block(_),
                     ..
-                } => {
+                } if !points.is_empty() => {
                     let (x0, x1) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
                         (lo.min(p.x), hi.max(p.x))
                     });
@@ -2006,8 +2113,11 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
                     })
                 }
                 _ => None,
-            })
-            .collect();
+            }?;
+            Some((j, bounds))
+        })
+        .collect();
+    for (i, g, area) in colliding {
         // Along the far edge, and from it toward the near end: on its
         // ground, by the least way.
         let a = scene.grounds[g].area;
@@ -2032,8 +2142,9 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
                 size: gpui::size(b.size.width + 2.0 * pad, b.size.height + 2.0 * pad),
             };
             !crosses_a_line(grown)
-                && !others.iter().any(|o| {
-                    o.origin.x < b.origin.x + b.size.width
+                && !all_others.iter().any(|&(j, o)| {
+                    j != i
+                        && o.origin.x < b.origin.x + b.size.width
                         && b.origin.x < o.origin.x + o.size.width
                         && o.origin.y < b.origin.y + b.size.height
                         && b.origin.y < o.origin.y + o.size.height
@@ -2041,9 +2152,9 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
         };
         const STEP: f32 = 6.0;
         let mut moves: Vec<Pt> = Vec::new();
-        for i in 0..=(edge / STEP) as usize {
-            for j in 0..=(depth / 2.0 / STEP) as usize {
-                let (s, d) = (i as f32 * STEP, j as f32 * STEP);
+        for ii in 0..=(edge / STEP) as usize {
+            for jj in 0..=(depth / 2.0 / STEP) as usize {
+                let (s, d) = (ii as f32 * STEP, jj as f32 * STEP);
                 moves.push(Pt::new(
                     along.x * s + inward.x * d,
                     along.y * s + inward.y * d,
@@ -2061,6 +2172,9 @@ pub fn move_names_off_lines(frame: &mut Frame, scene: &PartsScene, measure: &dyn
         };
         if let DrawOp::Text { at, .. } = &mut frame.ops[i] {
             *at = point(at.x + by.x, at.y + by.y);
+        }
+        if let Some((_, entry)) = all_others.iter_mut().find(|(j, _)| *j == i) {
+            entry.origin = point(entry.origin.x + by.x, entry.origin.y + by.y);
         }
         for hit in &mut frame.hits {
             if hit.target == Target::Feature(g) {

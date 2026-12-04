@@ -4,7 +4,9 @@
 //! the two when both exist.
 
 use super::*;
-use crate::canvas::parts::{FeatureKey, PartsClick, PartsPicture, HIDE_LEN, PRESS_DOWN};
+use crate::canvas::parts::{
+    CatchUpFocus, FeatureKey, FocusTarget, PartsClick, PartsPicture, TabFocus, HIDE_LEN, PRESS_DOWN,
+};
 use crate::canvas::parts_edit::{Answer, EditChange, EditKey, FeatureEdit};
 use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{ActionKey, PartsColors, Target};
@@ -13,17 +15,41 @@ use crate::sound::{self, Moment};
 use und_core::layout_parts::BlockRef;
 
 impl ShellWindow {
-    /// `true` when the Map tab shows the new picture of the open project.
+    /// `true` when the open project has its bespoke 3D picture (`Parts`).
     pub(super) fn shows_parts(&self) -> bool {
-        self.catch_up.is_none()
-            && self
-                .project
-                .as_ref()
-                .is_some_and(|proj| self.parts.shows(&proj.root))
+        self.project
+            .as_ref()
+            .is_some_and(|proj| self.parts.shows(&proj.root))
     }
 
-    /// The new picture, for the Map tab, when it shows.
+    /// The bespoke 3D picture, for the Map tab (no tab-focus overlay).
     pub(super) fn parts_element(
+        &mut self,
+        theme: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.parts.set_tab_focus(None, None, false);
+        self.render_parts_element(theme, window, cx)
+    }
+
+    /// The bespoke 3D picture with a tab-specific focus overlay (Story, Quiz,
+    /// Changes, or Catch-Up).
+    pub(super) fn parts_focus_element(
+        &mut self,
+        theme: &ThemeTokens,
+        focus_key: u64,
+        focus: TabFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let glides = !platform::reduce_motion_enabled();
+        self.parts
+            .set_tab_focus(Some(focus_key), Some(focus), glides);
+        self.render_parts_element(theme, window, cx)
+    }
+
+    fn render_parts_element(
         &mut self,
         theme: &ThemeTokens,
         window: &mut Window,
@@ -32,7 +58,9 @@ impl ShellWindow {
         if !self.shows_parts() {
             return None;
         }
-        self.refresh_offer(cx);
+        if self.parts.tab_focus.is_none() {
+            self.refresh_offer(cx);
+        }
         // "What it does" on the exact picture brings the offer back when
         // an agent is chosen and found (issue #427).
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
@@ -46,26 +74,42 @@ impl ShellWindow {
         }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         self.parts.sync_pointer_hover();
+        let window_active = window.is_window_active();
+        self.parts.sync_window_active(window_active);
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
+        // Compute `mode` before `keeps_moving` so `glass_moves` reflects this
+        // frame rather than being 1 frame stale.
+        let mode = self.parts.mode_now();
         if begins {
             // The picture builds itself from this frame on: a soft tap as
             // its blocks land, and "ready" with the last one.
-            let (scene, _) = self.parts.mode_now().scene(&picture);
+            let (scene, _) = mode.scene(&picture);
             let blocks = crate::canvas::parts_frame::rising_count(scene);
             sound::picture_builds(Instant::now(), blocks, reduce_motion); // real clock: the sound player plays in real time
         }
-        // Ask for the next frame only while something moves; the idle
-        // motion stops while the window is not the active one.
-        if self
-            .parts
-            .keeps_moving(reduce_motion, window.is_window_active())
-        {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+        // Ask for the next frame only while something actively moves; sleep on
+        // a one-shot timer across quiet bridge-light pauses and caret edges,
+        // and stop completely while the window is inactive.
+        if self.parts.keeps_moving(reduce_motion, window_active) {
+            self.parts.clear_wake();
+            crate::anim::request_next_frame(window, cx, "parts");
+        } else if let Some(delay) = self.parts.next_wake_delay(reduce_motion, window_active) {
+            let target = crate::clock::now() + delay;
+            if !self.parts.has_wake_near(target) {
+                let handle = cx.entity().downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = handle.update(cx, |this, cx| {
+                        this.parts.clear_wake();
+                        cx.notify();
+                    });
+                });
+                self.parts.set_wake(target, task);
+            }
+        } else {
+            self.parts.clear_wake();
         }
         let (on_press, on_move, on_release, on_scroll, on_leave) = (
             cx.weak_entity(),
@@ -84,7 +128,7 @@ impl ShellWindow {
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
             over_button: self.parts.over_button(),
-            mode: self.parts.mode_now(),
+            mode,
             fading: self.parts.fading(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
@@ -160,6 +204,73 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if let Some(focus) = self.parts.tab_focus.clone() {
+            match focus.as_ref() {
+                TabFocus::Quiz(quiz) => {
+                    if !quiz.answered {
+                        let picked = match target {
+                            Some(Target::QuizChoice(idx)) => Some(idx),
+                            Some(Target::Block(block)) => quiz
+                                .choices
+                                .iter()
+                                .find(|c| match c.target {
+                                    FocusTarget::Block(b) => b == block,
+                                    FocusTarget::Slab(s) => {
+                                        s.ground == block.ground && s.slab == block.slab
+                                    }
+                                    FocusTarget::Ground(_) => false,
+                                })
+                                .map(|c| c.index),
+                            _ => None,
+                        };
+                        if let Some(choice_idx) = picked {
+                            if let Some(proj) = self.project.as_mut() {
+                                if proj.quiz.pick_choice(&proj.index, choice_idx) {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                }
+                TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+                    if !quiz.answered {
+                        let picked = match target {
+                            Some(Target::QuizChoice(idx)) => Some(idx),
+                            Some(Target::Block(block)) => quiz
+                                .choices
+                                .iter()
+                                .find(|c| match c.target {
+                                    FocusTarget::Block(b) => b == block,
+                                    FocusTarget::Slab(s) => {
+                                        s.ground == block.ground && s.slab == block.slab
+                                    }
+                                    FocusTarget::Ground(_) => false,
+                                })
+                                .map(|c| c.index),
+                            _ => None,
+                        };
+                        if let Some(choice_idx) = picked {
+                            self.answer_catch_up(choice_idx, cx);
+                        }
+                    }
+                }
+                TabFocus::Changes(_) => {
+                    if let Some(path) = self.parts.changed_file_at(position) {
+                        if let Some(proj) = self.project.as_mut() {
+                            if proj.changes.selected_file.as_deref() != Some(path.as_str()) {
+                                sound::play(Moment::Select);
+                                self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
+                            }
+                            proj.changes.selected_file = Some(path);
+                            proj.changes.copied_notice = None;
+                            cx.notify();
+                        }
+                    }
+                }
+                TabFocus::Story(_) | TabFocus::CatchUp(_) => {}
+            }
+            return;
+        }
         if self.parts.explain.is_some() {
             if let Some(Target::Key(key)) = target {
                 self.click_action(key, cx);
@@ -327,6 +438,20 @@ impl ShellWindow {
             Some((proj.root.clone(), picture.foreign, code))
         });
         let Some((root, foreign, code)) = opened else {
+            if self.folder_gone {
+                let path = self.project.as_ref().and_then(|proj| {
+                    let picture = self.parts.picture(&proj.root)?;
+                    let (_, words) = self.parts.active_scene_and_words(&picture);
+                    words
+                        .file_ids
+                        .get(block.ground)
+                        .and_then(|slabs| slabs.get(block.slab))
+                        .cloned()
+                });
+                if let Some(path) = path {
+                    self.open_project_file(&path, 1, cx);
+                }
+            }
             return;
         };
         let path = code.path.clone();
@@ -360,10 +485,11 @@ impl ShellWindow {
     /// Escape on the picture: out of following, else out of the chosen
     /// block or bridge. `false` when there was nothing to leave.
     pub(super) fn parts_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        let on_map = self
-            .project
-            .as_ref()
-            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        let on_map = self.catch_up.is_none()
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
         if !on_map || !self.shows_parts() {
             return false;
         }
@@ -451,17 +577,7 @@ impl ShellWindow {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return false;
         };
-        if self.catch_up.is_some() || self.parts.picture(&root).is_none() {
-            return false;
-        }
-        if !self.parts.shows(&root) {
-            // On the building, B goes back to the picture.
-            if key == "b" {
-                self.parts.switch(&root);
-                sound::play(Moment::View);
-                cx.notify();
-                return true;
-            }
+        if self.catch_up.is_some() || !self.parts.shows(&root) {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
@@ -794,14 +910,9 @@ impl ShellWindow {
                         cx.notify();
                     }
                 }
-                "q" | "b" => {
+                "q" => {
                     self.parts.leave(false);
-                    let action = if key == "q" {
-                        ActionKey::Quiz
-                    } else {
-                        ActionKey::Building
-                    };
-                    self.press_action(action, cx);
+                    self.press_action(ActionKey::Quiz, cx);
                 }
                 // Nothing else walks the picture while following.
                 "right" | "tab" | "o" | "f" | "p" => {}
@@ -831,7 +942,6 @@ impl ShellWindow {
                 self.press_action(ActionKey::AddScreen, cx);
             }
             "q" => self.press_action(ActionKey::Quiz, cx),
-            "b" => self.press_action(ActionKey::Building, cx),
             "left" | "right" | "up" | "down" => {
                 let (dx, dy) = match key {
                     "left" => (-1, 0),
@@ -1530,10 +1640,7 @@ impl ShellWindow {
             | ActionKey::TryAgain
             | ActionKey::ShowExact => self.run_explain_action(key, cx),
             ActionKey::Quiz => self.select_tab(ActiveTab::Quiz, cx),
-            ActionKey::Building => {
-                self.parts.switch(&root);
-                cx.notify();
-            }
+            ActionKey::Building => {}
             // Asks first: only the yes moves the map aside.
             ActionKey::StartFresh => {
                 self.parts.fresh_asked = true;
@@ -1581,7 +1688,11 @@ impl ShellWindow {
     /// The zoom keys and "Fit" on the picture. `false` when it does not
     /// show.
     pub(super) fn zoom_parts(&mut self, by: Option<f32>, cx: &mut Context<Self>) -> bool {
-        if !self.shows_parts() {
+        let flat_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map && self.map_flat);
+        if !self.shows_parts() || flat_map {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();

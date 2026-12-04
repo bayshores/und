@@ -15,6 +15,7 @@
 //! passes it in. This file never reads the platform.
 
 use std::f32::consts::PI;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Easings
@@ -329,11 +330,70 @@ pub fn build_still_moving(t: f32, reduce_motion: bool) -> bool {
     !reduce_motion && t < BUILD_END
 }
 
-/// True while anything in the picture moves. The idle moves run for as long
-/// as the picture is open, so with motion on this stays true; with
-/// `reduce_motion` it is false and the view can stop asking for frames.
-pub fn picture_still_moving(_t: f32, reduce_motion: bool) -> bool {
-    !reduce_motion
+/// True while the picture's build animation is still moving at `t`.
+/// Idle bridge-light trips depend on how many bridges the current scene has
+/// and are checked separately via [`bridge_lights_moving`].
+pub fn picture_still_moving(t: f32, reduce_motion: bool) -> bool {
+    build_still_moving(t, reduce_motion)
+}
+
+/// True when at least one of `bridge_count` bridges has a light currently
+/// mid-trip at `t`. Returns `false` for 0 bridges, during quiet pauses
+/// between trips, before `IDLE_START`, and under `reduce_motion`.
+pub fn bridge_lights_moving(t: f32, bridge_count: usize, reduce_motion: bool) -> bool {
+    if reduce_motion || bridge_count == 0 {
+        return false;
+    }
+    (0..bridge_count).any(|index| bridge_light(t, index, false).is_some())
+}
+
+/// Time until the next bridge light begins a trip across `bridge_count`
+/// bridges, or `None` when there are 0 bridges or `reduce_motion` is enabled.
+/// Returns `Some(Duration::ZERO)` if a bridge light is already mid-trip at `t`.
+pub fn next_bridge_light_delay(
+    t: f32,
+    bridge_count: usize,
+    reduce_motion: bool,
+) -> Option<Duration> {
+    if reduce_motion || bridge_count == 0 {
+        return None;
+    }
+    if bridge_lights_moving(t, bridge_count, false) {
+        return Some(Duration::ZERO);
+    }
+    let mut min_wait = f32::INFINITY;
+    for index in 0..bridge_count {
+        let raw = t - IDLE_START - LIGHT_STAGGER * index as f32;
+        let wait = if raw < 0.0 {
+            -raw
+        } else {
+            LIGHT_PERIOD - raw.rem_euclid(LIGHT_PERIOD)
+        };
+        if wait < min_wait {
+            min_wait = wait;
+        }
+    }
+    if !min_wait.is_finite() {
+        return None;
+    }
+    // Small epsilon (+4ms) ensures the woken frame lands cleanly inside the new trip.
+    Some(Duration::from_secs_f32(min_wait.max(0.01) + 0.004))
+}
+
+/// Time until a 1.1 Hz binary blinking caret (`(t * 1.1).fract() < 0.6`) next
+/// flips between visible and hidden, so caret views wake ~2.2 times/sec via a
+/// one-shot timer instead of spinning at 60-120 Hz.
+pub fn next_caret_flip_delay(t: f32) -> Duration {
+    const BLINKS_PER_SEC: f32 = 1.1;
+    const DUTY: f32 = 0.6;
+    let phase = (t.max(0.0) * BLINKS_PER_SEC).rem_euclid(1.0);
+    let remaining_phase = if phase < DUTY {
+        DUTY - phase
+    } else {
+        1.0 - phase
+    };
+    let secs = (remaining_phase / BLINKS_PER_SEC).max(0.01) + 0.004;
+    Duration::from_secs_f32(secs)
 }
 
 // ---------------------------------------------------------------------------
@@ -878,11 +938,38 @@ mod tests {
     }
 
     #[test]
-    fn picture_keeps_moving_while_idle_unless_less_motion() {
+    fn picture_moves_during_build_and_light_trips_but_pauses_in_quiet_gaps() {
+        // Active during build; idle bridge lights are checked via bridge_lights_moving.
         assert!(picture_still_moving(0.0, false));
-        assert!(picture_still_moving(100.0, false));
+        assert!(!picture_still_moving(IDLE_START + 0.5, false));
+        assert!(!picture_still_moving(IDLE_START + 1.8, false));
+        // Never moves with reduce_motion.
         assert!(!picture_still_moving(0.0, true));
-        assert!(!picture_still_moving(100.0, true));
+        assert!(!picture_still_moving(IDLE_START + 0.5, true));
+
+        // 0 bridges never tick or schedule wake timers.
+        assert!(!bridge_lights_moving(IDLE_START + 0.5, 0, false));
+        assert_eq!(next_bridge_light_delay(IDLE_START + 0.5, 0, false), None);
+
+        // 1 bridge: mid-trip returns ZERO; quiet pause returns exact remaining wait.
+        assert!(bridge_lights_moving(IDLE_START + 0.5, 1, false));
+        assert_eq!(
+            next_bridge_light_delay(IDLE_START + 0.5, 1, false),
+            Some(Duration::ZERO)
+        );
+        assert!(!bridge_lights_moving(IDLE_START + 1.6, 1, false));
+        let delay = next_bridge_light_delay(IDLE_START + 1.6, 1, false).unwrap();
+        let secs = delay.as_secs_f32();
+        assert!(secs > 0.79 && secs < 0.82, "expected ~0.804s, got {secs}");
+        // Waking after `delay` lands inside the next active bridge-light trip.
+        assert!(bridge_lights_moving(IDLE_START + 1.6 + secs, 1, false));
+
+        // Caret flip timer wakes cleanly past each on/off boundary.
+        let t_on = 1.0_f32;
+        let d1 = next_caret_flip_delay(t_on).as_secs_f32();
+        let was_on = (t_on * 1.1).fract() < 0.6;
+        let now_on = ((t_on + d1) * 1.1).fract() < 0.6;
+        assert_ne!(was_on, now_on);
     }
 
     #[test]

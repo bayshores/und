@@ -501,7 +501,7 @@ pub fn render_agent_logo_animated(
             .flex_shrink_0()
             .with_animation(
                 SharedString::from(format!("agent-logo-working-{}", brand.id())),
-                Animation::new(Duration::from_millis(SHINE_WORKING_MS)).repeat(),
+                Animation::new(Duration::from_millis(SHINE_WORKING_MS)).repeat(), // perf-allow: active-only Working shine (0 FPS at rest)
                 move |el, delta| {
                     let frame = shine_frame_index(delta);
                     el.child(paint_logo_frame(image.clone(), frame, size_px))

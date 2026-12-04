@@ -6,15 +6,20 @@
 //! when untouched callers depend on the edit, and 1-click `Copy note for
 //! Claude`, `Show on Map`, and `Open in editor` actions.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Window,
 };
 use und_core::impact::{
     format_claude_note, AffectedFile, ChangeStatus, ChangedFile, DiffHunk, DiffLine, DiffLineKind,
@@ -26,11 +31,326 @@ use und_core::view::GraphIndex;
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
-use crate::syntax::highlight_source;
-use crate::theme::{ThemeMode, ThemeTokens};
+use crate::syntax::{highlight_source, HighlightedLine, SyntaxToken};
+use crate::theme::{ThemeId, ThemeMode, ThemeTokens};
 use crate::views::changes::{affected_links_to_changed, file_role_label, path_line};
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::glass::{glass_card, glass_code_well, CARD_RADIUS};
 use crate::views::quiz_sheet::{dedent_highlighted_line, truncate_gloss};
+
+const MAX_VISIBLE_LINES: usize = 60;
+const DIFF_LINE_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffThemeKey {
+    id: ThemeId,
+    keyword: u32,
+    string: u32,
+    function: u32,
+    ty: u32,
+    comment: u32,
+    code: u32,
+}
+
+impl DiffThemeKey {
+    fn from_theme(theme: &ThemeTokens) -> Self {
+        Self {
+            id: theme.id.clone(),
+            keyword: theme.syntax_keyword,
+            string: theme.syntax_string,
+            function: theme.syntax_function,
+            ty: theme.syntax_type,
+            comment: theme.syntax_comment,
+            code: theme.syntax_code,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedStyledLine {
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiffStyledRuns {
+    key: DiffThemeKey,
+    /// Styled lines indexed by `(hunk_idx, line_idx)` matching `CachedDiffProof::hunks`.
+    hunks: Vec<Vec<Option<CachedStyledLine>>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiffLine {
+    kind: DiffLineKind,
+    line_num: String,
+    target_line: u32,
+    raw_text: String,
+    highlighted: Option<HighlightedLine>,
+    gloss: Option<(String, bool)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiffHunk {
+    header: Option<String>,
+    lines: Vec<CachedDiffLine>,
+}
+
+/// Cached diff proof computed once per selected file / diff revision so
+/// `render_diff_sheet` performs zero disk I/O or tree-sitter highlighting.
+#[derive(Debug, Clone)]
+pub struct CachedDiffProof {
+    pub file_path: String,
+    pub diff_hash: u64,
+    pub changes_gen: u64,
+    role: String,
+    file_path_line: Option<String>,
+    summary_copy: String,
+    linked_caller_count: usize,
+    linked_caller_names: Vec<String>,
+    range_label: String,
+    first_line: u32,
+    claude_note: String,
+    hunks: Vec<CachedDiffHunk>,
+    total_lines: usize,
+    styled_runs: RefCell<Option<CachedDiffStyledRuns>>,
+}
+
+/// Computes a fast fingerprint of the selected file's diff and affected callers
+/// so `CachedDiffProof` invalidates whenever the diff changes.
+pub fn diff_fingerprint(impact: &Impact, file: &ChangedFile) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    impact.since.hash(&mut hasher);
+    file.path.hash(&mut hasher);
+    std::mem::discriminant(&file.status).hash(&mut hasher);
+    file.added_lines.hash(&mut hasher);
+    file.deleted_lines.hash(&mut hasher);
+    file.symbols.len().hash(&mut hasher);
+    for sym in &file.symbols {
+        sym.id.hash(&mut hasher);
+        sym.name.hash(&mut hasher);
+    }
+    file.diff_hunks.len().hash(&mut hasher);
+    for hunk in &file.diff_hunks {
+        hunk.old_start.hash(&mut hasher);
+        hunk.old_count.hash(&mut hasher);
+        hunk.new_start.hash(&mut hasher);
+        hunk.new_count.hash(&mut hasher);
+        hunk.header.hash(&mut hasher);
+        hunk.lines.len().hash(&mut hasher);
+        for line in &hunk.lines {
+            std::mem::discriminant(&line.kind).hash(&mut hasher);
+            line.old_line.hash(&mut hasher);
+            line.new_line.hash(&mut hasher);
+            line.text.hash(&mut hasher);
+        }
+    }
+    impact.affected.len().hash(&mut hasher);
+    for aff in &impact.affected {
+        aff.path.hash(&mut hasher);
+        aff.imports.len().hash(&mut hasher);
+        aff.uses.len().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+impl CachedDiffProof {
+    /// Reads line glosses from disk once, computes callers/summary/Claude note,
+    /// and highlights only the visible slice (`<= MAX_VISIBLE_LINES`) of hunks.
+    pub fn build(
+        project_root: &Path,
+        index: &GraphIndex,
+        impact: &Impact,
+        file: &ChangedFile,
+        changes_gen: u64,
+        diff_hash: u64,
+    ) -> Self {
+        let role = file_role_label(index, &file.path);
+        let file_path_line = path_line(&role, &file.path);
+        let linked_callers: Vec<&AffectedFile> = impact
+            .affected
+            .iter()
+            .filter(|aff| !is_test_path(&aff.path) && affected_links_to_changed(aff, file))
+            .collect();
+        let linked_caller_count = linked_callers.len();
+        let linked_caller_names: Vec<String> = linked_callers
+            .iter()
+            .take(2)
+            .map(|a| file_role_label(index, &a.path))
+            .collect();
+        let summary_copy = build_diff_summary_copy(index, file, &linked_callers);
+        let range_label = format_hunk_range_label(&file.diff_hunks);
+        let first_line = first_changed_line(&file.diff_hunks);
+        let claude_note = format_claude_note(impact, Some(&file.path));
+
+        // Load optional line glosses from the current working file once.
+        let gloss_map = load_file_gloss_map(project_root, index, &file.path);
+        let total_lines: usize = file.diff_hunks.iter().map(|h| h.lines.len()).sum();
+
+        let mut hunks = Vec::new();
+        let mut rendered_count = 0usize;
+
+        for (hunk_idx, hunk) in file.diff_hunks.iter().enumerate() {
+            let remaining = MAX_VISIBLE_LINES.saturating_sub(rendered_count);
+            if remaining == 0 {
+                break;
+            }
+            let header = (hunk_idx > 0 && !hunk.header.is_empty())
+                .then(|| format!("line {}, {}", hunk.new_start, hunk.header));
+            // Truncate hunk lines to the remaining visible budget BEFORE tree-sitter highlighting.
+            let visible_lines = &hunk.lines[..hunk.lines.len().min(remaining)];
+            let joined: String = visible_lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let highlighted = highlight_source(&file.path, &joined); // perf-allow: cached once on diff selection/reload in CachedDiffProof::build
+            let min_indent = highlighted
+                .lines
+                .iter()
+                .filter(|l| !l.text.trim().is_empty())
+                .map(|l| l.text.bytes().take_while(|&b| b == b' ').count())
+                .min()
+                .unwrap_or(0);
+
+            let mut cached_lines = Vec::with_capacity(visible_lines.len());
+            for (line_idx, diff_line) in visible_lines.iter().enumerate() {
+                rendered_count += 1;
+                let gloss = diff_line_gloss(diff_line, &gloss_map)
+                    .map(|(text, is_del)| (truncate_gloss(&text, 22), is_del));
+                let dedented = highlighted
+                    .lines
+                    .get(line_idx)
+                    .map(|hl| dedent_highlighted_line(hl, min_indent));
+                let target_line = diff_line.new_line.or(diff_line.old_line).unwrap_or(1);
+                let line_num = diff_line
+                    .new_line
+                    .or(diff_line.old_line)
+                    .map(|n| format!("{n:>3}"))
+                    .unwrap_or_else(|| "   ".to_string());
+                cached_lines.push(CachedDiffLine {
+                    kind: diff_line.kind,
+                    line_num,
+                    target_line,
+                    raw_text: diff_line.text.clone(),
+                    highlighted: dedented,
+                    gloss,
+                });
+            }
+            hunks.push(CachedDiffHunk {
+                header,
+                lines: cached_lines,
+            });
+        }
+
+        Self {
+            file_path: file.path.clone(),
+            diff_hash,
+            changes_gen,
+            role,
+            file_path_line,
+            summary_copy,
+            linked_caller_count,
+            linked_caller_names,
+            range_label,
+            first_line,
+            claude_note,
+            hunks,
+            total_lines,
+            styled_runs: RefCell::new(None),
+        }
+    }
+
+    /// Returns cached `StyledText` for a visible diff line, building per-line runs
+    /// once per theme palette.
+    fn styled_line(
+        &self,
+        hunk_idx: usize,
+        line_idx: usize,
+        theme: &ThemeTokens,
+    ) -> Option<StyledText> {
+        let key = DiffThemeKey::from_theme(theme);
+        let mut cache = self.styled_runs.borrow_mut();
+        let needs_rebuild = cache.as_ref().is_none_or(|entry| entry.key != key);
+        if needs_rebuild {
+            let hunks = self
+                .hunks
+                .iter()
+                .map(|hunk| {
+                    hunk.lines
+                        .iter()
+                        .map(|line| {
+                            line.highlighted
+                                .as_ref()
+                                .map(|hl| build_cached_styled_line(hl, DIFF_LINE_MAX_CHARS, theme))
+                        })
+                        .collect()
+                })
+                .collect();
+            *cache = Some(CachedDiffStyledRuns { key, hunks });
+        }
+        cache
+            .as_ref()?
+            .hunks
+            .get(hunk_idx)?
+            .get(line_idx)?
+            .as_ref()
+            .map(|cached| {
+                StyledText::new(cached.text.clone()).with_highlights(cached.highlights.clone())
+            })
+    }
+}
+
+fn build_cached_styled_line(
+    line: &HighlightedLine,
+    max_chars: usize,
+    theme: &ThemeTokens,
+) -> CachedStyledLine {
+    let (display_text, max_byte) = truncate_diff_text(&line.text, max_chars);
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = line
+        .spans
+        .iter()
+        .filter_map(|(range, token)| {
+            if *token == SyntaxToken::Plain || range.start >= max_byte {
+                return None;
+            }
+            let end = range.end.min(max_byte);
+            if range.start < end
+                && display_text.is_char_boundary(range.start)
+                && display_text.is_char_boundary(end)
+            {
+                Some((
+                    range.start..end,
+                    HighlightStyle {
+                        color: Some(rgb(token.color(theme)).into()),
+                        ..HighlightStyle::default()
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    CachedStyledLine {
+        text: SharedString::from(display_text),
+        highlights,
+    }
+}
+
+fn truncate_diff_text(text: &str, max_chars: usize) -> (String, usize) {
+    if max_chars == usize::MAX || text.chars().count() <= max_chars {
+        return (text.to_string(), text.len());
+    }
+    let keep = max_chars.saturating_sub(3);
+    let cut_byte = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let mut out = String::with_capacity(cut_byte + 3);
+    out.push_str(&text[..cut_byte]);
+    out.push_str("...");
+    (out, cut_byte)
+}
 
 pub type DiffStringAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
 pub type DiffUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -47,10 +367,8 @@ pub struct DiffSheetActions {
 
 /// Inputs required to render one frame of the docked Diff Proof sheet.
 pub struct DiffSheetProps<'a> {
-    pub project_root: &'a Path,
-    pub index: &'a GraphIndex,
-    pub impact: &'a Impact,
     pub selected: &'a ChangedFile,
+    pub proof: &'a CachedDiffProof,
     pub copied_notice: Option<&'a str>,
     /// The agent the note is for, by name (`theme::note_agent`).
     pub agent: &'a str,
@@ -61,57 +379,26 @@ pub struct DiffSheetProps<'a> {
 pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -> AnyElement {
     let theme = props.theme;
     let file = props.selected;
-    let role = file_role_label(props.index, &file.path);
-    let file_path_line = path_line(&role, &file.path);
+    let proof = props.proof;
     let icon = icon_for_card("file", &file.path);
 
-    let linked_callers: Vec<&AffectedFile> = props
-        .impact
-        .affected
-        .iter()
-        .filter(|aff| !is_test_path(&aff.path) && affected_links_to_changed(aff, file))
-        .collect();
+    let diff_box = render_diff_hunks_block(proof, theme, Rc::clone(&actions.on_open_in_editor));
 
-    let summary_copy = build_diff_summary_copy(props.index, file, &linked_callers);
-    let range_label = format_hunk_range_label(&file.diff_hunks);
-    let first_line = first_changed_line(&file.diff_hunks);
-    let claude_note = format_claude_note(props.impact, Some(&file.path));
-
-    // Load optional line glosses from the current working file for added/context lines.
-    let gloss_map = load_file_gloss_map(props.project_root, props.index, &file.path);
-
-    let diff_box = render_diff_hunks_block(
-        &file.path,
-        &file.diff_hunks,
-        &gloss_map,
-        theme,
-        Rc::clone(&actions.on_open_in_editor),
-    );
-
-    let recommendation_card = (!linked_callers.is_empty()).then(|| {
-        let caller_names: Vec<String> = linked_callers
-            .iter()
-            .take(2)
-            .map(|a| file_role_label(props.index, &a.path))
-            .collect();
-        let body = if linked_callers.len() == 1 {
+    let recommendation_card = (proof.linked_caller_count > 0).then(|| {
+        let body = if proof.linked_caller_count == 1 {
             format!(
                 "paste this note into {} so it checks {} against your edit",
-                props.agent, caller_names[0]
+                props.agent, proof.linked_caller_names[0]
             )
         } else {
             format!(
                 "paste this note into {} so it checks {} and the other files that use this one",
                 props.agent,
-                caller_names.join(", ")
+                proof.linked_caller_names.join(", ")
             )
         };
-        div()
+        glass_card(theme, theme.surface_primary, CARD_RADIUS)
             .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_primary))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .px(px(14.0))
             .py(px(12.0))
             .flex()
@@ -141,6 +428,8 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
     let on_copy = actions.on_copy_claude_note;
     let on_map = actions.on_show_on_map;
     let on_open = actions.on_open_in_editor;
+    let claude_note = proof.claude_note.clone();
+    let first_line = proof.first_line;
     let map_path = file.path.clone();
     let editor_path = file.path.clone();
 
@@ -209,7 +498,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                                                 .text_size(px(16.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(theme.text_primary))
-                                                .child(role),
+                                                .child(proof.role.clone()),
                                         ),
                                 )
                                 .child(
@@ -236,13 +525,13 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                                         })),
                                 ),
                         )
-                        .children(file_path_line.map(|line| {
+                        .children(proof.file_path_line.as_ref().map(|line| {
                             div()
                                 .truncate()
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_muted))
-                                .child(line)
+                                .child(line.clone())
                         })),
                 )
                 // 2. Plain-English summary
@@ -252,7 +541,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .text_size(px(13.0))
                         .line_height(px(19.5))
                         .text_color(rgb(theme.text_secondary))
-                        .child(summary_copy),
+                        .child(proof.summary_copy.clone()),
                 )
                 // 3. What changed in code header + unified diff hunks
                 .child(
@@ -279,7 +568,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                                         .font_family(FONT_UI_FAMILY)
                                         .text_size(px(11.5))
                                         .text_color(rgb(theme.text_muted))
-                                        .child(range_label),
+                                        .child(proof.range_label.clone()),
                                 ),
                         )
                         .child(diff_box),
@@ -337,18 +626,14 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
         .into_any_element()
 }
 
-/// Renders real unified diff hunks with horizontal scrolling, line numbers,
+/// Renders cached unified diff hunks with horizontal scrolling, line numbers,
 /// `+`/`-` prefixes, ThemeTokens tinting, tree-sitter syntax colors, and
 /// click-line-to-open in your editor.
 fn render_diff_hunks_block(
-    file_path: &str,
-    hunks: &[DiffHunk],
-    gloss_map: &BTreeMap<u32, String>,
+    proof: &CachedDiffProof,
     theme: &ThemeTokens,
     on_open_in_editor: DiffOpenEditorAction,
 ) -> AnyElement {
-    const MAX_VISIBLE_LINES: usize = 60;
-
     let added_bg = match theme.mode {
         ThemeMode::Dark => rgba((theme.accent_success << 8) | 0x22),
         ThemeMode::Light => rgba((theme.accent_success << 8) | 0x1A),
@@ -358,13 +643,8 @@ fn render_diff_hunks_block(
         ThemeMode::Light => rgba((theme.accent_danger << 8) | 0x1A),
     };
 
-    if hunks.is_empty() {
-        return div()
-            .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_code))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
+    if proof.hunks.is_empty() {
+        return glass_code_well(theme, None)
             .px(px(14.0))
             .py(px(14.0))
             .font_family(FONT_UI_FAMILY)
@@ -376,12 +656,10 @@ fn render_diff_hunks_block(
 
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut rendered_count = 0usize;
+    let row_hover_bg = rgba(theme.control_hover_bg);
 
-    for (hunk_idx, hunk) in hunks.iter().enumerate() {
-        if rendered_count >= MAX_VISIBLE_LINES {
-            break;
-        }
-        if hunk_idx > 0 && !hunk.header.is_empty() {
+    for (hunk_idx, hunk) in proof.hunks.iter().enumerate() {
+        if let Some(ref header) = hunk.header {
             rows.push(
                 div()
                     .w_full()
@@ -392,46 +670,16 @@ fn render_diff_hunks_block(
                     .text_size(px(10.5))
                     .text_color(rgb(theme.text_muted))
                     .truncate()
-                    .child(format!("line {}, {}", hunk.new_start, hunk.header))
+                    .child(header.clone())
                     .into_any_element(),
             );
         }
 
-        // Batch-highlight all lines of the hunk together for accurate tree-sitter tokens.
-        let joined: String = hunk
-            .lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let highlighted = highlight_source(file_path, &joined);
-        let min_indent = highlighted
-            .lines
-            .iter()
-            .filter(|l| !l.text.trim().is_empty())
-            .map(|l| l.text.bytes().take_while(|&b| b == b' ').count())
-            .min()
-            .unwrap_or(0);
-
         for (line_idx, diff_line) in hunk.lines.iter().enumerate() {
-            if rendered_count >= MAX_VISIBLE_LINES {
-                break;
-            }
             rendered_count += 1;
 
-            let gloss = diff_line_gloss(diff_line, gloss_map)
-                .map(|(text, is_del)| (truncate_gloss(&text, 22), is_del));
-            let styled_code = highlighted.lines.get(line_idx).map(|hl| {
-                let dedented = dedent_highlighted_line(hl, min_indent);
-                dedented.styled_text_truncated(160, theme)
-            });
-
-            let target_line = diff_line.new_line.or(diff_line.old_line).unwrap_or(1);
-            let line_num = diff_line
-                .new_line
-                .or(diff_line.old_line)
-                .map(|n| format!("{n:>3}"))
-                .unwrap_or_else(|| "   ".to_string());
+            let styled_code = proof.styled_line(hunk_idx, line_idx, theme);
+            let target_line = diff_line.target_line;
 
             let (prefix, prefix_color, row_tint) = match diff_line.kind {
                 DiffLineKind::Added => ("+", rgb(theme.accent_success), Some(added_bg)),
@@ -456,13 +704,12 @@ fn render_diff_hunks_block(
                     .text_size(px(11.5))
                     .line_height(px(18.0))
                     .text_color(rgb(theme.syntax_code))
-                    .child(diff_line.text.clone())
+                    .child(diff_line.raw_text.clone())
                     .into_any_element(),
             };
 
             let open_cb = Rc::clone(&on_open_in_editor);
-            let open_path = file_path.to_string();
-            let row_hover_bg = rgba(theme.control_hover_bg);
+            let open_path = proof.file_path.clone();
 
             rows.push(
                 div()
@@ -488,7 +735,7 @@ fn render_diff_hunks_block(
                             .font_family(FONT_MONO_FAMILY)
                             .text_size(px(11.0))
                             .text_color(rgb(theme.text_muted))
-                            .child(line_num),
+                            .child(diff_line.line_num.clone()),
                     )
                     .child(
                         div()
@@ -501,7 +748,7 @@ fn render_diff_hunks_block(
                             .child(prefix),
                     )
                     .child(code_el)
-                    .children(gloss.map(|(text, is_del)| {
+                    .children(diff_line.gloss.as_ref().map(|(text, is_del)| {
                         div()
                             .ml_auto()
                             .pl(px(14.0))
@@ -509,20 +756,19 @@ fn render_diff_hunks_block(
                             .whitespace_nowrap()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(10.5))
-                            .text_color(if is_del {
+                            .text_color(if *is_del {
                                 rgb(theme.accent_danger)
                             } else {
                                 rgb(theme.accent_success)
                             })
-                            .child(text)
+                            .child(text.clone())
                     }))
                     .into_any_element(),
             );
         }
     }
 
-    let total_lines: usize = hunks.iter().map(|h| h.lines.len()).sum();
-    if total_lines > MAX_VISIBLE_LINES {
+    if proof.total_lines > MAX_VISIBLE_LINES {
         rows.push(
             div()
                 .w_full()
@@ -533,22 +779,22 @@ fn render_diff_hunks_block(
                 .text_color(rgb(theme.text_muted))
                 .child(format!(
                     "{} more lines changed, open the file to see them",
-                    total_lines - MAX_VISIBLE_LINES
+                    proof.total_lines - MAX_VISIBLE_LINES
                 ))
                 .into_any_element(),
         );
     }
 
-    div()
-        .id("diff-proof-scroll-x")
-        .w_full()
-        .rounded(px(12.0))
-        .bg(rgb(theme.surface_code))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .py(px(8.0))
-        .overflow_x_scroll()
-        .child(div().min_w_full().flex().flex_col().children(rows))
+    glass_code_well(theme, Some(theme.accent_outgoing))
+        .child(
+            div()
+                .id("diff-proof-scroll-x")
+                .w_full()
+                .pl(px(4.0))
+                .py(px(8.0))
+                .overflow_x_scroll()
+                .child(div().min_w_full().flex().flex_col().children(rows)),
+        )
         .into_any_element()
 }
 
@@ -640,7 +886,8 @@ fn load_file_gloss_map(
     let Some(file_idx) = index.node_index(file_path) else {
         return map;
     };
-    let Ok(source) = fs::read_to_string(project_root.join(file_path)) else {
+    let source = fs::read_to_string(project_root.join(file_path)); // perf-allow: cached in CachedDiffProof::build
+    let Ok(source) = source else {
         return map;
     };
     for gloss in line_glosses(index, file_idx, &source) {
@@ -723,5 +970,61 @@ mod tests {
         assert_eq!(first_changed_line(&single), 43);
         assert_eq!(format_hunk_range_label(&[]), "no changes");
         assert_eq!(first_changed_line(&[]), 1);
+    }
+
+    #[test]
+    fn cached_diff_proof_truncates_before_highlighting_and_caches_styled_runs() {
+        let lines: Vec<DiffLine> = (1..=100u32)
+            .map(|n| DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(n),
+                text: format!("pub fn line_{n}() -> u32 {{ {n} }}"),
+            })
+            .collect();
+        let changed = ChangedFile {
+            path: "src/big.rs".to_string(),
+            status: ChangeStatus::Modified,
+            layer: None,
+            in_map: true,
+            symbols: Vec::new(),
+            whole_file: false,
+            added_lines: 100,
+            deleted_lines: 0,
+            diff_hunks: vec![DiffHunk {
+                old_start: 1,
+                old_count: 0,
+                new_start: 1,
+                new_count: 100,
+                header: "big".to_string(),
+                lines,
+            }],
+        };
+        let impact = Impact {
+            since: "HEAD".to_string(),
+            changed: vec![changed.clone()],
+            affected: Vec::new(),
+            tests: Vec::new(),
+        };
+        let index = GraphIndex::new(und_core::model::Graph::default());
+        let fp = diff_fingerprint(&impact, &changed);
+        let proof =
+            CachedDiffProof::build(Path::new("/nonexistent"), &index, &impact, &changed, 1, fp);
+        assert_eq!(proof.total_lines, 100);
+        assert_eq!(proof.hunks.len(), 1);
+        assert_eq!(proof.hunks[0].lines.len(), MAX_VISIBLE_LINES);
+
+        let dark = ThemeTokens::builtin(&ThemeId::StaticNoir).expect("builtin dark");
+        let light = ThemeTokens::builtin(&ThemeId::AlpineMilk).expect("builtin light");
+        assert!(proof.styled_line(0, 0, &dark).is_some());
+        assert_eq!(
+            proof.styled_runs.borrow().as_ref().map(|c| &c.key.id),
+            Some(&ThemeId::StaticNoir)
+        );
+        assert!(proof.styled_line(0, 0, &light).is_some());
+        assert_eq!(
+            proof.styled_runs.borrow().as_ref().map(|c| &c.key.id),
+            Some(&ThemeId::AlpineMilk)
+        );
     }
 }

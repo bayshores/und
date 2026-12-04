@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(not(test))]
+#[cfg(any(not(test), target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
@@ -315,12 +315,40 @@ pub fn reduce_motion_enabled() -> bool {
     app || system_reduce_motion()
 }
 
+#[cfg(target_os = "macos")]
+static SYSTEM_REDUCE_MOTION_INIT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static SYSTEM_REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Re-reads the OS Reduce Motion accessibility setting into the cached atomic
+/// so hot render/event paths avoid per-frame Objective-C calls. Call on window
+/// activation to pick up live macOS System Settings changes.
+#[allow(dead_code)]
+pub fn refresh_system_reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let value = macos::reduce_motion_enabled();
+        SYSTEM_REDUCE_MOTION.store(value, Ordering::Relaxed);
+        SYSTEM_REDUCE_MOTION_INIT.store(true, Ordering::Release);
+        value
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// `true` when the person asked their computer for less motion on screen.
-/// Read from the macOS setting; other systems answer `false` for now.
+/// Read from the macOS setting (cached in an `AtomicBool`, initialized on
+/// first call and refreshed via [`refresh_system_reduce_motion`]); other
+/// systems answer `false` for now.
 pub fn system_reduce_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
-        macos::reduce_motion_enabled()
+        if !SYSTEM_REDUCE_MOTION_INIT.load(Ordering::Acquire) {
+            return refresh_system_reduce_motion();
+        }
+        SYSTEM_REDUCE_MOTION.load(Ordering::Relaxed)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -740,5 +768,11 @@ mod tests {
         assert_eq!(support, GlassSupport::Opaque);
         #[cfg(target_os = "macos")]
         let _ = support;
+    }
+
+    #[test]
+    fn system_reduce_motion_cache_matches_refresh() {
+        let refreshed = refresh_system_reduce_motion();
+        assert_eq!(system_reduce_motion(), refreshed);
     }
 }

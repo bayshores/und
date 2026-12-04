@@ -305,6 +305,14 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
         }
     }
 
+    /// The pointer left the view or window: clears hover and cancels any
+    /// in-progress press so releasing outside the window never leaves a
+    /// button stuck down.
+    pub fn pointer_left(&mut self, now: Ms, reduce_motion: bool) {
+        self.pointer_moved(None, now, reduce_motion);
+        self.cancel_press(now);
+    }
+
     /// `true` while any button is lit, sinking or shaking, so the frame is
     /// asked for again.
     pub fn moving(&self, now: Ms) -> bool {
@@ -320,7 +328,7 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
         if reduce_motion {
             return cannot;
         }
-        self.down.is_some()
+        self.down.is_some_and(|(_, at)| recent(at, SINK_IN_MS))
             || self.up.is_some_and(|(_, at)| recent(at, SINK_OUT_MS))
             || cannot
             || self.over.is_some_and(|(_, at)| recent(at, POINT_IN_MS))
@@ -503,6 +511,25 @@ mod tests {
         assert_eq!(
             full.beat(Id::Walk, 100.0 + ms(SINK_OUT_MS), false).sink,
             0.0
+        );
+    }
+
+    #[test]
+    fn held_button_settles_after_sink_in_and_clears_on_pointer_left() {
+        let mut tracker = ButtonTracker::new();
+        tracker.pointer_moved(Some(Id::Walk), 0.0, false);
+        tracker.mouse_down(Some(Id::Walk), 200.0, |_| true);
+        // Active during sink-in (0..SINK_IN_MS).
+        assert!(tracker.moving_for(220.0, false));
+        // Once fully squashed, holding the button stops requesting frames.
+        assert!(!tracker.moving_for(200.0 + ms(SINK_IN_MS) + 1.0, false));
+        // Leaving the view cancels the stale press and springs back cleanly.
+        tracker.pointer_left(400.0, false);
+        assert!(tracker.moving_for(450.0, false));
+        assert!(!tracker.moving_for(400.0 + ms(SINK_OUT_MS) + 1.0, false));
+        assert_eq!(
+            tracker.beat(Id::Walk, 400.0 + ms(SINK_OUT_MS), false),
+            ButtonBeat::default()
         );
     }
 }
