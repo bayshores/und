@@ -100,9 +100,9 @@ summary: It holds a command-line tool.
     "prompt": "Which of these calls `Card` (from internal/pay/card.go)?",
     "choices": [
       {
-        "label": "Store.flush",
-        "id": "store/flush.go#Store.flush",
-        "file": "store/flush.go"
+        "label": "helper",
+        "id": "util.go#helper",
+        "file": "util.go"
       },
       {
         "label": "Logger.Write",
@@ -115,9 +115,9 @@ summary: It holds a command-line tool.
         "file": "main.go"
       },
       {
-        "label": "helper",
-        "id": "util.go#helper",
-        "file": "util.go"
+        "label": "Store.Save",
+        "id": "store/store.go#Store.Save",
+        "file": "store/store.go"
       }
     ],
     "answer": 2,
@@ -235,9 +235,9 @@ summary: It holds a command-line tool.
         "file": "store/flush.go"
       },
       {
-        "label": "Logger.Write",
-        "id": "store/flush.go#Logger.Write",
-        "file": "store/flush.go"
+        "label": "Card.Charge",
+        "id": "internal/pay/card.go#Card.Charge",
+        "file": "internal/pay/card.go"
       }
     ],
     "answer": 1,
@@ -477,9 +477,9 @@ summary: It holds a command-line tool.
         "file": "main.go"
       },
       {
-        "label": "Store.flush",
-        "id": "store/flush.go#Store.flush",
-        "file": "store/flush.go"
+        "label": "New",
+        "id": "store/store.go#New",
+        "file": "store/store.go"
       }
     ],
     "answer": 2,
@@ -524,9 +524,9 @@ summary: It holds a command-line tool.
     "prompt": "Which of these does `main` (in main.go) call?",
     "choices": [
       {
-        "label": "Store.flush",
-        "id": "store/flush.go#Store.flush",
-        "file": "store/flush.go"
+        "label": "Base.Touch",
+        "id": "store/store.go#Base.Touch",
+        "file": "store/store.go"
       },
       {
         "label": "Logger.Write",
@@ -534,9 +534,9 @@ summary: It holds a command-line tool.
         "file": "store/flush.go"
       },
       {
-        "label": "Base.Touch",
-        "id": "store/store.go#Base.Touch",
-        "file": "store/store.go"
+        "label": "Store.flush",
+        "id": "store/flush.go#Store.flush",
+        "file": "store/flush.go"
       },
       {
         "label": "Card",
@@ -709,9 +709,9 @@ summary: It holds a command-line tool.
         "file": "store/flush.go"
       },
       {
-        "label": "Store.Save",
-        "id": "store/store.go#Store.Save",
-        "file": "store/store.go"
+        "label": "Card.Charge",
+        "id": "internal/pay/card.go#Card.Charge",
+        "file": "internal/pay/card.go"
       },
       {
         "label": "main",

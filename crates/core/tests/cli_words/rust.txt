@@ -57,14 +57,14 @@ summary: It holds a library.
         "file": "src/store.rs"
       },
       {
-        "label": "Describe.describe",
-        "id": "src/model.rs#Describe.describe",
-        "file": "src/model.rs"
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
       },
       {
-        "label": "Describe.name",
-        "id": "src/model.rs#Describe.name",
-        "file": "src/model.rs"
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
       }
     ],
     "answer": 0,
@@ -107,9 +107,9 @@ summary: It holds a library.
     "prompt": "Which of these calls `Kind.from_name` (from src/model.rs)?",
     "choices": [
       {
-        "label": "Store.open",
-        "id": "src/store.rs#Store.open",
-        "file": "src/store.rs"
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
       },
       {
         "label": "helper",
@@ -227,9 +227,9 @@ summary: It holds a library.
         "file": "src/lib.rs"
       },
       {
-        "label": "Describe.describe",
-        "id": "src/model.rs#Describe.describe",
-        "file": "src/model.rs"
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
       },
       {
         "label": "Kind.from_name",
@@ -237,9 +237,9 @@ summary: It holds a library.
         "file": "src/model.rs"
       },
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
       }
     ],
     "answer": 0,
@@ -399,9 +399,9 @@ summary: It holds a library.
         "file": "src/model.rs"
       },
       {
-        "label": "Item.name",
-        "id": "src/model.rs#Item.name",
-        "file": "src/model.rs"
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
       },
       {
         "label": "helper",
@@ -409,9 +409,9 @@ summary: It holds a library.
         "file": "src/util.rs"
       },
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
       }
     ],
     "answer": 2,
@@ -459,9 +459,9 @@ summary: It holds a library.
         "file": "src/store.rs"
       },
       {
-        "label": "helper",
-        "id": "src/util.rs#helper",
-        "file": "src/util.rs"
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
       },
       {
         "label": "Kind.from_name",
@@ -469,9 +469,9 @@ summary: It holds a library.
         "file": "src/model.rs"
       },
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
       }
     ],
     "answer": 0,
@@ -516,9 +516,9 @@ summary: It holds a library.
         "file": "src/model.rs"
       },
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "Item.name",
+        "id": "src/model.rs#Item.name",
+        "file": "src/model.rs"
       },
       {
         "label": "Item.new",
@@ -526,9 +526,9 @@ summary: It holds a library.
         "file": "src/model.rs"
       },
       {
-        "label": "Item.name",
-        "id": "src/model.rs#Item.name",
-        "file": "src/model.rs"
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
       }
     ],
     "answer": 0,
@@ -571,14 +571,14 @@ summary: It holds a library.
     "prompt": "Which of these calls `Item.new` (from src/model.rs)?",
     "choices": [
       {
-        "label": "Store.save",
-        "id": "src/store.rs#Store.save",
-        "file": "src/store.rs"
+        "label": "run",
+        "id": "src/lib.rs#run",
+        "file": "src/lib.rs"
       },
       {
-        "label": "Kind.from_name",
-        "id": "src/model.rs#Kind.from_name",
-        "file": "src/model.rs"
+        "label": "helper",
+        "id": "src/util.rs#helper",
+        "file": "src/util.rs"
       },
       {
         "label": "Store.open",
@@ -586,9 +586,9 @@ summary: It holds a library.
         "file": "src/store.rs"
       },
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "Kind.from_name",
+        "id": "src/model.rs#Kind.from_name",
+        "file": "src/model.rs"
       }
     ],
     "answer": 2,
@@ -686,9 +686,9 @@ summary: It holds a library.
     "prompt": "Which of these calls `helper` (from src/util.rs)?",
     "choices": [
       {
-        "label": "Store.flush",
-        "id": "src/store.rs#Store.flush",
-        "file": "src/store.rs"
+        "label": "Describe.describe",
+        "id": "src/model.rs#Describe.describe",
+        "file": "src/model.rs"
       },
       {
         "label": "Store.open",
@@ -701,9 +701,9 @@ summary: It holds a library.
         "file": "src/lib.rs"
       },
       {
-        "label": "Describe.describe",
-        "id": "src/model.rs#Describe.describe",
-        "file": "src/model.rs"
+        "label": "Store.flush",
+        "id": "src/store.rs#Store.flush",
+        "file": "src/store.rs"
       }
     ],
     "answer": 2,

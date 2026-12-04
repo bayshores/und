@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use und_core::agent_status::SessionLease;
 use und_core::explain::{features_task, hand_in, hand_in_text, way_task, Asker, Refused};
 use und_core::requests::requests_in_store;
 use und_core::screens::{self, NotAdded, Shelf, Source, UNUSABLE_FILE};
@@ -67,6 +68,11 @@ pub struct Server {
     /// The user's home folder, guarded against accidental whole-home scans.
     /// A test may point this at a temp folder.
     home: Option<PathBuf>,
+    /// Live MCP session lease held in und's private cache directory while the
+    /// server runs; removed automatically on `Drop`.
+    lease: RefCell<Option<SessionLease>>,
+    /// Optional override for the MCP sessions directory (used by tests).
+    sessions_dir: Option<PathBuf>,
 }
 
 impl Server {
@@ -82,6 +88,40 @@ impl Server {
             shelf: None,
             temp: std::env::temp_dir(),
             home: current_home_dir(),
+            lease: RefCell::new(None),
+            sessions_dir: None,
+        }
+    }
+
+    /// Writes live MCP session leases into `dir` instead of the cache root.
+    #[cfg(test)]
+    pub fn with_sessions_dir(mut self, dir: PathBuf) -> Server {
+        self.sessions_dir = Some(dir);
+        self
+    }
+
+    /// Creates (or updates on re-initialize) the live MCP session lease.
+    /// Failures are ignored so session tracking never interrupts MCP replies.
+    fn start_or_update_lease(&self) {
+        let client_name = self.client.borrow().clone();
+        let mut slot = self.lease.borrow_mut();
+        if let Some(lease) = slot.as_mut() {
+            let _ = lease.set_client_name(&client_name);
+            return;
+        }
+        let created = match &self.sessions_dir {
+            Some(dir) => SessionLease::create_in(dir, &client_name, &self.root).ok(),
+            None => SessionLease::create(&client_name, &self.root)
+                .ok()
+                .flatten(),
+        };
+        *slot = created;
+    }
+
+    /// Updates `last_seen_ms` on the active MCP session lease, if one exists.
+    fn touch_lease(&self) {
+        if let Some(lease) = self.lease.borrow_mut().as_mut() {
+            let _ = lease.touch();
         }
     }
 
@@ -176,16 +216,25 @@ impl Server {
                 if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
                     *self.client.borrow_mut() = name.to_string();
                 }
+                self.start_or_update_lease();
                 ok(id, initialize(&params))
             }
-            Some("ping") => ok(id, json!({})),
+            Some("ping") => {
+                self.touch_lease();
+                ok(id, json!({}))
+            }
             Some("tools/list") => ok(id, json!({ "tools": tools() })),
             Some("tools/call") if params.get("name").and_then(Value::as_str).is_none() => error(
                 id,
                 -32602,
                 "`tools/call` needs `params` with the `name` of a tool",
             ),
-            Some("tools/call") => ok(id, self.call(&params)),
+            Some("tools/call") => {
+                self.touch_lease();
+                let result = self.call(&params);
+                self.touch_lease();
+                ok(id, result)
+            }
             Some(other) => error(
                 id,
                 -32601,
@@ -1874,5 +1923,67 @@ mod tests {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let err = project_root(&file).unwrap_err().to_string();
         assert!(err.contains("is a file, not a folder"), "{err}");
+    }
+
+    #[test]
+    fn session_lease_writes_on_initialize_touches_on_ping_and_call_and_cleans_on_drop() {
+        use und_core::agent_status::{now_epoch_ms, read_live_sessions_in, AgentBrand};
+
+        let (server, dir) = server();
+        let sessions_dir = dir.join("mcp-sessions");
+        let root = server.root.clone();
+        let server = server.with_sessions_dir(sessions_dir.clone());
+
+        assert!(read_live_sessions_in(&sessions_dir, Some(&root), now_epoch_ms()).is_empty());
+
+        // `initialize` creates the live session lease with normalized brand and project root.
+        let reply = server
+            .handle(&request(
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": { "name": "claude-code", "version": "1.0" }
+                }),
+            ))
+            .unwrap();
+        assert_eq!(reply["result"]["serverInfo"]["name"], "und");
+
+        let live = read_live_sessions_in(&sessions_dir, Some(&root), now_epoch_ms());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].brand, AgentBrand::Claude);
+        assert_eq!(live[0].session.client_name, "claude-code");
+        assert!(live[0].project_match);
+        assert!(live[0].working_now);
+        let initial_seen = live[0].session.last_seen_ms;
+
+        // `ping` updates `last_seen_ms`.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let ping_reply = server.handle(&request(2, "ping", json!({}))).unwrap();
+        assert_eq!(ping_reply["result"], json!({}));
+        let after_ping = read_live_sessions_in(&sessions_dir, Some(&root), now_epoch_ms());
+        assert_eq!(after_ping.len(), 1);
+        assert!(after_ping[0].session.last_seen_ms >= initial_seen);
+        let ping_seen = after_ping[0].session.last_seen_ms;
+
+        // `tools/call` updates `last_seen_ms` too.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let call_reply = server
+            .handle(&request(
+                3,
+                "tools/call",
+                json!({ "name": "callers", "arguments": { "name": "add" } }),
+            ))
+            .unwrap();
+        assert!(call_reply["result"].get("isError").is_none());
+        let after_call = read_live_sessions_in(&sessions_dir, Some(&root), now_epoch_ms());
+        assert_eq!(after_call.len(), 1);
+        assert!(after_call[0].session.last_seen_ms >= ping_seen);
+
+        // Dropping the server removes the lease file automatically.
+        drop(server);
+        assert!(read_live_sessions_in(&sessions_dir, Some(&root), now_epoch_ms()).is_empty());
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

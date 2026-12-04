@@ -1,5 +1,6 @@
 //! Finds the files of a project.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -35,6 +36,56 @@ const SKIP_DIRS: &[&str] = &[
 /// HTML export of older versions. They describe the project and are not
 /// part of it, so a later scan leaves them out.
 const SKIP_FILES: &[&str] = &["und-map.html", "knowledge-graph.json"];
+
+/// Standard header for `CACHEDIR.TAG` (Cache Directory Tagging Standard).
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// True when `dir` contains a plain `CACHEDIR.TAG` file starting with the
+/// Cache Directory Tagging Standard signature. Never follows symlinks.
+fn has_cachedir_tag(dir: &Path) -> bool {
+    let tag = dir.join("CACHEDIR.TAG");
+    let Ok(meta) = std::fs::symlink_metadata(&tag) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    crate::und_folder::no_follow(&mut options);
+    let Ok(mut file) = options.open(&tag) else {
+        return false;
+    };
+    let mut buf = [0u8; 43];
+    file.read_exact(&mut buf).is_ok() && buf == CACHEDIR_TAG_SIGNATURE
+}
+
+/// True when `dir` is a custom Cargo build directory matching `target-*` that
+/// holds Cargo artifacts (`.rustc_info.json`, `CACHEDIR.TAG`, `debug/`, or
+/// `release/`). Legitimate source folders like `target-audience/` without
+/// Cargo artifacts return `false`.
+fn is_cargo_target_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("target-") {
+        return false;
+    }
+    let has_file =
+        |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+    let has_dir =
+        |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.is_dir());
+    has_file(".rustc_info.json")
+        || has_file("CACHEDIR.TAG")
+        || has_dir("debug")
+        || has_dir("release")
+}
+
+/// True when `dir` should be treated as a cache or custom build directory and
+/// excluded from project scans and untracked change lists.
+pub(crate) fn is_cache_or_build_dir(dir: &Path) -> bool {
+    has_cachedir_tag(dir) || is_cargo_target_dir(dir)
+}
 
 #[derive(Debug, Clone)]
 pub struct FoundFile {
@@ -88,7 +139,15 @@ pub(crate) fn project_walker(root: &Path) -> ignore::Walk {
                 return true;
             }
             let name = entry.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref()) && !SKIP_FILES.contains(&name.as_ref())
+            if SKIP_DIRS.contains(&name.as_ref()) || SKIP_FILES.contains(&name.as_ref()) {
+                return false;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir())
+                && is_cache_or_build_dir(entry.path())
+            {
+                return false;
+            }
+            true
         })
         .build()
 }
@@ -195,11 +254,28 @@ impl Belongs {
         let skipped = path
             .split('/')
             .any(|part| part.starts_with('.') || SKIP_DIRS.contains(&part));
-        !skipped
-            && !self
+        if skipped
+            || self
                 .ignores
                 .matched_path_or_any_parents(path, is_folder)
                 .is_ignore()
+        {
+            return false;
+        }
+        let mut cursor = self.root.clone();
+        let parts: Vec<&str> = path.split('/').collect();
+        let dir_count = if is_folder {
+            parts.len()
+        } else {
+            parts.len().saturating_sub(1)
+        };
+        for part in &parts[..dir_count] {
+            cursor.push(part);
+            if is_cache_or_build_dir(&cursor) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -294,6 +370,64 @@ mod tests {
         let kept: Vec<&str> = result.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(kept, ["src/a.ts"]);
         assert_eq!(result.skipped_large, ["huge.ts"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_skips_cachedir_tag_and_custom_cargo_target_dirs() {
+        let root = std::env::temp_dir().join(format!("und-walk-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("my-cache/nested")).unwrap();
+        std::fs::create_dir_all(root.join("bogus-tag")).unwrap();
+        std::fs::create_dir_all(root.join("target-gemini/debug/build")).unwrap();
+        std::fs::create_dir_all(root.join("target-alt")).unwrap();
+        std::fs::create_dir_all(root.join("target-audience")).unwrap();
+
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(
+            root.join("my-cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# created by tool\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("my-cache/nested/gen.rs"), "pub fn gen() {}\n").unwrap();
+        // A CACHEDIR.TAG without the standard signature does not exclude the folder.
+        std::fs::write(root.join("bogus-tag/CACHEDIR.TAG"), "not a real tag\n").unwrap();
+        std::fs::write(root.join("bogus-tag/kept.rs"), "pub fn kept() {}\n").unwrap();
+        // Custom Cargo target dirs with `debug/` or `.rustc_info.json` are excluded.
+        std::fs::write(
+            root.join("target-gemini/debug/build/out.rs"),
+            "pub fn artifact() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target-alt/.rustc_info.json"), "{}\n").unwrap();
+        std::fs::write(root.join("target-alt/tmp.rs"), "pub fn tmp() {}\n").unwrap();
+        // Legitimate source folder named `target-*` with no Cargo artifacts is kept.
+        std::fs::write(
+            root.join("target-audience/index.ts"),
+            "export const audience = 1;\n",
+        )
+        .unwrap();
+
+        let walked: Vec<String> = walk(&root).unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(
+            walked,
+            [
+                "bogus-tag/kept.rs",
+                "src/lib.rs",
+                "target-audience/index.ts",
+            ]
+        );
+
+        let belongs = Belongs::of(&root);
+        assert!(belongs.file("src/lib.rs"));
+        assert!(belongs.file("target-audience/index.ts"));
+        assert!(!belongs.file("my-cache/nested/gen.rs"));
+        assert!(!belongs.folder("my-cache"));
+        assert!(!belongs.file("target-gemini/debug/build/out.rs"));
+        assert!(!belongs.folder("target-gemini"));
+        assert!(!belongs.file("target-alt/tmp.rs"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
