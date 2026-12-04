@@ -193,6 +193,10 @@ pub struct ShellWindow {
     /// The new picture of a project with a web app and a server, which
     /// the Map shows instead of the Stack when the project fits it.
     parts: PartsState,
+    /// `true` when the docked code sheet was explicitly opened over the
+    /// parts picture (via Find, Story, Quiz, or Changes), so Esc closes it
+    /// without disturbing a file selected on the building behind it.
+    parts_code_sheet: bool,
     /// "what did you come for?": shown on the Map tab once each time a
     /// project is opened, until a way is chosen or Esc is pressed.
     ways_in: Option<ways_view::WaysIn>,
@@ -354,6 +358,7 @@ impl ShellWindow {
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
             parts: PartsState::new(),
+            parts_code_sheet: false,
             ways_in: None,
             agent_screen: None,
             make_yours: None,
@@ -1025,6 +1030,7 @@ impl ShellWindow {
                         let asked_tab = overrides.initial_tab.is_some();
                         view.parts.open(&bundle.root, bundle.parts);
                         view.parts.set_out_of_date(bundle.out_of_date, false);
+                        view.parts_code_sheet = false;
                         let mut state = ProjectState::new(
                             bundle.root,
                             bundle.name,
@@ -1696,6 +1702,7 @@ impl ShellWindow {
         self.parts.explain = None;
         self.ways_in = None;
         self.make_yours = None;
+        self.parts_code_sheet = false;
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1740,6 +1747,7 @@ impl ShellWindow {
         let prev_sel = proj.selected_file_id.clone();
         proj.activate_card(&card);
         proj.notice_message = None;
+        self.parts_code_sheet = false;
         if proj.selected_file_id != prev_sel {
             sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
@@ -1765,6 +1773,7 @@ impl ShellWindow {
         }
         self.search_closing = false;
         self.ways_in = None;
+        self.parts_code_sheet = self.shows_parts();
         if self.catch_up.take().is_some() {
             self.stack.look_at(None);
         }
@@ -1953,6 +1962,7 @@ impl ShellWindow {
         if tab != ActiveTab::Map {
             self.ways_in = None;
             self.make_yours = None;
+            self.parts_code_sheet = false;
         }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
@@ -2031,17 +2041,24 @@ impl ShellWindow {
             self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
             return;
         }
+        // The Projects popover covers what is behind it too: Esc closes it
+        // (`CloseOverlay`), while other keys do not act on the map behind it.
+        if self.projects_open {
+            return;
+        }
         if self.agent_typing(event, cx) {
             return;
         }
-        if self.agent_screen.is_none() && self.make_yours_typing(event, cx) {
+        let search_open = self.project.as_ref().is_some_and(|proj| proj.search_open);
+        if self.agent_screen.is_none() && !search_open && self.make_yours_typing(event, cx) {
             return;
         }
-        // The agent and "make it yours" screens cover the window too: way 3's
-        // line and a feature's typed name behind them get no key; the screens'
-        // own keys do (`press_key`).
+        // The agent, "make it yours", and Find screens cover the window too:
+        // way 3's line and a feature's typed name behind them get no key; the
+        // screens' own keys do (`press_key`).
         if self.agent_screen.is_none()
             && self.make_yours.is_none()
+            && !search_open
             && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
         {
             return;
@@ -2147,13 +2164,24 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        // The picture had nothing left to leave. The building waits
-        // behind it: its selection and folders are not the picture's.
+        // The picture had nothing left to leave. Close a code sheet that was
+        // opened over it (from Find, Story, Quiz, or Changes); otherwise the
+        // building waits behind it and keeps its selection and folders.
         let on_map = self
             .project
             .as_ref()
             .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
         if on_map && self.shows_parts() {
+            if self.parts_code_sheet {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.clear_selection();
+                }
+                self.cached_proof = None;
+                self.expanded_neighbors = None;
+                self.parts_code_sheet = false;
+                sound::play(Moment::View);
+                cx.notify();
+            }
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -2388,6 +2416,7 @@ impl ShellWindow {
         }
         self.list_keys = false;
         self.stack.cursor = None;
+        self.parts_code_sheet = false;
         self.refresh_cached_proof();
         cx.notify();
     }
@@ -3509,9 +3538,9 @@ impl ShellWindow {
             .children((!shows_parts && !building_explain).then_some(view_switch))
             .children(building_overlay);
 
-        let code_sheet_el = proj
-            .selected_file_id
-            .as_deref()
+        let code_sheet_el = (!shows_parts || self.parts_code_sheet)
+            .then_some(proj.selected_file_id.as_deref())
+            .flatten()
             .and_then(|id| proj.index.node_detail(id))
             .and_then(|detail| {
                 let proof = self.cached_proof.as_ref()?;
@@ -3551,6 +3580,7 @@ impl ShellWindow {
                                 }
                                 this.cached_proof = None;
                                 this.expanded_neighbors = None;
+                                this.parts_code_sheet = false;
                                 cx.notify();
                             });
                         }),
