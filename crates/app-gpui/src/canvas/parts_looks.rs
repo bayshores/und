@@ -560,6 +560,19 @@ pub fn fading(old: Vec<DrawOp>, since: f32) -> Vec<DrawOp> {
                     what,
                 },
                 button @ DrawOp::Button { .. } => button,
+                DrawOp::Image {
+                    bounds,
+                    radius,
+                    alpha,
+                    image,
+                    what,
+                } => DrawOp::Image {
+                    bounds,
+                    radius,
+                    alpha: alpha * k,
+                    image,
+                    what,
+                },
             })
         })
         .collect()

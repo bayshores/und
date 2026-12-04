@@ -234,6 +234,10 @@ pub struct ShellWindow {
     /// zero `sleep()`.
     #[cfg(test)]
     test_now_ms: Option<i64>,
+    /// Injected file path returned by `prompt_add_screenshot` in headless tests
+    /// so tests never open native OS file dialogs.
+    #[cfg(test)]
+    pub(crate) next_screenshot_path: Option<PathBuf>,
     /// The map's file as it was when the map was last read, and what
     /// stands for the files in it. See `reload_map`.
     map_stamp: Option<u128>,
@@ -360,6 +364,8 @@ impl ShellWindow {
             last_save_ms: None,
             #[cfg(test)]
             test_now_ms: None,
+            #[cfg(test)]
+            next_screenshot_path: None,
             map_stamp: None,
             map_print: String::new(),
             map_reloading: false,
@@ -835,6 +841,7 @@ impl ShellWindow {
 
         let working = crate::updates::busy();
         let overhead = self.agent_overhead(cx);
+        let shelf = crate::canvas::screens::app_shelf();
         #[cfg(test)]
         let (hold, executor) = (
             Arc::clone(&self.hold_scans),
@@ -869,7 +876,13 @@ impl ShellWindow {
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
             let name = folder_display_name(&canonical_root);
-            let parts = PartsPicture::from_store(&index, &store, &name, &canonical_root);
+            let parts = PartsPicture::from_store_with_shelf(
+                &index,
+                &store,
+                &name,
+                &canonical_root,
+                shelf.as_ref(),
+            );
             let out_of_date = parts
                 .as_ref()
                 .and_then(|p| p.features.as_ref())
@@ -1005,6 +1018,7 @@ impl ShellWindow {
                         // One that is gone is forgotten here.
                         view.stack.reopen(&state.index, &state.stack_folders);
                         view.project = Some(state);
+                        view.refresh_lights();
                         view.remember_stack_folders();
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
@@ -1269,6 +1283,7 @@ impl ShellWindow {
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
         let overhead = self.agent_overhead(cx);
+        let shelf = crate::canvas::screens::app_shelf();
         // No update starts while the map is scanned again.
         let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
@@ -1295,7 +1310,13 @@ impl ShellWindow {
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
                 let name = folder_display_name(&bg_root);
-                let parts = PartsPicture::from_store(&index, &store, &name, &bg_root);
+                let parts = PartsPicture::from_store_with_shelf(
+                    &index,
+                    &store,
+                    &name,
+                    &bg_root,
+                    shelf.as_ref(),
+                );
                 let out_of_date = parts
                     .as_ref()
                     .and_then(|p| p.features.as_ref())
@@ -1384,6 +1405,13 @@ impl ShellWindow {
                     let index = Arc::clone(&proj.index);
                     view.stack.map_read_again(&index);
                     view.remember_stack_folders();
+                }
+                if let Ok(understood) = Understood::load(&root) {
+                    view.understood = understood;
+                }
+                view.refresh_lights();
+                if view.parts.shows_lights() {
+                    view.play_lights_sound();
                 }
                 view.cached_proof = None;
                 view.refresh_cached_proof();
@@ -1917,6 +1945,13 @@ impl ShellWindow {
         cx: &mut Context<Self>,
     ) {
         let modifiers = &event.keystroke.modifiers;
+        if (modifiers.platform || modifiers.control)
+            && !modifiers.alt
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && self.try_paste_screenshot(cx)
+        {
+            return;
+        }
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
@@ -4306,7 +4341,7 @@ impl Render for ShellWindow {
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(first) = paths.paths().first() {
-                    this.start_scan(first.clone(), cx);
+                    this.handle_dropped_path(first.clone(), cx);
                 }
             }))
             .child(toolbar_el)
@@ -5398,6 +5433,7 @@ mod explain_view;
 mod make_yours_view;
 pub(crate) use agent_view::agent_said;
 mod parts_view;
+mod screens_view;
 mod ways_view;
 
 #[cfg(test)]

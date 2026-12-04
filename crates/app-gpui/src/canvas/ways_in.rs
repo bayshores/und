@@ -475,6 +475,22 @@ pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
         },
+        DrawOp::Image {
+            bounds,
+            radius,
+            alpha,
+            image,
+            what,
+        } => DrawOp::Image {
+            bounds: Bounds {
+                origin: at(bounds.origin),
+                size: bounds.size,
+            },
+            radius,
+            alpha,
+            image,
+            what,
+        },
     }
 }
 

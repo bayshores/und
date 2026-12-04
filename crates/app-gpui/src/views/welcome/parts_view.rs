@@ -41,6 +41,9 @@ impl ShellWindow {
         if self.parts.take_entered_by_feature() {
             self.maybe_auto_update(cx);
         }
+        if self.parts.lights.is_none() && self.parts.features().is_some() {
+            self.refresh_lights();
+        }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
@@ -141,6 +144,36 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.pending_screen.is_some() {
+            match target {
+                Some(Target::Key(key)) => self.press_action(key, cx),
+                Some(Target::Block(block)) if self.parts.select_pending_block(block) => {
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.parts.shows_lights() {
+            match target {
+                Some(Target::Key(key)) => self.press_action(key, cx),
+                Some(Target::Feature(g)) => {
+                    let feature = self
+                        .parts
+                        .features()
+                        .and_then(|f| f.scene.grounds.get(g)?.feature);
+                    if let Some(feature) = feature {
+                        if self.parts.start_walk(feature) {
+                            sound::play(Moment::View);
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.parts.click_feature(target) {
             // A click on a feature's name does the main thing at once:
             // "how it works", as Enter would on the chosen name. A click
@@ -173,9 +206,22 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
+            Some(Target::Screen(id)) => {
+                self.parts.screen_warning = None;
+                self.parts.edit = Default::default();
+                self.parts.selected = Some(Target::Screen(id));
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             Some(Target::Key(key)) => self.press_action(key, cx),
-            // A click on empty canvas: a block's code flows back into it.
+            // A click on empty canvas: deselects a selected screenshot, or
+            // flows a block's code back into it.
             // A click on the tray itself is on the code being read.
+            None if self.parts.selected_screen_id().is_some() => {
+                self.parts.selected = None;
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             None if !self.parts.over_tray(position) && self.parts.close_block_code() => {
                 sound::play(Moment::Select);
                 cx.notify();
@@ -228,6 +274,11 @@ impl ShellWindow {
         if !on_map || !self.shows_parts() {
             return false;
         }
+        // While pointing at the code behind a new screenshot, Esc cancels it.
+        if self.parts.pending_screen.is_some() {
+            self.press_action(ActionKey::CancelScreen, cx);
+            return true;
+        }
         // The offer, the run and a failed run have an Esc of their own.
         if let Some(FeatureKey::Press(action)) = self.parts.explain_key("escape") {
             self.press_action(action, cx);
@@ -267,8 +318,18 @@ impl ShellWindow {
             self.press_action(ActionKey::Later, cx);
             return true;
         }
+        if self.parts.set_lights_on(false) {
+            sound::play(Moment::View);
+            cx.notify();
+            return true;
+        }
         if self.parts.selected.take().is_some() {
             sound::play(Moment::Select);
+            cx.notify();
+            return true;
+        }
+        if self.parts.screen_warning.take().is_some() {
+            sound::play(Moment::View);
             cx.notify();
             return true;
         }
@@ -295,6 +356,43 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // While pointing at the code behind a new screenshot, arrows/Tab move
+        // the suggested block, Enter keeps it, and Esc cancels it (#285).
+        if self.parts.pending_screen.is_some() {
+            match key {
+                "enter" => self.press_action(ActionKey::KeepScreen, cx),
+                "escape" => self.press_action(ActionKey::CancelScreen, cx),
+                "left" | "up" => {
+                    if self.parts.step_pending_screen(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "right" | "down" => {
+                    if self.parts.step_pending_screen(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "tab" => {
+                    if self.parts.step_pending_screen(if back { -1 } else { 1 }) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.parts.lights.is_none() && self.parts.features().is_some() {
+            self.refresh_lights();
+        }
         // While the agent is offered, works or failed, its row has the keys.
         if let Some(action) = self.parts.explain_key(key) {
             if let FeatureKey::Press(action) = action {
@@ -371,6 +469,7 @@ impl ShellWindow {
         // On board B3 (picture by feature), M opens "make it yours" (board B5).
         if key == "m"
             && self.parts.shows_by_feature()
+            && !self.parts.lights_on
             && self.parts.follow.is_none()
             && self.parts.found.is_none()
             && self.parts.edit.selected.is_none()
@@ -380,6 +479,35 @@ impl ShellWindow {
         {
             self.press_action(ActionKey::MakeYours, cx);
             return true;
+        }
+        // With a screenshot selected, Delete/Backspace removes it, and arrows
+        // cycle among screenshots (#285).
+        if self.parts.selected_screen_id().is_some() {
+            match key {
+                "delete" | "backspace" => {
+                    self.press_action(ActionKey::RemoveScreen, cx);
+                    return true;
+                }
+                "left" | "up" => {
+                    if self.parts.select_screen_step(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                    return true;
+                }
+                "right" | "down" => {
+                    if self.parts.select_screen_step(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
         // The picture by feature, a feature walked, and the exact picture
         // shown in its place have keys of their own.
@@ -393,6 +521,24 @@ impl ShellWindow {
                     }
                 }
                 FeatureKey::Nothing => {}
+            }
+            return true;
+        }
+        // On the picture by feature with no feature selected, arrow keys can
+        // select existing screenshots for keyboard-only removal (#285).
+        if self.parts.shows_by_feature()
+            && self.parts.follow.is_none()
+            && self.parts.found.is_none()
+            && !self.parts.lights_on
+            && self.parts.edit.selected.is_none()
+            && matches!(key, "left" | "right" | "up" | "down")
+        {
+            let by = if matches!(key, "left" | "up") { -1 } else { 1 };
+            if self.parts.select_screen_step(by) {
+                sound::play(Moment::Select);
+                cx.notify();
+            } else {
+                sound::play(Moment::Cannot);
             }
             return true;
         }
@@ -484,6 +630,13 @@ impl ShellWindow {
                 };
                 self.press_action(action, cx);
             }
+            "s" if !self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.commands.is_some()) =>
+            {
+                self.press_action(ActionKey::AddScreen, cx);
+            }
             "q" => self.press_action(ActionKey::Quiz, cx),
             "b" => self.press_action(ActionKey::Building, cx),
             "left" | "right" | "up" | "down" => {
@@ -493,7 +646,9 @@ impl ShellWindow {
                     "up" => (0, -1),
                     _ => (0, 1),
                 };
-                if self.parts.select_step(dx, dy) {
+                if self.parts.select_step(dx, dy)
+                    || (key == "up" && self.parts.select_screen_step(1))
+                {
                     sound::play(Moment::Select);
                     cx.notify();
                 } else {
@@ -530,10 +685,47 @@ impl ShellWindow {
         true
     }
 
-    /// A key while a feature's name is typed: the letters go to the
-    /// name. `false` when no name is typed.
+    /// A key while a feature's name or end-of-walk explanation is typed:
+    /// the letters go to the typed line. `false` when nothing is typed.
     pub(super) fn parts_typing(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if !self.parts.edit.typing() || !self.shows_parts() {
+        if !self.shows_parts() {
+            return false;
+        }
+        if self.parts.at_feature_last_stop() {
+            match event.keystroke.key.as_str() {
+                "backspace" => {
+                    self.parts.walk_explain_backspace();
+                    cx.notify();
+                    return true;
+                }
+                "enter" => {
+                    self.press_action(ActionKey::KeepSaid, cx);
+                    return true;
+                }
+                // Escape leaves the walk (`parts_escape`) and Left steps back (`parts_key`).
+                "escape" | "left" => return false,
+                "space" => {
+                    self.parts.walk_explain_push(' ');
+                    cx.notify();
+                    return true;
+                }
+                _ => {
+                    let Some(ch) = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .and_then(|text| text.chars().next())
+                        .filter(|ch| !ch.is_control())
+                    else {
+                        return false;
+                    };
+                    self.parts.walk_explain_push(ch);
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+        if !self.parts.edit.typing() {
             return false;
         }
         let key = match event.keystroke.key.as_str() {
@@ -653,6 +845,7 @@ impl ShellWindow {
                         if let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) {
                             self.parts.moved(&root, picture);
                             self.parts.set_out_of_date(out, false);
+                            self.refresh_lights();
                         }
                     }
                     Err(sentence) => {
@@ -751,6 +944,84 @@ impl ShellWindow {
         let (picture, out) = self.features_from_store(cx);
         self.parts.features_changed(&root, picture, closes);
         self.parts.set_out_of_date(out, false);
+        self.refresh_lights();
+    }
+
+    /// Rebuilds the cached "lights on" view (board C2) from `understood`
+    /// and the open project's features.
+    pub(super) fn refresh_lights(&mut self) {
+        let cache = self.project.as_ref().and_then(|proj| {
+            let picture = self.parts.picture(&proj.root)?;
+            crate::canvas::parts::LightsCache::of(
+                &proj.root,
+                &proj.index,
+                &picture,
+                &self.understood,
+            )
+        });
+        self.parts.set_lights(cache);
+    }
+
+    /// Plays the "light up" and "go dim" sounds when board C2 appears.
+    pub(super) fn play_lights_sound(&self) {
+        let Some(cache) = self.parts.lights.as_ref() else {
+            return;
+        };
+        let reduce_motion = platform::reduce_motion_enabled();
+        let times = sound::LightTimes {
+            start: 0.0,
+            step: crate::canvas::lights::LIGHT_STEP,
+            len: crate::canvas::lights::LIGHT_LEN,
+        };
+        sound::lights_come_on(
+            Instant::now(), // real clock: the sound player plays in real time
+            cache.view.lit.len(),
+            cache.view.dim.len(),
+            times,
+            reduce_motion,
+        );
+    }
+
+    /// Keeps the person's own sentence at the end of a feature's walk,
+    /// lighting the feature and returning to board C2.
+    fn keep_walk_explanation(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.parts.walked_feature_key() else {
+            return;
+        };
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let Some(feature) = self
+            .parts
+            .features()
+            .and_then(|f| f.said.explained.features.iter().find(|f| f.key == key))
+        else {
+            return;
+        };
+        let hashes = und_core::lights::hashes_of(&proj.index, feature);
+        let sentence = self.parts.walk_explain.typing.clone();
+        let mut next = self.understood.clone();
+        if let Err(err) = next.explain(&key, &sentence, hashes) {
+            self.parts.walk_explain.refused = Some(err.to_string());
+            self.parts.button_cannot(ActionKey::KeepSaid);
+            sound::play(Moment::Error);
+            cx.notify();
+            return;
+        }
+        if let Err(err) = next.save(&proj.root) {
+            self.parts.walk_explain.refused = Some(err.to_string());
+            self.parts.button_cannot(ActionKey::KeepSaid);
+            sound::play(Moment::Error);
+            cx.notify();
+            return;
+        }
+        self.understood = next;
+        self.refresh_lights();
+        self.parts.leave(!platform::reduce_motion_enabled());
+        if self.parts.set_lights_on(true) {
+            self.play_lights_sound();
+        }
+        cx.notify();
     }
 
     /// The picture of the open project as its map says now, with its
@@ -840,8 +1111,38 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
-            // Board C2 is drawn, but not shown yet: its keys come with #282.
-            ActionKey::LightUp | ActionKey::CopySaid => {}
+            // Board C2 ("lights on"): toggle view, walk next unlit feature,
+            // copy spoken paragraph, or keep typed explanation (#282).
+            ActionKey::Lights => {
+                self.refresh_lights();
+                if self.parts.set_lights_on(true) {
+                    self.play_lights_sound();
+                    cx.notify();
+                }
+            }
+            ActionKey::HideLights => {
+                if self.parts.set_lights_on(false) {
+                    cx.notify();
+                }
+            }
+            ActionKey::LightUp => {
+                if let Some(feature) = self
+                    .parts
+                    .lights_next_key()
+                    .and_then(|key| self.parts.feature_place(&key))
+                {
+                    if self.parts.start_walk(feature) {
+                        cx.notify();
+                    }
+                }
+            }
+            ActionKey::CopySaid => {
+                if let Some(text) = self.parts.lights_said_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.notify();
+                }
+            }
+            ActionKey::KeepSaid => self.keep_walk_explanation(cx),
             // The keys next to a selected feature's name.
             ActionKey::WalkThis
             | ActionKey::Rename
@@ -971,6 +1272,10 @@ impl ShellWindow {
                     self.start_fresh(&root, cx);
                 }
             }
+            ActionKey::AddScreen => self.prompt_add_screenshot(cx),
+            ActionKey::KeepScreen => self.keep_pending_screen(cx),
+            ActionKey::CancelScreen => self.cancel_pending_screen(cx),
+            ActionKey::RemoveScreen => self.remove_selected_screen(cx),
         }
     }
 

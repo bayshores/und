@@ -16,6 +16,7 @@ anyhow = "1"
 dirs = "7"
 futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 notify = "9"
 plist = "1"
 # Plays the app's sounds (#312). Only playback: no decoders, no files.
