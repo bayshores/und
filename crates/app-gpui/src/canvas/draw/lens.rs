@@ -45,31 +45,38 @@ fn side(a: Pt, b: Pt, p: Pt, sign: f32) -> f32 {
 
 /// The polygon `points` cut to the convex `outline` (Sutherland-Hodgman).
 pub fn clip_polygon(points: &[Pt], outline: &[Pt]) -> Vec<Pt> {
+    if points.len() < 3 || outline.len() < 3 {
+        return Vec::new();
+    }
     let sign = if orientation(outline) >= 0.0 {
         1.0
     } else {
         -1.0
     };
-    let mut out: Vec<Pt> = points.to_vec();
+    let mut cur: Vec<Pt> = points.to_vec();
+    let mut next: Vec<Pt> = Vec::with_capacity(points.len() + 4);
     for (i, &a) in outline.iter().enumerate() {
         let b = outline[(i + 1) % outline.len()];
-        let input = std::mem::take(&mut out);
-        for (j, &p) in input.iter().enumerate() {
-            let q = input[(j + 1) % input.len()];
+        next.clear();
+        let len = cur.len();
+        for j in 0..len {
+            let p = cur[j];
+            let q = cur[(j + 1) % len];
             let (sp, sq) = (side(a, b, p, sign), side(a, b, q, sign));
             if sp >= 0.0 {
-                out.push(p);
+                next.push(p);
             }
             if (sp >= 0.0) != (sq >= 0.0) {
                 let k = sp / (sp - sq);
-                out.push(point(p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k));
+                next.push(point(p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k));
             }
         }
-        if out.len() < 3 {
+        if next.len() < 3 {
             return Vec::new();
         }
+        std::mem::swap(&mut cur, &mut next);
     }
-    out
+    cur
 }
 
 /// The segment `from` to `to` cut to the convex `outline` (Cyrus-Beck).
@@ -134,6 +141,9 @@ pub fn lens_ops(
     if OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }
+    if outline.is_empty() {
+        return Vec::new();
+    }
     let (mut low, mut high) = (outline[0], outline[0]);
     for p in outline {
         low = point(low.x.min(p.x), low.y.min(p.y));
@@ -169,15 +179,21 @@ pub fn lens_ops(
                 what: of,
                 ..
             } if !is_the_buttons_own(*of) => {
-                let moved: Vec<Pt> = points.iter().copied().map(zoom).collect();
-                let (mut lo, mut hi) = (moved[0], moved[0]);
-                for p in &moved {
-                    lo = point(lo.x.min(p.x), lo.y.min(p.y));
-                    hi = point(hi.x.max(p.x), hi.y.max(p.y));
+                let Some(&first) = points.first() else {
+                    continue;
+                };
+                // Compute zoomed AABB without allocating before rejecting off-button polygons.
+                let first_z = zoom(first);
+                let (mut lo, mut hi) = (first_z, first_z);
+                for &p in &points[1..] {
+                    let z = zoom(p);
+                    lo = point(lo.x.min(z.x), lo.y.min(z.y));
+                    hi = point(hi.x.max(z.x), hi.y.max(z.y));
                 }
                 if hi.x < low.x || lo.x > high.x || hi.y < low.y || lo.y > high.y {
                     continue;
                 }
+                let moved: Vec<Pt> = points.iter().copied().map(zoom).collect();
                 let cut = clip_polygon(&moved, outline);
                 if cut.len() >= 3 {
                     ops.push(DrawOp::Polygon {
