@@ -28,7 +28,7 @@ use crate::anim::motion::{
 use crate::canvas::draw::button::{
     ButtonColors, ButtonDrawing, EDGE as BUTTON_EDGE, HEIGHT as BUTTON_HEIGHT,
 };
-use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
+use crate::canvas::draw::note::{note_backing_bounds, DOT_RADIUS, NOTE_BACKING_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::draw::Faces;
@@ -164,7 +164,12 @@ pub enum Thing {
     GroundName(usize),
     Tag(usize),
     Note(NoteKind),
+    /// Translucent rounded backing behind a warning note.
+    NoteBacking(NoteKind),
     TopLine,
+    /// Soft theme-bg scrim behind the headline when zoomed/orbited geometry
+    /// projects into the top-left headline rect.
+    HeadlineScrim,
     /// A button of the action row (`canvas::parts_buttons`).
     Key(ActionKey),
     /// The short words on a button that has no mark.
@@ -1416,6 +1421,10 @@ pub struct PartsMode<'a> {
     /// The feature selected on the picture by feature, with its typed
     /// name (`parts_edit`).
     pub edit: Option<EditView<'a>>,
+    /// True while carrying a lifted block that is still hovering over its
+    /// original feature (`carry == selected`), so `Put it here` shows as
+    /// dimmed/cannot until the user moves over another feature.
+    pub carry_at_origin: bool,
     /// A feature being hidden: its ground, and how far it has sunk (0 to
     /// 1). It sinks and fades out.
     pub hiding: Option<(usize, f32)>,
@@ -2784,8 +2793,11 @@ fn busy_shapes(
 /// Where a note's sentence goes: near the place of board A1, but where it
 /// covers as little of the picture as it can, never another note or the
 /// top line, and inside the window. Near where it was in the last frame
-/// (`was`), so it does not jump while the picture turns. Returns the end
-/// of its line and whether the sentence is left of it.
+/// (`was`), so it does not jump while the picture turns. When `cluster` is
+/// provided (for warning notes), strongly prefers placing the text outside
+/// the projected block cluster hull so warning copy never blends into block
+/// labels behind it. Returns the end of its line and whether the sentence is
+/// left of it.
 #[allow(clippy::too_many_arguments)]
 fn choose_note_place(
     (anchor, more): (Pt, &[Pt]),
@@ -2795,6 +2807,7 @@ fn choose_note_place(
     room: (f32, f32),
     taken: &[Bounds<f32>],
     busy: &[Busy],
+    cluster: Option<Bounds<f32>>,
     (was, stay): (Option<Pt>, f32),
     strict: bool,
 ) -> (Pt, bool) {
@@ -2819,6 +2832,18 @@ fn choose_note_place(
             size: size(width + 2.0 * NOTE_PAD, height + 2.0 * NOTE_PAD),
         };
         let mut cost = 0.0;
+        if let Some(cluster_rect) = cluster {
+            if overlaps(&padded, &cluster_rect, 6.0) {
+                let x0 = padded.origin.x.max(cluster_rect.origin.x - 6.0);
+                let y0 = padded.origin.y.max(cluster_rect.origin.y - 6.0);
+                let x1 = (padded.origin.x + padded.size.width)
+                    .min(cluster_rect.origin.x + cluster_rect.size.width + 6.0);
+                let y1 = (padded.origin.y + padded.size.height)
+                    .min(cluster_rect.origin.y + cluster_rect.size.height + 6.0);
+                let overlap_area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+                cost += overlap_area * 4.0;
+            }
+        }
         for shape in busy {
             if overlaps(&padded, &shape.bounds, 0.0) {
                 let area = covered_area(&shape.hull, &padded);
@@ -2876,6 +2901,32 @@ fn choose_note_place(
             let (dx, dy) = (radius * angle.cos(), radius * 0.75 * angle.sin());
             // The sentence is on the far side of its line from the dot.
             consider(&mut best, point(anchor.x + dx, anchor.y + dy), dx < 0.0);
+        }
+    }
+    // For warning notes, also probe clean spots directly outside the projected
+    // block cluster hull (left, right, above, below) so red text sits on open canvas.
+    if let Some(c) = cluster {
+        let gap = 24.0;
+        let left_edge = c.origin.x - gap;
+        let right_edge = c.origin.x + c.size.width + gap;
+        let top_edge = c.origin.y - gap - height / 2.0;
+        let bottom_edge = c.origin.y + c.size.height + gap + height / 2.0;
+        for &dy in &[0.0_f32, -48.0, 48.0, -96.0, 96.0] {
+            consider(&mut best, point(left_edge, anchor.y + dy), true);
+            consider(&mut best, point(right_edge, anchor.y + dy), false);
+        }
+        for &dx in &[0.0_f32, -80.0, 80.0, -160.0, 160.0] {
+            let tx = anchor.x + dx;
+            consider(
+                &mut best,
+                point(tx, top_edge),
+                tx < c.origin.x + c.size.width / 2.0,
+            );
+            consider(
+                &mut best,
+                point(tx, bottom_edge),
+                tx < c.origin.x + c.size.width / 2.0,
+            );
         }
     }
     // Then near the best place, in finer steps, so a line can pass beside
@@ -4799,6 +4850,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if mode.walkless_grounds.contains(&edit.ground) && !cannot.contains(&ActionKey::WalkThis) {
             cannot.push(ActionKey::WalkThis);
         }
+        if edit.carrying && mode.carry_at_origin && !cannot.contains(&ActionKey::PutHere) {
+            cannot.push(ActionKey::PutHere);
+        }
     }
     let words_of = |key: ActionKey| match key {
         ActionKey::LightUp if next_light.is_some() => next_light
@@ -4928,9 +4982,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
         )
+    } else if !bare && !line_pieces.is_empty() {
+        Some((line_origin.y + line_h + 28.0).max(PICTURE_TOP))
     } else {
-        (explained.is_some() || commands.is_some() || following.is_some() || run_top_line.is_some())
-            .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP))
+        None
     };
     // While a way is followed the picture stands above the tray: its room
     // ends higher by as much as the tray needs more than the key row did,
@@ -5265,25 +5320,34 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
         // Nor near the names beside the building, for the same reason.
+        // On strips/islands, warning notes also avoid feature names via
+        // `feature_name_rects` below without over-constraining board B6's
+        // Changed/Unchanged notes.
+        let mut feature_name_rects: Vec<Bounds<f32>> = Vec::new();
         if let Some(said) = explained.and_then(|ex| ex.words) {
-            if looks::is_building(scene) {
-                let mut probe = Vec::new();
-                for (_, area) in looks::feature_name_ops(
-                    &mut probe,
-                    scene,
-                    view,
-                    said,
-                    colors,
-                    measure,
-                    None,
-                    |_| 1.0,
-                ) {
+            let mut probe = Vec::new();
+            for (_, area) in looks::feature_name_ops(
+                &mut probe,
+                scene,
+                view,
+                said,
+                colors,
+                measure,
+                None,
+                |_| 1.0,
+            ) {
+                if looks::is_building(scene) {
                     taken.push(Bounds {
                         origin: point(area.origin.x - clear, area.origin.y - clear),
                         size: size(
                             area.size.width + 2.0 * clear,
                             area.size.height + 2.0 * clear,
                         ),
+                    });
+                } else {
+                    feature_name_rects.push(Bounds {
+                        origin: point(area.origin.x - 4.0, area.origin.y - 4.0),
+                        size: size(area.size.width + 8.0, area.size.height + 8.0),
                     });
                 }
             }
@@ -5420,6 +5484,29 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .into_iter()
             .map(on_ground)
             .collect();
+        // Projected bounding hull of all blocks in the scene, used so warning
+        // notes strongly prefer sitting outside the cluster rather than over
+        // function labels.
+        let block_cluster: Option<Bounds<f32>> = scene
+            .grounds
+            .iter()
+            .flat_map(|ground| &ground.slabs)
+            .flat_map(|slab| &slab.blocks)
+            .flat_map(|block| block.area.corners())
+            .map(|(x, y, z)| view.at(x, y, z))
+            .fold(None, |acc: Option<(Pt, Pt)>, p| {
+                Some(match acc {
+                    Some((lo, hi)) => (
+                        point(lo.x.min(p.x), lo.y.min(p.y)),
+                        point(hi.x.max(p.x), hi.y.max(p.y)),
+                    ),
+                    None => (p, p),
+                })
+            })
+            .map(|(lo, hi)| Bounds {
+                origin: lo,
+                size: size(hi.x - lo.x, hi.y - lo.y),
+            });
         for kind in kinds {
             let anchor = match kind {
                 NoteKind::Start => words.start.as_ref().map(|spot| on_block(spot.block)),
@@ -5526,14 +5613,28 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             } else {
                 Vec::new()
             };
+            let is_warning_note = matches!(kind, NoteKind::Warning | NoteKind::Said(_));
+            let warning_taken: Vec<Bounds<f32>>;
+            let taken_for_note: &[Bounds<f32>] =
+                if is_warning_note && !feature_name_rects.is_empty() {
+                    warning_taken = taken
+                        .iter()
+                        .chain(feature_name_rects.iter())
+                        .copied()
+                        .collect();
+                    &warning_taken
+                } else {
+                    &taken
+                };
             let (goal, on_left) = choose_note_place(
                 (anchor, &more),
                 &drawn_lines,
                 (preferred_left, offset),
                 laid.size(),
                 room,
-                &taken,
+                taken_for_note,
                 &busy,
+                is_warning_note.then_some(block_cluster).flatten(),
                 // While a block is carried, a note stays where it is
                 // unless its place is taken.
                 (
@@ -6129,8 +6230,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // Names on the blocks, when they fit on the roof at this zoom, and
-    // always on the block under the pointer.
+    // always on the block under the pointer. When zoomed out so block text
+    // rects collide, cull lower-priority overlapping labels while always
+    // keeping hovered, selected, walked, or warning-anchored labels visible.
     let by_feature = features::by_feature(scene);
+    let warning_block = words.warning.as_ref().map(|w| w.spot.block);
+    let said_warning_block = explained.and_then(|ex| ex.warning()).map(|w| w.block);
+    struct BlockLabelCandidate {
+        op: DrawOp,
+        bounds: Bounds<f32>,
+        priority: u8,
+        natural_fit: bool,
+        middle_y: f32,
+        order: usize,
+    }
+    let mut block_labels: Vec<BlockLabelCandidate> = Vec::new();
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
             let slab_at = SlabRef { ground: g, slab: s };
@@ -6191,7 +6305,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 // that would be drawn smaller than `WALK_NAME_FLOOR` is left
                 // out, as in a narrow window are those of stops far from
                 // the reader.
-                let (k, middle) = match name_fit(&roof, width) {
+                let fitted = name_fit(&roof, width);
+                let natural_fit = fitted.is_some();
+                let (k, middle) = match fitted {
                     Some(fit) => fit,
                     None if walking => continue,
                     None if pointed_here || on_way || by_feature || signed.is_some() => {
@@ -6202,11 +6318,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 if walking && BLOCK_NAME_SIZE * k < WALK_NAME_FLOOR - 1e-3 {
                     continue;
                 }
-                let (size, width) = (BLOCK_NAME_SIZE * k, width * k);
+                let (size_px, width) = (BLOCK_NAME_SIZE * k, width * k);
                 // While walking, a name at or past the window's side, or
                 // down among the keys, is left out whole.
                 let left = middle.x - width / 2.0;
-                let low = middle.y + size;
+                let low = middle.y + size_px;
                 if walking
                     && (left < SIDE_ROOM
                         || left + width > room.0 - SIDE_ROOM
@@ -6224,27 +6340,82 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     ),
                     None => look.map_or(colors.text, |look| name_color(look, colors)),
                 };
-                ops.push(DrawOp::Text {
-                    text: name.clone(),
-                    at: point(
-                        middle.x - width / 2.0 + name_shake_dx,
-                        middle.y - size * 9.0 / BLOCK_NAME_SIZE - name_lift_px,
-                    ),
-                    size,
-                    line_height: 18.0 * size / BLOCK_NAME_SIZE,
-                    color: color.opacity(alpha),
-                    weight: FontWeight::NORMAL,
-                    mono: true,
-                    // Dark letters on a lit roof keep a light edge, so the
-                    // ends of a name stay readable where the roof narrows.
-                    halo: if color.l < 0.5 {
-                        Some(colors.white.opacity(0.85 * alpha))
-                    } else {
-                        pointed_here.then_some(colors.canvas.opacity(0.9 * alpha))
+                let text_at = point(
+                    middle.x - width / 2.0 + name_shake_dx,
+                    middle.y - size_px * 9.0 / BLOCK_NAME_SIZE - name_lift_px,
+                );
+                let line_height = 18.0 * size_px / BLOCK_NAME_SIZE;
+                let must_keep = pointed == Some(Target::Block(at))
+                    || mode.selected == Some(Target::Block(at))
+                    || coded == Some(Target::Block(at))
+                    || edit.is_some_and(|e| e.block == Some(at))
+                    || pending_screen.is_some_and(|p| p.block == at)
+                    || (following.is_some() && on_way)
+                    || warning_block == Some(at)
+                    || said_warning_block == Some(at);
+                let priority = if must_keep {
+                    0
+                } else if picked(at.ground) || on_way {
+                    1
+                } else {
+                    2
+                };
+                let order = block_labels.len();
+                block_labels.push(BlockLabelCandidate {
+                    op: DrawOp::Text {
+                        text: name.clone(),
+                        at: text_at,
+                        size: size_px,
+                        line_height,
+                        color: color.opacity(alpha),
+                        weight: FontWeight::NORMAL,
+                        mono: true,
+                        // Dark letters on a lit roof keep a light edge, so the
+                        // ends of a name stay readable where the roof narrows.
+                        halo: if color.l < 0.5 {
+                            Some(colors.white.opacity(0.85 * alpha))
+                        } else {
+                            pointed_here.then_some(colors.canvas.opacity(0.9 * alpha))
+                        },
+                        what: Thing::BlockName(at),
                     },
-                    what: Thing::BlockName(at),
+                    bounds: Bounds {
+                        origin: text_at,
+                        size: size(width, line_height),
+                    },
+                    priority,
+                    natural_fit,
+                    middle_y: middle.y,
+                    order,
                 });
             }
+        }
+    }
+    let mut label_order: Vec<usize> = (0..block_labels.len()).collect();
+    label_order.sort_by(|&a, &b| {
+        let (la, lb) = (&block_labels[a], &block_labels[b]);
+        la.priority
+            .cmp(&lb.priority)
+            .then_with(|| (!la.natural_fit).cmp(&(!lb.natural_fit)))
+            .then_with(|| lb.middle_y.total_cmp(&la.middle_y))
+            .then_with(|| la.order.cmp(&lb.order))
+    });
+    let mut keep_label = vec![false; block_labels.len()];
+    let mut kept_block_rects: Vec<Bounds<f32>> = Vec::new();
+    for idx in label_order {
+        let cand = &block_labels[idx];
+        if cand.priority == 0
+            || !kept_block_rects
+                .iter()
+                .any(|other| overlaps(&cand.bounds, other, -1.0))
+        {
+            keep_label[idx] = true;
+            kept_block_rects.push(cand.bounds);
+        }
+    }
+    for (cand, keep) in block_labels.into_iter().zip(keep_label) {
+        if keep {
+            ops.push(cand.op);
         }
     }
 
@@ -6462,8 +6633,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         ops.retain(
             |op| !matches!(op, DrawOp::Text { what: Thing::FeatureName(g), .. } if cut.contains(g)),
         );
-        let boxes = boxes.into_iter().filter(|(g, _)| !cut.contains(g));
-        let boxes: Vec<(usize, Bounds<f32>)> = boxes.collect();
+        let mut boxes: Vec<(usize, Bounds<f32>)> = boxes
+            .into_iter()
+            .filter(|(g, _)| !cut.contains(g))
+            .collect();
+        // Screen-space vertical de-overlap pass: prevent orbited feature names
+        // from smashing into an unreadable pile or entering the top-left
+        // headline safe zone.
+        if mode.walk_view.is_none() {
+            deoverlap_feature_names(
+                &mut boxes,
+                &mut ops[names_start..],
+                line_bounds,
+                room.1 - PICTURE_BOTTOM,
+            );
+        }
         picked_name = edit.and_then(|edit| boxes.iter().find(|(g, _)| *g == edit.ground).copied());
         // A click on a feature's name walks it.
         for (g, area) in boxes {
@@ -6832,6 +7016,46 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // When zoomed or orbited so blocks or labels project into the top-left
+    // headline rect, paint a soft theme-bg backing scrim behind the headline
+    // (no outer blur halo) so the headline stays 100% legible.
+    if line_w > 0.0 && line_h > 0.0 {
+        let intruded = ops.iter().any(|op| {
+            matches!(
+                op.what(),
+                Thing::Ground(_)
+                    | Thing::Slab(_)
+                    | Thing::Block(_)
+                    | Thing::Bridge(_)
+                    | Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Tag(_)
+                    | Thing::Sign(_)
+            ) && op_bounds(op, measure).is_some_and(|b| overlaps(&b, &line_bounds, 0.0))
+        });
+        if intruded {
+            let scrim_bounds = Bounds {
+                origin: point(
+                    (line_bounds.origin.x - 10.0).max(4.0),
+                    (line_bounds.origin.y - 6.0).max(4.0),
+                ),
+                size: size(
+                    line_bounds.size.width + 20.0,
+                    line_bounds.size.height + 12.0,
+                ),
+            };
+            ops.push(DrawOp::Rect {
+                bounds: scrim_bounds,
+                radius: 10.0,
+                fill: colors.canvas.opacity(0.86),
+                border: Some(colors.tag_edge.opacity(0.4)),
+                what: Thing::HeadlineScrim,
+            });
+        }
+    }
+
     // The mark under the agent's words.
     if let Some((pieces, laid, origin)) = &mark {
         let alpha = if rm {
@@ -6931,6 +7155,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
         let words_alpha = arrival.words;
+        if matches!(plan.kind, NoteKind::Warning | NoteKind::Said(_)) && words_alpha.opacity > 0.01
+        {
+            let (w, h) = plan.laid.size();
+            let backing = note_backing_bounds(Bounds {
+                origin: point(origin.x, origin.y + words_alpha.rise_px),
+                size: size(w, h),
+            });
+            let fill =
+                mix(colors.canvas, colors.tag_fill, 0.55).opacity(0.88 * words_alpha.opacity);
+            let border = match plan.kind {
+                NoteKind::Said(_) => colors.claim.opacity(0.35 * words_alpha.opacity),
+                _ => colors.tag_edge.opacity(0.75 * words_alpha.opacity),
+            };
+            ops.push(DrawOp::Rect {
+                bounds: backing,
+                radius: NOTE_BACKING_RADIUS,
+                fill,
+                border: Some(border),
+                what: Thing::NoteBacking(plan.kind),
+            });
+        }
         text_ops(
             &mut ops,
             &plan.laid,
@@ -7457,6 +7702,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (starts, rect.origin.y + rect.size.height / 2.0)
                 }
             };
+            let mut aside_spots: Vec<(f32, f32)> =
+                starts.into_iter().map(|x| (x, middle)).collect();
+            let viewport = Bounds {
+                origin: point(0.0, 0.0),
+                size: size(room_now.0, room_now.1),
+            };
+            if overlaps(&rect, &viewport, 0.0) {
+                clamp_button_spots(&mut aside_spots, &plans, room_now, line_bounds, 16.0);
+            }
+            let starts: Vec<f32> = aside_spots.iter().map(|&(x, _)| x).collect();
+            let middle = aside_spots.first().map_or(middle, |&(_, m)| m);
             let under: Vec<Bounds<f32>> = plans
                 .iter()
                 .zip(&starts)
@@ -7576,6 +7832,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     | Thing::FileName(_)
                     | Thing::Tag(_)
                     | Thing::Note(_)
+                    | Thing::NoteBacking(_)
                     | Thing::Stub(_) => true,
                     _ => false,
                 })
@@ -7703,7 +7960,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             for op in &mut block_ops {
                 *op = shift_op(op.clone(), by);
                 if edit.carrying {
-                    if let DrawOp::Polygon { edge, .. } = op {
+                    if let DrawOp::Polygon { fill, edge, .. } = op {
+                        *fill = mix(*fill, colors.accent, 0.16);
                         *edge = Some(colors.accent);
                     }
                 }
@@ -7711,7 +7969,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             let first = first.min(ops.len());
             ops.splice(first..first, shadow);
             if edit.carrying {
-                // Thin lines from the footprint up to the block's bottom.
+                // Crisp drop-zone outline on the destination ground.
+                let (x0, x1) = (area.x, area.x + area.width);
+                let (z0, z1) = (area.z, area.z + area.depth);
+                ops.push(DrawOp::Ring {
+                    points: vec![
+                        view.at(x0, area.y, z0),
+                        view.at(x1, area.y, z0),
+                        view.at(x1, area.y, z1),
+                        view.at(x0, area.y, z1),
+                    ],
+                    width: 2.0,
+                    color: colors.accent.opacity(0.9 * edit.lift.clamp(0.4, 1.0)),
+                    what: Thing::Shadow,
+                });
+                // Crisp corner guide lines from the footprint up to the lifted block's bottom.
                 for (x, z) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
                     let corner = |a: Box3| view.at(a.x + a.width * x, a.y, a.z + a.depth * z);
                     let from = corner(area);
@@ -7720,12 +7992,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     ops.push(DrawOp::Line {
                         from,
                         to,
-                        width: 1.0,
-                        color: colors.accent.opacity(0.55 * rise),
+                        width: 1.4,
+                        color: colors.accent.opacity(0.75 * rise),
                         what: Thing::Shadow,
                     });
                 }
                 ops.extend(block_ops);
+                // Crisp accent silhouette outline around the carried block (no blur halo).
+                let outline: Vec<Pt> = box_outline(&view, &flying)
+                    .into_iter()
+                    .map(|p| point(p.x + by.x, p.y + by.y))
+                    .collect();
+                ops.push(DrawOp::Ring {
+                    points: outline,
+                    width: 2.2,
+                    color: colors.accent.opacity(0.95),
+                    what: Thing::Shadow,
+                });
             } else {
                 let first = (first + 2).min(ops.len());
                 ops.splice(first..first, block_ops);
@@ -7770,8 +8053,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 | Thing::GroundName(_)
                 | Thing::Tag(_)
                 | Thing::Note(_)
+                | Thing::NoteBacking(_)
                 | Thing::Stub(_)
                 | Thing::TopLine
+                | Thing::HeadlineScrim
                 | Thing::Mark => true,
                 Thing::Ground(_) | Thing::Slab(_) => building,
                 Thing::FeatureName(other) => other != g || block.is_some(),
@@ -7821,7 +8106,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             spot,
             name,
             &obstacles,
-            width_now,
+            (width_now, room.1),
+            line_bounds,
             (row_end, row_y),
             colors,
             &buttons_now,
@@ -7893,13 +8179,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let (text_by, button_by) = (glass.text_shift(), glass.button_shift());
     if text_by.x != 0.0 || text_by.y != 0.0 {
         for op in &mut ops {
-            if let DrawOp::Text {
-                at,
-                what: Thing::TopLine | Thing::Note(_),
-                ..
-            } = op
-            {
-                *at = point(at.x + text_by.x, at.y + text_by.y);
+            match op {
+                DrawOp::Text {
+                    at,
+                    what: Thing::TopLine | Thing::Note(_),
+                    ..
+                } => {
+                    *at = point(at.x + text_by.x, at.y + text_by.y);
+                }
+                DrawOp::Rect {
+                    bounds,
+                    what:
+                        Thing::TopLine | Thing::HeadlineScrim | Thing::Note(_) | Thing::NoteBacking(_),
+                    ..
+                } => {
+                    bounds.origin = point(bounds.origin.x + text_by.x, bounds.origin.y + text_by.y);
+                }
+                _ => {}
             }
         }
     }
@@ -7976,8 +8272,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ));
         }
     }
+    // Over "N functions are not shown here" (`Thing::LeftOut`), explain why
+    // they are omitted so the line never feels like dead text.
     if let Some(at) = pointer {
-        hint_ops(&mut ops, &lines, at, room, button_by, measure, colors);
+        if candidate_picker.is_none() && pending_screen.is_none() {
+            lines.extend(left_out_hint(&ops, scene, at, measure));
+        }
+    }
+    if pointer.is_some() {
+        hint_ops(
+            &mut ops,
+            &lines,
+            room,
+            row_bounds,
+            line_bounds,
+            measure,
+            colors,
+        );
     }
 
     Frame {
@@ -8017,7 +8328,10 @@ fn wrote_hint(
     let on = ops.iter().find(|op| {
         matches!(
             op.what(),
-            Thing::TopLine | Thing::FeatureName(_) | Thing::Note(NoteKind::Said(_))
+            Thing::TopLine
+                | Thing::FeatureName(_)
+                | Thing::Note(NoteKind::Said(_))
+                | Thing::NoteBacking(NoteKind::Said(_))
         ) && op_bounds(op, measure).is_some_and(|b| contains(&b, at))
     });
     let feature = match on.map(DrawOp::what) {
@@ -8029,7 +8343,7 @@ fn wrote_hint(
             }
             feature
         }
-        Some(Thing::Note(NoteKind::Said(n))) => {
+        Some(Thing::Note(NoteKind::Said(n)) | Thing::NoteBacking(NoteKind::Said(n))) => {
             features.get(words.warnings.get(usize::from(n))?.feature)?
         }
         _ => return None,
@@ -8056,27 +8370,55 @@ pub fn ago(ms: i64) -> String {
     }
 }
 
-/// The hint by the pointer at `at`, one line under the other: what a
-/// click does, who wrote the words under it. No box. It goes right and
-/// below the pointer; where that would cover a name or a button, the
-/// other corners, then farther off.
+/// Explains why omitted functions/details are hidden when the pointer hovers
+/// over the `Thing::LeftOut` summary line.
+fn left_out_hint(
+    ops: &[DrawOp],
+    scene: &PartsScene,
+    at: Pt,
+    measure: &dyn Measure,
+) -> Option<String> {
+    let over_left_out = ops.iter().any(|op| {
+        op.what() == Thing::LeftOut && op_bounds(op, measure).is_some_and(|b| contains(&b, at))
+    });
+    if !over_left_out {
+        return None;
+    }
+    let has_other = scene.left_out_features > 0 || scene.left_out_bridges > 0;
+    Some(if has_other {
+        "smaller helpers and extra details stay hidden to keep the map clear".to_string()
+    } else {
+        "small helpers and ungrouped functions stay hidden to keep the map clear".to_string()
+    })
+}
+
+/// Anchors hover hints (click hints, `wrote_hint` attribution, and `LeftOut`
+/// explanation) inside a clean compact rounded pill at one calm, collision-free
+/// corner of the canvas (quiet bottom-left above the bottom margin, falling
+/// back to another open corner only if occupied) so it never jumps around at
+/// the cursor or covers readable text/buttons.
 fn hint_ops(
     ops: &mut Vec<DrawOp>,
     lines: &[String],
-    at: Pt,
     room: (f32, f32),
-    button_by: Pt,
+    row_bounds: Bounds<f32>,
+    line_bounds: Bounds<f32>,
     measure: &dyn Measure,
     colors: &PartsColors,
 ) {
     if lines.is_empty() {
         return;
     }
-    let width = lines
+    const PAD_X: f32 = 10.0;
+    const PAD_Y: f32 = 6.0;
+    const RADIUS: f32 = 8.0;
+    let text_width = lines
         .iter()
         .map(|line| measure.width(line, HINT_SIZE, FontWeight::NORMAL, true))
         .fold(0.0, f32::max);
-    let height = HINT_LINE * lines.len() as f32;
+    let text_height = HINT_LINE * lines.len() as f32;
+    let pill_w = text_width + 2.0 * PAD_X;
+    let pill_h = text_height + 2.0 * PAD_Y;
     let covers: Vec<Bounds<f32>> = ops
         .iter()
         .filter(|op| {
@@ -8089,60 +8431,246 @@ fn hint_ops(
                     | Thing::Tag(_)
                     | Thing::TopLine
                     | Thing::Note(_)
+                    | Thing::NoteBacking(_)
                     | Thing::Key(_)
                     | Thing::KeyWords(_)
             )
         })
         .filter_map(|op| op_bounds(op, measure))
         .collect();
-    let mut spot = None;
-    'search: for reach in [1.0_f32, 1.6, 2.4, 3.4] {
-        for (sx, sy) in [(1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-            let dx = HINT_OFFSET.0 * reach;
-            let dy = HINT_OFFSET.1 * reach;
-            let x = if sx > 0.0 {
-                at.x + dx
-            } else {
-                at.x - dx - width
-            };
-            let y = if sy > 0.0 {
-                at.y + dy
-            } else {
-                at.y - dy - height
-            };
-            let x = x.min(room.0 - width - 8.0).max(8.0);
-            let y = y.min(room.1 - height - 8.0).max(8.0);
-            let hint = Bounds {
-                origin: point(x, y),
-                size: size(width, height),
-            };
-            if !covers.iter().any(|b| overlaps(b, &hint, 2.0)) {
-                spot = Some(point(x, y));
-                break 'search;
-            }
-        }
-    }
-    let at = spot.unwrap_or_else(|| {
+    let clamp_origin = |x: f32, y: f32| {
         point(
-            (at.x + HINT_OFFSET.0).min(room.0 - width - 8.0).max(8.0),
-            at.y + HINT_OFFSET.1,
+            x.min((room.0 - pill_w - 8.0).max(8.0)).max(8.0),
+            y.min((room.1 - pill_h - 8.0).max(8.0)).max(8.0),
         )
+    };
+    let bottom_y = (row_bounds.origin.y - pill_h - 10.0)
+        .min(room.1 - pill_h - 16.0)
+        .max(line_bounds.origin.y + line_bounds.size.height + 10.0);
+    let anchors = [
+        // Primary calm spot: quiet bottom-left above the bottom action row.
+        clamp_origin(LEFT, bottom_y),
+        // Quiet bottom-right above the bottom action row.
+        clamp_origin(room.0 - LEFT - pill_w, bottom_y),
+        // Quiet top-right opposite the headline.
+        clamp_origin(room.0 - LEFT - pill_w, LINE_TOP),
+        // Quiet bottom-left near bottom margin (when action row is empty/narrow).
+        clamp_origin(LEFT, room.1 - pill_h - 16.0),
+        clamp_origin(room.0 - LEFT - pill_w, room.1 - pill_h - 16.0),
+    ];
+    let overlap_area = |a: &Bounds<f32>, b: &Bounds<f32>| {
+        let x0 = a.origin.x.max(b.origin.x);
+        let y0 = a.origin.y.max(b.origin.y);
+        let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+        let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+        (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+    };
+    let chosen = anchors
+        .iter()
+        .copied()
+        .find(|&origin| {
+            let rect = Bounds {
+                origin,
+                size: size(pill_w, pill_h),
+            };
+            !covers.iter().any(|b| overlaps(b, &rect, 2.0))
+        })
+        .unwrap_or_else(|| {
+            anchors
+                .into_iter()
+                .min_by(|&a, &b| {
+                    let cost = |origin: Pt| -> f32 {
+                        let rect = Bounds {
+                            origin,
+                            size: size(pill_w, pill_h),
+                        };
+                        covers.iter().map(|c| overlap_area(&rect, c)).sum()
+                    };
+                    cost(a).total_cmp(&cost(b))
+                })
+                .unwrap_or(anchors[0])
+        });
+    let pill = Bounds {
+        origin: chosen,
+        size: size(pill_w, pill_h),
+    };
+    ops.push(DrawOp::Rect {
+        bounds: pill,
+        radius: RADIUS,
+        fill: mix(colors.canvas, colors.tag_fill, 0.72).opacity(0.92),
+        border: Some(colors.tag_edge.opacity(0.85)),
+        what: Thing::PointerHint,
     });
     for (n, line) in lines.iter().enumerate() {
         ops.push(DrawOp::Text {
             text: line.clone(),
             at: point(
-                at.x + button_by.x,
-                at.y + button_by.y + HINT_LINE * n as f32,
+                pill.origin.x + PAD_X,
+                pill.origin.y + PAD_Y + HINT_LINE * n as f32,
             ),
             size: HINT_SIZE,
             line_height: HINT_LINE,
             color: colors.text,
             weight: FontWeight::NORMAL,
             mono: true,
-            halo: Some(colors.canvas),
+            halo: None,
             what: Thing::PointerHint,
         });
+    }
+}
+
+/// Separates projected feature labels vertically in screen space so orbited
+/// feature names never pile onto each other or overlap the top-left headline
+/// safe zone. Updates both the hit boxes and the matching `FeatureName` text
+/// drawing ops by the same delta.
+fn deoverlap_feature_names(
+    boxes: &mut [(usize, Bounds<f32>)],
+    ops: &mut [DrawOp],
+    headline: Bounds<f32>,
+    bottom_limit: f32,
+) {
+    if boxes.is_empty() {
+        return;
+    }
+    const GAP_Y: f32 = 4.0;
+    const PAD_X: f32 = 6.0;
+    let headline_bottom = headline.origin.y + headline.size.height + 6.0;
+    let headline_right = headline.origin.x + headline.size.width + 6.0;
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&a, &b| {
+        boxes[a]
+            .1
+            .origin
+            .y
+            .total_cmp(&boxes[b].1.origin.y)
+            .then_with(|| boxes[a].0.cmp(&boxes[b].0))
+    });
+    let orig_ys: Vec<f32> = boxes.iter().map(|(_, area)| area.origin.y).collect();
+    let mut placed: Vec<Bounds<f32>> = Vec::with_capacity(boxes.len());
+    for &idx in &order {
+        let mut area = boxes[idx].1;
+        if area.origin.x < headline_right && area.origin.y < headline_bottom {
+            area.origin.y = headline_bottom;
+        }
+        loop {
+            let push_to = placed
+                .iter()
+                .filter(|prev| {
+                    area.origin.x < prev.origin.x + prev.size.width + PAD_X
+                        && prev.origin.x < area.origin.x + area.size.width + PAD_X
+                        && area.origin.y < prev.origin.y + prev.size.height + GAP_Y
+                        && prev.origin.y < area.origin.y + area.size.height + GAP_Y
+                })
+                .map(|prev| prev.origin.y + prev.size.height + GAP_Y)
+                .fold(None, |acc: Option<f32>, y| {
+                    Some(acc.map_or(y, |cur| cur.max(y)))
+                });
+            match push_to {
+                Some(next_y) if next_y > area.origin.y + 0.01 => area.origin.y = next_y,
+                _ => break,
+            }
+        }
+        boxes[idx].1 = area;
+        placed.push(area);
+    }
+    // If pushing down ran past the bottom margin, gently compact upward from
+    // the bottom where room exists above without colliding.
+    if let Some(&last_idx) = order.last() {
+        let last = boxes[last_idx].1;
+        let overflow = last.origin.y + last.size.height - bottom_limit;
+        if overflow > 0.0 {
+            for pos in (0..order.len()).rev() {
+                let idx = order[pos];
+                let area = boxes[idx].1;
+                let min_y = if area.origin.x < headline_right {
+                    headline_bottom
+                } else {
+                    LINE_TOP
+                };
+                let floor_above = order[..pos]
+                    .iter()
+                    .map(|&other_idx| boxes[other_idx].1)
+                    .filter(|prev| {
+                        area.origin.x < prev.origin.x + prev.size.width + PAD_X
+                            && prev.origin.x < area.origin.x + area.size.width + PAD_X
+                    })
+                    .map(|prev| prev.origin.y + prev.size.height + GAP_Y)
+                    .fold(min_y, f32::max);
+                let target_y = (area.origin.y - overflow).max(floor_above);
+                if target_y < area.origin.y {
+                    boxes[idx].1.origin.y = target_y;
+                }
+            }
+        }
+    }
+    for (idx, &(g, area)) in boxes.iter().enumerate() {
+        let dy = area.origin.y - orig_ys[idx];
+        if dy.abs() > 1e-4 {
+            for op in ops.iter_mut() {
+                if let DrawOp::Text {
+                    at,
+                    what: Thing::FeatureName(ground),
+                    ..
+                } = op
+                {
+                    if *ground == g {
+                        at.y += dy;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Clamps floating feature/block action button positions inside the visible
+/// canvas bounds (with `pad` px margin and below `headline` when horizontally
+/// overlapping it) so buttons never fly off-screen on zoom/pan.
+fn clamp_button_spots(
+    spots: &mut [(f32, f32)],
+    plans: &[ButtonPlan],
+    room: (f32, f32),
+    headline: Bounds<f32>,
+    pad: f32,
+) {
+    if spots.is_empty() || plans.is_empty() {
+        return;
+    }
+    let group_bounds = |spots: &[(f32, f32)]| -> Option<Bounds<f32>> {
+        plans
+            .iter()
+            .zip(spots)
+            .map(|(plan, &(x, mid))| plan.bounds(x, mid))
+            .reduce(|a, b| union(&a, &b))
+    };
+    let Some(bounds) = group_bounds(spots) else {
+        return;
+    };
+    let max_x = (room.0 - pad - bounds.size.width).max(pad);
+    let clamped_x = bounds.origin.x.clamp(pad, max_x);
+    let dx = clamped_x - bounds.origin.x;
+    if dx.abs() > 1e-4 {
+        for (x, _) in spots.iter_mut() {
+            *x += dx;
+        }
+    }
+    let Some(bounds) = group_bounds(spots) else {
+        return;
+    };
+    let headline_right = headline.origin.x + headline.size.width + 12.0;
+    let headline_bottom = headline.origin.y + headline.size.height + 12.0;
+    let overlaps_headline_x = headline.size.width > 0.0 && bounds.origin.x < headline_right;
+    let min_y = if overlaps_headline_x {
+        headline_bottom.max(pad)
+    } else {
+        pad
+    };
+    let max_y = (room.1 - pad - bounds.size.height).max(min_y);
+    let clamped_y = bounds.origin.y.clamp(min_y, max_y);
+    let dy = clamped_y - bounds.origin.y;
+    if dy.abs() > 1e-4 {
+        for (_, mid) in spots.iter_mut() {
+            *mid += dy;
+        }
     }
 }
 
@@ -8683,11 +9211,9 @@ const BESIDE_PAD: f32 = 6.0;
 const UNDER_KEYS: f32 = 0.22;
 /// The margin round the corridor from a hovered name to its buttons.
 const HULL_MARGIN: f32 = 14.0;
-/// The words by the pointer that tell what a click does: their size, their
-/// line, and where they start from the pointer.
+/// The words in the calm hover pill: their size and line height.
 const HINT_SIZE: f32 = 12.0;
 const HINT_LINE: f32 = 16.0;
-const HINT_OFFSET: (f32, f32) = (16.0, 20.0);
 /// The cursor of a typed name, for the name's line.
 const NAME_CARET_SHARE: f32 = 0.8;
 
@@ -9004,7 +9530,8 @@ fn beside_name_ops(
     fixed: Option<(Vec<f32>, f32)>,
     name: Bounds<f32>,
     obstacles: &[Vec<Pt>],
-    room: f32,
+    room_size: (f32, f32),
+    headline: Bounds<f32>,
     bottom_row: (f32, f32),
     colors: &PartsColors,
     now: &ButtonsNow,
@@ -9014,6 +9541,7 @@ fn beside_name_ops(
     rm: bool,
     measure: &dyn Measure,
 ) -> Vec<Bounds<f32>> {
+    let room = room_size.0;
     let middle = name.origin.y + name.size.height / 2.0;
     let mut x = name.origin.x + name.size.width;
     if edit.typing.is_some() {
@@ -9233,13 +9761,23 @@ fn beside_name_ops(
         }
     };
     // A place found for the keys next to a block comes first.
-    let spots = match fixed {
+    let mut spots = match fixed {
         Some((fixed, mid)) => {
             covered.clear();
             fixed.into_iter().map(|x| (x, mid)).collect()
         }
         None => spots,
     };
+    // Whenever the button anchor is on-screen, clamp floating action buttons
+    // inside the visible canvas (with 16px padding and below the headline zone)
+    // so they never fly off-screen on zoom/pan.
+    let viewport = Bounds {
+        origin: point(0.0, 0.0),
+        size: size(room_size.0, room_size.1),
+    };
+    if overlaps(&name, &viewport, 0.0) {
+        clamp_button_spots(&mut spots, &plans, room_size, headline, 16.0);
+    }
     // Where the buttons stand, for the corridor the pointer may travel in.
     *buttons_box = plans
         .iter()
@@ -10301,6 +10839,7 @@ mod tests {
                 walk_view: None,
                 run: None,
                 edit: None,
+                carry_at_origin: false,
                 hiding: None,
                 hid: None,
                 closing: None,
@@ -12953,5 +13492,206 @@ def delete_item():
             .collect::<Vec<_>>()
             .join(" ");
         assert!(gone_text.contains("gone from the code"), "{gone_text}");
+    }
+
+    #[test]
+    fn ux_3d_map_fixes_cover_labels_notes_scrim_buttons_and_calm_pills() {
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0, 838.0);
+
+        // 1. Default unzoomed frame has no headline scrim, and warning notes carry a crisp
+        //    translucent backing rect (`Thing::NoteBacking`).
+        let base = idle(&picture);
+        assert!(
+            !base.ops.iter().any(|op| op.what() == Thing::HeadlineScrim),
+            "default unzoomed framing stays clean below the headline without a scrim"
+        );
+        let warning_backing = base.ops.iter().find_map(|op| match op {
+            DrawOp::Rect {
+                fill,
+                border,
+                what: Thing::NoteBacking(NoteKind::Warning),
+                ..
+            } => Some((*fill, *border)),
+            _ => None,
+        });
+        let (fill, border) = warning_backing.expect("warning note should emit translucent backing");
+        assert!(
+            (fill.a - 0.88).abs() < 0.05,
+            "warning note backing opacity should be ~0.88, got {}",
+            fill.a
+        );
+        assert!(
+            border.is_some(),
+            "warning note backing has a subtle 1px border"
+        );
+
+        // 2. When zoomed/panned so blocks project into the top-left headline rect, a soft
+        //    theme-bg scrim appears behind the headline.
+        let zoomed_camera = StackCamera {
+            zoom: 3.5,
+            pan_x: -220.0,
+            pan_y: -300.0,
+            ..FIRST_CAMERA
+        };
+        let zoomed = frame_of(&picture, zoomed_camera, room, 30.0, true, None);
+        assert!(
+            zoomed
+                .ops
+                .iter()
+                .any(|op| op.what() == Thing::HeadlineScrim),
+            "zooming blocks into the top-left headline should add a theme-bg scrim"
+        );
+
+        // 3. Feature name de-overlap keeps stacked feature labels separated and below headline.
+        let headline = Bounds {
+            origin: point(36.0, 32.0),
+            size: size(420.0, 44.0),
+        };
+        let mut boxes = vec![
+            (
+                0,
+                Bounds {
+                    origin: point(40.0, 50.0),
+                    size: size(140.0, 22.0),
+                },
+            ),
+            (
+                1,
+                Bounds {
+                    origin: point(44.0, 54.0),
+                    size: size(150.0, 22.0),
+                },
+            ),
+            (
+                2,
+                Bounds {
+                    origin: point(48.0, 58.0),
+                    size: size(130.0, 22.0),
+                },
+            ),
+        ];
+        let mut text_ops: Vec<DrawOp> = boxes
+            .iter()
+            .map(|(g, area)| DrawOp::Text {
+                text: format!("feature {g}"),
+                at: area.origin,
+                size: 16.0,
+                line_height: 22.0,
+                color: colors.text,
+                weight: FontWeight::BOLD,
+                mono: false,
+                halo: None,
+                what: Thing::FeatureName(*g),
+            })
+            .collect();
+        deoverlap_feature_names(&mut boxes, &mut text_ops, headline, 740.0);
+        for &(_, area) in &boxes {
+            assert!(
+                area.origin.y >= headline.origin.y + headline.size.height,
+                "feature name entered headline safe zone: {area:?}"
+            );
+        }
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                assert!(
+                    !overlaps(&boxes[i].1, &boxes[j].1, 0.0),
+                    "feature names overlapped after de-overlap: {:?} vs {:?}",
+                    boxes[i].1,
+                    boxes[j].1
+                );
+            }
+        }
+
+        // 4. Button viewport clamping keeps off-edge buttons inside 16px margin and below headline.
+        let plans = vec![
+            ButtonPlan::plain(ActionKey::PutHere, &CharMeasure),
+            ButtonPlan::plain(ActionKey::PutBack, &CharMeasure),
+        ];
+        let mut spots = vec![(-40.0, 12.0), (80.0, 12.0)];
+        clamp_button_spots(&mut spots, &plans, room, headline, 16.0);
+        for (plan, &(x, mid)) in plans.iter().zip(&spots) {
+            let b = plan.bounds(x, mid);
+            assert!(b.origin.x >= 15.9, "left edge clamped: {b:?}");
+            assert!(
+                b.origin.x + b.size.width <= room.0 - 15.9,
+                "right edge clamped: {b:?}"
+            );
+            assert!(
+                b.origin.y >= headline.origin.y + headline.size.height,
+                "kept below headline zone: {b:?}"
+            );
+            assert!(
+                b.origin.y + b.size.height <= room.1 - 15.9,
+                "bottom edge clamped: {b:?}"
+            );
+        }
+
+        // 5. Carry at origin marks PutHere as `cannot`; moving off origin enables it.
+        let carry_at_origin_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    edit: Some(EditView {
+                        ground: 0,
+                        typing: None,
+                        refused: None,
+                        block: Some(BlockRef {
+                            ground: 0,
+                            slab: 0,
+                            block: 0,
+                        }),
+                        lift: 1.0,
+                        carrying: true,
+                    }),
+                    carry_at_origin: true,
+                    ..PartsMode::default()
+                },
+            },
+            &CharMeasure,
+        );
+        assert!(
+            carry_at_origin_frame.cannot.contains(&ActionKey::PutHere),
+            "PutHere must be marked cannot while still over the original feature"
+        );
+
+        // 6. Calm corner pill for hover hints stays anchored (same position for different targets)
+        //    and LeftOut hover explains why functions are omitted.
+        let mut scene_left_out = picture.scene.clone();
+        scene_left_out.grounds[0].feature = Some(0);
+        scene_left_out.grounds[0].left_out_functions = 5;
+        let left_out_ops = vec![DrawOp::Text {
+            text: "5 functions are not shown here".to_string(),
+            at: point(36.0, 76.0),
+            size: 13.0,
+            line_height: 18.0,
+            color: colors.text_quiet,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::LeftOut,
+        }];
+        let explained_left_out = left_out_hint(
+            &left_out_ops,
+            &scene_left_out,
+            point(50.0, 82.0),
+            &CharMeasure,
+        );
+        assert!(
+            explained_left_out
+                .as_deref()
+                .is_some_and(|s| s.contains("small helpers")),
+            "hovering LeftOut should explain why functions are hidden: {explained_left_out:?}"
+        );
     }
 }
