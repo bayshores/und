@@ -2518,14 +2518,105 @@ fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestApp
     );
 }
 
+/// Serializes window tests that touch `UND_CACHE_DIR` (including tests that
+/// expect no private cache folder to be configured).
+#[cfg(unix)]
+static CACHE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard for `UND_CACHE_DIR` in window tests: restores the prior value
+/// and deletes any temp cache folder on drop.
+#[cfg(unix)]
+struct CacheDirGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<std::ffi::OsString>,
+    dir: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl CacheDirGuard {
+    fn unset() -> Self {
+        let lock = CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = std::env::var_os(und_core::work_lock::CACHE_DIR_ENV);
+        std::env::remove_var(und_core::work_lock::CACHE_DIR_ENV);
+        Self {
+            _lock: lock,
+            prev,
+            dir: None,
+        }
+    }
+
+    fn temp(name: &str) -> Self {
+        let lock = CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("und-window-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os(und_core::work_lock::CACHE_DIR_ENV);
+        std::env::set_var(und_core::work_lock::CACHE_DIR_ENV, &dir);
+        Self {
+            _lock: lock,
+            prev,
+            dir: Some(dir),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CacheDirGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(val) => std::env::set_var(und_core::work_lock::CACHE_DIR_ENV, val),
+            None => std::env::remove_var(und_core::work_lock::CACHE_DIR_ENV),
+        }
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// RAII guard that chmods a folder to `0o555` and always restores its prior
+/// permissions on drop (even on panic), so temp project cleanup never fails.
+#[cfg(unix)]
+struct ReadOnlyDirGuard {
+    path: PathBuf,
+    restore_mode: u32,
+}
+
+#[cfg(unix)]
+impl ReadOnlyDirGuard {
+    fn new(path: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let restore_mode = std::fs::metadata(&path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o755);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self { path, restore_mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDirGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            &self.path,
+            std::fs::Permissions::from_mode(self.restore_mode),
+        );
+    }
+}
+
 /// A project whose `.und` folder is read-only says so in one sentence,
 /// with no SQLite words. Unix only: there a folder can be made read-only
 /// for its owner.
 #[cfg(unix)]
 #[gpui::test]
 fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::unset();
     cx.update(|cx| {
         let _ = crate::assets::load_bundled_fonts(cx);
         cx.set_global(ThemeStore::new(
@@ -2542,9 +2633,7 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
         force: false,
     })
     .unwrap();
-    let und_folder = project.path().join(".und");
-    let mode = |m| std::fs::set_permissions(&und_folder, std::fs::Permissions::from_mode(m));
-    mode(0o555).unwrap();
+    let _ro = ReadOnlyDirGuard::new(project.path().join(".und"));
     let path = project.path().to_path_buf();
     let (window, cx) = cx.add_window_view(|window, cx| {
         ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
@@ -2552,7 +2641,7 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
     wait_for(&window, cx, "the error shows", |window| {
         window.error_message.is_some()
     });
-    mode(0o755).unwrap();
+    drop(_ro);
     // The scan names the folder by its real path (`/private/var` on macOS).
     let db = und_core::store::Store::default_path(&project.path().canonicalize().unwrap());
     window.read_with(cx, |window, _| {
@@ -2561,6 +2650,148 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
             Some(und_core::trust::ReadOnlyMap::at(&db).to_string().as_str())
         );
         assert!(window.project.is_none());
+    });
+}
+
+/// A read-only project with a private cache folder opens cleanly via the
+/// cache, shows the one-time notice once (not on second open), dismisses
+/// cleanly, and refuses pinning without writing into the project (#315).
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_project_opens_in_cache_shows_notice_once_and_dismisses_cleanly(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::draw::button::HEIGHT;
+    let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::temp("ro-open-once");
+    let project = SampleProject::new("ro-cache-open");
+    // Read-only project root with no `.und` folder yet (Case D).
+    let _ro = ReadOnlyDirGuard::new(project.path().to_path_buf());
+
+    {
+        let (window, cx) = open_window(&project, true, cx);
+        window.read_with(cx, |window, _| {
+            assert_eq!(window.error_message, None);
+            let proj = window.project.as_ref().expect("project opened via cache");
+            assert!(proj.cached_map, "ProjectState knows the map is in cache");
+            assert_eq!(
+                proj.cache_notice.as_deref(),
+                Some(und_core::trust::CACHED_MAP_NOTICE),
+                "first open shows the one-time cache notice"
+            );
+            assert!(window.pins.is_empty(), "pins start empty in cache mode");
+        });
+        assert!(
+            !project.path().join(".und").exists(),
+            "nothing was written into the read-only project folder"
+        );
+        let cache_db = und_core::und_folder::cache_map_path_for(project.path())
+            .unwrap()
+            .expect("cache map path resolves");
+        assert!(cache_db.is_file(), "map was stored in und's private cache");
+
+        // The notice strip and its glass "Got it" button are drawn and aligned.
+        wait_until_drawn(&window, cx, "cache-notice-banner");
+        let dismiss_bounds = wait_until_drawn(&window, cx, "cache-notice-dismiss-btn");
+        assert_eq!(f32::from(dismiss_bounds.size.height), HEIGHT);
+        ends_the_strip(cx, "cache-notice-dismiss-btn", "cache-notice-banner");
+
+        // Clicking "Got it" dismisses the notice cleanly. (The test window keeps
+        // the bounds of everything it ever drew, so removal is checked in state.)
+        click_on(cx, "cache-notice-dismiss-btn");
+        step(cx);
+        window.read_with(cx, |window, _| {
+            let proj = window.project.as_ref().unwrap();
+            assert!(proj.cached_map, "cached_map stays true after dismissal");
+            assert_eq!(proj.cache_notice, None, "cache_notice is cleared");
+            assert!(!window.shows_cache_notice_banner());
+        });
+
+        // Dismiss ways-in, open a file's Code Proof sheet, and click Pin:
+        // nothing crashes, nothing is written, and the plain read-only notice shows.
+        cx.simulate_keystrokes("escape");
+        wait_for(&window, cx, "ways-in closes", |window| {
+            window.ways_in.is_none()
+        });
+        window.update(cx, |window, cx| {
+            window.select_on_map("src/main.ts", cx);
+        });
+        wait_until_drawn(&window, cx, "code-sheet-pin-btn");
+        click_on(cx, "code-sheet-pin-btn");
+        step(cx);
+        window.read_with(cx, |window, _| {
+            let proj = window.project.as_ref().unwrap();
+            assert!(window.pins.is_empty(), "pin was not added in cache mode");
+            assert_eq!(
+                proj.notice_message.as_deref(),
+                Some(und_core::trust::PINS_OFF_READ_ONLY)
+            );
+        });
+        assert!(
+            !project.path().join(".und").exists(),
+            "clicking Pin wrote nothing to the read-only project"
+        );
+    }
+
+    // Reopening the same read-only project in a fresh window does not show the
+    // one-time notice again.
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.cached_map, "still recognized as cached map");
+        assert_eq!(
+            proj.cache_notice, None,
+            "one-time notice is not shown on second open"
+        );
+        assert!(!window.shows_cache_notice_banner());
+    });
+    assert!(
+        cx.debug_bounds("cache-notice-banner").is_none(),
+        "banner does not reappear on second open"
+    );
+}
+
+/// A project whose existing `.und` folder is read-only (Case B) opens via
+/// und's private cache and reloads cleanly without failing (#315).
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_und_folder_opens_in_cache_and_reloads_cleanly(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::temp("ro-und-reload");
+    let project = SampleProject::new("ro-und-cache");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.path().to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let _ro = ReadOnlyDirGuard::new(project.path().join(".und"));
+
+    let (window, cx) = open_window(&project, true, cx);
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().expect("opened via cache");
+        assert!(proj.cached_map);
+        assert_eq!(
+            proj.cache_notice.as_deref(),
+            Some(und_core::trust::CACHED_MAP_NOTICE)
+        );
+    });
+
+    // Reloading without a scan (Store::open_for_project) and with a rescan
+    // both succeed and preserve cached_map.
+    window.update(cx, |window, cx| {
+        window.map_print.clear();
+        window.reload_map(false, cx);
+    });
+    wait_for(&window, cx, "cached map reloads", |window| {
+        !window.map_reloading && !window.map_print.is_empty()
+    });
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.cached_map);
+        assert_eq!(window.error_message, None);
     });
 }
 

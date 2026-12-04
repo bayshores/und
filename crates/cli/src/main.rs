@@ -622,7 +622,21 @@ fn run_scan(
     fresh: bool,
 ) -> Result<()> {
     if fresh {
-        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+        match &db {
+            Some(explicit) => {
+                Store::start_fresh(explicit)?;
+            }
+            None if und_core::und_folder::project_is_read_only(&path)? => {
+                if let Some(cache_db) = und_core::und_folder::cache_map_path_for(&path)? {
+                    if std::fs::symlink_metadata(&cache_db).is_ok() {
+                        Store::start_fresh(&cache_db)?;
+                    }
+                }
+            }
+            None => {
+                Store::start_fresh(&Store::default_path(&path))?;
+            }
+        }
     }
     let options = ScanOptions {
         root: path,
@@ -665,6 +679,7 @@ fn run_scan(
     print_report(&report);
     if report.db_path.exists() {
         let store = Store::open(&report.db_path)?;
+        answers::note_cached_map(&store);
         if !store.is_mine() {
             println!("\n{}", store.refusal());
         }
@@ -845,14 +860,25 @@ fn with_commas(number: usize) -> String {
 }
 
 fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) -> Result<()> {
-    let db_path = db.unwrap_or_else(|| Store::default_path(&path));
-    if !db_path.exists() {
-        bail!(
-            "no map found at {}. Run `und scan` first.",
-            db_path.display()
-        );
-    }
-    let store = Store::open(&db_path)?;
+    let store = match db {
+        Some(db_path) => {
+            if !db_path.exists() {
+                bail!(
+                    "no map found at {}. Run `und scan` first.",
+                    db_path.display()
+                );
+            }
+            Store::open(&db_path)?
+        }
+        None => match Store::open_existing_for_project(&path)? {
+            Some(store) => store,
+            None => bail!(
+                "no map found at {}. Run `und scan` first.",
+                Store::default_path(&path).display()
+            ),
+        },
+    };
+    answers::note_cached_map(&store);
     // Not scanned here: what a foreign map holds is not shown.
     if !store.is_mine() {
         return Err(store.refusal());
@@ -929,6 +955,18 @@ fn run_trail(command: TrailCommand) -> Result<()> {
             json,
         } => {
             let root = mcp::project_root(&path)?;
+            if und_core::trail::Trail::is_turned_off(&root)? {
+                if session.is_some() {
+                    return Err(und_core::trust::TrailOffReadOnly.into());
+                }
+                if json {
+                    eprintln!("{}", und_core::trust::TRAIL_OFF_READ_ONLY);
+                    println!("[]");
+                } else {
+                    println!("{}", und_core::trust::TRAIL_OFF_READ_ONLY);
+                }
+                return Ok(());
+            }
             let sessions = match trail::open(&root)? {
                 Some(trail) => trail.sessions()?,
                 None => Vec::new(),
@@ -961,6 +999,9 @@ fn run_trail(command: TrailCommand) -> Result<()> {
         }
         TrailCommand::Clear { path } => {
             let root = mcp::project_root(&path)?;
+            if und_core::trail::Trail::is_turned_off(&root)? {
+                return Err(und_core::trust::TrailOffReadOnly.into());
+            }
             let deleted = match trail::open(&root)? {
                 Some(trail) => trail.clear()?,
                 None => 0,
@@ -1078,6 +1119,7 @@ fn make_plan(path: PathBuf, db: Option<PathBuf>, budget: Option<usize>) -> Resul
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let hashes = store.file_hashes()?;
     Ok((index.enrich_plan(hashes.keys(), budget), store))
@@ -1202,17 +1244,29 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
         }
     };
 
-    let db_path = db.clone().unwrap_or_else(|| Store::default_path(&path));
-    if !db_path.exists() {
-        bail!(
-            "no map found at {}. Run `und scan` first.",
-            db_path.display()
-        );
-    }
     let root = path
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
-    let report = enrich::apply(&mut Store::open(&db_path)?, &root, &answer)?;
+    let mut store = match &db {
+        Some(db_path) => {
+            if !db_path.exists() {
+                bail!(
+                    "no map found at {}. Run `und scan` first.",
+                    db_path.display()
+                );
+            }
+            Store::open(db_path)?
+        }
+        None => match Store::open_existing_for_project(&root)? {
+            Some(store) => store,
+            None => bail!(
+                "no map found at {}. Run `und scan` first.",
+                Store::default_path(&path).display()
+            ),
+        },
+    };
+    answers::note_cached_map(&store);
+    let report = enrich::apply(&mut store, &root, &answer)?;
     if report.groups > 0 {
         println!(
             "Stored {} {}.",
@@ -1273,6 +1327,7 @@ fn run_tour(path: PathBuf, db: Option<PathBuf>, as_json: bool) -> Result<()> {
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let tour = index.tour(store.meta("tour")?.as_deref());
     if as_json {
@@ -1322,7 +1377,9 @@ fn run_rehearse(
         db_path: db,
         force: false,
     })?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     let seed = seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1429,6 +1486,7 @@ fn run_export(
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
     // A file in the project folder under the format's own name may have

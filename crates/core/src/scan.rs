@@ -15,8 +15,8 @@ use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
 use crate::store::{
-    CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, OtherFileToSave,
-    ScanCacheSave, Store,
+    CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, MapLocation,
+    OtherFileToSave, ScanCacheSave, Store,
 };
 use crate::walk::{system_time_ns, walk_with_skipped, FoundFile, WalkResult};
 
@@ -68,7 +68,17 @@ pub struct ScanReport {
     /// the first 8 KB or invalid UTF-8).
     pub skipped_binary: Vec<String>,
     pub db_path: PathBuf,
+    /// Whether the map was saved in the project (or `--db`) or fell back to
+    /// und's private cache folder because `.und` is read-only.
+    pub map_location: MapLocation,
     pub elapsed: Duration,
+}
+
+impl ScanReport {
+    /// True when the scan stored the map in und's private cache folder.
+    pub fn is_in_cache(&self) -> bool {
+        self.map_location.is_in_cache()
+    }
 }
 
 /// How far a scan has come, for a line that tells someone waiting what
@@ -343,6 +353,7 @@ fn try_fast_unchanged_scan(
         skipped_large: skipped_large.to_vec(),
         skipped_binary: Vec::new(),
         db_path: db_path.to_path_buf(),
+        map_location: store.map_location(),
         elapsed: started.elapsed(),
     }))
 }
@@ -374,16 +385,21 @@ fn scan_inner(
         files: found,
         skipped_large,
     } = walk_with_skipped(&root)?;
-    let db_path = options
-        .db_path
-        .clone()
-        .unwrap_or_else(|| Store::default_path(&root));
-    let db_exists = std::fs::symlink_metadata(&db_path).is_ok();
-    let mut store = if db_exists {
-        Some(Store::open(&db_path)?)
-    } else {
-        crate::und_folder::refuse_links(&db_path)?;
-        None
+    let mut store = match &options.db_path {
+        Some(explicit) => {
+            if std::fs::symlink_metadata(explicit).is_ok() {
+                Some(Store::open(explicit)?)
+            } else {
+                crate::und_folder::refuse_links(explicit)?;
+                None
+            }
+        }
+        None => Store::open_existing_for_project(&root)?,
+    };
+    let db_path = match (&store, &options.db_path) {
+        (Some(existing), _) => existing.path().to_path_buf(),
+        (None, Some(explicit)) => explicit.clone(),
+        (None, None) => Store::default_path(&root),
     };
     if found.is_empty() && store.is_none() {
         return Ok(ScanReport {
@@ -401,6 +417,7 @@ fn scan_inner(
             skipped_large,
             skipped_binary: Vec::new(),
             db_path,
+            map_location: MapLocation::InProject,
             elapsed: started.elapsed(),
         });
     }
@@ -589,6 +606,7 @@ fn scan_inner(
             skipped_large,
             skipped_binary,
             db_path,
+            map_location: MapLocation::InProject,
             elapsed: started.elapsed(),
         });
     }
@@ -769,8 +787,12 @@ fn scan_inner(
     progress(ScanProgress::Saving);
     let mut store = match store {
         Some(existing) => existing,
-        None => Store::open(&db_path)?,
+        None => match &options.db_path {
+            Some(explicit) => Store::open(explicit)?,
+            None => Store::open_for_project(&root)?,
+        },
     };
+    let db_path = store.path().to_path_buf();
     let before = store.home_places()?;
     store.save_scan_cached(
         &ScanCacheSave {
@@ -802,6 +824,7 @@ fn scan_inner(
         skipped_large,
         skipped_binary,
         db_path,
+        map_location: store.map_location(),
         elapsed: started.elapsed(),
     })
 }

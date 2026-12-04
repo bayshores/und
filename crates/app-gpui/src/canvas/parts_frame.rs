@@ -6363,11 +6363,29 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .chain([FLAG_POLE / 2.0, 0.0])
                     .map(|pole| (roof, pole))
             };
-            // Clear of names, signs and flags; else clear of the other
-            // flags at least, so no number hides another.
+            // Clear of names, signs and flags; if a roof sits tightly between
+            // the top line and a nearby name, sidestep slightly along it before
+            // settling for clear of the other flags alone.
+            let sidesteps = || {
+                [FLAG_POLE, FLAG_POLE / 2.0, 0.0]
+                    .into_iter()
+                    .flat_map(move |pole| {
+                        [16.0_f32, -16.0, 28.0, -28.0]
+                            .into_iter()
+                            .map(move |dx| (point(roof.x + dx, roof.y), pole))
+                    })
+            };
             let (foot, pole) = beside
                 .or_else(|| {
                     poles().find(|&(foot, pole)| fits(&disc_at(foot, pole), &[&names, &discs]))
+                })
+                .or_else(|| {
+                    sidesteps().find(|&(foot, pole)| {
+                        let disc = disc_at(foot, pole);
+                        disc.origin.x >= 0.0
+                            && disc.origin.x + disc.size.width <= room.0
+                            && fits(&disc, &[&names, &discs])
+                    })
                 })
                 .or_else(|| poles().find(|&(foot, pole)| fits(&disc_at(foot, pole), &[&discs])))
                 .unwrap_or((roof, FLAG_POLE));
