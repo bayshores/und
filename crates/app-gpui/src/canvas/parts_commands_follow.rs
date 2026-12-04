@@ -94,7 +94,11 @@ fn settle(state: &mut PartsState) {
 fn said(ops: &[DrawOp], what: Thing) -> String {
     ops.iter()
         .filter_map(|op| match op {
-            DrawOp::Text { text, what: w, .. } if *w == what => Some(text.trim().to_string()),
+            DrawOp::Text { text, what: w, .. } | DrawOp::StyledLine { text, what: w, .. }
+                if *w == what =>
+            {
+                Some(text.trim().to_string())
+            }
             _ => None,
         })
         .collect::<Vec<_>>()
