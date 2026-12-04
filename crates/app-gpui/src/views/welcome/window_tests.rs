@@ -1307,15 +1307,17 @@ fn choose_the_agent_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext
     assert_eq!(agent_settings(cx).0, AgentChoice::Known(second.clone()));
     cx.simulate_keystrokes("7");
     assert_eq!(agent_settings(cx).0, AgentChoice::Known(second));
-    // N: no agent.
-    cx.simulate_keystrokes("n");
-    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
-    // Q, W and G change when und may spend tokens.
+    // Q, W and G change when und may spend tokens while an agent is chosen.
     cx.simulate_keystrokes("w");
     assert_eq!(agent_settings(cx).1, SpendRule::AskEveryTime);
     cx.simulate_keystrokes("g");
     assert_eq!(agent_settings(cx).1, SpendRule::GoAhead);
     cx.simulate_keystrokes("q");
+    assert_eq!(agent_settings(cx).1, SpendRule::AskOncePerProject);
+    // N: no agent. While "No agent" is chosen, spend rules are disabled.
+    cx.simulate_keystrokes("n");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
+    cx.simulate_keystrokes("w");
     assert_eq!(agent_settings(cx).1, SpendRule::AskOncePerProject);
     // O opens the typed line: keys are letters now, not choices.
     cx.simulate_keystrokes("o");
@@ -8721,4 +8723,163 @@ fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
     wait_for(&window, cx, "Esc closes projects popover", |w| {
         !w.projects_open
     });
+}
+
+/// Switching tabs, returning to Start screen, starting a scan, or jumping to a
+/// file from Find all close the Choose Agent screen instead of leaving it
+/// stuck over the window (#521).
+#[gpui::test]
+fn agent_screen_closes_on_navigation(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("agent-nav");
+    let other = SampleProject::new("agent-nav-other");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+
+    // Tab switch closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    cx.simulate_keystrokes("secondary-2");
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "Cmd+2 closes agent_screen"
+    );
+    assert_eq!(tab(&window, cx), ActiveTab::Story);
+
+    // Jump to file closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update_in(cx, |w, window, cx| {
+        w.jump_to_file("src/main.tsx".to_string(), window, cx);
+    });
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "jump_to_file closes agent_screen"
+    );
+
+    // Starting a scan for another project closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update(cx, |w, cx| w.start_scan(other.path().to_path_buf(), cx));
+    wait_for(&window, cx, "other project opens", |w| {
+        w.project
+            .as_ref()
+            .is_some_and(|p| p.root == other.path().canonicalize().unwrap())
+    });
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "start_scan closes agent_screen"
+    );
+
+    // Returning to Start screen closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update(cx, |w, cx| w.return_to_welcome(cx));
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "return_to_welcome closes agent_screen"
+    );
+    assert!(window.read_with(cx, |w, _| w.project.is_none()));
+}
+
+/// A mouse-only user can save an "Other command" by clicking the inline
+/// "Use command" button or by clicking "Done" (which keeps the screen open with
+/// an error if the typed command is refused instead of silently discarding it)
+/// (#521).
+#[gpui::test]
+fn other_command_is_confirmable_by_click_or_done(cx: &mut TestAppContext) {
+    use crate::canvas::agent_pick::AgentKey;
+    use crate::theme::AgentChoice;
+
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_agent_screen(two_agents(), true, cx);
+    let button_center =
+        |window: &Entity<ShellWindow>, cx: &mut VisualTestContext, key: AgentKey| {
+            window.read_with(cx, |w, _| {
+                let memo = w.agent_screen.as_ref().unwrap().memo.borrow();
+                let origin = memo.origin.unwrap();
+                let hit = memo
+                    .hits
+                    .iter()
+                    .find(|h| h.key == key)
+                    .unwrap_or_else(|| panic!("no hit for {key:?}"));
+                gpui::point(
+                    gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                    gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                )
+            })
+        };
+
+    // Open Other command, type a valid path, click inline "Use command".
+    cx.simulate_keystrokes("o");
+    step(cx);
+    cx.simulate_keystrokes("/ b i n / s h");
+    step(cx);
+    let keep_pt = button_center(&window, cx, AgentKey::KeepCommand);
+    cx.simulate_click(keep_pt, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        agent_settings(cx).0,
+        AgentChoice::Command(vec!["/bin/sh".into()]),
+        "clicking Use command saves the command"
+    );
+    assert!(
+        window.read_with(cx, |w, _| w.agent_screen.as_ref().unwrap().line.is_none()),
+        "the typed line closes after saving"
+    );
+
+    // Open Other command again, type an invalid relative path, click Done:
+    // screen stays open and shows the refusal instead of discarding silently.
+    cx.simulate_keystrokes("o");
+    step(cx);
+    for _ in 0.."/bin/sh".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("n o t / f o u n d / c m d");
+    step(cx);
+    let done_pt = button_center(&window, cx, AgentKey::Done);
+    cx.simulate_click(done_pt, Modifiers::none());
+    step(cx);
+    assert!(
+        agent_screen_shows(&window, cx),
+        "Done keeps screen open when typed command is refused"
+    );
+    assert!(
+        window.read_with(cx, |w, _| w
+            .agent_screen
+            .as_ref()
+            .unwrap()
+            .line
+            .as_ref()
+            .unwrap()
+            .refused
+            .is_some()),
+        "refusal sentence is shown"
+    );
+
+    // Fix it to a valid command and click Done: saves and closes.
+    for _ in 0.."not/found/cmd".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("/ b i n / s h space - c");
+    step(cx);
+    let done_pt = button_center(&window, cx, AgentKey::Done);
+    cx.simulate_click(done_pt, Modifiers::none());
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "Done closes screen once the typed command is saved"
+    );
+    assert_eq!(
+        agent_settings(cx).0,
+        AgentChoice::Command(vec!["/bin/sh".into(), "-c".into()]),
+        "Done saved the typed command"
+    );
 }

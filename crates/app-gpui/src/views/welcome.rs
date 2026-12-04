@@ -857,6 +857,7 @@ impl ShellWindow {
         };
 
         let folder_name = folder_display_name(&folder);
+        self.agent_screen = None;
         self.error_message = None;
         self.scan_count += 1;
         let id = self.scan_count;
@@ -1698,6 +1699,7 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.agent_screen = None;
         // Leaving the project stops its agent.
         self.parts.explain = None;
         self.ways_in = None;
@@ -1757,6 +1759,7 @@ impl ShellWindow {
     }
 
     fn jump_to_file(&mut self, file_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_screen = None;
         let old_tab = self
             .project
             .as_ref()
@@ -1936,6 +1939,7 @@ impl ShellWindow {
     }
 
     fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.agent_screen = None;
         let old_tab = self
             .project
             .as_ref()
