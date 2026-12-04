@@ -7403,3 +7403,287 @@ fn stopped_run_continue_respects_no_agent_and_foreign_map(cx: &mut TestAppContex
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Clicking a feature that has no walk must never be a silent dead click:
+/// it answers with `Moment::Cannot` and shakes/dims the feature name (and
+/// still dims + plays `Moment::Cannot` under Motion: Less) (#313).
+#[gpui::test]
+fn walkless_feature_click_answers_with_cannot_shake_and_sound(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::fixture_webapp("walkless-click");
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let features_json = std::fs::read_to_string(answers.join("good.json")).unwrap();
+    {
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        let stored = und_core::explain::apply_features(&mut store, &features_json, "Claude Code")
+            .expect("features stored");
+        let way_json = crate::canvas::parts::sample::UPLOAD_WAY;
+        und_core::explain::apply_way(&mut store, &stored.stored[0], way_json).unwrap();
+    }
+
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    // Way 1 opens the picture by feature.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.shows_by_feature()
+    });
+    // Remove stops from the second feature's walk so clicking it exercises
+    // the walkless-feature path on screen.
+    window.update(cx, |w, cx| {
+        let root = w.project.as_ref().unwrap().root.clone();
+        let mut pic = (*w.parts.picture(&root).unwrap()).clone();
+        pic.features.as_mut().unwrap().walks[1].stops.clear();
+        w.parts.read_again(&root, Some(pic));
+        cx.notify();
+    });
+    // Settle the initial picture build without waiting in real time.
+    crate::clock::advance(Duration::from_secs(6));
+    for _ in 0..4 {
+        step(cx);
+    }
+
+    // Find a feature ground whose feature has NO walk.
+    let (walkless_ground, click_pos) = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let features = w.parts.features().expect("features");
+        let (g, hit) = memo
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Feature(g) => Some((g, hit)),
+                _ => None,
+            })
+            .find(|(g, _)| {
+                features
+                    .scene
+                    .grounds
+                    .get(*g)
+                    .and_then(|gr| gr.feature)
+                    .is_some_and(|f| !w.parts.feature_has_walk(f))
+            })
+            .expect("a walkless feature hit on screen");
+        let pos = gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        );
+        (g, pos)
+    });
+
+    // Click the walkless feature name under Full Motion.
+    crate::platform::set_less_motion(false);
+    let _ = heard.take();
+    cx.simulate_mouse_move(click_pos, None, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_up(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    let sounds = heard.take();
+    assert!(
+        sounds.contains(&Moment::Cannot),
+        "walkless feature click must play Moment::Cannot: {sounds:?}"
+    );
+    window.read_with(cx, |w, _| {
+        assert!(w.parts.follow.is_none(), "no walk started");
+        assert!(
+            w.parts
+                .item_beat(Target::Feature(walkless_ground))
+                .cannot_since
+                .is_some(),
+            "walkless feature triggers cannot shake/dim beat"
+        );
+    });
+
+    // Also verify under Motion: Less (color-only dip + Moment::Cannot, zero shake).
+    crate::platform::set_less_motion(true);
+    let _ = heard.take();
+    cx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_up(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    let sounds_less = heard.take();
+    assert!(
+        sounds_less.contains(&Moment::Cannot),
+        "Motion: Less walkless feature click still plays Moment::Cannot: {sounds_less:?}"
+    );
+    window.read_with(cx, |w, _| {
+        let beat = w.parts.item_beat(Target::Feature(walkless_ground));
+        assert!(beat.cannot_since.is_some());
+        assert_eq!(
+            crate::anim::button::cannot_shake_dx(beat.cannot_since.unwrap(), true),
+            0.0,
+            "Motion: Less produces zero shake displacement"
+        );
+    });
+    crate::platform::set_less_motion(false);
+}
+
+/// Switching between exact and by-feature views starts a smooth matching-node
+/// transition under Full Motion and snaps immediately under Motion: Less;
+/// hovering and pressing a block drives the shared `ItemTracker` beat (#313).
+#[gpui::test]
+fn look_and_view_switches_and_canvas_items_answer_smoothly_and_snap_with_less_motion(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::Target;
+    use und_core::layout_parts::{BlockRef, PartsItem};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("view-transition-items");
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let features_json = std::fs::read_to_string(answers.join("good.json")).unwrap();
+    {
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        und_core::explain::apply_features(&mut store, &features_json, "Claude Code")
+            .expect("features stored");
+    }
+
+    crate::platform::set_less_motion(false);
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.shows_by_feature()
+    });
+    crate::clock::advance(Duration::from_secs(6));
+    for _ in 0..4 {
+        step(cx);
+    }
+
+    // Switch by-feature -> exact: smooth transition starts.
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.parts.by_feature, Some(false));
+        assert!(
+            w.parts.transition_share(false).is_some(),
+            "exact <-> by-feature switch starts smooth transition"
+        );
+        assert!(w.parts.keeps_moving(false, true));
+    });
+    step(cx);
+
+    // Switch back exact -> by-feature under Motion: Less: snaps immediately.
+    crate::platform::set_less_motion(true);
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.parts.by_feature, Some(true));
+        assert!(
+            w.parts.transition_share(true).is_none(),
+            "Motion: Less snaps view switches with no transition"
+        );
+    });
+    step(cx);
+
+    // Switch to exact (settled) and hover + press a block under Full Motion vs Motion: Less.
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    step(cx);
+    let (block_ref, block_pos) = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let view = memo.view.expect("view");
+        let picture = w
+            .parts
+            .picture(&w.project.as_ref().unwrap().root)
+            .expect("picture");
+        let at = BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let a = picture.scene.area(PartsItem::Block(at));
+        let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+        (
+            at,
+            gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y)),
+        )
+    });
+
+    // Motion: Less: instant color-only hover, zero sink on press.
+    cx.simulate_mouse_move(block_pos, None, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_down(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert_eq!(beat.lit, 1.0, "Motion: Less lights block immediately");
+        assert_eq!(beat.sink, 0.0, "Motion: Less does not sink block on press");
+    });
+    cx.simulate_mouse_up(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+
+    // Full Motion: settle tray close and verify smooth hover-in and press-sink.
+    crate::platform::set_less_motion(false);
+    // Close block code tray so the block is interactive again.
+    cx.simulate_keystrokes("escape");
+    crate::clock::advance(Duration::from_secs(2));
+    for _ in 0..4 {
+        step(cx);
+    }
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(4.0), gpui::px(4.0)),
+        None,
+        Modifiers::none(),
+    );
+    step(cx);
+    let block_pos = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let view = memo.view.expect("view");
+        let picture = w
+            .parts
+            .picture(&w.project.as_ref().unwrap().root)
+            .expect("picture");
+        let a = picture.scene.area(PartsItem::Block(block_ref));
+        let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+        gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y))
+    });
+    window.read_with(cx, |w, _| {
+        w.parts.freeze_clock();
+        w.parts.advance_clock(500.0);
+    });
+    cx.simulate_mouse_move(block_pos, None, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        w.parts.advance_clock(40.0);
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert!(
+            beat.lit > 0.5 && beat.lit < 1.0,
+            "hover eases in smoothly at 40ms: {beat:?}"
+        );
+    });
+    cx.simulate_mouse_down(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        w.parts.advance_clock(f64::from(crate::anim::SINK_IN_MS));
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert!(beat.sink > 0.99, "block sinks smoothly on press: {beat:?}");
+    });
+}

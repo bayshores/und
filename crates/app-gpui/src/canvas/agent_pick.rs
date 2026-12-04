@@ -388,7 +388,11 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, KEYS_START + KEY_STEP * index as f32 + 0.08, 0.26))
+            crate::anim::ease_out_cubic(span(
+                t,
+                KEYS_START + KEY_STEP * index as f32 + crate::anim::POINT_IN_MS / 1000.0,
+                crate::anim::SINK_OUT_MS / 1000.0,
+            ))
         }
     };
     let text =

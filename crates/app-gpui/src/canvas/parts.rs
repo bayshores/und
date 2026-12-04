@@ -17,9 +17,13 @@ use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
-use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
+use crate::anim::button::{ButtonBeat, ButtonTracker, ItemBeat, ItemTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
-use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
+use crate::anim::{
+    ease_out_cubic, lerp, spring_settle, CAMERA_GLIDE_MS, HOVER_GRACE_MS, LIGHT_TRAIL_SECS,
+    PARALLAX_TRAIL_SECS, SINK_OUT_MS, VIEW_TRANSITION_SECS,
+};
+pub use crate::anim::{CLOSE_LEN, HIDE_LEN, LAND_LEN, LIFT_LEN, PRESS_DOWN};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
@@ -39,9 +43,6 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
-/// A button's action runs when it has gone down: the down stroke of a
-/// press (`anim::button`).
-pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -552,6 +553,15 @@ pub struct ModeNow {
     pub carrying: bool,
     /// What the pointer is doing to each button it touched lately.
     pub buttons: Vec<(ActionKey, ButtonBeat)>,
+    /// What the pointer is doing to each non-button canvas item (block,
+    /// bridge, feature name, word, screenshot) it touched lately.
+    pub items: Vec<(Target, ItemBeat)>,
+    /// Smooth look/view transition: old picture, whether it was by-feature,
+    /// and eased progress `0.0..1.0` (`exact <-> by-feature`,
+    /// `strips <-> islands <-> building`).
+    pub transition: Option<(Rc<PartsPicture>, bool, f32)>,
+    /// Grounds on the picture by feature whose feature has no walk yet.
+    pub walkless_grounds: Vec<usize>,
     /// The feature the pointer is on (`PartsState::hover_feature`).
     pub hover_feature: Option<usize>,
     /// How far its buttons have grown out of their drop (`None`: fully).
@@ -780,6 +790,19 @@ impl ModeNow {
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
             buttons: &self.buttons,
+            items: &self.items,
+            transition: self.transition.as_ref().filter(|_| !reduce_motion).map(
+                |(old_pic, old_by_feature, share)| {
+                    let (old_scene, old_words) = match old_pic.features.as_ref() {
+                        Some(old_features) if *old_by_feature => {
+                            (&old_features.scene, &old_features.words)
+                        }
+                        _ => (&old_pic.scene, &old_pic.words),
+                    };
+                    (old_scene, old_words, *share)
+                },
+            ),
+            walkless_grounds: &self.walkless_grounds,
             hover_feature: self.hover_feature,
             hover_morph: self.hover_morph,
             pointed_inert: self.pointed_inert,
@@ -1009,14 +1032,14 @@ struct MorphState {
     from: f32,
 }
 
-/// How long the buttons of a hovered name stay after the pointer left
-/// their corridor.
-const HOVER_GRACE_MS: Ms = 300.0;
-/// How long the buttons take to grow out of the drop and back.
-const MORPH_MS: f32 = 260.0;
-/// How the light trails the pointer, and the parallax (seconds).
-const LIGHT_TRAIL: f32 = 0.12;
-const PARALLAX_TRAIL: f32 = 0.2;
+/// Smooth look/view transition state (`exact <-> by-feature`,
+/// `strips <-> islands <-> building`).
+#[derive(Clone)]
+struct ViewTransition {
+    old_picture: Rc<PartsPicture>,
+    old_by_feature: bool,
+    began: Instant,
+}
 
 /// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
@@ -1139,6 +1162,9 @@ pub struct PartsState {
     /// by feature came in another one: it fades while the new one builds
     /// (`parts_looks::fading`).
     old_look: Option<Rc<PartsPicture>>,
+    /// Smooth matching-node transition across look/view switches
+    /// (`exact <-> by-feature`, `strips <-> islands <-> building`).
+    view_transition: Option<ViewTransition>,
     /// Where the camera is going; `camera_now` is where it is.
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
@@ -1159,6 +1185,9 @@ pub struct PartsState {
     /// What the pointer does to the buttons: on, down, up, and the ones
     /// that could not do their action.
     buttons: ButtonTracker<ActionKey>,
+    /// What the pointer does to non-button canvas items (blocks, bridges,
+    /// feature names, words, screenshots): shared hover/press/cannot feel.
+    items: ItemTracker<Target>,
     /// Where the tracker's clock starts.
     clock: Instant,
     /// A test holds the clock still and moves it by hand (`freeze_clock`).
@@ -1274,14 +1303,6 @@ pub struct PartsState {
     pub screen_warning: Option<String>,
 }
 
-/// How long a block takes to rise when it is lifted, and to land.
-pub const LIFT_LEN: Duration = Duration::from_millis(220);
-pub const LAND_LEN: Duration = Duration::from_millis(480);
-
-/// How long a hidden feature takes to sink, and the others to close up.
-pub const HIDE_LEN: Duration = Duration::from_millis(450);
-pub const CLOSE_LEN: Duration = Duration::from_millis(500);
-
 impl Default for PartsState {
     fn default() -> Self {
         Self::new()
@@ -1295,6 +1316,7 @@ impl PartsState {
             building: HashSet::new(),
             shown_since: Cell::new(None),
             old_look: None,
+            view_transition: None,
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
@@ -1304,6 +1326,7 @@ impl PartsState {
             hover_feature: None,
             press: None,
             buttons: ButtonTracker::new(),
+            items: ItemTracker::new(),
             clock: crate::clock::now(),
             frozen_ms: Cell::new(None),
             glass_state: RefCell::new(GlassSmooth::default()),
@@ -1361,6 +1384,7 @@ impl PartsState {
         self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
+        self.view_transition = None;
         self.camera = FIRST_CAMERA;
         self.glide = None;
         self.drag = None;
@@ -1368,6 +1392,7 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.buttons = ButtonTracker::new();
+        self.items = ItemTracker::new();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -1469,11 +1494,25 @@ impl PartsState {
             _ => (None, None),
         };
         if old_look.is_some() && look(&self.picture) != old_look {
-            self.shown_since.set(None);
-            self.old_look = old
+            self.old_look = None;
+            let old_pic = old
                 .filter(|(built_for, _)| built_for == root)
                 .map(|(_, picture)| picture);
+            // Smoothly glide matching items from the previous look when the
+            // picture by feature is showing; keep `shown_since` settled so
+            // nothing vanishes or rebuilds once `VIEW_TRANSITION_SECS` ends.
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old_pic.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
         }
+        self.items = ItemTracker::new();
         self.pointed = None;
         // A request that is gone ends its walk, and the tour with it.
         self.tour = self.tour && kept.is_some();
@@ -1531,9 +1570,37 @@ impl PartsState {
     /// their old places.
     pub fn features_changed(&mut self, root: &Path, picture: Option<PartsPicture>, closes: bool) {
         let old = self.picture(root);
+        let old_look = old
+            .as_ref()
+            .and_then(|p| p.features.as_ref())
+            .map(|f| f.look);
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        let new_look = self
+            .picture
+            .as_ref()
+            .and_then(|(_, p)| p.features.as_ref())
+            .map(|f| f.look);
         self.hiding = None;
-        self.closing = old.filter(|_| closes).map(|old| (old, crate::clock::now()));
+        self.closing = old
+            .as_ref()
+            .filter(|_| closes)
+            .map(|old| (old.clone(), crate::clock::now()));
+        if !closes && old_look.is_some() && new_look != old_look {
+            self.old_look = None;
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
+        } else if closes || crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
+        self.items = ItemTracker::new();
         self.pointed = None;
         self.keep_edit();
         let out = self.picture_out_of_date();
@@ -2052,7 +2119,9 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
-        let buttons = self.buttons.moving(self.now_ms());
+        let buttons = self.buttons.moving_for(self.now_ms(), reduce_motion);
+        let items = self.items.moving_for(self.now_ms(), reduce_motion);
+        let transition = self.transition_share(reduce_motion).is_some();
         let glass = self.glass_moves.get();
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
@@ -2083,6 +2152,8 @@ impl PartsState {
             || idle
             || press
             || buttons
+            || items
+            || transition
             || glass
             || step
             || tray
@@ -2167,6 +2238,24 @@ impl PartsState {
     // The picture by feature
     // -----------------------------------------------------------------
 
+    /// How far a look/view transition has progressed (`0.0..1.0`, eased),
+    /// or `None` when settled or under Motion: Less.
+    pub fn transition_share(&self, reduce_motion: bool) -> Option<(Rc<PartsPicture>, bool, f32)> {
+        if reduce_motion {
+            return None;
+        }
+        let tr = self.view_transition.as_ref()?;
+        let elapsed = crate::clock::since(tr.began).as_secs_f32();
+        if elapsed >= VIEW_TRANSITION_SECS {
+            return None;
+        }
+        Some((
+            tr.old_picture.clone(),
+            tr.old_by_feature,
+            ease_out_cubic((elapsed / VIEW_TRANSITION_SECS).clamp(0.0, 1.0)),
+        ))
+    }
+
     /// Shows the picture by feature. `false` when no agent explained the
     /// project.
     pub fn show_by_feature(&mut self) -> bool {
@@ -2179,6 +2268,17 @@ impl PartsState {
             return false;
         }
         let was_by_feature = self.by_feature == Some(true);
+        if !was_by_feature && self.has_begun() && !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: false,
+                    began: crate::clock::now(),
+                });
+            }
+        } else if crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -2427,11 +2527,47 @@ impl PartsState {
             self.lights_on = false;
             self.lights_since = None;
         }
+        if !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: by_feature,
+                    began: crate::clock::now(),
+                });
+            }
+        } else {
+            self.view_transition = None;
+        }
         self.by_feature = Some(!by_feature);
         if !by_feature {
             self.entered_by_feature = true;
         }
         true
+    }
+
+    /// `true` when feature `feature` (index in `Explained::features`) has a walk.
+    pub fn feature_has_walk(&self, feature: usize) -> bool {
+        self.picture
+            .as_ref()
+            .and_then(|(_, picture)| picture.features.as_ref())
+            .and_then(|features| features.walks.get(feature))
+            .is_some_and(|walk| !walk.stops.is_empty())
+    }
+
+    /// `true` when ground `g` on the picture by feature has a walk.
+    pub fn ground_has_walk(&self, g: usize) -> bool {
+        self.features()
+            .and_then(|f| f.scene.grounds.get(g)?.feature)
+            .is_some_and(|feature| self.feature_has_walk(feature))
+    }
+
+    /// The ground index `g` displaying feature `feature`, when shown.
+    pub fn feature_ground(&self, feature: usize) -> Option<usize> {
+        self.features()?
+            .scene
+            .grounds
+            .iter()
+            .position(|ground| ground.feature == Some(feature))
     }
 
     /// Walks feature `feature` (its place in `Explained::features`), from
@@ -2441,13 +2577,7 @@ impl PartsState {
         if !self.shows_by_feature() {
             return false;
         }
-        let walks = self
-            .picture
-            .as_ref()
-            .and_then(|(_, picture)| picture.features.as_ref())
-            .and_then(|features| features.walks.get(feature))
-            .is_some_and(|walk| !walk.stops.is_empty());
-        if !walks {
+        if !self.feature_has_walk(feature) {
             return false;
         }
         self.tour = false;
@@ -3166,6 +3296,24 @@ impl PartsState {
             buttons: self
                 .buttons
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            items: self
+                .items
+                .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            transition: self.transition_share(crate::platform::reduce_motion_enabled()),
+            walkless_grounds: self
+                .features()
+                .map(|f| {
+                    f.scene
+                        .grounds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(g, ground)| {
+                            let feature = ground.feature?;
+                            (!self.feature_has_walk(feature)).then_some(g)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             hover_feature,
             hover_morph,
             pointed_inert: self
@@ -3241,12 +3389,12 @@ impl PartsState {
                 t
             } else {
                 point(
-                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL),
-                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL),
+                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL_SECS),
+                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL_SECS),
                 )
             };
         }
-        st.presence += (want - st.presence) * k(LIGHT_TRAIL);
+        st.presence += (want - st.presence) * k(LIGHT_TRAIL_SECS);
         let aim = match target {
             Some(t) if !reduce => point(
                 -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
@@ -3255,8 +3403,8 @@ impl PartsState {
             _ => point(0.0, 0.0),
         };
         st.parallax = point(
-            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL),
-            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL),
+            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL_SECS),
+            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
         let moving = !reduce
             && ((st.presence - want).abs() > 0.01
@@ -3321,15 +3469,13 @@ impl PartsState {
         let now = self.now_ms();
         let mut st = self.morph_state.borrow_mut();
         let value = |st: &MorphState| -> f32 {
-            let x = ((now - st.since) as f32 / MORPH_MS).max(0.0);
+            let x = ((now - st.since) as f32 / SINK_OUT_MS).max(0.0);
             if st.entering {
                 if x >= 1.0 {
                     1.0
                 } else {
-                    // A spring: it goes a little past 1 once, then settles.
-                    st.from
-                        + (1.0 - st.from)
-                            * (1.0 - (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x))
+                    // Shared spring settle: goes a little past 1 once, then settles.
+                    st.from + (1.0 - st.from) * (1.0 - spring_settle(x))
                 }
             } else {
                 st.from * (1.0 - ease_out_cubic(x))
@@ -3359,8 +3505,8 @@ impl PartsState {
         } else {
             0.0
         };
-        let settled_in = st.entering && (now - st.since) as f32 >= MORPH_MS;
-        let settled_out = !st.entering && (now - st.since) as f32 >= MORPH_MS;
+        let settled_in = st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
+        let settled_out = !st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
         if settled_out {
             st.feature = None;
         }
@@ -3408,6 +3554,23 @@ impl PartsState {
     pub fn button_cannot(&mut self, key: ActionKey) {
         let now = self.now_ms();
         self.buttons.cannot_do(key, now);
+    }
+
+    /// A canvas item (such as a walkless feature name or dead bridge) could
+    /// not answer its click: it shakes and dims with the shared cannot curve.
+    pub fn item_cannot(&mut self, target: Target) {
+        let now = self.now_ms();
+        self.items.cannot_do(target, now);
+    }
+
+    /// The current hover/press/cannot beat for a canvas item, for tests.
+    #[cfg(test)]
+    pub fn item_beat(&self, target: Target) -> ItemBeat {
+        self.items.beat(
+            target,
+            self.now_ms(),
+            crate::platform::reduce_motion_enabled(),
+        )
     }
 
     /// `true` while the pointer is on something a click does something
@@ -3644,6 +3807,12 @@ impl PartsState {
         let cannot = self.memo.borrow().cannot.clone();
         self.buttons
             .mouse_down(over, now, |key| !cannot.contains(&key));
+        // Non-button clickable items (blocks, bridges, feature names,
+        // screenshots) also press down using the same shared tracker.
+        let item_over = self
+            .pressed_on
+            .filter(|t| !matches!(t, Target::Key(_)) && self.click_answers(*t));
+        self.items.mouse_down(item_over, now, |_| true);
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -3684,10 +3853,20 @@ impl PartsState {
             };
             let now = self.now_ms();
             let rm = crate::platform::reduce_motion_enabled();
-            // Pointing at a button, or leaving it, starts its light.
+            // Pointing at a button or canvas item, or leaving it, starts its light.
             let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
+            let item_over = under.filter(|t| {
+                !matches!(t, Target::Key(_))
+                    && (self.click_answers(*t) || matches!(t, Target::Word(_)))
+            });
+            let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
             // The light and the parallax follow the pointer.
-            return changed || lights || self.buttons.moving(now) || !rm;
+            return changed
+                || lights
+                || item_lights
+                || self.buttons.moving_for(now, rm)
+                || self.items.moving_for(now, rm)
+                || !rm;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -3697,6 +3876,7 @@ impl PartsState {
             return false;
         }
         // The hand takes over from a move under way.
+        self.items.cancel_press(self.now_ms());
         self.camera = self.camera_now();
         self.glide = None;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
@@ -3722,7 +3902,10 @@ impl PartsState {
         let now = self.now_ms();
         let rm = crate::platform::reduce_motion_enabled();
         self.buttons.pointer_moved(None, now, rm);
-        self.pointed.take().is_some() || self.buttons.moving(now)
+        self.items.pointer_moved(None, now, rm);
+        self.pointed.take().is_some()
+            || self.buttons.moving_for(now, rm)
+            || self.items.moving_for(now, rm)
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
@@ -3731,6 +3914,10 @@ impl PartsState {
         }
         let (over, now) = (self.button_at(position), self.now_ms());
         self.buttons.mouse_up(over, now);
+        let item_over = self
+            .target_at(position)
+            .filter(|t| !matches!(t, Target::Key(_)));
+        self.items.mouse_up(item_over, now);
         match self.drag.take() {
             Some((_, _, false)) => PartsClick::Target(self.pressed_on.take()),
             _ => {
