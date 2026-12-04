@@ -147,7 +147,7 @@ pub fn icon_path_for_file(path: &str) -> Option<&'static str> {
         Some("html" | "htm") => Some(ICON_HTML5),
         Some("css" | "scss") => Some(ICON_CSS),
         Some("rs") => Some(ICON_RUST),
-        Some("py" | "pyi") => Some(ICON_PYTHON),
+        Some("py" | "pyi" | "ipynb") => Some(ICON_PYTHON),
         Some("sh" | "bash" | "zsh") => Some(ICON_GNUBASH),
         _ => None,
     }
@@ -342,7 +342,8 @@ mod tests {
             Some(Lang::JavaScript) => Some(Lang::Python),
             Some(Lang::Python) => Some(Lang::Rust),
             Some(Lang::Rust) => Some(Lang::Go),
-            Some(Lang::Go) => None,
+            Some(Lang::Go) => Some(Lang::Notebook),
+            Some(Lang::Notebook) => None,
         }
     }
 
@@ -350,7 +351,7 @@ mod tests {
     fn every_language_the_scan_knows_has_an_icon_file() {
         // Every file ending the scan reads as code of a language it knows.
         let endings = [
-            "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go",
+            "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "py", "ipynb", "rs", "go",
         ];
         let mut with_icon: Vec<Lang> = Vec::new();
         for ending in endings {
@@ -388,6 +389,6 @@ mod tests {
             count += 1;
             lang = next_language(lang);
         }
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 }
