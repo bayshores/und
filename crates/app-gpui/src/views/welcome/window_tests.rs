@@ -5973,10 +5973,21 @@ fn lights_on_keyboard_flow_refusal_save_and_clipboard(cx: &mut TestAppContext) {
         .and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some(expected_paragraph.as_str()));
 
-    // `L` returns to B3, where the changing 4th button `ActionKey::Lights`
-    // ("Show what I understand") now appears.
+    // `L` returns to B3. On a web app with no screenshot yet, the changing 4th
+    // button is `ActionKey::AddScreen` (`S`); once a screenshot exists it flips
+    // to `ActionKey::Lights` (`L`, "Show what I understand"). Both keys always work.
     cx.simulate_keystrokes("l");
     wait_for(&window, cx, "L returns to B3", |w| !w.parts.shows_lights());
+    button_place(&window, cx, ActionKey::AddScreen);
+    let png = sample_png_bytes([140, 192, 250]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "screenshot saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
     button_place(&window, cx, ActionKey::Lights);
 
     // `L` re-opens lights-on and `Esc` returns to B3.
@@ -6047,12 +6058,24 @@ fn lights_on_clickable_buttons_match_keyboard_flow(cx: &mut TestAppContext) {
         .and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some(expected.as_str()));
 
-    // Click `HideLights` to return to B3, then click B3's 4th button `Lights`
-    // ("Show what I understand") to come back to C2.
+    // Click `HideLights` to return to B3. Once a screenshot exists on this web
+    // app, B3's changing 4th button flips from `AddScreen` to `Lights`
+    // ("Show what I understand"), and clicking it returns to C2.
     let hide_btn = button_place(&window, cx, ActionKey::HideLights);
     cx.simulate_click(hide_btn, Modifiers::none());
     wait_for(&window, cx, "click HideLights returns to B3", |w| {
         !w.parts.shows_lights()
+    });
+    button_place(&window, cx, ActionKey::AddScreen);
+    let png = sample_png_bytes([166, 180, 220]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png, cx));
+    });
+    let keep_screen_btn = button_place(&window, cx, ActionKey::KeepScreen);
+    cx.simulate_click(keep_screen_btn, Modifiers::none());
+    wait_for(&window, cx, "screenshot saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
     });
     let lights_btn = button_place(&window, cx, ActionKey::Lights);
     cx.simulate_click(lights_btn, Modifiers::none());
@@ -6179,4 +6202,546 @@ fn lights_on_dims_after_code_change_and_keeps_sentence_out_of_agent_tasks(cx: &m
         note_text.contains("changed since you understood it"),
         "expected dimmed note text, got {note_text:?}"
     );
+}
+
+/// Synthesizes valid PNG bytes for headless screenshot tests (#285).
+fn sample_png_bytes(accent: [u8; 3]) -> Vec<u8> {
+    let (w, h) = (96u32, 64u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let color = if y < 12 {
+                [28, 31, 40, 255]
+            } else if y > 40 && x > 56 && x < 86 && y < 56 {
+                [accent[0], accent[1], accent[2], 255]
+            } else {
+                [230, 234, 240, 255]
+            };
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&color);
+        }
+    }
+    crate::canvas::screens::ScreenImage::from_rgba(w, h, rgba)
+        .expect("synthesized PNG decodes")
+        .png_bytes()
+        .to_vec()
+}
+
+/// Window coordinates of a `Target` hit from the last painted picture.
+fn target_place(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    target: crate::canvas::parts_frame::Target,
+) -> gpui::Point<gpui::Pixels> {
+    wait_for(window, cx, "target hit is drawn", |w| {
+        w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == target)
+    });
+    window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("the picture was painted");
+        let hit = memo
+            .hits
+            .iter()
+            .find(|hit| hit.target == target)
+            .unwrap_or_else(|| panic!("target {target:?} not in hits"));
+        gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        )
+    })
+}
+
+/// Finds a clickable screen point inside a block on the painted picture.
+fn block_point(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    block: und_core::layout_parts::BlockRef,
+) -> gpui::Point<gpui::Pixels> {
+    use crate::canvas::parts_frame::Target;
+    let found = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin?;
+        let (width, height) = memo.room?;
+        for y in (0..height as i32).step_by(6) {
+            for x in (0..width as i32).step_by(6) {
+                let pt = gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                if w.parts.target_at(pt) == Some(Target::Block(block)) {
+                    return Some(pt);
+                }
+            }
+        }
+        None
+    });
+    found.unwrap_or_else(|| panic!("block {block:?} not clickable on canvas"))
+}
+
+/// Board B7 (#285): chosen file path (injected without opening an OS dialog) ->
+/// suggested block highlighted -> arrows and block click move the suggestion ->
+/// Enter keeps and stores the screenshot (`Source::Person`), renders it on the
+/// picture, and updates B3's changing 4th button. Also verifies exact-picture
+/// suggestion (`words.start`).
+#[gpui::test]
+fn add_screenshot_choose_path_arrows_click_keep_and_exact_suggestion(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-choose");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let img_path = project.root.join("chosen-screen.png");
+    std::fs::write(&img_path, sample_png_bytes([140, 192, 250])).unwrap();
+
+    // B3 starts with "Add a screenshot" (`S`) as its changing 4th button.
+    let add_btn = button_place(&window, cx, ActionKey::AddScreen);
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(img_path.clone());
+    });
+    cx.simulate_click(add_btn, Modifiers::none());
+    wait_for(&window, cx, "point-at-code mode starts", |w| {
+        w.parts.pending_screen.is_some()
+    });
+
+    // Suggested block is the first web-app stop of the lead feature (`start`).
+    let first_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(first_fn, "start");
+    button_place(&window, cx, ActionKey::KeepScreen);
+    button_place(&window, cx, ActionKey::CancelScreen);
+
+    // Arrow keys move the suggestion away and back.
+    cx.simulate_keystrokes("right");
+    step(cx);
+    let second_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_ne!(
+        second_fn, first_fn,
+        "right arrow must move to another block"
+    );
+    cx.simulate_keystrokes("left");
+    step(cx);
+    let back_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(back_fn, first_fn, "left arrow returns to first suggestion");
+
+    // Clicking another candidate block moves the suggestion directly to it.
+    let target_cand = window.read_with(cx, |w, _| {
+        let pending = w.parts.pending_screen.as_ref().unwrap();
+        pending
+            .candidates
+            .iter()
+            .find(|c| c.function_name != "start")
+            .cloned()
+            .expect("second candidate block")
+    });
+    let pt = block_point(&window, cx, target_cand.block);
+    cx.simulate_click(pt, Modifiers::none());
+    step(cx);
+    let clicked_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_id
+            .clone()
+    });
+    assert_eq!(clicked_fn, target_cand.function_id);
+
+    // Pressing Enter stores the screenshot via #275 and renders it on the picture.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "screenshot stored and rendered", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].function, target_cand.function_id);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    let screen_id = stored[0].id;
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Image {
+            what: Thing::Screen(id),
+            ..
+        } if *id == screen_id
+    )));
+    // Once a screenshot exists, B3 drops the "Add a screenshot" 4th button.
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::AddScreen))
+    }));
+
+    // Switch to the exact picture (`E`), press `S` with an injected path ->
+    // suggests the exact picture's starting block (`start`).
+    cx.simulate_keystrokes("e");
+    wait_for(&window, cx, "exact picture shows", |w| {
+        !w.parts.shows_by_feature()
+    });
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(img_path.clone());
+    });
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "S opens point-at-code on exact picture", |w| {
+        w.parts.pending_screen.is_some()
+    });
+    let exact_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(exact_fn, "start");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels exact pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+}
+
+/// Board B7 (#285): Cmd/Ctrl-V pastes clipboard image bytes into point-at-code
+/// mode, and clicking the glass `Keep` button stores and renders it.
+#[gpui::test]
+fn add_screenshot_paste_image_bytes_and_keep(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-paste");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let png = sample_png_bytes([125, 207, 232]);
+    let img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&img));
+    });
+    cx.simulate_keystrokes("secondary-v");
+    wait_for(&window, cx, "paste enters point-at-code mode", |w| {
+        w.parts.pending_screen.is_some()
+    });
+
+    let keep_btn = button_place(&window, cx, ActionKey::KeepScreen);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    wait_for(&window, cx, "pasted screenshot kept and rendered", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Image {
+            what: Thing::Screen(_),
+            ..
+        }
+    )));
+}
+
+/// Board B7 (#285): dropping an image file onto an open project enters
+/// point-at-code mode and stores the screenshot on Keep, while dropping a
+/// folder still scans that folder instead.
+#[gpui::test]
+fn add_screenshot_drop_image_stores_while_drop_folder_scans(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-drop");
+    let other = SampleProject::web_app_and_server("b7-drop-other");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let dropped_png = project.root.join("dropped.png");
+    std::fs::write(&dropped_png, sample_png_bytes([92, 196, 138])).unwrap();
+
+    window.update(cx, |w, cx| {
+        w.handle_dropped_path(dropped_png.clone(), cx);
+    });
+    wait_for(&window, cx, "dropped image enters point-at-code", |w| {
+        w.parts.pending_screen.is_some() && w.scanning.is_none()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "dropped image stored", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    // Dropping a folder still opens and scans that project folder.
+    let other_root = other.root.canonicalize().unwrap_or(other.root.clone());
+    window.update(cx, |w, cx| {
+        w.handle_dropped_path(other.root.clone(), cx);
+    });
+    wait_for(&window, cx, "dropped folder opens new project", |w| {
+        w.project.as_ref().is_some_and(|p| p.root == other_root) && w.parts.pending_screen.is_none()
+    });
+}
+
+/// Board B7 (#285): Esc and clicking `Cancel` discard the pending screenshot
+/// without storing anything in the database or on the shelf.
+#[gpui::test]
+fn add_screenshot_escape_and_cancel_store_nothing(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cancel");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let img_path = project.root.join("discard.png");
+    std::fs::write(&img_path, sample_png_bytes([217, 186, 146])).unwrap();
+
+    // Esc discards without writing.
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_path(img_path.clone(), cx));
+    });
+    wait_for(&window, cx, "pending active", |w| {
+        w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+
+    // Clicking glass `Cancel` discards without writing.
+    let bytes = sample_png_bytes([217, 186, 146]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(bytes, cx));
+    });
+    let cancel_btn = button_place(&window, cx, ActionKey::CancelScreen);
+    cx.simulate_click(cancel_btn, Modifiers::none());
+    wait_for(&window, cx, "Cancel discards pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+    assert!(window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.is_empty())
+    }));
+}
+
+/// Board B7 (#285): refused images (corrupt bytes, SVG file) show #275's
+/// `NotAdded.sentence` in warning color next to the row without storing, and
+/// foreign maps refuse cleanly and hide the add-screenshot button.
+#[gpui::test]
+fn add_screenshot_refused_images_and_foreign_map_show_warning(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, PartsColors, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-refused");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // 1. Corrupt PNG bytes -> Keep refuses with NotAdded.sentence in warning color.
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(b"\x89PNG\r\n\x1a\nnot-valid-png".to_vec(), cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "corrupt image shows warning", |w| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    });
+    let warning_msg = window.read_with(cx, |w, _| w.parts.screen_warning.clone().unwrap());
+    assert!(
+        warning_msg.contains("could not read the image"),
+        "expected NotAdded sentence, got {warning_msg:?}"
+    );
+    let colors = PartsColors::of(&ThemeTokens::static_noir());
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    let warn_texts: Vec<_> = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                color,
+                what: Thing::ScreenWarning,
+                ..
+            } => Some((text.as_str(), *color)),
+            _ => None,
+        })
+        .collect();
+    assert!(!warn_texts.is_empty());
+    for (_, color) in &warn_texts {
+        assert_eq!(gpui::Hsla { a: 1.0, ..*color }, colors.warning);
+    }
+
+    // 2. SVG file -> Keep refuses with NotAdded.sentence without storing.
+    let svg_path = project.root.join("diagram.svg");
+    std::fs::write(
+        &svg_path,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .unwrap();
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_path(svg_path.clone(), cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "SVG file shows warning", |w| {
+        w.parts.pending_screen.is_none()
+            && w.parts
+                .screen_warning
+                .as_deref()
+                .is_some_and(|s| s.contains("not a PNG, JPEG or WebP"))
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+
+    // 3. Foreign map hides the AddScreen button and refuses cleanly.
+    window.update(cx, |w, cx| {
+        w.parts.screen_warning = None;
+        let root = w.project.as_ref().unwrap().root.clone();
+        if let Some(proj) = w.project.as_mut() {
+            proj.foreign = true;
+        }
+        if let Some(pic) = w.parts.picture(&root) {
+            let mut foreign_pic = (*pic).clone();
+            foreign_pic.foreign = true;
+            w.parts.features_changed(&root, Some(foreign_pic), false);
+        }
+        cx.notify();
+    });
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::AddScreen))
+    }));
+    cx.simulate_keystrokes("s");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    }));
+}
+
+/// Board B7 (#285): selecting an existing screenshot (by click or keyboard) and
+/// clicking glass `Remove` or pressing `Delete` removes it from store & picture.
+#[gpui::test]
+fn select_screenshot_and_remove_by_button_and_delete_key(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-remove");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Add two screenshots on two different blocks.
+    let png1 = sample_png_bytes([140, 192, 250]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png1, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "first screenshot added", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let png2 = sample_png_bytes([92, 196, 138]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png2, cx));
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "second screenshot added", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 2)
+    });
+
+    let (id1, id2) = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        let pic = w.parts.picture(root).unwrap();
+        (pic.screens[0].id, pic.screens[1].id)
+    });
+
+    // 1. Click screenshot 1 -> glass `Remove` button appears -> click `Remove`.
+    let screen1_pt = target_place(&window, cx, Target::Screen(id1));
+    cx.simulate_click(screen1_pt, Modifiers::none());
+    wait_for(&window, cx, "screenshot 1 selected", |w| {
+        w.parts.selected_screen_id() == Some(id1)
+    });
+    let remove_btn = button_place(&window, cx, ActionKey::RemoveScreen);
+    cx.simulate_click(remove_btn, Modifiers::none());
+    wait_for(&window, cx, "screenshot 1 removed", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .is_some_and(|p| p.screens.len() == 1 && p.screens[0].id == id2)
+    });
+
+    // 2. Select screenshot 2 with keyboard alone (`right`) and press `Delete`.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "screenshot 2 selected by keyboard", |w| {
+        w.parts.selected_screen_id() == Some(id2)
+    });
+    cx.simulate_keystrokes("delete");
+    wait_for(&window, cx, "screenshot 2 removed by Delete key", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.is_empty())
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+    // With 0 screenshots again, B3's changing 4th button returns to "Add a screenshot".
+    button_place(&window, cx, ActionKey::AddScreen);
 }

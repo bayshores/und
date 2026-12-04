@@ -68,6 +68,22 @@ pub struct PartsPicture {
     /// Screenshots standing in the picture (board B7), loaded from the
     /// person's shelf when this map is theirs.
     pub screens: Vec<crate::canvas::screens::LoadedScreen>,
+    /// True when the project has a web, phone, or desktop app part.
+    pub has_app: bool,
+}
+
+/// True when the project holds a web, phone, or desktop app part (where B3's
+/// changing fourth button prioritizes `S` "Add a screenshot" until a
+/// screenshot exists).
+fn has_app(index: &GraphIndex) -> bool {
+    index.parts().iter().any(|part| {
+        matches!(
+            part.kind,
+            und_core::parts::PartKind::WebApp
+                | und_core::parts::PartKind::PhoneApp
+                | und_core::parts::PartKind::DesktopApp
+        )
+    })
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -235,6 +251,7 @@ impl PartsPicture {
             foreign: false,
             from_folder: None,
             screens: Vec::new(),
+            has_app: has_app(index),
         })
     }
 
@@ -258,6 +275,7 @@ impl PartsPicture {
             foreign: false,
             from_folder: None,
             screens: Vec::new(),
+            has_app: has_app(index),
         })
     }
 
@@ -277,6 +295,7 @@ impl PartsPicture {
             foreign: self.foreign,
             from_folder: self.from_folder.clone(),
             screens: self.screens.clone(),
+            has_app: self.has_app,
         })
     }
 
@@ -310,7 +329,7 @@ impl PartsPicture {
         project: &str,
         root: &Path,
     ) -> Option<Self> {
-        let shelf = und_core::screens::Shelf::person().ok();
+        let shelf = crate::canvas::screens::app_shelf();
         Self::from_store_with_shelf(index, store, project, root, shelf.as_ref())
     }
 
@@ -358,8 +377,7 @@ impl PartsPicture {
         let requests = requests_in_store(index, store).ok()?;
         let explained = store.explained().ok()??;
         let features = FeaturePicture::of(index, &requests, &explained, project, Some(root))?;
-        let screens = und_core::screens::Shelf::person()
-            .ok()
+        let screens = crate::canvas::screens::app_shelf()
             .map(|shelf| crate::canvas::screens::load_screens(index, store, &shelf))
             .unwrap_or_default();
         Some(Self {
@@ -372,6 +390,7 @@ impl PartsPicture {
             foreign: !store.is_mine(),
             from_folder: store.made_for_folder().map(str::to_string),
             screens,
+            has_app: has_app(index),
         })
     }
 
@@ -544,6 +563,10 @@ pub struct ModeNow {
     pub lights: Option<Rc<LightsCache>>,
     /// At the last stop of a feature's walk: the inline typed explanation.
     pub walk_explain: Option<WalkExplain>,
+    /// Point-at-code state while adding a screenshot (#285).
+    pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Warning sentence shown next to the action row when a screenshot is refused (#285).
+    pub screen_warning: Option<String>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -764,6 +787,12 @@ impl ModeNow {
                     })
                 }),
             screens: &picture.screens,
+            has_app: picture.has_app,
+            pending_screen: self
+                .pending_screen
+                .as_ref()
+                .and_then(|pending| pending.as_view()),
+            screen_warning: self.screen_warning.as_deref(),
         }
     }
 
@@ -906,6 +935,11 @@ fn chosen_again(
             let now = words.tags.iter().position(|t| t == tag)?;
             (now < scene.bridges.len()).then_some(Target::Bridge(now))
         }
+        Target::Screen(id) => after
+            .screens
+            .iter()
+            .any(|s| s.id == id)
+            .then_some(Target::Screen(id)),
         _ => None,
     }
 }
@@ -1196,6 +1230,11 @@ pub struct PartsState {
     pub lights: Option<Rc<LightsCache>>,
     /// The person's own words typed at the last stop of a feature's walk.
     pub walk_explain: WalkExplain,
+    /// Point-at-code state while adding a screenshot (#285).
+    pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Plain sentence shown in warning color next to the row when a screenshot
+    /// was refused (#275, #285).
+    pub screen_warning: Option<String>,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -1266,6 +1305,8 @@ impl PartsState {
             lights_since: None,
             lights: None,
             walk_explain: WalkExplain::default(),
+            pending_screen: None,
+            screen_warning: None,
         }
     }
 
@@ -1308,6 +1349,8 @@ impl PartsState {
         self.landed = None;
         self.carry_pictures.clear();
         self.fresh_asked = false;
+        self.pending_screen = None;
+        self.screen_warning = None;
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
         self.entered_by_feature = self.by_feature == Some(true);
@@ -1416,6 +1459,8 @@ impl PartsState {
             self.walk_explain = WalkExplain::default();
         }
         self.fresh_asked = false;
+        self.pending_screen = None;
+        self.screen_warning = None;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
         // another block may stand there now.
@@ -1501,6 +1546,7 @@ impl PartsState {
             || self.found.is_some()
             || self.active_out_of_date().is_some()
             || self.lights_on
+            || self.pending_screen.is_some()
         {
             return Answer::Pass;
         }
@@ -1740,6 +1786,127 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
+        self.pending_screen = None;
+        self.screen_warning = None;
+        true
+    }
+
+    /// Replaces the loaded screenshots on the open project's picture in place
+    /// without resetting camera or feature-view state.
+    pub fn set_screens(&mut self, root: &Path, screens: Vec<crate::canvas::screens::LoadedScreen>) {
+        let Some((built_for, picture)) = self.picture.as_ref() else {
+            return;
+        };
+        if built_for != root {
+            return;
+        }
+        let mut updated = (**picture).clone();
+        updated.screens = screens;
+        if let Some(Target::Screen(id)) = self.selected {
+            if !updated.screens.iter().any(|s| s.id == id) {
+                self.selected = None;
+            }
+        }
+        self.press = None;
+        self.picture = Some((built_for.clone(), Rc::new(updated)));
+    }
+
+    /// Enters point-at-code mode for a chosen, pasted, or dropped screenshot (#285).
+    pub fn begin_pending_screen(&mut self, pending: crate::canvas::screens::PendingScreen) {
+        self.selected = None;
+        self.pointed = None;
+        self.press = None;
+        self.edit = Default::default();
+        self.block_code = None;
+        self.found = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.screen_warning = None;
+        self.pending_screen = Some(pending);
+    }
+
+    /// Cancels point-at-code mode without writing anything.
+    pub fn cancel_pending_screen(&mut self) -> bool {
+        self.pending_screen.take().is_some()
+    }
+
+    /// Moves the suggested block in point-at-code mode by `by` (+1 or -1).
+    pub fn step_pending_screen(&mut self, by: isize) -> bool {
+        let Some(pending) = self.pending_screen.as_mut() else {
+            return false;
+        };
+        let len = pending.candidates.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = (pending.chosen as isize + by).rem_euclid(len as isize) as usize;
+        pending.chosen = next;
+        true
+    }
+
+    /// Moves the suggested block in point-at-code mode directly to `block` on click.
+    pub fn select_pending_block(&mut self, block: BlockRef) -> bool {
+        let Some(pending) = self.pending_screen.as_mut() else {
+            return false;
+        };
+        let Some(idx) = pending.candidates.iter().position(|c| c.block == block) else {
+            return false;
+        };
+        pending.chosen = idx;
+        true
+    }
+
+    /// The id of the currently selected screenshot, if one is selected and
+    /// present on the active picture.
+    pub fn selected_screen_id(&self) -> Option<i64> {
+        let Target::Screen(id) = self.selected? else {
+            return None;
+        };
+        let (_, picture) = self.picture.as_ref()?;
+        picture.screens.iter().any(|s| s.id == id).then_some(id)
+    }
+
+    /// Active screenshot ids on the current scene, in deterministic order.
+    pub fn active_screen_ids(&self) -> Vec<i64> {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return Vec::new();
+        };
+        if picture.screens.is_empty() {
+            return Vec::new();
+        }
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        crate::canvas::screens::active_screens(scene, &picture.screens)
+            .into_iter()
+            .map(|(s, _)| s.id)
+            .collect()
+    }
+
+    /// Moves keyboard selection across active screenshots (`+1` or `-1`).
+    pub fn select_screen_step(&mut self, by: isize) -> bool {
+        let ids = self.active_screen_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let next_idx = match self.selected {
+            Some(Target::Screen(id)) => match ids.iter().position(|&x| x == id) {
+                Some(idx) if ids.len() > 1 => {
+                    (idx as isize + by).rem_euclid(ids.len() as isize) as usize
+                }
+                Some(_) => return false,
+                None => 0,
+            },
+            _ => {
+                if by < 0 {
+                    ids.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.selected = Some(Target::Screen(ids[next_idx]));
         true
     }
 
@@ -1877,6 +2044,8 @@ impl PartsState {
         // A block's code makes room for the walk's.
         self.block_code = None;
         self.tray_left = None;
+        self.pending_screen = None;
+        self.screen_warning = None;
         if self.follow.is_none() {
             self.start_reframe();
         }
@@ -2069,6 +2238,8 @@ impl PartsState {
             self.pointed = None;
             self.found = None;
             self.block_code = None;
+            self.pending_screen = None;
+            self.screen_warning = None;
             self.lights_on = true;
             self.lights_since = Some(crate::clock::now());
             true
@@ -2148,6 +2319,8 @@ impl PartsState {
         self.selected = None;
         self.pointed = None;
         self.walk_explain = WalkExplain::default();
+        self.pending_screen = None;
+        self.screen_warning = None;
         if by_feature {
             self.lights_on = false;
             self.lights_since = None;
@@ -2235,7 +2408,11 @@ impl PartsState {
                 }
                 Some(match key {
                     "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "s" => FeatureKey::Press(ActionKey::AddScreen),
                     "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
+                    "delete" | "backspace" if self.selected_screen_id().is_some() => {
+                        FeatureKey::Press(ActionKey::RemoveScreen)
+                    }
                     "e" if self
                         .picture
                         .as_ref()
@@ -2250,6 +2427,11 @@ impl PartsState {
                             Some(feature) => FeatureKey::Walk(feature),
                             None => FeatureKey::Nothing,
                         }
+                    }
+                    "left" | "right" | "up" | "down"
+                        if self.edit.selected.is_none() && !self.active_screen_ids().is_empty() =>
+                    {
+                        return None;
                     }
                     "r" | "q" | "b" => return None,
                     _ => FeatureKey::Nothing,
@@ -2870,6 +3052,8 @@ impl PartsState {
             walk_explain: self
                 .at_feature_last_stop()
                 .then(|| self.walk_explain.clone()),
+            pending_screen: self.pending_screen.clone(),
+            screen_warning: self.screen_warning.clone(),
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
@@ -3107,13 +3291,20 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if let Some(pending) = &self.pending_screen {
+            return match target {
+                Target::Key(_) => true,
+                Target::Block(block) => pending.candidates.iter().any(|c| c.block == block),
+                _ => false,
+            };
+        }
         let by_feature = self.shows_by_feature() && self.follow.is_none();
         if self.shows_lights() {
             return matches!(target, Target::Key(_) | Target::Feature(_));
         }
         match target {
-            Target::Key(_) => true,
-            Target::Word(_) | Target::Screen(_) => false,
+            Target::Key(_) | Target::Screen(_) => true,
+            Target::Word(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
                 .picture
@@ -4282,7 +4473,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact picture Make it yours"
+            "How it works Exact picture Make it yours Add a screenshot"
         );
         assert!(frame
             .ops
