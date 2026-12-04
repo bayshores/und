@@ -1713,6 +1713,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    /// Stored content hash of one source file from the last scan, if any.
+    pub fn file_hash(&self, path: &str) -> Result<Option<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT hash FROM files WHERE path = ?1")?;
+        let mut rows = statement.query(params![path])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
     /// File path -> its AI-written description. Only descriptions written
     /// for the file as it is now: a changed file has none.
     pub fn summaries(&self) -> Result<HashMap<String, String>> {
