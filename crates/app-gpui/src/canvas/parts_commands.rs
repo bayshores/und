@@ -9,12 +9,14 @@
 //! The boxes are laid out by `und_core::layout_commands` and drawn by
 //! `parts_frame.rs`, like the web app picture.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use gpui::{point, size, Bounds, FontWeight};
 use und_core::commands::Commands;
 use und_core::layout_commands::drawn_commands;
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene};
+use und_core::model::{CommandHandler, FileFacts};
 use und_core::view::GraphIndex;
 
 use crate::canvas::draw::shape::Pt;
@@ -78,6 +80,80 @@ pub struct OddNote {
     pub file: String,
     /// Where its code is in that file; `block` is the file's block.
     pub spot: CodeSpot,
+}
+
+/// The file path and line range shown in the code tray when a command block
+/// or sign is clicked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandCodeSpan {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: Option<u32>,
+}
+
+/// The file and line range of each drawn command on `page`, by slab of the
+/// tool's ground.
+///
+/// A command whose handler is written inline inside a shared dispatcher
+/// (`match` arm, closure, or top-level registration) resolves to that inline
+/// handler's own `first_line..=last_line` instead of the enclosing function
+/// or file. A command whose handler points at a specific line inside a
+/// larger node starts at `command.handler.line`. A command with its own
+/// handler function gets that function's `start_line..=end_line`.
+pub fn command_code_spans(
+    index: &GraphIndex,
+    commands: &Commands,
+    facts: &[(String, FileFacts)],
+    page: usize,
+) -> Vec<Option<CommandCodeSpan>> {
+    let nodes = index.nodes();
+    let defined = und_core::commands::by_file(facts);
+    let mut inline_ends: HashMap<(&str, &str, u32), u32> = HashMap::new();
+    for (path, file_cmds) in &defined {
+        for cmd in &file_cmds.commands {
+            if let CommandHandler::Inline {
+                first_line,
+                last_line,
+                ..
+            } = cmd.handler
+            {
+                inline_ends.insert((path.as_str(), cmd.name.as_str(), first_line), last_line);
+            }
+        }
+    }
+    drawn_commands(commands, page)
+        .into_iter()
+        .map(|number| {
+            let command = &commands.commands[number];
+            let handler_node = command.handler.function.unwrap_or(command.handler.file);
+            let node = nodes.get(handler_node)?;
+            let path = nodes
+                .get(command.handler.file)
+                .map(|file| file.path.clone().unwrap_or_else(|| file.id.clone()))
+                .or_else(|| node.path.clone())?;
+            if let Some(&end_line) =
+                inline_ends.get(&(path.as_str(), command.name.as_str(), command.handler.line))
+            {
+                let start_line = command.handler.line.max(1);
+                return Some(CommandCodeSpan {
+                    path,
+                    start_line,
+                    end_line: Some(end_line.max(start_line)),
+                });
+            }
+            let node_start = node.start_line.unwrap_or(1).max(1);
+            let start_line = if command.handler.line > node_start {
+                command.handler.line
+            } else {
+                node_start
+            };
+            Some(CommandCodeSpan {
+                path,
+                start_line,
+                end_line: node.end_line.map(|end| end.max(start_line)),
+            })
+        })
+        .collect()
 }
 
 impl CommandWords {
@@ -269,19 +345,16 @@ pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> Par
 }
 
 /// The white signs of the commands, each on a post above the far end of
-/// its block. Returns where they stand, for the clicks.
-/// `shown` says how far the sign of each slab has come in (0 to 1): it
-/// comes in with its block.
+/// its block, at `places` (from `sign_places`). Returns where they stand,
+/// for the clicks. `shown` says how far the sign of each slab has come in
+/// (0 to 1): it comes in with its block.
 pub fn sign_ops(
     ops: &mut Vec<DrawOp>,
-    scene: &PartsScene,
-    view: &FrameView,
+    places: Vec<Option<SignPlace>>,
     words: &CommandWords,
-    measure: &dyn Measure,
     colors: &PartsColors,
     shown: &dyn Fn(usize) -> f32,
 ) -> Vec<Option<SignPlace>> {
-    let places = sign_places(scene, view, words, measure);
     let mut posts = ops.len();
     for (slab, text) in words.signs.iter().enumerate() {
         let alpha = shown(slab);
@@ -347,6 +420,15 @@ pub struct SignPlace {
     pub foot: Pt,
     /// Where the post meets the sign.
     pub top: Pt,
+}
+
+impl SignPlace {
+    /// The same sign reaching to the other side of its post.
+    pub fn mirrored(self) -> SignPlace {
+        let mut bounds = self.bounds;
+        bounds.origin.x = 2.0 * self.top.x - bounds.origin.x - bounds.size.width;
+        SignPlace { bounds, ..self }
+    }
 }
 
 /// Where the sign of each command stands, by slab of the tool's ground.

@@ -183,62 +183,82 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     let on_restart = Rc::clone(&actions.on_restart);
     let on_open_map = Rc::clone(&actions.on_open_in_map);
 
-    let footer = if answered {
-        actions_row()
-            .child(
-                main_pill(
-                    "quiz-next-question-btn",
-                    if is_last {
-                        "See how I did"
-                    } else {
-                        "Next question"
-                    },
-                    theme,
-                )
-                .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx)),
-            )
-            .child(
-                quiet_pill("quiz-open-map-btn", "Show on map", theme).on_click(
-                    move |_: &ClickEvent, window, cx| {
-                        on_open_map(open_target.clone(), window, cx);
-                    },
-                ),
-            )
-            .child(
-                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
-            )
-    } else if let Some(second_try) = second_try {
-        // After a wrong first pick, "Show the answer" takes the place of
-        // "Skip": both leave the question, and this one says what it does.
-        actions_row()
-            .children(matches!(second_try, QuizSecondTry::Offered(_)).then(|| {
-                main_pill("quiz-try-again-btn", "Try again", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_try_again(window, cx))
-            }))
-            .child(
-                quiet_pill("quiz-show-answer-btn", "Show me the answer", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_show_answer(window, cx)),
-            )
-            .child(
-                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
-            )
-    } else {
-        actions_row()
-            .child(
-                quiet_pill("quiz-skip-btn", "Skip", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx)),
-            )
-            .child(
-                quiet_pill("quiz-new-round-btn", "5 new questions", theme)
-                    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx)),
-            )
-    }
-    .flex_shrink_0()
-    .px(px(22.0))
-    .pt(px(10.0))
-    .pb(px(16.0));
+    let (question_buttons, round_buttons) = quiz_footer_rows(answered, is_last, second_try);
+    let render_footer_button = |button: QuizFooterButton| match button {
+        QuizFooterButton::Skip => {
+            let on_skip = Rc::clone(&on_skip);
+            quiet_pill("quiz-skip-btn", "Skip", theme)
+                .debug_selector(|| "quiz-skip-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_skip(window, cx))
+                .into_any_element()
+        }
+        QuizFooterButton::ShowAnswer => {
+            let on_show_answer = Rc::clone(&on_show_answer);
+            quiet_pill("quiz-show-answer-btn", "Show me the answer", theme)
+                .debug_selector(|| "quiz-show-answer-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_show_answer(window, cx))
+                .into_any_element()
+        }
+        QuizFooterButton::TryAgain => {
+            let on_try_again = Rc::clone(&on_try_again);
+            main_pill("quiz-try-again-btn", "Try again", theme)
+                .debug_selector(|| "quiz-try-again-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_try_again(window, cx))
+                .into_any_element()
+        }
+        QuizFooterButton::NextQuestion | QuizFooterButton::SeeHowIDid => {
+            let on_next = Rc::clone(&on_next);
+            let label = if matches!(button, QuizFooterButton::SeeHowIDid) {
+                "See how I did"
+            } else {
+                "Next question"
+            };
+            main_pill("quiz-next-question-btn", label, theme)
+                .debug_selector(|| "quiz-next-question-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx))
+                .into_any_element()
+        }
+        QuizFooterButton::ShowOnMap => {
+            let on_open_map = Rc::clone(&on_open_map);
+            let open_target = open_target.clone();
+            quiet_pill("quiz-open-map-btn", "Show on map", theme)
+                .debug_selector(|| "quiz-open-map-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_open_map(open_target.clone(), window, cx);
+                })
+                .into_any_element()
+        }
+        QuizFooterButton::NewRound => {
+            let on_restart = Rc::clone(&on_restart);
+            quiet_pill("quiz-new-round-btn", "5 new questions", theme)
+                .debug_selector(|| "quiz-new-round-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx))
+                .into_any_element()
+        }
+    };
+
+    let footer_row = |buttons: Vec<QuizFooterButton>| {
+        div()
+            .w_full()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .children(buttons.into_iter().map(&render_footer_button))
+    };
+
+    let footer = div()
+        .id("quiz-footer-actions")
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(22.0))
+        .pt(px(10.0))
+        .pb(px(16.0))
+        .child(footer_row(question_buttons))
+        .child(footer_row(round_buttons));
 
     let q_idx = props.quiz.question_index;
     // The body comes in again at each step of a question: asked, wrong
@@ -1137,6 +1157,49 @@ pub fn display_role_for_file(index: &GraphIndex, file_id: &str) -> String {
     file_id.rsplit('/').next().unwrap_or(file_id).to_string()
 }
 
+/// Buttons shown in the Quiz footer across question states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuizFooterButton {
+    Skip,
+    ShowAnswer,
+    TryAgain,
+    NextQuestion,
+    SeeHowIDid,
+    ShowOnMap,
+    NewRound,
+}
+
+/// Returns `(question_row, round_row)` button slots for the current question state.
+///
+/// "Show me the answer" stays in the left slot where "Skip" sits, and "Try again"
+/// sits to its right when offered so clicking "Try again" never slides "Show me
+/// the answer" under the pointer. "5 new questions" keeps its own steady row below.
+pub(crate) fn quiz_footer_rows(
+    answered: bool,
+    is_last: bool,
+    second_try: Option<QuizSecondTry>,
+) -> (Vec<QuizFooterButton>, Vec<QuizFooterButton>) {
+    let question_row = if answered {
+        vec![
+            if is_last {
+                QuizFooterButton::SeeHowIDid
+            } else {
+                QuizFooterButton::NextQuestion
+            },
+            QuizFooterButton::ShowOnMap,
+        ]
+    } else if let Some(second_try) = second_try {
+        let mut row = vec![QuizFooterButton::ShowAnswer];
+        if matches!(second_try, QuizSecondTry::Offered(_)) {
+            row.push(QuizFooterButton::TryAgain);
+        }
+        row
+    } else {
+        vec![QuizFooterButton::Skip]
+    };
+    (question_row, vec![QuizFooterButton::NewRound])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1268,5 +1331,56 @@ mod tests {
             "Which of these files does ui/src/App.tsx load with an import line?"
         );
         assert!(!cleaned.contains('`'));
+    }
+
+    #[test]
+    fn quiz_footer_slots_stay_steady_across_second_try_and_states() {
+        let asking = quiz_footer_rows(false, false, None);
+        let offered = quiz_footer_rows(false, false, Some(QuizSecondTry::Offered(0)));
+        let trying = quiz_footer_rows(false, false, Some(QuizSecondTry::Trying(0)));
+        let answered = quiz_footer_rows(true, false, None);
+        let answered_last = quiz_footer_rows(true, true, None);
+
+        assert_eq!(
+            asking,
+            (
+                vec![QuizFooterButton::Skip],
+                vec![QuizFooterButton::NewRound]
+            )
+        );
+        assert_eq!(
+            offered,
+            (
+                vec![QuizFooterButton::ShowAnswer, QuizFooterButton::TryAgain],
+                vec![QuizFooterButton::NewRound],
+            )
+        );
+        assert_eq!(
+            trying,
+            (
+                vec![QuizFooterButton::ShowAnswer],
+                vec![QuizFooterButton::NewRound],
+            )
+        );
+        // After clicking "Try again", "Show me the answer" keeps slot 0 and
+        // never slides into the slot where "Try again" (slot 1) just stood.
+        assert_eq!(offered.0[0], trying.0[0]);
+        assert_eq!(offered.0[1], QuizFooterButton::TryAgain);
+        assert_eq!(trying.0.get(1), None);
+
+        assert_eq!(
+            answered,
+            (
+                vec![QuizFooterButton::NextQuestion, QuizFooterButton::ShowOnMap],
+                vec![QuizFooterButton::NewRound],
+            )
+        );
+        assert_eq!(
+            answered_last,
+            (
+                vec![QuizFooterButton::SeeHowIDid, QuizFooterButton::ShowOnMap],
+                vec![QuizFooterButton::NewRound],
+            )
+        );
     }
 }

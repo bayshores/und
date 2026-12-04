@@ -2,6 +2,17 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## Unreleased
+
+**Removed**
+
+- The map in the web browser is gone, and so are `und serve` and
+  `und export --format html`. The desktop app is now the one way to see the
+  map. `und export` still makes a picture (`--format svg`), a Mermaid
+  diagram (`--format mermaid`) and an Understand-Anything file
+  (`--format ua-json`).
+- Building und no longer needs Node.js or pnpm.
+
 ## 0.2.1 (2026-12-03)
 
 This version fixes what we found when we tried 0.2.0 on real projects. The

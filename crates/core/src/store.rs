@@ -32,12 +32,38 @@ use crate::und_folder::{
     NoDiskWait,
 };
 
-/// The name a map that `Store::start_fresh` replaced keeps, after the
+/// The name a foreign map that `Store::start_fresh` replaced keeps, after the
 /// name of the map file and a dot.
 pub const ASIDE: &str = "from-someone";
 
+/// The name a corrupt map that `Store::start_fresh` replaced keeps, after the
+/// name of the map file and a dot.
+pub const CORRUPT_ASIDE: &str = "corrupt";
+
+/// True when `db_path` exists as a regular file and cannot be read as a
+/// healthy SQLite database (for example, non-database bytes or a truncated or
+/// damaged file).
+fn is_corrupt_database(db_path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(db_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(db_path, flags) {
+        Ok(conn) => conn,
+        Err(err) => return crate::trust::is_broken_map(&err.into()),
+    };
+    match conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
+        Ok(status) => status != "ok",
+        Err(err) => crate::trust::is_broken_map(&err.into()),
+    }
+}
+
 /// Moves the map at `db_path` and its `-wal` and `-shm` files to a name
-/// no file has yet: `<name>.from-someone-<seconds>`, with `-2`, `-3` and
+/// no file has yet: `<name>.<label>-<seconds>`, with `-2`, `-3` and
 /// so on after it when that is taken. A link is moved itself, never what
 /// it points at. Returns the new path of the map, `None` when there was no
 /// map.
@@ -46,13 +72,27 @@ pub const ASIDE: &str = "from-someone";
 /// connection keeps it from moving, and then nothing has moved), and when
 /// a later one cannot move, the ones moved already go back. A map split
 /// from its `-wal` would lose its latest commits.
+#[cfg_attr(not(test), allow(dead_code))]
 fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
-    move_aside_with(db_path, &|from, to| std::fs::rename(from, to))
+    move_aside_as(db_path, ASIDE)
+}
+
+fn move_aside_as(db_path: &Path, label: &str) -> Result<Option<PathBuf>> {
+    move_aside_with_label(db_path, label, &|from, to| std::fs::rename(from, to))
 }
 
 /// `move_aside`, with the rename given, so a test can make one fail.
+#[cfg_attr(not(test), allow(dead_code))]
 fn move_aside_with(
     db_path: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    move_aside_with_label(db_path, ASIDE, rename)
+}
+
+fn move_aside_with_label(
+    db_path: &Path,
+    label: &str,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Option<PathBuf>> {
     let with = |path: &Path, suffix: &str| {
@@ -70,7 +110,7 @@ fn move_aside_with(
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let base = with(db_path, &format!(".{ASIDE}-{seconds}"));
+    let base = with(db_path, &format!(".{label}-{seconds}"));
     let mut aside = base.clone();
     let mut n = 1;
     while ["", "-wal", "-shm"].iter().any(|s| there(&with(&aside, s))) {
@@ -267,21 +307,27 @@ impl Store {
         })
     }
 
-    /// Move the database at `db_path`, someone else's map, aside and make
-    /// a new, empty one of the person's own. A scan fills it. Nothing is
-    /// deleted: the old map and its `-wal` and `-shm` files keep their
-    /// contents under `graph.db.from-someone-<seconds since 1970>` in the
-    /// same folder (`ASIDE`), where SQLite can still open them together.
+    /// Move the database at `db_path` aside and make a new, empty one of
+    /// the person's own. A scan fills it. Nothing is deleted: the old map
+    /// and its `-wal` and `-shm` files keep their contents under
+    /// `graph.db.from-someone-<seconds since 1970>` (for a foreign/readable
+    /// map, `ASIDE`) or `graph.db.corrupt-<seconds since 1970>` (for a
+    /// broken or unreadable map, `CORRUPT_ASIDE`) in the same folder.
     pub fn start_fresh(db_path: &Path) -> Result<Store> {
         // Without the person's key, the new map would be no one's: move
         // nothing.
         let key = key_for_store()?;
         // Through a linked `.und`, the files moved would be elsewhere.
         refuse_links(db_path)?;
+        let label = if is_corrupt_database(db_path) {
+            CORRUPT_ASIDE
+        } else {
+            ASIDE
+        };
         // The old map's screenshots may go later, once und can prove the
         // map is gone everywhere (`screen_sweep`).
         crate::screen_sweep::note_fresh(db_path);
-        move_aside(db_path)?;
+        move_aside_as(db_path, label)?;
         Store::open_as(db_path, &key)
     }
 

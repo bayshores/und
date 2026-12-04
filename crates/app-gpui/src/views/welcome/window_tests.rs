@@ -94,6 +94,16 @@ impl SampleProject {
         project
     }
 
+    /// A copy of `fixtures/cli-rust`, a multi-command Rust CLI project.
+    fn fixture_cli_rust(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/cli-rust"), &root);
+        Self { root }
+    }
+
     /// A copy of `fixtures/webapp`, the project of the canned answers of
     /// `crates/core/tests/explain/`.
     fn fixture_webapp(name: &str) -> Self {
@@ -7848,4 +7858,456 @@ fn look_and_view_switches_and_canvas_items_answer_smoothly_and_snap_with_less_mo
         let beat = w.parts.item_beat(Target::Block(block_ref));
         assert!(beat.sink > 0.99, "block sinks smoothly on press: {beat:?}");
     });
+}
+
+/// Regression test for #557: keep the mouse cursor at one stationary (x, y)
+/// point and click repeatedly through a multi-command walk. Both `<` and `>`
+/// must stay at the exact same screen coordinates, keep advancing across
+/// commands (and stepping back across commands), and preserve the pointing
+/// hand hover state without moving the mouse.
+#[gpui::test]
+fn stationary_mouse_clicks_through_commands_without_button_shift_or_hover_drop(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_cli_rust("stationary-walk");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the CLI picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    wait_for(&window, cx, "FollowCommand button arrives", |window| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::FollowCommand))
+    });
+
+    // Enter the command walk.
+    let start_btn = button_place(&window, cx, ActionKey::FollowCommand);
+    cx.simulate_click(start_btn, Modifiers::none());
+    wait_for(&window, cx, "command walk opens", |window| {
+        window.parts.reading().is_some()
+            && window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::Next))
+    });
+    for _ in 0..8 {
+        step(cx);
+    }
+
+    // Record the `<` and `>` button coordinates ONCE. Never re-query them
+    // while clicking: a real user keeps their mouse stationary.
+    let next_pos = button_place(&window, cx, ActionKey::Next);
+    let back_pos = button_place(&window, cx, ActionKey::Back);
+    let first_way = window.read_with(cx, |window, _| window.parts.follow.unwrap().way);
+
+    // Hover over `>` once and verify the pointing hand shows.
+    cx.simulate_mouse_move(next_pos, None, Modifiers::none());
+    step(cx);
+    assert!(
+        window.read_with(cx, |window, _| window.parts.over_button()),
+        "hovering Next shows pointing hand"
+    );
+
+    // Click at the exact same `next_pos` repeatedly until we cross into a
+    // second command (and advance at least once inside it).
+    let mut visited = vec![window.read_with(cx, |window, _| {
+        let f = window.parts.follow.unwrap();
+        (f.way, f.stop)
+    })];
+    let mut crossed_command = false;
+    for click in 0..10 {
+        let before = *visited.last().unwrap();
+        cx.simulate_click(next_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (after, still_hand, next_now, back_now, can_back) =
+            window.read_with(cx, |window, _| {
+                let f = window.parts.follow.unwrap();
+                let memo = window.parts.memo.borrow();
+                let origin = memo.origin.unwrap();
+                let hit_center = |key: ActionKey| {
+                    memo.hits.iter().find_map(|hit| match hit.target {
+                        Target::Key(k) if k == key => Some(gpui::point(
+                            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                        )),
+                        _ => None,
+                    })
+                };
+                (
+                    (f.way, f.stop),
+                    window.parts.over_button(),
+                    hit_center(ActionKey::Next),
+                    hit_center(ActionKey::Back),
+                    window.parts.can_press(ActionKey::Back),
+                )
+            });
+        assert_ne!(
+            after, before,
+            "click {click} at stationary next_pos advanced"
+        );
+        assert!(
+            still_hand,
+            "click {click}: pointing hand stayed active without moving the mouse"
+        );
+        assert!(
+            can_back,
+            "click {click}: Back stays enabled after leaving the very first stop"
+        );
+        let back_now = back_now.expect("Back button still exists");
+        assert!(
+            (f32::from(back_now.x) - f32::from(back_pos.x)).abs() < 0.5
+                && (f32::from(back_now.y) - f32::from(back_pos.y)).abs() < 0.5,
+            "click {click}: Back button shifted from {back_pos:?} to {back_now:?}"
+        );
+        visited.push(after);
+        if after.0 != first_way {
+            crossed_command = true;
+            if let Some(next_now) = next_now {
+                assert!(
+                    (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                        && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                    "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+                );
+            }
+            if after.1 > 0 || next_now.is_none() {
+                break;
+            }
+        } else {
+            let next_now = next_now.expect("Next stays a circle before the final command's end");
+            assert!(
+                (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                    && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+            );
+        }
+    }
+    assert!(
+        crossed_command,
+        "stationary clicks on Next rolled seamlessly into the next command: {visited:?}"
+    );
+
+    // Now hover `<` once and click at the stationary `back_pos` all the way
+    // back across the command boundary to the very first stop.
+    cx.simulate_mouse_move(back_pos, None, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.over_button()));
+
+    for expected in visited.iter().rev().skip(1) {
+        cx.simulate_click(back_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (now, still_hand) = window.read_with(cx, |window, _| {
+            let f = window.parts.follow.unwrap();
+            ((f.way, f.stop), window.parts.over_button())
+        });
+        assert_eq!(now, *expected, "stationary Back walked cleanly back");
+        assert!(still_hand, "Back kept pointing hand without mouse move");
+    }
+    drop(window);
+}
+
+#[gpui::test]
+fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("find-from-ways-in");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx), "project opens on the ways-in screen");
+
+    // Open Find while the ways-in overlay is showing.
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(
+        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open),
+        "Find opens over the ways-in screen"
+    );
+    assert!(
+        asks(&window, cx),
+        "opening Find alone keeps ways-in underneath until a file is chosen"
+    );
+
+    // Search for a file and press Enter to jump to it.
+    cx.simulate_keystrokes("s c a n s");
+    step(cx);
+    cx.simulate_keystrokes("enter");
+    wait_for(
+        &window,
+        cx,
+        "jumping from Find dismisses ways-in and opens the file",
+        |window| {
+            let proj = window.project.as_ref().unwrap();
+            window.ways_in.is_none()
+                && !proj.search_open
+                && proj.active_tab == ActiveTab::Map
+                && proj.selected_file_id.is_some()
+                && window.cached_proof.is_some()
+        },
+    );
+
+    let selected = window.read_with(cx, |window, _| {
+        window
+            .project
+            .as_ref()
+            .unwrap()
+            .selected_file_id
+            .clone()
+            .unwrap()
+    });
+    assert!(
+        selected.contains("scans"),
+        "expected a file matching 'scans', got {selected}"
+    );
+    drop(window);
+}
+
+#[gpui::test]
+fn quiz_try_again_keeps_show_answer_and_new_round_steady(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("quiz-steady-buttons");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-3");
+    std::thread::sleep(Duration::from_millis(20));
+    step(cx);
+    step(cx);
+
+    let wrong_key = window.read_with(cx, |window, _| {
+        let q = window
+            .project
+            .as_ref()
+            .unwrap()
+            .quiz
+            .current_question()
+            .expect("quiz has a question");
+        let wrong_idx = (0..q.choices.len()).find(|&i| i != q.answer).unwrap();
+        format!("{}", wrong_idx + 1)
+    });
+    let right_key = window.read_with(cx, |window, _| {
+        let q = window
+            .project
+            .as_ref()
+            .unwrap()
+            .quiz
+            .current_question()
+            .expect("quiz has a question");
+        format!("{}", q.answer + 1)
+    });
+
+    // Asking state: Skip on row 1, 5 new questions on row 2.
+    let _skip_bounds = cx
+        .debug_bounds("quiz-skip-btn")
+        .expect("Skip button is drawn");
+    let new_round_asking = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions is drawn");
+
+    // Pick a wrong answer -> Offered state.
+    cx.simulate_keystrokes(&wrong_key);
+    step(cx);
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        matches!(
+            window.project.as_ref().unwrap().quiz.second_try,
+            Some(QuizSecondTry::Offered(_))
+        )
+    }));
+
+    let show_offered = cx
+        .debug_bounds("quiz-show-answer-btn")
+        .expect("Show me the answer is drawn");
+    let try_again = cx
+        .debug_bounds("quiz-try-again-btn")
+        .expect("Try again is drawn");
+    let new_round_offered = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions is drawn");
+
+    assert!(
+        try_again.origin.x >= show_offered.origin.x + show_offered.size.width,
+        "Try again ({try_again:?}) must sit to the right of Show me the answer ({show_offered:?})"
+    );
+    assert!(
+        (f32::from(try_again.origin.y) - f32::from(show_offered.origin.y)).abs() < 0.5,
+        "Show me the answer and Try again stay on the same row"
+    );
+    assert_eq!(
+        new_round_offered, new_round_asking,
+        "5 new questions must not shift when entering Offered state"
+    );
+
+    // Click Try again once -> Trying state.
+    let try_again_center = try_again.center();
+    cx.simulate_click(try_again_center, Modifiers::none());
+    step(cx);
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        matches!(
+            window.project.as_ref().unwrap().quiz.second_try,
+            Some(QuizSecondTry::Trying(_))
+        )
+    }));
+
+    let show_trying = cx
+        .debug_bounds("quiz-show-answer-btn")
+        .expect("Show me the answer stays drawn");
+    let new_round_trying = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions stays drawn");
+    assert_eq!(
+        show_trying, show_offered,
+        "Show me the answer must not slide after clicking Try again"
+    );
+    assert_eq!(
+        new_round_trying, new_round_offered,
+        "5 new questions must not slide after clicking Try again"
+    );
+
+    // A quick second click at Try again's old spot hits empty space and must
+    // NOT reveal the answer or restart the round.
+    cx.simulate_click(try_again_center, Modifiers::none());
+    step(cx);
+    step(cx);
+    let (answered_after_double_click, second_try_now, question_idx) =
+        window.read_with(cx, |window, _| {
+            let quiz = &window.project.as_ref().unwrap().quiz;
+            (
+                quiz.is_current_answered(),
+                quiz.second_try,
+                quiz.question_index,
+            )
+        });
+    assert!(
+        !answered_after_double_click,
+        "double-clicking Try again must not reveal the answer"
+    );
+    assert!(matches!(second_try_now, Some(QuizSecondTry::Trying(_))));
+    assert_eq!(question_idx, 0);
+
+    // Answering correctly keeps 5 new questions in the exact same spot.
+    cx.simulate_keystrokes(&right_key);
+    step(cx);
+    step(cx);
+    let next_btn = cx
+        .debug_bounds("quiz-next-question-btn")
+        .expect("Next question is drawn");
+    let open_map_btn = cx
+        .debug_bounds("quiz-open-map-btn")
+        .expect("Show it on the map is drawn");
+    let new_round_answered = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions stays drawn when answered");
+    assert!(
+        open_map_btn.origin.x >= next_btn.origin.x + next_btn.size.width,
+        "Show it on the map sits to the right of Next question"
+    );
+    assert_eq!(
+        new_round_answered, new_round_asking,
+        "5 new questions stays in the exact same position across all states"
+    );
+    drop(window);
+}
+
+#[gpui::test]
+fn story_back_button_stays_left_of_next_and_steady_across_all_stops(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("story-steady-back");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-2");
+    std::thread::sleep(Duration::from_millis(20));
+    step(cx);
+    step(cx);
+
+    let total_steps = window.read_with(cx, |window, cx| {
+        window.story_state.as_ref().unwrap().read(cx).total_steps()
+    });
+    assert!(total_steps >= 3, "need first, middle, and last stops");
+
+    let back_first = cx
+        .debug_bounds("story-prev-btn")
+        .expect("Back is drawn on the first stop");
+    let next_first = cx
+        .debug_bounds("story-next-btn")
+        .expect("Next is drawn on the first stop");
+    assert!(
+        back_first.origin.x + back_first.size.width <= next_first.origin.x,
+        "Back ({back_first:?}) must be to the left of Next ({next_first:?}) on stop 1"
+    );
+    assert!(
+        (f32::from(back_first.origin.y) - f32::from(next_first.origin.y)).abs() < 0.5,
+        "Back and Next sit on the same row on stop 1"
+    );
+    assert!(cx.debug_bounds("story-explore-map-btn").is_none());
+
+    // Step through every middle stop and onto the last stop.
+    for stop_idx in 1..total_steps {
+        cx.simulate_keystrokes("right");
+        std::thread::sleep(Duration::from_millis(20));
+        step(cx);
+        step(cx);
+
+        let back_now = cx
+            .debug_bounds("story-prev-btn")
+            .unwrap_or_else(|| panic!("Back is drawn on stop {}", stop_idx + 1));
+        let next_now = cx
+            .debug_bounds("story-next-btn")
+            .unwrap_or_else(|| panic!("Forward button is drawn on stop {}", stop_idx + 1));
+
+        assert_eq!(
+            back_now,
+            back_first,
+            "Back moved or resized on stop {}",
+            stop_idx + 1
+        );
+        assert!(
+            back_now.origin.x + back_now.size.width <= next_now.origin.x,
+            "Back must stay to the left of the forward button on stop {}",
+            stop_idx + 1
+        );
+        assert_eq!(
+            next_now.origin,
+            next_first.origin,
+            "Forward button origin shifted on stop {}",
+            stop_idx + 1
+        );
+
+        if stop_idx + 1 == total_steps {
+            let explore = cx
+                .debug_bounds("story-explore-map-btn")
+                .expect("Go to the map is drawn on the last stop");
+            assert!(
+                explore.origin.x >= next_now.origin.x + next_now.size.width,
+                "Go to the map ({explore:?}) sits to the right of Quiz me ({next_now:?})"
+            );
+            assert!(
+                (f32::from(explore.origin.y) - f32::from(back_now.origin.y)).abs() < 0.5,
+                "All three footer buttons stay on one row on the last stop"
+            );
+        }
+    }
+
+    // Clicking Back at its steady first-stop coordinates walks back one stop.
+    cx.simulate_click(back_first.center(), Modifiers::none());
+    step(cx);
+    step(cx);
+    let step_after_back = window.read_with(cx, |window, cx| {
+        window.story_state.as_ref().unwrap().read(cx).current_step
+    });
+    assert_eq!(step_after_back, total_steps - 2);
+    drop(window);
 }

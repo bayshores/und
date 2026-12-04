@@ -45,6 +45,7 @@ impl ShellWindow {
             self.refresh_lights();
         }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
+        self.parts.sync_pointer_hover();
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
@@ -245,7 +246,7 @@ impl ShellWindow {
                 sound::play(Moment::Select);
                 cx.notify();
             }
-            Some(Target::Key(key)) => self.press_action(key, cx),
+            Some(Target::Key(key)) => self.click_action(key, cx),
             // A click on empty canvas: deselects a selected screenshot, or
             // flows a block's code back into it.
             // A click on the tray itself is on the code being read.
@@ -271,24 +272,9 @@ impl ShellWindow {
         }
         let code = self.project.as_ref().and_then(|proj| {
             let picture = self.parts.picture(&proj.root)?;
-            let (scene, _) = self.parts.mode_now().scene(&picture);
-            let at = scene
-                .grounds
-                .get(block.ground)?
-                .slabs
-                .get(block.slab)?
-                .blocks
-                .get(block.block)?;
-            let node = proj.index.nodes().get(at.node)?;
-            let path = node.path.clone()?;
-            let text = std::fs::read_to_string(proj.root.join(&path)).ok()?;
-            Some(crate::canvas::parts_tray::BlockCode::of(
-                block,
-                &path,
-                &text,
-                node.start_line,
-                node.end_line,
-            ))
+            self.parts
+                .mode_now()
+                .block_code(&picture, &proj.index, &proj.root, block)
         });
         if let Some(code) = code {
             self.parts.open_block_code(code);
@@ -665,16 +651,17 @@ impl ShellWindow {
         {
             match key {
                 "enter" if at_last => {
-                    let next = self.parts.way().map(|way| way.next_key());
                     let enter = if self.parts.next_request().is_some() {
-                        next.unwrap_or(ActionKey::NextRequest)
+                        ActionKey::Next
                     } else {
                         ActionKey::Done
                     };
                     self.press_action(enter, cx);
                 }
                 "enter" => self.press_action(ActionKey::Next, cx),
-                "right" if !at_last => self.press_action(ActionKey::Next, cx),
+                "right" if !at_last || self.parts.next_request().is_some() => {
+                    self.press_action(ActionKey::Next, cx);
+                }
                 "left" => self.press_action(ActionKey::Back, cx),
                 "q" | "b" => {
                     self.parts.leave(false);
@@ -1143,11 +1130,30 @@ impl ShellWindow {
         (picture, out)
     }
 
-    /// A button is pressed, by its key or by a click: it goes down at once,
-    /// and its action runs when it is down. One code path for both, so a
-    /// click does what the key does. Its sound plays as the button goes
-    /// down, not when the action runs a moment later. An action that
-    /// cannot be done shakes its button and plays the "cannot" sound.
+    /// A button was clicked with the mouse: `mouse_down` and `mouse_up`
+    /// already animated the glass press and spring, so run its action right
+    /// away without re-playing a key-press sink or waiting for `PRESS_DOWN`.
+    fn click_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        if !self.parts.can_press(key) {
+            self.parts.button_cannot(key);
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
+        self.parts.clear_press();
+        if matches!(key, ActionKey::Next | ActionKey::Back) {
+            self.run_action(key, cx);
+            return;
+        }
+        sound::play(key.sound());
+        sound::already_heard(|| self.run_action(key, cx));
+        cx.notify();
+    }
+
+    /// A button is pressed by its key: it goes down at once, and its action
+    /// runs when it is down. Its sound plays as the button goes down, not
+    /// when the action runs a moment later. An action that cannot be done
+    /// shakes its button and plays the "cannot" sound.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
         if !self.parts.can_press(key) {
             self.parts.button_cannot(key);
@@ -1282,7 +1288,10 @@ impl ShellWindow {
                 }
             }
             ActionKey::Next | ActionKey::Back => {
-                if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                if self
+                    .parts
+                    .step_walk(if key == ActionKey::Next { 1 } else { -1 })
+                {
                     sound::play(Moment::WalkStep);
                     cx.notify();
                 } else {
@@ -1305,11 +1314,6 @@ impl ShellWindow {
                 }
             }
             ActionKey::MakeYours => self.open_make_yours(cx),
-            ActionKey::NextRequest | ActionKey::NextCommand => {
-                if self.parts.go_to_next_request() {
-                    cx.notify();
-                }
-            }
             ActionKey::OpenFound => {
                 let place = self.parts.found.as_ref().and_then(|found| {
                     let place = found.chosen_place()?;

@@ -762,6 +762,7 @@ mod tests {
                 fit_width: None,
                 bare: false,
                 next_request: false,
+                prev_request: false,
                 found: None,
                 explained: None,
                 walk: None,
@@ -1326,6 +1327,8 @@ mod tests {
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
+                prev_request: false,
+                in_sequence: false,
                 found: None,
                 walk_view: match (walked, left) {
                     (Some((at, since)), _) => Some((
@@ -1492,6 +1495,8 @@ mod tests {
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
+                prev_request: false,
+                in_sequence: false,
                 found: None,
                 walk_view: match (walked, left) {
                     (Some((at, since)), _) => Some((
@@ -1748,6 +1753,8 @@ mod tests {
                     .map(|(from, since)| (from, (t - since) / glide))
                     .filter(|(_, share)| *share < 1.0),
                 next_request: false,
+                prev_request: false,
+                in_sequence: false,
                 found: None,
                 walk_view: None,
                 edit: None,

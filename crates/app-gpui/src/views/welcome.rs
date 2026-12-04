@@ -1726,6 +1726,11 @@ impl ShellWindow {
             proj.jump_to_file(&file_id);
             proj.notice_message = None;
         }
+        self.search_closing = false;
+        self.ways_in = None;
+        if self.catch_up.take().is_some() {
+            self.stack.look_at(None);
+        }
         if old_tab != ActiveTab::Map {
             self.prev_tab = old_tab;
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);

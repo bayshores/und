@@ -31,8 +31,9 @@ const SKIP_DIRS: &[&str] = &[
     "coverage",
 ];
 
-/// Files `und export` writes. They describe the project and are not part
-/// of it, so a later scan leaves them out.
+/// Files `und export` writes, or wrote: `und-map.html` came from the
+/// HTML export of older versions. They describe the project and are not
+/// part of it, so a later scan leaves them out.
 const SKIP_FILES: &[&str] = &["und-map.html", "knowledge-graph.json"];
 
 #[derive(Debug, Clone)]

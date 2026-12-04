@@ -64,6 +64,9 @@ pub struct ScanReport {
     pub problems: Vec<(String, String)>,
     /// Classified files left out because they exceed 1 MB.
     pub skipped_large: Vec<String>,
+    /// Code files left out because they contain binary bytes (a NUL byte in
+    /// the first 8 KB or invalid UTF-8).
+    pub skipped_binary: Vec<String>,
     pub db_path: PathBuf,
     pub elapsed: Duration,
 }
@@ -84,12 +87,32 @@ pub enum ScanProgress {
 
 /// What happened to one file during the scan.
 enum FileOutcome {
-    Code(Result<Box<Processed>, String>),
+    Code(CodeOutcome),
     /// Non-extracted text file (HTML, CSS, Markdown, config) with its exact line count.
     Other {
         loc: Option<u32>,
         read_from_disk: bool,
     },
+}
+
+/// What happened when reading and parsing one code file.
+enum CodeOutcome {
+    Parsed(Box<Processed>),
+    Binary,
+    Failed(String),
+}
+
+/// How many leading bytes to check for NUL when detecting binary files.
+const BINARY_CHECK_BYTES: usize = 8192;
+
+/// Returns `Some(text)` when `bytes` are valid UTF-8 and contain no NUL byte in
+/// the first 8 KB. Otherwise returns `None` so binary files are skipped cleanly.
+fn as_utf8_source(bytes: &[u8]) -> Option<&str> {
+    let prefix = &bytes[..bytes.len().min(BINARY_CHECK_BYTES)];
+    if prefix.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
 }
 
 /// What happened to one source file during the scan.
@@ -318,6 +341,7 @@ fn try_fast_unchanged_scan(
         files: summaries,
         problems: Vec::new(),
         skipped_large: skipped_large.to_vec(),
+        skipped_binary: Vec::new(),
         db_path: db_path.to_path_buf(),
         elapsed: started.elapsed(),
     }))
@@ -354,36 +378,70 @@ fn scan_inner(
         .db_path
         .clone()
         .unwrap_or_else(|| Store::default_path(&root));
-    let mut store = Store::open(&db_path)?;
-    if !options.force && !need_unlinked && store.can_fast_rescan() {
-        if let Some(report) = try_fast_unchanged_scan(
-            &root,
-            &found,
-            &skipped_large,
-            &mut store,
-            scan_started_ns,
-            started,
-            &db_path,
-            progress,
-            stop,
-        )? {
-            return Ok(report);
+    let db_exists = std::fs::symlink_metadata(&db_path).is_ok();
+    let mut store = if db_exists {
+        Some(Store::open(&db_path)?)
+    } else {
+        crate::und_folder::refuse_links(&db_path)?;
+        None
+    };
+    if found.is_empty() && store.is_none() {
+        return Ok(ScanReport {
+            files_total: 0,
+            code_files: 0,
+            reparsed: 0,
+            unchanged: 0,
+            removed: 0,
+            nodes: 0,
+            edges: 0,
+            stats: ResolveStats::default(),
+            unlinked: Vec::new(),
+            files: Vec::new(),
+            problems: Vec::new(),
+            skipped_large,
+            skipped_binary: Vec::new(),
+            db_path,
+            elapsed: started.elapsed(),
+        });
+    }
+    if let Some(existing) = store.as_mut() {
+        if !options.force && !need_unlinked && existing.can_fast_rescan() {
+            if let Some(report) = try_fast_unchanged_scan(
+                &root,
+                &found,
+                &skipped_large,
+                existing,
+                scan_started_ns,
+                started,
+                &db_path,
+                progress,
+                stop,
+            )? {
+                return Ok(report);
+            }
         }
     }
 
-    let previously_cached = store.cached_files()?;
-    let previously_cached_other = store.cached_other_files()?;
+    let previously_cached = match store.as_ref() {
+        Some(existing) => existing.cached_files()?,
+        None => std::collections::HashMap::new(),
+    };
+    let previously_cached_other = match store.as_ref() {
+        Some(existing) => existing.cached_other_files()?,
+        None => std::collections::HashMap::new(),
+    };
     // With --force we pretend the cache is empty, so every file is read again.
     let empty = std::collections::HashMap::new();
     let empty_other: std::collections::HashMap<String, CachedOtherFile> =
         std::collections::HashMap::new();
-    let (cached, cached_other, prev_scan_started_ns) = if options.force || !store.files_are_mine() {
-        (&empty, &empty_other, None)
-    } else {
-        let prev = store
-            .meta("scan_started_ns")?
-            .and_then(|value| value.parse::<i64>().ok());
-        (&previously_cached, &previously_cached_other, prev)
+    let (cached, cached_other, prev_scan_started_ns) = match store.as_ref() {
+        Some(existing) if !options.force && existing.files_are_mine() => {
+            let prev = existing
+                .meta("scan_started_ns")?
+                .and_then(|value| value.parse::<i64>().ok());
+            (&previously_cached, &previously_cached_other, prev)
+        }
+        _ => (&empty, &empty_other, None),
     };
 
     // Check file size and mtime first; read and hash only files whose
@@ -415,7 +473,7 @@ fn scan_inner(
                 if now.is_multiple_of(every) || now == total {
                     progress(ScanProgress::Reading { done: now, total });
                 }
-                FileOutcome::Code(outcome.map(Box::new))
+                FileOutcome::Code(outcome)
             }
             _ => {
                 if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
@@ -445,9 +503,11 @@ fn scan_inner(
     }
     progress(ScanProgress::Linking);
 
+    let mut kept_found: Vec<&FoundFile> = Vec::with_capacity(found.len());
     let mut project_files: Vec<ProjectFile> = Vec::with_capacity(found.len());
     let mut summaries = Vec::new();
     let mut problems = Vec::new();
+    let mut skipped_binary = Vec::new();
     let mut hashes: Vec<Option<(String, bool, bool)>> = Vec::with_capacity(found.len());
     // The hash of the own lines of each definition, per file.
     let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
@@ -479,8 +539,14 @@ fn scan_inner(
                     }
                 }
             }
-            FileOutcome::Code(Err(reason)) => problems.push((file.path.clone(), reason)),
-            FileOutcome::Code(Ok(done)) => {
+            FileOutcome::Code(CodeOutcome::Binary) => {
+                skipped_binary.push(file.path.clone());
+                continue;
+            }
+            FileOutcome::Code(CodeOutcome::Failed(reason)) => {
+                problems.push((file.path.clone(), reason))
+            }
+            FileOutcome::Code(CodeOutcome::Parsed(done)) => {
                 if let FileClass::Code(lang, _) = file.class {
                     summaries.push(FileSummary {
                         path: file.path.clone(),
@@ -496,6 +562,7 @@ fn scan_inner(
                 facts = Some(done.facts);
             }
         }
+        kept_found.push(file);
         hashes.push(hash);
         body_of.push(body);
         project_files.push(ProjectFile {
@@ -503,6 +570,26 @@ fn scan_inner(
             class: file.class,
             facts,
             loc,
+        });
+    }
+
+    if project_files.is_empty() && store.is_none() {
+        return Ok(ScanReport {
+            files_total: 0,
+            code_files: 0,
+            reparsed: 0,
+            unchanged: 0,
+            removed: 0,
+            nodes: 0,
+            edges: 0,
+            stats: ResolveStats::default(),
+            unlinked: Vec::new(),
+            files: Vec::new(),
+            problems,
+            skipped_large,
+            skipped_binary,
+            db_path,
+            elapsed: started.elapsed(),
         });
     }
 
@@ -568,8 +655,9 @@ fn scan_inner(
     }
     let mut changed_owned: Vec<ChangedEntry<'_>> = Vec::new();
     let mut stat_owned: Vec<StatEntry<'_>> = Vec::new();
-    for ((walked, file), (hash, body)) in found
+    for ((walked, file), (hash, body)) in kept_found
         .iter()
+        .copied()
         .zip(&project_files)
         .zip(hashes.iter().zip(&body_of))
     {
@@ -646,7 +734,7 @@ fn scan_inner(
         .filter(|path| !still_present.contains(path.as_str()))
         .cloned()
         .collect();
-    let other_present: std::collections::HashSet<&str> = found
+    let other_present: std::collections::HashSet<&str> = kept_found
         .iter()
         .filter(|f| !matches!(f.class, FileClass::Code(..)))
         .map(|f| f.path.as_str())
@@ -661,7 +749,7 @@ fn scan_inner(
         .iter()
         .filter(|f| matches!(f.class, FileClass::Code(..) | FileClass::OtherCode(_)))
         .count();
-    let scan_summary_json = if problems.is_empty() {
+    let scan_summary_json = if problems.is_empty() && skipped_binary.is_empty() {
         Some(serde_json::to_string(&CachedScanSummary {
             und_version: env!("CARGO_PKG_VERSION").to_string(),
             extractor_version: EXTRACTOR_VERSION,
@@ -679,6 +767,10 @@ fn scan_inner(
         return Err(ScanStopped.into());
     }
     progress(ScanProgress::Saving);
+    let mut store = match store {
+        Some(existing) => existing,
+        None => Store::open(&db_path)?,
+    };
     let before = store.home_places()?;
     store.save_scan_cached(
         &ScanCacheSave {
@@ -708,6 +800,7 @@ fn scan_inner(
         files: summaries,
         problems,
         skipped_large,
+        skipped_binary,
         db_path,
         elapsed: started.elapsed(),
     })
@@ -719,7 +812,7 @@ fn process_code_file(
     grammar: crate::lang::Grammar,
     cached: Option<&CachedFile>,
     prev_scan_started_ns: Option<i64>,
-) -> Result<Processed, String> {
+) -> CodeOutcome {
     if let (Some(cached), Some(mtime_ns)) = (cached, file.mtime_ns) {
         if cached.size == Some(file.size)
             && cached.mtime_ns == Some(mtime_ns)
@@ -727,48 +820,54 @@ fn process_code_file(
         {
             if let Some(body_hashes) = &cached.body_hashes {
                 if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
-                    return Ok(Processed {
+                    return CodeOutcome::Parsed(Box::new(Processed {
                         hash: cached.hash.clone(),
                         facts,
                         body_hashes: body_hashes.clone(),
                         reparsed: false,
                         read_from_disk: false,
-                    });
+                    }));
                 }
             }
         }
     }
 
-    let bytes = std::fs::read(root.join(&file.path)).map_err(|e| format!("could not read: {e}"))?;
+    let bytes = match std::fs::read(root.join(&file.path)) {
+        Ok(bytes) => bytes,
+        Err(e) => return CodeOutcome::Failed(format!("could not read: {e}")),
+    };
+    let Some(source) = as_utf8_source(&bytes) else {
+        return CodeOutcome::Binary;
+    };
     let hash = blake3::hash(&bytes).to_hex().to_string();
-    // Source files are nearly always UTF-8. Bytes that are not get replaced
-    // by a placeholder character instead of failing the whole file.
-    let source = String::from_utf8_lossy(&bytes);
 
     if let Some(cached) = cached {
         if cached.hash == hash {
             if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
-                let body_hashes = body_hashes(&source, &facts.defs);
-                return Ok(Processed {
+                let body_hashes = body_hashes(source, &facts.defs);
+                return CodeOutcome::Parsed(Box::new(Processed {
                     hash,
                     facts,
                     body_hashes,
                     reparsed: false,
                     read_from_disk: true,
-                });
+                }));
             }
         }
     }
 
-    let facts = extract(grammar, &source).map_err(|e| format!("could not parse: {e}"))?;
-    let body_hashes = body_hashes(&source, &facts.defs);
-    Ok(Processed {
+    let facts = match extract(grammar, source) {
+        Ok(facts) => facts,
+        Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
+    };
+    let body_hashes = body_hashes(source, &facts.defs);
+    CodeOutcome::Parsed(Box::new(Processed {
         hash,
         facts,
         body_hashes,
         reparsed: true,
         read_from_disk: true,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1292,5 +1391,78 @@ mod tests {
         assert_eq!(second.skipped_large, vec!["huge.ts"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_binary_code_files_with_nul_or_invalid_utf8() {
+        let root = temp_dir("binary-code");
+        std::fs::write(root.join("good.py"), "def greet():\n    return 1\n").unwrap();
+        // File with NUL bytes in the first 8 KB.
+        let mut with_nul = b"def fake():\n".to_vec();
+        with_nul.push(0);
+        with_nul.extend_from_slice(b"    return unknown_sym()\n");
+        std::fs::write(root.join("nul_blob.py"), &with_nul).unwrap();
+        // File with invalid UTF-8 bytes and no NUL bytes.
+        std::fs::write(
+            root.join("bad_utf8.py"),
+            [0xff, 0xfe, b'd', b'e', b'f', 0x80],
+        )
+        .unwrap();
+
+        let first = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, "good.py");
+        assert_eq!(first.files_total, 1);
+        assert_eq!(first.skipped_binary, vec!["bad_utf8.py", "nul_blob.py"]);
+        let py = first.stats.get("python").expect("python stats");
+        assert_eq!(py.files, 1);
+        assert_eq!(py.refs_outside, 0);
+
+        // Rescan still reports the skipped binary files and does not parse them.
+        let second = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(second.skipped_binary, vec!["bad_utf8.py", "nul_blob.py"]);
+        assert_eq!(second.files.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_or_binary_only_folder_does_not_create_graph_db() {
+        let empty = temp_dir("empty-no-db");
+        let report = scan(&ScanOptions {
+            root: empty.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(report.files_total, 0);
+        assert!(!empty.join(".und").exists());
+        assert!(!report.db_path.exists());
+
+        let binary_only = temp_dir("binary-only-no-db");
+        std::fs::write(binary_only.join("blob.py"), [0_u8, 1, 2, 0xff, 0xfe]).unwrap();
+        let bin_report = scan(&ScanOptions {
+            root: binary_only.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(bin_report.files_total, 0);
+        assert_eq!(bin_report.skipped_binary, vec!["blob.py"]);
+        assert!(!binary_only.join(".und").exists());
+        assert!(!bin_report.db_path.exists());
+
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&binary_only);
     }
 }

@@ -76,11 +76,11 @@ echo "Installed: $folder/und"
 
 case ":$PATH:" in
   *":$folder:"*)
-    echo "Try it: und serve my-project"
+    echo "Try it: und scan my-project"
     ;;
   *)
     echo "Your terminal does not look for programs in $folder yet."
-    echo "Try it now with the full path: $folder/und serve my-project"
+    echo "Try it now with the full path: $folder/und scan my-project"
     echo "To type just 'und' from now on, add this line to the settings file of your shell (~/.zshrc or ~/.bashrc), then open a new terminal:"
     echo "  export PATH=\"$folder:\$PATH\""
     ;;

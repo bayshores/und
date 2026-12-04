@@ -13,4 +13,4 @@ argument-hint: [how many questions, default 5]
 
 Do not make up questions of your own and do not change an answer: the command only asks what the code proves. If the user says an answer is wrong, show them the line the explanation names.
 
-To rehearse on the map instead, start `und serve` in the background and tell the user to press **Rehearse**.
+To rehearse on the map instead, tell the user to open the project in the und desktop app and choose the **Quiz** tab.

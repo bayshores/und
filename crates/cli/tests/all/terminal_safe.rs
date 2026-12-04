@@ -76,7 +76,7 @@ fn c1_and_direction_signs_are_shown_as_text() {
     assert!(clean(&err), "{err:?}");
     assert_eq!(
         err,
-        "error: nothing on the map is called `src/caf\\u{85}\\u{202e}.tsx`\n"
+        "error: nothing on the map is called `src/caf\\u{85}\\u{202e}.tsx`. Did you mean `src/caf\\u{85}\\u{202e}.ts`?\n"
     );
     let _ = fs::remove_dir_all(&root);
 }

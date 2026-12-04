@@ -296,11 +296,6 @@ pub enum ActionKey {
     Back,
     /// On the last stop, Enter: stops following.
     Done,
-    /// On the last stop of a request while the requests are followed one
-    /// after the other, Enter: the next request.
-    NextRequest,
-    /// On the last stop of a command, Enter: follows the next command.
-    NextCommand,
     /// On a found place, Enter: opens its code.
     OpenFound,
     /// On a found place, P: pins its file for the agent, or unpins it.
@@ -404,7 +399,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 51] = [
+    pub const ALL: [ActionKey; 49] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -413,8 +408,6 @@ impl ActionKey {
         ActionKey::Next,
         ActionKey::Back,
         ActionKey::Done,
-        ActionKey::NextRequest,
-        ActionKey::NextCommand,
         ActionKey::OpenFound,
         ActionKey::Pin,
         ActionKey::Unpin,
@@ -478,8 +471,6 @@ impl ActionKey {
             | ActionKey::Building
             | ActionKey::Quiz
             | ActionKey::OtherCommands
-            | ActionKey::NextRequest
-            | ActionKey::NextCommand
             | ActionKey::CancelScreen => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
@@ -499,8 +490,6 @@ impl ActionKey {
             | ActionKey::Open
             | ActionKey::FollowThis
             | ActionKey::Done
-            | ActionKey::NextRequest
-            | ActionKey::NextCommand
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::Explain
@@ -553,8 +542,6 @@ impl ActionKey {
             ActionKey::Next => "Next",
             ActionKey::Back => "Back",
             ActionKey::Done => "Done",
-            ActionKey::NextRequest => "Next request",
-            ActionKey::NextCommand => "Next command",
             ActionKey::OpenFound => "Show code",
             ActionKey::Pin => "Pin for my agent",
             ActionKey::Unpin => "Unpin",
@@ -609,8 +596,6 @@ impl ActionKey {
                 | ActionKey::FollowThis
                 | ActionKey::Next
                 | ActionKey::Done
-                | ActionKey::NextRequest
-                | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
                 | ActionKey::Continue
@@ -1360,9 +1345,12 @@ pub struct PartsMode<'a> {
     /// Only the boxes, fitted to the whole room: no words, keys, notes,
     /// lights or flags. The small pictures of the first screen.
     pub bare: bool,
-    /// On the last stop of a request, Enter goes on to the next request
+    /// On the last stop of a request, Next goes on to the next request
     /// instead of being done.
     pub next_request: bool,
+    /// On the first stop of a request or command, Back goes back to the
+    /// previous request or command in the sequence.
+    pub prev_request: bool,
     /// The places that match typed words, lit and numbered.
     pub found: Option<&'a FoundState>,
     /// The picture by feature, with what an agent wrote and how far its
@@ -3267,6 +3255,7 @@ fn stops_view(
     words: &PartsWords,
     way: &Way,
     range: std::ops::Range<usize>,
+    active: usize,
     camera: StackCamera,
     room: (f32, f32),
     top: f32,
@@ -3280,11 +3269,19 @@ fn stops_view(
         ..camera
     };
     let view = FrameView::framed(scene, plain, room, false, Some(top))?;
+    let building = looks::is_building(scene);
     let on_way = |on: StopOn| stops.iter().any(|stop| stop.on == on);
     let mut areas: Vec<Box3> = Vec::new();
     for stop in stops {
         match stop.on {
-            StopOn::Block(at) => areas.push(scene.block(at).area),
+            StopOn::Block(at) => {
+                areas.push(scene.block(at).area);
+                if building {
+                    // Keep the floor holding each framed stop cleanly above
+                    // the code tray.
+                    areas.push(scene.grounds[at.ground].area);
+                }
+            }
             StopOn::Slab(at) => areas.push(scene.slab(at).area),
             StopOn::Nowhere => {}
         }
@@ -3310,41 +3307,57 @@ fn stops_view(
     }
     let bottom = room.1 - PICTURE_BOTTOM;
     let (seen_x, seen_y) = ((high.x - low.x).max(1.0), (high.y - low.y).max(1.0));
+    // As close as the stops keep inside the picture, without the margin:
+    // in a narrow window they may come near its edges, and on a tall
+    // building above the code tray they shrink enough to clear the tray.
+    let most_width = room.0 - 2.0 * WALK_EDGE;
+    let most_height = (bottom - top - WALK_FLAG_ROOM).max(1.0);
+    let most = (most_width / seen_x).min(most_height / seen_y);
     let width = room.0 - 2.0 * (PICTURE_SIDE + WALK_MARGIN);
-    let height = bottom - top - WALK_FLAG_ROOM - 2.0 * WALK_MARGIN;
-    let framed = (width / seen_x).min(height / seen_y).max(1.0);
-    // How close the names on all the stops need it, each at its normal
-    // size: those outside `range` may still be in the frame.
+    let height = (bottom - top - WALK_FLAG_ROOM - 2.0 * WALK_MARGIN).max(1.0);
+    let framed = (width / seen_x)
+        .min(height / seen_y)
+        .clamp(most.min(1.0), most);
+    // How close the names on the stops need it, each at its normal size:
+    // on strips and islands all stops share the same roof orientation; on
+    // the building the camera faces the active stop's front face, so window
+    // name span is measured on `looks::name_face` for the framed stops on
+    // that face.
+    let active_area = building
+        .then(|| match way.flag_on(active) {
+            StopOn::Block(at) => Some(scene.block(at).area),
+            StopOn::Slab(at) => Some(scene.slab(at).area),
+            StopOn::Nowhere => None,
+        })
+        .flatten();
+    let name_stops = if building { stops } else { &way.stops };
     let (mut names, mut floor): (f32, f32) = (1.0, 1.0);
-    for stop in &way.stops {
+    for stop in name_stops {
         let StopOn::Block(at) = stop.on else {
             continue;
         };
         let slab = &scene.grounds[at.ground].slabs[at.slab];
         let a = scene.block(at).area;
+        if let Some(ref active_box) = active_area {
+            if !looks::same_window_face(&a, active_box) {
+                continue;
+            }
+        }
         let y = slab.area.y + slab.area.height + a.height;
-        let xs = [
-            view.at(a.x, y, a.z).x,
-            view.at(a.x + a.width, y, a.z).x,
-            view.at(a.x + a.width, y, a.z + a.depth).x,
-            view.at(a.x, y, a.z + a.depth).x,
-        ];
-        let span =
-            xs.iter().fold(f32::MIN, |m, x| m.max(*x)) - xs.iter().fold(f32::MAX, |m, x| m.min(*x));
+        let Some(face) = looks::name_face(&view, &a, y) else {
+            continue;
+        };
+        let span = face.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+            - face.iter().map(|p| p.x).fold(f32::MAX, f32::min);
         let name = &words.blocks[at.ground][at.slab][at.block];
         let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
         names = names.max((width + 2.0 * NAME_END_ROOM) / span.max(1.0));
         let least = width * WALK_NAME_FLOOR / BLOCK_NAME_SIZE;
         floor = floor.max((least + 2.0 * NAME_END_ROOM) / span.max(1.0));
     }
-    // As close as the stops keep inside the picture, without the margin:
-    // in a narrow window they may come near its edges.
-    let width = room.0 - 2.0 * WALK_EDGE;
-    let height = bottom - top - WALK_FLAG_ROOM;
-    let most = (width / seen_x).min(height / seen_y).max(framed);
     // A few small stops are not blown up past `WALK_MOST_SCALE`, unless
     // their names need it.
-    let framed = framed.min((WALK_MOST_SCALE / view.scale).max(1.0));
+    let framed = framed.min((WALK_MOST_SCALE / view.scale).max(most.min(1.0)));
     let by = names.clamp(framed, most.max(framed)).min(6.0);
     let center = point((low.x + high.x) / 2.0, (low.y + high.y) / 2.0);
     let goal = point(room.0 / 2.0, (top + WALK_FLAG_ROOM + bottom) / 2.0);
@@ -3379,27 +3392,28 @@ fn walk_view(
     top: f32,
     measure: &dyn Measure,
 ) -> Option<FrameView> {
-    let view = |range| stops_view(scene, words, way, range, camera, room, top, measure);
-    let (all, fits) = view(0..way.stops.len())?;
+    let (stop, came) = at;
+    let view =
+        |range, active| stops_view(scene, words, way, range, active, camera, room, top, measure);
+    let (all, fits) = view(0..way.stops.len(), stop)?;
     if fits {
         return Some(all);
     }
     // The stop with the ones on either side, else with the next, else
     // with the one before, else alone.
-    let near = |stop: usize| {
+    let near = |at_stop: usize| {
         let ranges = [
-            stop.saturating_sub(1)..stop + 2,
-            stop..stop + 2,
-            stop.saturating_sub(1)..stop + 1,
+            at_stop.saturating_sub(1)..at_stop + 2,
+            at_stop..at_stop + 2,
+            at_stop.saturating_sub(1)..at_stop + 1,
         ];
         ranges
             .into_iter()
-            .filter_map(&view)
+            .filter_map(|range| view(range, at_stop))
             .find(|(_, fits)| *fits)
-            .or_else(|| view(stop..stop + 1))
+            .or_else(|| view(at_stop..at_stop + 1, at_stop))
             .map(|(view, _)| view)
     };
-    let (stop, came) = at;
     let here = near(stop)?;
     Some(
         match came.and_then(|(from, share)| Some((near(from)?, share))) {
@@ -3407,6 +3421,13 @@ fn walk_view(
             _ => here,
         },
     )
+}
+
+/// `from` turned toward `to` (degrees) the short way round: `share` 0 is
+/// `from`, 1 is `to`.
+fn lerp_turn(from: f32, to: f32, share: f32) -> f32 {
+    let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+    from + delta * share
 }
 
 /// `from` on the way to `to`: `share` 0 is `from`, 1 is `to`.
@@ -3618,11 +3639,22 @@ fn tray_now<'a>(
         key_places.iter().map(|place| place.plan.width).sum::<f32>()
             + BUTTON_GAP * (key_places.len() - 1) as f32
     };
+    let steady_buttons = if way.bridge().is_some() {
+        let done_row = ButtonPlan::plain(ActionKey::Back, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::Done, measure).width;
+        buttons.max(done_row)
+    } else {
+        buttons
+    };
     let content = parts_tray::content(way, stop, buttons, colors, measure);
-    let target = parts_tray::tray_box(content.width, content.height, room);
-    let reserve = parts_tray::tallest(way, colors, measure) + parts_tray::INSET + 16.0;
+    let (steady_w, steady_h) =
+        parts_tray::steady_size(way, mode.sequence, &content, steady_buttons, measure);
+    let target = parts_tray::tray_box(steady_w, steady_h, room);
+    let reserve = steady_h + parts_tray::INSET + 16.0;
     let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
-    // Between steps: the box springs, the code crossfades.
+    // Between steps: the tray stays steady so `<` and `>` never move out
+    // from under a stationary pointer, while the code crossfades cleanly.
     let (since_step, came_from) = following.map_or((f32::MAX, None), |f| (f.since, f.came_from));
     let before = came_from
         .filter(|&prev| prev < way.stops.len() && prev != stop)
@@ -3635,14 +3667,7 @@ fn tray_now<'a>(
                 }
         })
         .map(|prev| parts_tray::content(way, prev, buttons, colors, measure));
-    let drawn = match &before {
-        Some(prev) if !rm => parts_tray::resize(
-            parts_tray::tray_box(prev.width, prev.height, room),
-            target,
-            since_step,
-        ),
-        _ => target,
-    };
+    let drawn = target;
     let (glass, base, share) = if leaving {
         if rm {
             let k = fade(since, parts_tray::LESS_FADE);
@@ -3814,10 +3839,20 @@ fn key_row(
     (places, row_y)
 }
 
-/// Whether an action can be done now: the first stop has no stop before
-/// it to go back to.
-pub(crate) fn can_press(key: ActionKey, following: Option<&Following>) -> bool {
-    !(key == ActionKey::Back && following.is_some_and(|following| following.stop == 0))
+/// Whether an action can be done now: Back is dim only at the very first
+/// stop with no previous command/request, and Next is dim only at the last
+/// stop with no next command/request.
+pub(crate) fn can_press(
+    key: ActionKey,
+    following: Option<&Following>,
+    prev_request: bool,
+    next_request: bool,
+) -> bool {
+    match (key, following) {
+        (ActionKey::Back, Some(following)) => following.stop > 0 || prev_request,
+        (ActionKey::Next, Some(following)) => !following.at_last() || next_request,
+        _ => true,
+    }
 }
 
 /// Builds the whole frame.
@@ -4182,10 +4217,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.extend([ActionKey::OpenFound, pin]);
         }
         (Some(following), _) if walking => {
-            keys.push(ActionKey::Back);
-            if !following.at_last() {
-                keys.push(ActionKey::Next);
-            } else {
+            keys.extend([ActionKey::Back, ActionKey::Next]);
+            if following.at_last() {
                 keys.push(ActionKey::KeepSaid);
             }
             keys.push(ActionKey::GotIt);
@@ -4239,13 +4272,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             }
         }
-        (Some(following), _) if following.at_last() => {
-            let enter = if mode.next_request {
-                following.way.next_key()
-            } else {
-                ActionKey::Done
-            };
-            keys.extend([ActionKey::Back, enter]);
+        (Some(following), _) if following.at_last() && !mode.next_request => {
+            keys.extend([ActionKey::Back, ActionKey::Done]);
         }
         (Some(_), _) => keys.extend([ActionKey::Back, ActionKey::Next]),
         // Once a block's code shows, "Show code" has nothing left to do
@@ -4339,7 +4367,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut cannot: Vec<ActionKey> = keys
         .iter()
         .copied()
-        .filter(|&key| !can_press(key, following.as_ref()))
+        .filter(|&key| {
+            !can_press(
+                key,
+                following.as_ref(),
+                mode.prev_request,
+                mode.next_request,
+            )
+        })
         .collect();
     if let Some(edit) = mode.edit {
         if mode.walkless_grounds.contains(&edit.ground) && !cannot.contains(&ActionKey::WalkThis) {
@@ -4698,31 +4733,58 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     // While a feature is walked, the view frames its stops: it glides
-    // there when the walk begins and back when it ends.
+    // there when the walk begins and back when it ends. On the building,
+    // the camera also turns smoothly toward the active floor's front face
+    // (or snaps at once with Motion: Less) and returns as the walk ends.
     let view = match (view, mode.walk_view) {
         (Some(rest), Some((way, stop, share))) => Some({
-            let at = (
-                stop,
-                following.as_ref().and_then(|f| {
-                    let share = crate::anim::ease_out_cubic(
-                        (f.since * 1000.0 / crate::anim::CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0),
-                    );
-                    Some((f.came_from?, if rm { 1.0 } else { share }))
-                }),
-            );
-            walk_view(
-                scene,
-                words,
-                way,
-                at,
-                camera,
-                (fit_width.unwrap_or(room.0), room.1),
-                picture_top.unwrap_or(PICTURE_TOP),
-                measure,
-            )
-            .map_or(rest, |walked| {
-                view_between(rest, walked, share.clamp(0.0, 1.0))
-            })
+            let walk_share = if rm {
+                if following.is_some() {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                share.clamp(0.0, 1.0)
+            };
+            let step_from = following.as_ref().and_then(|f| {
+                let step_share = crate::anim::ease_out_cubic(
+                    (f.since * 1000.0 / crate::anim::CAMERA_GLIDE_MS as f32).clamp(0.0, 1.0),
+                );
+                Some((f.came_from?, if rm { 1.0 } else { step_share }))
+            });
+            let walked_camera = match looks::walk_turn(scene, way, stop) {
+                Some(target_turn) => {
+                    let goal_turn = match step_from.and_then(|(from, step_share)| {
+                        Some((looks::walk_turn(scene, way, from)?, step_share))
+                    }) {
+                        Some((from_turn, step_share)) if step_share < 1.0 => {
+                            lerp_turn(from_turn, target_turn, step_share)
+                        }
+                        _ => target_turn,
+                    };
+                    StackCamera {
+                        turn: lerp_turn(camera.turn, goal_turn, walk_share),
+                        ..camera
+                    }
+                }
+                None => camera,
+            };
+            if walk_share <= 0.0 {
+                rest
+            } else {
+                walk_view(
+                    scene,
+                    words,
+                    way,
+                    (stop, step_from),
+                    walked_camera,
+                    (fit_width.unwrap_or(room.0), room.1),
+                    picture_top.unwrap_or(PICTURE_TOP),
+                    measure,
+                )
+                .map_or(rest, |walked| view_between(rest, walked, walk_share))
+            }
         }),
         (view, _) => view,
     };
@@ -5300,7 +5362,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
                     }
                 }
-                if let Some(following) = following.as_ref().filter(|_| walking) {
+                if let Some(following) = following
+                    .as_ref()
+                    .filter(|_| walking && !looks::is_building(scene))
+                {
                     call_line_ops(&mut ops, scene, &view, following, g, colors, rm);
                 }
                 let rim_lit = ground_lit_strength(g);
@@ -5996,11 +6061,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some(said) = signed {
         // While a command is followed the picture is smaller: a dim sign
         // that would cover a sign kept before it, or a name, is left out.
-        // The followed command's sign is kept first.
+        // The followed command's sign is kept first; if it covers a name,
+        // it reaches to the other side of its post when that side is clear.
+        let mut places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
         let mut kept: Vec<Bounds<f32>> = Vec::new();
         let mut left_out = vec![false; said.signs.len()];
         if following.is_some() || code_shows {
-            let places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
             let names: Vec<Bounds<f32>> = ops
                 .iter()
                 .filter(|op| {
@@ -6015,18 +6081,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 .into_iter()
                 .chain((0..places.len()).filter(|&slab| Some(slab) != lit_slab));
             for slab in order {
-                let Some(Some(place)) = places.get(slab) else {
+                let Some(Some(place)) = places.get(slab).copied() else {
                     continue;
                 };
-                let b = place.bounds;
-                let covers = kept
-                    .iter()
-                    .chain(names.iter())
-                    .any(|other| overlaps(&b, other, 2.0));
-                if covers && Some(slab) != lit_slab {
+                let covers = |b: &Bounds<f32>| {
+                    kept.iter()
+                        .chain(names.iter())
+                        .any(|other| overlaps(b, other, 2.0))
+                };
+                if !covers(&place.bounds) {
+                    kept.push(place.bounds);
+                } else if Some(slab) != lit_slab {
                     left_out[slab] = true;
                 } else {
-                    kept.push(b);
+                    let other_side = place.mirrored();
+                    let place = if covers(&other_side.bounds) {
+                        place
+                    } else {
+                        other_side
+                    };
+                    places[slab] = Some(place);
+                    kept.push(place.bounds);
                 }
             }
         }
@@ -6045,9 +6120,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => alpha,
             }
         };
-        let places = crate::canvas::parts_commands::sign_ops(
-            &mut ops, scene, &view, said, measure, colors, &shown,
-        );
+        let places =
+            crate::canvas::parts_commands::sign_ops(&mut ops, places, said, colors, &shown);
         sign_tops = places
             .iter()
             .enumerate()
@@ -6281,7 +6355,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 .filter(|&(foot, pole)| fits(&disc_at(foot, pole), &[&names, &discs]));
             // Else a longer pole: up to five flags fit above one another.
-            let poles = || (0..10).map(|k| (roof, FLAG_POLE + 12.0 * k as f32));
+            // Last a shorter one, for a place so near the top line that
+            // even the usual pole would rise into it.
+            let poles = || {
+                (0..10)
+                    .map(|k| FLAG_POLE + 12.0 * k as f32)
+                    .chain([FLAG_POLE / 2.0, 0.0])
+                    .map(|pole| (roof, pole))
+            };
             // Clear of names, signs and flags; else clear of the other
             // flags at least, so no number hides another.
             let (foot, pole) = beside
@@ -6692,14 +6773,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None => 1.0,
     };
 
-    // The key row.
+    // The key row. Inside the walk tray, keep the glass light reactive to
+    // the pointer while anchoring the buttons to the tray (no parallax drift).
     let buttons_now = ButtonsNow {
         colors: &colors.buttons,
         beats: mode.buttons,
         cannot: &cannot,
         press,
         reduce_motion: rm,
-        glass: mode.glass,
+        glass: if following.is_some() {
+            Glass {
+                parallax: point(0.0, 0.0),
+                ..mode.glass
+            }
+        } else {
+            mode.glass
+        },
     };
     // A button that has not arrived yet is not there to click.
     let mut unseen: Vec<ActionKey> = Vec::new();
@@ -7292,7 +7381,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         }
     }
-    if button_by.x != 0.0 || button_by.y != 0.0 {
+    if following.is_none() && (button_by.x != 0.0 || button_by.y != 0.0) {
         for hit in &mut hits {
             if matches!(hit.target, Target::Key(_)) {
                 hit.area.origin = point(
@@ -9654,6 +9743,7 @@ mod tests {
                 fit_width: None,
                 bare: false,
                 next_request: false,
+                prev_request: false,
                 found: None,
                 explained: None,
                 walk: None,
@@ -9833,7 +9923,7 @@ mod tests {
                 let lefts = button_lefts(&following_frame(&picture, at, room));
                 let left = |key: ActionKey| lefts.iter().find(|(of, _)| *of == key).map(|b| b.1);
                 let back = left(ActionKey::Back).expect("back is always there");
-                for forward in [ActionKey::Next, ActionKey::Done, ActionKey::NextRequest] {
+                for forward in [ActionKey::Next, ActionKey::Done] {
                     if let Some(forward) = left(forward) {
                         seen += 1;
                         assert!(back < forward, "stop {at} in {room:?}: {lefts:?}");
