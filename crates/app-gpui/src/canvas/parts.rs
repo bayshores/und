@@ -2818,6 +2818,49 @@ impl PartsState {
         }
     }
 
+    /// The key of the feature drawn on ground `g`, on the picture by feature.
+    fn feature_key_of_ground(&self, g: usize) -> Option<String> {
+        let features = self.features()?;
+        let f = features.scene.grounds.get(g)?.feature?;
+        Some(features.said.explained.features.get(f)?.key.clone())
+    }
+
+    /// Selects feature ground `g` on the picture by feature. Used when
+    /// clicking a hovered feature's `Rename` or `Hide` button while no
+    /// feature is selected yet.
+    pub fn select_feature_ground(&mut self, g: usize) -> bool {
+        if !self.shows_by_feature() || self.follow.is_some() {
+            return false;
+        }
+        let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
+            return false;
+        };
+        let Some(features) = picture.features.as_ref() else {
+            return false;
+        };
+        self.edit
+            .select_ground(&features.scene, &features.said.explained, g)
+    }
+
+    /// While a block is carried, moves it to hover over the feature of
+    /// ground `g` (a click on that feature's name).
+    pub fn carry_to_ground(&mut self, g: usize) -> crate::canvas::parts_edit::Answer {
+        use crate::canvas::parts_edit::Answer;
+        if !self.shows_by_feature() || self.follow.is_some() || !self.edit.carrying() {
+            return Answer::Pass;
+        }
+        let Some(to) = self.feature_key_of_ground(g) else {
+            return Answer::Pass;
+        };
+        let shown = self.shown_features();
+        let before = self.edit.clone();
+        let answer = crate::canvas::parts_edit::carry_to(&mut self.edit, &shown, &to);
+        if before.carry != self.edit.carry {
+            crate::sound::play(crate::sound::Moment::Carry);
+        }
+        answer
+    }
+
     /// A click on the picture by feature: a feature's name, or a block on
     /// its ground, selects that feature. `false` when it was not for it.
     pub fn click_feature(&mut self, target: Option<Target>) -> bool {
@@ -3735,6 +3778,15 @@ impl PartsState {
         let by_feature = self.shows_by_feature() && self.follow.is_none();
         if self.shows_lights() {
             return matches!(target, Target::Key(_) | Target::Feature(_));
+        }
+        if by_feature && self.edit.carrying() {
+            return match target {
+                Target::Key(_) => true,
+                Target::Feature(g) => self
+                    .feature_key_of_ground(g)
+                    .is_some_and(|key| self.edit.carry.as_deref() != Some(key.as_str())),
+                _ => false,
+            };
         }
         match target {
             Target::Key(_) | Target::Screen(_) => true,
