@@ -8,16 +8,16 @@
 #   4. a download of the release named below, checked against its checksum
 set -eu
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 # The GitHub repository that holds the releases, as owner/name. The release
 # script fills this in together with the checksums below. While it is
 # empty, nothing is downloaded.
 REPO="bayshores/und"
-SUM_aarch64_apple_darwin="4136ba4905b3454d310e066a80f40dce5f48fdf05076f4fb93c102158d0ff624"
-SUM_x86_64_apple_darwin="ba2e144006de586b187dc8d3d258eeaf1b9e41719661deebb4977c261014cfe4"
-SUM_x86_64_unknown_linux_gnu="326225ae266ed8b79e12d9e51bd021499997b2e9ac3b19fc16a5fcf798f3f492"
-SUM_aarch64_unknown_linux_gnu="8eec650a4a2dc722f66173533100bac656ddbb3869f0c4d6668fac7d46e41153"
-SUM_x86_64_pc_windows_msvc="f3377efe47ae007de0c392f86ce6c5eac32286fd3a6c69f8b1a4081c77c7c1ef"
+SUM_aarch64_apple_darwin="093e3c4239277bb0fc546d745723fb213ea174970ab05c640eceff48e7bb182c"
+SUM_x86_64_apple_darwin="e93dea7020a94d09b8d453105168b1b91f5269409c5a554ec3ff67f226086eb0"
+SUM_x86_64_unknown_linux_gnu="6a36f26bf229cd76a4334f7fb1cc4f64f2f24aa53ad5f1472a706e0f572bb0ce"
+SUM_aarch64_unknown_linux_gnu="99ed3bc5fb45e0959b10096bdd7028d26812113b8e121ba9d55b522fcf57889f"
+SUM_x86_64_pc_windows_msvc="d2d27d1dcf4f57512e7d898b9ff46d5cb7d62c17829bb8dbfc75e2283b0e7635"
 
 if [ -n "${UND_BIN:-}" ]; then
   exec "$UND_BIN" "$@"
