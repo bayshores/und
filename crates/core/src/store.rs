@@ -1768,6 +1768,21 @@ impl Store {
         Ok(used.max(0) as u64)
     }
 
+    /// How the most recent agent run ended (`explain_runs.outcome`), or
+    /// `None` when no run is recorded or the map is not the person's own.
+    pub fn last_explain_outcome(&self) -> Result<Option<RunOutcome>> {
+        if !self.mine {
+            return Ok(None);
+        }
+        let outcome: Option<String> = self
+            .conn
+            .prepare("SELECT outcome FROM explain_runs ORDER BY run DESC LIMIT 1")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .next()
+            .transpose()?;
+        Ok(outcome.as_deref().and_then(RunOutcome::from_name))
+    }
+
     /// Every stored feature, in the order of the picture (`place`), with
     /// the user's own changes (`feature_edits`) applied over the agent's
     /// words, and the files that changed since the agent's answer was
@@ -2558,6 +2573,18 @@ impl RunOutcome {
             RunOutcome::Stopped => "stopped",
             RunOutcome::Failed => "failed",
         }
+    }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<RunOutcome> {
+        [
+            RunOutcome::Stored,
+            RunOutcome::Refused,
+            RunOutcome::Stopped,
+            RunOutcome::Failed,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == text)
     }
 }
 
